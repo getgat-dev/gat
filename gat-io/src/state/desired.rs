@@ -134,9 +134,14 @@ impl DesiredStateWrite<'_> {
         let priors = self.shard_identities(&touched).map_err(E::from)?;
         let SparseShardPublish { published, removed } =
             self.with_desired_rows(DesiredQuery::all(), |mut rows| {
-                LockStore::publish_flat_streaming(layout, || {
-                    rows.next()
-                        .map_err(|source| LockError::RowSource(Box::new(source)))
+                LockStore::publish_flat_streaming(layout, |emit| {
+                    while let Some(written) = rows
+                        .map_next(|row| emit(row.as_borrowed()))
+                        .map_err(|source| LockError::RowSource(Box::new(source)))?
+                    {
+                        written?;
+                    }
+                    Ok(())
                 })
                 .map_err(E::from)
             })?;

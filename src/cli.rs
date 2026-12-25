@@ -1033,6 +1033,8 @@ pub enum MountAction {
     /// Gat reads `gat.lock` and `gat.yaml` from the same commit, ignoring
     /// uncommitted changes in local sources. The target must be free of
     /// root-owned lock entries and cannot sit below a tracked file.
+    /// Gat rejects targets and imported paths that would overwrite
+    /// repository metadata or contain a `.git` component.
     ///
     /// Gat reuses or imports the source default remote and creates a
     /// target route if needed. Use `--no-setup` to skip storage setup.
@@ -1109,6 +1111,8 @@ pub enum MountAction {
     /// Storage setup runs on each invocation unless `--no-setup` is supplied.
     /// Replaces the mount's entries in `gat.lock`. Changing `--target`
     /// moves the mount. Existing routes keep their configured paths.
+    /// Gat rejects targets and imported paths that would overwrite
+    /// repository metadata or contain a `.git` component.
     #[command(long_about)]
     Update {
         /// Name of the mount to update (its stable `mounts:` config key).

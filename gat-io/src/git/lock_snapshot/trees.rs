@@ -81,7 +81,10 @@ impl<'a> TreeReader<'a> {
         label: &str,
     ) -> Result<Vec<SnapshotShard>, LockSnapshotError> {
         let mut shards = Vec::new();
-        if let Some(entry) = tree.find_entry("gat.lock") {
+        let entry = crate::git::find_unique_entry(tree, "gat.lock").map_err(|source| {
+            LockSnapshotError::object(&self.reader.root, label, "reading commit tree", source)
+        })?;
+        if let Some(entry) = entry {
             if entry.mode().is_tree() {
                 self.collect_shards(label, "gat.lock", entry.object_id(), &mut shards)?;
             } else {

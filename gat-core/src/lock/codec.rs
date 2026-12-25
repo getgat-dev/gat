@@ -76,6 +76,11 @@ impl EntryBuffer {
     }
 
     #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -530,6 +535,7 @@ mod tests {
         let entries = [entry("z", 1), entry("tab\t/é", 2), entry("a", 3)];
         let rows: EntryBuffer = entries.iter().map(Entry::as_borrowed).collect();
         assert!(!rows.is_empty());
+        assert_eq!(rows.len(), entries.len());
         assert_eq!(rows.entries().nth(1), Some(entries[1].as_borrowed()));
         assert!(rows.entries().eq(entries.iter().map(Entry::as_borrowed)));
     }

@@ -90,7 +90,7 @@ impl LockSnapshot {
             next_flat.is_some_and(|next| !next.is_empty() && Rc::ptr_eq(&self.repo, &next.repo));
         let batches: Vec<Vec<_>> = self.read_shard_batches(
             &self.shards,
-            self.comparison_checkout(&self.shards),
+            &self.comparison_source(&self.shards),
             |reader, id, blob| {
                 let file = if id.is_flat() && !reuse {
                     reader.decode_owned(blob.detach().data)?
@@ -206,14 +206,14 @@ impl LockSnapshot {
         certified: bool,
         diff: &mut LockDiff,
     ) -> Result<Validation, LockSnapshotError> {
+        if unchanged == Unchanged::Drop && certified {
+            self.check_shared_objects(shared)?;
+            return Ok(Validation::default());
+        }
+        let source = self.comparison_source(shared);
         if unchanged == Unchanged::Drop {
-            if certified {
-                self.check_shared_objects(shared)?;
-                return Ok(Validation::default());
-            }
-            let checkout = self.comparison_checkout(shared);
             let batches: Vec<Validation> =
-                self.read_shard_batches(shared, checkout, |reader, id, blob| {
+                self.read_shard_batches(shared, &source, |reader, id, blob| {
                     Ok(Validation::for_file(id, &reader.decode(&blob.data)?))
                 })?;
             return Ok(batches.into_iter().collect());
@@ -221,9 +221,10 @@ impl LockSnapshot {
 
         let mut check = Validation::default();
         let reader = self.reader();
-        let mut blobs = ObjectBatch::new(&self.repo, None);
+        let mut blobs = source.objects(&self.repo);
+        let mut checkout = source.checkout();
         for shard in shared {
-            let file = reader.read_shard(&mut blobs, shard, None)?;
+            let file = reader.read_shard(&mut blobs, shard, checkout.as_mut())?;
             if !certified {
                 check.include(Validation::for_file(shard.id, &file.1));
             }

@@ -1,91 +1,103 @@
-//! NEON row kernel. Every load is unaligned-tolerant (`vld1q_u8` requires
-//! only byte alignment) and bounded by the fixed digest width or by an
-//! explicit remaining-length check on `path`.
+//! NEON row kernel. Loads and stores are bounded by fixed-size byte arrays.
 
-use super::{RowScan, finish, tail};
+use super::RowScan;
+use super::simd::{Masks, scan};
 use crate::lock::{Result, reader::ValidatedLockFile};
 use std::arch::aarch64::{
-    uint8x16_t, vaddq_u8, vandq_u8, vbslq_u8, vceqq_u8, vcleq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
-    vminvq_u8, vorrq_u8, vshlq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
+    uint8x16_t, uint8x16x4_t, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8,
+    vorrq_u8, vpaddq_u8, vqtbl4q_u8, vsliq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
 };
 use std::borrow::Cow;
 
-/// # Safety
-///
-/// The running CPU must support NEON.
-#[allow(unsafe_code)]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn decode_neon(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    // SAFETY: NEON support, the only obligation of `row_neon`, is this
-    // function's own precondition and holds for every row it decodes.
-    ValidatedLockFile::decode_with(source, |hash, path| unsafe { row_neon(hash, path) })
+pub(super) fn decode_neon(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+    ValidatedLockFile::decode_with(source, |hash, path| row_neon(hash, path))
 }
 
+#[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "neon")]
-fn hex16(x: uint8x16_t) -> (uint8x16_t, uint8x16_t) {
-    let digits = vcleq_u8(vsubq_u8(x, vdupq_n_u8(b'0')), vdupq_n_u8(9));
-    let letters = vcleq_u8(vsubq_u8(x, vdupq_n_u8(b'a')), vdupq_n_u8(5));
-    let nibbles = vaddq_u8(
-        vandq_u8(x, vdupq_n_u8(15)),
-        vandq_u8(letters, vdupq_n_u8(9)),
-    );
-    (nibbles, vorrq_u8(digits, letters))
+fn load(bytes: &[u8; 16]) -> uint8x16_t {
+    // SAFETY: vld1q_u8 needs only byte alignment and reads exactly the array.
+    unsafe { vld1q_u8(bytes.as_ptr()) }
 }
+
+// A table index is the input byte minus '0'. TBL returns zero for every
+// out-of-range index, including wrapped values. Mark valid nibbles in bit 7
+// so an invalid byte is distinguishable from the digit '0'.
+const HEX: [[u8; 16]; 4] = {
+    let mut table = [[0; 16]; 4];
+    let mut i = 0u8;
+    while i < 64 {
+        if let Some(value) = crate::hex::digit_value(b'0' + i) {
+            table[i as usize / 16][i as usize % 16] = 0x80 | value;
+        }
+        i += 1;
+    }
+    table
+};
 
 #[inline]
 #[target_feature(enable = "neon")]
 fn pack(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-    vorrq_u8(vshlq_n_u8::<4>(vuzp1q_u8(a, b)), vuzp2q_u8(a, b))
+    // Insert the high nibbles into the odd bytes, discarding both markers.
+    vsliq_n_u8::<4>(vuzp2q_u8(a, b), vuzp1q_u8(a, b))
 }
 
-/// # Safety
-///
-/// The running CPU must support NEON.
 #[allow(unsafe_code)]
 #[inline]
 #[target_feature(enable = "neon")]
-pub(super) unsafe fn row_neon(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
-    // SAFETY: the four digest loads read `hash[0..64]` exactly; the two
-    // stores write the 32-byte `oid` exactly. The `indices` load reads the
-    // 16-byte array temporary, which lives until the end of its statement.
-    // Each path load runs only when `path.len() - pos >= 16`; `pos` starts
-    // at 0 and advances by 16 only under that condition, so it never exceeds
-    // `path.len()` and the subtraction cannot wrap.
+pub(super) fn row_neon(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
+    let table = uint8x16x4_t(load(&HEX[0]), load(&HEX[1]), load(&HEX[2]), load(&HEX[3]));
+    let decode = |block| vqtbl4q_u8(table, vsubq_u8(load(block), vdupq_n_u8(b'0')));
+    let (blocks, _) = hash.as_chunks::<16>();
+    let a = decode(&blocks[0]);
+    let b = decode(&blocks[1]);
+    let c = decode(&blocks[2]);
+    let d = decode(&blocks[3]);
+    if vminvq_u8(vandq_u8(vandq_u8(a, b), vandq_u8(c, d))) < 0x80 {
+        return None;
+    }
+    let mut oid = [0; 32];
+    let (halves, _) = oid.as_chunks_mut::<16>();
+    // SAFETY: each byte-aligned store covers a distinct 16-byte half of the OID.
     unsafe {
-        let (n0, v0) = hex16(vld1q_u8(hash.as_ptr()));
-        let (n1, v1) = hex16(vld1q_u8(hash.as_ptr().add(16)));
-        let (n2, v2) = hex16(vld1q_u8(hash.as_ptr().add(32)));
-        let (n3, v3) = hex16(vld1q_u8(hash.as_ptr().add(48)));
-        if vminvq_u8(vandq_u8(vandq_u8(v0, v1), vandq_u8(v2, v3))) != 255 {
-            return None;
-        }
-        let mut oid = [0; 32];
-        vst1q_u8(oid.as_mut_ptr(), pack(n0, n1));
-        vst1q_u8(oid.as_mut_ptr().add(16), pack(n2, n3));
-        let indices = vld1q_u8([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15].as_ptr());
-        let mut pos = 0;
-        let mut first_special = None;
-        while path.len() - pos >= 16 {
-            let x = vld1q_u8(path.as_ptr().add(pos));
-            let ends = vceqq_u8(x, vdupq_n_u8(10));
-            let special = vorrq_u8(vcleq_u8(x, vdupq_n_u8(31)), vceqq_u8(x, vdupq_n_u8(92)));
-            if vmaxvq_u8(ends) != 0 {
-                let n = usize::from(vminvq_u8(vbslq_u8(ends, indices, vdupq_n_u8(255))));
-                if first_special.is_none() {
-                    let first = usize::from(vminvq_u8(vbslq_u8(special, indices, vdupq_n_u8(255))));
-                    if first < n {
-                        first_special = Some(pos + first);
-                    }
-                }
-                return Some(finish(oid, path, pos + n, first_special));
-            }
-            if first_special.is_none() && vmaxvq_u8(special) != 0 {
-                first_special =
-                    Some(pos + usize::from(vminvq_u8(vbslq_u8(special, indices, vdupq_n_u8(255)))));
-            }
-            pos += 16;
-        }
-        tail(oid, path, pos, first_special)
+        vst1q_u8(halves[0].as_mut_ptr(), pack(a, b));
+        vst1q_u8(halves[1].as_mut_ptr(), pack(c, d));
+    }
+    scan(oid, path, |block: &[u8; 32]| {
+        let (halves, _) = block.as_chunks::<16>();
+        classify(load(&halves[0]), load(&halves[1]))
+    })
+}
+
+#[allow(unsafe_code)]
+#[inline]
+#[target_feature(enable = "neon")]
+fn classify(lo: uint8x16_t, hi: uint8x16_t) -> Masks {
+    // NEON has no movemask. Assign each lane its bit within a group of
+    // eight, then sum adjacent pairs three times for all four masks together.
+    let bits = load(&[1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128]);
+    let mask = |a, b| vpaddq_u8(vandq_u8(a, bits), vandq_u8(b, bits));
+    let slash = vdupq_n_u8(b'/');
+    let control = |x| vcltq_u8(x, vdupq_n_u8(32));
+    let escape = |x| vceqq_u8(x, vdupq_n_u8(b'\\'));
+    let separator = |x| vceqq_u8(x, slash);
+    let dot_or_slash = |x| separator(vorrq_u8(x, vdupq_n_u8(1)));
+    let escapes = vpaddq_u8(mask(control(lo), control(hi)), mask(escape(lo), escape(hi)));
+    let components = vpaddq_u8(
+        mask(separator(lo), separator(hi)),
+        mask(dot_or_slash(lo), dot_or_slash(hi)),
+    );
+    let packed = vpaddq_u8(escapes, components);
+    let mut masks = [[0; 4]; 4];
+    // SAFETY: the four contiguous byte arrays hold exactly 16 lanes.
+    unsafe { vst1q_u8(masks.as_mut_ptr().cast(), packed) };
+    let [controls, backslashes, slashes, dots_or_slashes] = masks.map(u32::from_le_bytes);
+    Masks {
+        controls,
+        backslashes,
+        slashes,
+        dots_or_slashes,
     }
 }

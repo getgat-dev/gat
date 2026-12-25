@@ -46,6 +46,11 @@ Replace the source URL below with your asset repository.
 
     `models` is the mount name; `vendor/models` is its target directory.
     Without a target, Gat uses the source repository name (`model-assets/`).
+
+    Choose a target outside the reserved names at the repository root
+    (`.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore`).
+    Gat also rejects `.git` anywhere in the target or imported paths.
+    These checks ignore ASCII case and apply to updates too.
   </Step>
   <Step title="Check storage setup">
     ```sh

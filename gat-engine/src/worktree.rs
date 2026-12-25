@@ -131,7 +131,7 @@ mod tests {
         let repo = repository(tmp.path());
         std::fs::write(tmp.path().join("file.bin"), b"payload").unwrap();
 
-        let config = gat_core::config::Config::default();
+        let config = repo.load_config_layers().unwrap().into_pinned().unwrap();
         let desired = crate::DesiredState::open(&repo, &config, false).unwrap();
         assert_eq!(
             desired.inspect_add_path(&gp("file.bin")).unwrap(),

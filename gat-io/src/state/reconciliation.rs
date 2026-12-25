@@ -432,17 +432,19 @@ impl StateStore {
         if changed_or_new.is_empty() {
             return Ok(());
         }
-        let paths =
-            crate::lock::merged_paths(changed_or_new.iter().map(|shard| shard.entries.rows()));
+        let indexed = prefer_indexed_checks(changed_or_new, catalog);
+        let shards = changed_or_new.iter().map(|shard| shard.entries.rows());
+        // Independent index probes work in shard order. Only the merge
+        // with the ordered SQLite cursor needs a globally sorted stream.
+        let paths = if indexed {
+            rayon::iter::Either::Left(shards.flatten().map(|(path, _)| path))
+        } else {
+            rayon::iter::Either::Right(crate::lock::merged_paths(shards))
+        };
         let mut exclude: HashSet<LockShardId> =
             changed_or_new.iter().map(|shard| shard.shard_id).collect();
         exclude.extend(removed_ids.iter().map(|removed| removed.shard_id));
-        self.check_directory_conflicts(
-            paths,
-            &exclude,
-            prefer_indexed_checks(changed_or_new, catalog),
-            Into::into,
-        )
+        self.check_directory_conflicts(paths, &exclude, indexed)
     }
 
     /// Validate the complete set of new names before splitting it into SQL
@@ -470,25 +472,23 @@ impl StateStore {
             paths.into_iter().map(GatPath::as_borrowed),
             &HashSet::new(),
             indexed,
-            Into::into,
         )
     }
 
-    /// Both streams are individually valid and ordered. Check for conflicts
-    /// between the incoming files and the rows that publication will retain.
+    /// Check the validated incoming names against the rows publication
+    /// will retain. The bulk plan requires incoming names in path order.
     fn check_directory_conflicts<'a, E>(
         &self,
         paths: impl Iterator<Item = GatPathRef<'a>>,
         exclude: &HashSet<LockShardId>,
         indexed: bool,
-        invalid: impl Fn(LockError) -> E,
     ) -> std::result::Result<(), E>
     where
-        E: From<StateStoreError>,
+        E: From<StateStoreError> + From<LockError>,
     {
         let check = |conflict: Option<(GatPath, GatPath)>| {
             if let Some((ancestor, descendant)) = conflict {
-                return Err(invalid(LockError::from(
+                return Err(E::from(LockError::from(
                     LockDomainError::DirectoryPrefixConflict {
                         ancestor: ancestor.to_string(),
                         descendant: descendant.to_string(),
@@ -512,7 +512,7 @@ impl StateStore {
     /// a large set of removed shards fits within the SQL parameter limit.
     fn find_directory_conflict_sparse(
         &self,
-        sorted_paths: &[GatPathRef<'_>],
+        paths: &[GatPathRef<'_>],
         exclude_shard_ids: &HashSet<LockShardId>,
     ) -> Result<Option<(GatPath, GatPath)>> {
         let mut stmt = self
@@ -525,7 +525,7 @@ impl StateStore {
             .state_context("preparing sparse directory-conflict descendant query")?;
         #[cfg(any(test, feature = "test-support"))]
         super::query::test_support::record_sql_statement_prepared();
-        for &path in sorted_paths {
+        for &path in paths {
             let (lower, upper) = descendant_range(path.as_str());
             let mut rows = stmt
                 .query((&lower, &upper))
@@ -550,7 +550,7 @@ impl StateStore {
         // each -- used both to build the `IN (...)` lookup and to
         // report which changed path a hit conflicts with.
         let mut ancestor_to_descendant = BTreeMap::new();
-        for &path in sorted_paths {
+        for &path in paths {
             for ancestor in path.ancestors().skip(1) {
                 ancestor_to_descendant
                     .entry(ancestor.as_str())
@@ -1301,18 +1301,24 @@ mod tests {
             .map(|i| entry(&format!("earlier/{i:05}.bin"), 1))
             .collect();
         seed_shard(&mut store, sid("gat.lock/aa.tsv"), 1, unrelated);
-        let changed = changed_shard(
-            sid("gat.lock/bb.tsv"),
-            2,
-            (0..20)
-                .map(|i| entry(&format!("new/{i:02}.bin"), 2))
-                .collect(),
-        );
+        let changed = [
+            changed_shard(sid("gat.lock/bb.tsv"), 2, vec![entry("new/z.bin", 2)]),
+            changed_shard(
+                sid("gat.lock/cc.tsv"),
+                2,
+                (0..20)
+                    .map(|i| entry(&format!("new/{i:02}.bin"), 2))
+                    .collect(),
+            ),
+        ];
         let catalog = store.all_shard_identities().unwrap();
         let before = crate::state::test_support::snapshot();
-        store
-            .check_indexed_paths(&[changed], &[], &catalog)
-            .unwrap();
+        let comparisons = crate::lock::test_support::merge_head_comparisons();
+        store.check_indexed_paths(&changed, &[], &catalog).unwrap();
+        assert_eq!(
+            crate::lock::test_support::merge_head_comparisons(),
+            comparisons
+        );
         let after = crate::state::test_support::snapshot();
         assert_eq!(after.0 - before.0, 2, "one statement per lookup direction");
         assert_eq!(

@@ -62,7 +62,7 @@ impl FileRecords {
 
     fn push(&mut self, entry: EntryRef<'_>) {
         let batch = match self.batches.last_mut() {
-            Some(batch) if batch.entries().len() < Self::BATCH_SIZE => batch,
+            Some(batch) if batch.len() < Self::BATCH_SIZE => batch,
             _ => self.batches.push_mut(EntryBuffer::new()),
         };
         batch.push(entry);

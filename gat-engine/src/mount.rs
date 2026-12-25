@@ -232,6 +232,8 @@ impl PreparedMountSource {
 /// Engine-owned semantic stages for mount recovery and mutation.
 #[derive(Debug, thiserror::Error)]
 pub enum MountWorkflowError {
+    #[error(transparent)]
+    Path(crate::WorktreePathError),
     #[error("the lock or configuration conflicts with the pending mount")]
     RecoveryConflict,
     #[error("could not acquire mount mutation authority")]
@@ -320,6 +322,9 @@ impl MountWorkflowError {
     }
 
     fn stage_rows(source: MountJournalError) -> Self {
+        if let MountJournalError::Path(error) = source {
+            return Self::Path(error);
+        }
         Self::StageRows {
             source: Box::new(source),
         }

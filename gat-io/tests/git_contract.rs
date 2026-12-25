@@ -441,7 +441,8 @@ fn commit_index_entry(root: &std::path::Path, path: &str, mode: &str, revision: 
 }
 
 #[test]
-fn staged_and_committed_lock_leaves_reject_symlinks_and_gitlinks() {
+fn staged_committed_and_historical_lock_leaves_reject_symlinks_and_gitlinks() {
+    use gat_core::history::{HistoryRoot, HistorySelection};
     use gat_io::{LockError, LockSnapshotErrorKind, OnDiskKind};
     use std::error::Error as _;
 
@@ -470,6 +471,22 @@ fn staged_and_committed_lock_leaves_reject_symlinks_and_gitlinks() {
                         if actual == std::path::Path::new(path) && *kind == expected
                 ));
             }
+            let selection = HistorySelection {
+                roots: vec![HistoryRoot::Head],
+                ..HistorySelection::default()
+            };
+            let error = reader
+                .visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |_| {
+                    panic!("unsupported lock leaf must not reach history visitors")
+                })
+                .unwrap_err();
+            assert_eq!(
+                error
+                    .downcast_ref::<gat_io::GitHistoryError>()
+                    .unwrap()
+                    .kind(),
+                gat_io::GitHistoryErrorKind::InvalidLockSnapshot
+            );
         }
     }
 }

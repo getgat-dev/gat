@@ -185,11 +185,13 @@ fn add_with_limits(
             });
         }
 
-        let mut desired = desired.into_mutation()?;
-        adding.set_activity(ProgressActivity::PublishingDesiredState);
-        let published = desired.publish_upserts(added)?;
-        adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
-        desired.reconcile_gitignore(published, &proposed)?;
+        desired.with_mutation(|desired| -> Result<()> {
+            adding.set_activity(ProgressActivity::PublishingDesiredState);
+            let published = desired.publish_upserts(added)?;
+            adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
+            desired.reconcile_gitignore(published, &proposed)?;
+            Ok(())
+        })?;
         adding.finish();
 
         Ok(AddOutcome {

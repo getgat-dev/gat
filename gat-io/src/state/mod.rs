@@ -1895,6 +1895,7 @@ mod tests {
             let shape_lock = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
 
             crate::lock::flat_publish_test_support::reset_flat_shard_publish_counters();
+            let owned = gat_core::lock::test_probes::owned_entries();
             store
                 .publish_desired_move::<DesiredPublishTestError>(
                     &repo,
@@ -1904,6 +1905,11 @@ mod tests {
                 )
                 .unwrap();
             if depth == 0 {
+                assert_eq!(
+                    gat_core::lock::test_probes::owned_entries(),
+                    owned,
+                    "the writer should encode every path directly from the SQLite cursor"
+                );
                 assert_eq!(
                     crate::lock::flat_publish_test_support::flat_shard_publish_calls(),
                     1

@@ -201,7 +201,7 @@ impl<'repo> Operation<'repo> {
     ///
     /// # Errors
     /// Returns [`crate::repository_state::DesiredRevisionError`] when the
-    /// reshape or the revision observation fails.
+    /// captured revision is stale or the reshape or revision observation fails.
     pub fn reshape_lock_if_needed(
         &mut self,
         on_reshape: impl FnOnce(),
@@ -212,6 +212,7 @@ impl<'repo> Operation<'repo> {
         let reshaped = crate::repository_state::reshape_and_capture_revision(
             self.repo,
             self.snapshot.config(),
+            self.desired_revision(),
             on_reshape,
         )?;
         if let Some((levels, desired_revision)) = reshaped {
@@ -333,6 +334,33 @@ mod contract_tests {
         assert_eq!(callback_calls.get(), 1);
         assert_ne!(*operation.desired_revision(), before);
         operation.mutate().unwrap();
+    }
+
+    #[test]
+    fn reshape_rejects_a_concurrent_change_before_adopting_its_revision() {
+        let (tmp, repo) = tracked_repo();
+        let mut operation = operation(&repo);
+        let captured = *operation.desired_revision();
+        let replacement = Lock {
+            entries: vec![entry("replacement.bin", 2)],
+        };
+        gat_io::lock_test_support::write_lock_externally(
+            repo.layout(),
+            &replacement,
+            LockShardLevels::new(1).unwrap(),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            operation.reshape_lock_if_needed(|| panic!("must not start a stale reshape")),
+            Err(crate::DesiredRevisionError::Stale(_))
+        ));
+        assert_eq!(*operation.desired_revision(), captured);
+        assert!(tmp.path().join("gat.lock").is_dir());
+        assert_eq!(
+            gat_io::LockStore::load_repository(repo.layout()).unwrap(),
+            replacement
+        );
     }
 
     #[test]

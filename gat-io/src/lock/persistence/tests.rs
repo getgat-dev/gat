@@ -106,7 +106,7 @@ fn save_sparse_shards_with_threads(
 #[test]
 fn publish_flat_shard_streaming_identity_matches_hash_shard_bytes_of_the_published_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let entries = vec![
+    let entries = [
         entry(
             "a.bin",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -120,10 +120,11 @@ fn publish_flat_shard_streaming_identity_matches_hash_shard_bytes_of_the_publish
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         ),
     ];
-    let mut rows = entries.into_iter();
-    let published = publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
-        .unwrap()
-        .unwrap();
+    let published = publish_flat_shard_streaming(&layout(tmp.path()), |emit| {
+        entries.iter().map(Entry::as_borrowed).try_for_each(emit)
+    })
+    .unwrap()
+    .unwrap();
 
     let on_disk = std::fs::read(tmp.path().join("gat.lock")).unwrap();
     assert_eq!(published.identity, crate::lock::hash_shard_bytes(&on_disk));
@@ -143,14 +144,16 @@ fn streaming_publication_matches_canonical_bytes_across_blocks() {
             oid: gat_core::oid::Oid::from_bytes([u8::try_from(i % 256).unwrap(); 32]),
         });
     }
-    let expected = Lock {
-        entries: entries.clone(),
-    }
-    .to_string();
-    let mut rows = entries.into_iter();
-    let receipt = publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
-        .unwrap()
-        .unwrap();
+    let lock = Lock { entries };
+    let expected = lock.to_string();
+    let receipt = publish_flat_shard_streaming(&layout(tmp.path()), |emit| {
+        lock.entries
+            .iter()
+            .map(Entry::as_borrowed)
+            .try_for_each(emit)
+    })
+    .unwrap()
+    .unwrap();
     let actual = std::fs::read(tmp.path().join("gat.lock")).unwrap();
     assert_eq!(actual, expected.as_bytes());
     assert_eq!(receipt.identity, crate::lock::hash_shard_bytes(&actual));
@@ -161,16 +164,11 @@ fn streaming_source_failure_preserves_existing_file_and_removes_staging_file() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("gat.lock");
     std::fs::write(&path, b"existing lock").unwrap();
-    let mut first = Some(entry("a", &"ab".repeat(32)));
-    let result = publish_flat_shard_streaming(&layout(tmp.path()), || {
-        first.take().map_or_else(
-            || {
-                Err(LockError::RowSource(Box::new(std::io::Error::other(
-                    "source failed",
-                ))))
-            },
-            |entry| Ok(Some(entry)),
-        )
+    let result = publish_flat_shard_streaming(&layout(tmp.path()), |emit| {
+        emit(entry("a", &"ab".repeat(32)).as_borrowed())?;
+        Err(LockError::RowSource(Box::new(std::io::Error::other(
+            "source failed",
+        ))))
     });
     assert!(matches!(result, Err(LockError::RowSource(_))));
     assert_eq!(std::fs::read(path).unwrap(), b"existing lock");
@@ -216,7 +214,7 @@ fn buffered_hashing_handles_partial_writes_and_propagates_failures() {
                     limit,
                     fail_flush,
                 },
-                hasher: Some(blake3::Hasher::new()),
+                shard: Some((LockShardId::flat(), blake3::Hasher::new())),
             };
             let input = vec![b'x'; 4097];
             let result = {
@@ -224,10 +222,8 @@ fn buffered_hashing_handles_partial_writes_and_propagates_failures() {
                 buffered.write_all(&input).and_then(|()| buffered.flush())
             };
             assert_eq!(result.is_ok(), limit == usize::MAX && !fail_flush);
-            assert_eq!(
-                sink.hasher.unwrap().finalize(),
-                blake3::hash(&sink.writer.bytes)
-            );
+            let (_, hasher) = sink.shard.unwrap();
+            assert_eq!(hasher.finalize(), blake3::hash(&sink.writer.bytes));
             if result.is_ok() {
                 assert_eq!(sink.writer.bytes, input);
             }
@@ -255,7 +251,7 @@ fn empty_flat_publication_removes_either_prior_shape() {
                 .unwrap();
             }
             let evidence = if streaming {
-                publish_flat_shard_streaming(&layout(tmp.path()), || Ok(None)).unwrap()
+                publish_flat_shard_streaming(&layout(tmp.path()), |_| Ok(())).unwrap()
             } else {
                 publish_flat_shard(&layout(tmp.path()), &[], None).unwrap()
             };
@@ -307,7 +303,7 @@ fn last_row_removal_after_reshape_recovery_retires_the_completed_record() {
         publish_flat_shard(repo, &[], None).map(drop)
     });
     check(RestoreBackup, |repo, _| {
-        publish_flat_shard_streaming(repo, || Ok(None)).map(drop)
+        publish_flat_shard_streaming(repo, |_| Ok(())).map(drop)
     });
     check(PromoteStaged, |repo, levels| {
         let touched = BTreeSet::from([LockShardId::for_path(&gp("only.bin"), levels)]);
@@ -328,7 +324,7 @@ fn empty_flat_publication_rejects_symlinks_without_removing_the_target() {
         let link = tmp.path().join("gat.lock");
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let result = if streaming {
-            publish_flat_shard_streaming(&layout(tmp.path()), || Ok(None))
+            publish_flat_shard_streaming(&layout(tmp.path()), |_| Ok(()))
         } else {
             publish_flat_shard(&layout(tmp.path()), &[], None)
         };
@@ -3223,11 +3219,11 @@ fn flat_publication_rejects_a_symlinked_shard_directory_without_removing_it() {
         let external = tempfile::tempdir().unwrap();
         let link = tmp.path().join("gat.lock");
         std::os::unix::fs::symlink(external.path(), &link).unwrap();
-        let mut rows = vec![entry("a.bin", &"a".repeat(64))].into_iter();
+        let rows = [entry("a.bin", &"a".repeat(64))];
         let result = if streaming {
-            publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
+            publish_flat_shard_streaming(&layout(tmp.path()), |emit| emit(rows[0].as_borrowed()))
         } else {
-            publish_flat_shard(&layout(tmp.path()), &rows.collect::<Vec<_>>(), None)
+            publish_flat_shard(&layout(tmp.path()), &rows, None)
         };
         assert!(matches!(
             result,

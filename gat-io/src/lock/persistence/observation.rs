@@ -29,10 +29,12 @@ pub(crate) fn observe_shards(
     let files = list_shard_files(root)?;
     // Preserve discovery order for deterministic error selection. Unchanged
     // files need only their catalog entry, never a row buffer.
-    let results: Vec<_> = files
-        .par_iter()
-        .filter_map(|file| observe(file, prior_for(file.shard_id)).transpose())
-        .collect();
+    let read = |file: &ShardFile| observe(file, prior_for(file.shard_id)).transpose();
+    let results: Vec<_> = match files.as_slice() {
+        [] => Vec::new(),
+        [file] => read(file).into_iter().collect(),
+        _ => files.par_iter().filter_map(read).collect(),
+    };
     let mut stat_only = Vec::new();
     let mut changed = Vec::new();
     for result in results {

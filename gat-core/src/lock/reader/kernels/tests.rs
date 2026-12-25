@@ -145,13 +145,15 @@ fn every_alignment_tail_and_special_position_respects_first_lf() {
     }
 }
 
-// Equivalence with the scalar backend alone would also pass if the x86
+// Equivalence with the scalar backend alone would also pass if the vector
 // kernels stopped certifying components or bounding the escape search.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
 #[test]
-fn x86_certifies_path_structure_across_blocks() {
+fn simd_certifies_path_structure_across_blocks() {
     let mut kernels = supported();
-    kernels.retain(|kernel| matches!(kernel.0, Backend::Sse2 | Backend::Avx2));
+    kernels.retain(|kernel| !matches!(kernel.0, Backend::Scalar));
+    // AArch64 can also run on targets without NEON.
+    #[cfg(target_arch = "x86_64")]
     assert!(!kernels.is_empty());
     for len in 0..=32 {
         let prefix = "a".repeat(len);

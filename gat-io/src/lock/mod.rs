@@ -277,9 +277,9 @@ impl LockStore {
     /// cursor into the physical writer.
     pub(crate) fn publish_flat_streaming(
         layout: &crate::RepositoryLayout,
-        next_row: impl FnMut() -> Result<Option<Entry>>,
+        visit_rows: impl FnOnce(&mut dyn FnMut(EntryRef<'_>) -> Result<()>) -> Result<()>,
     ) -> Result<persistence::SparseShardPublish> {
-        persistence::publish_flat_shard_streaming(layout, next_row)
+        persistence::publish_flat_shard_streaming(layout, visit_rows)
             .map(persistence::SparseShardPublish::flat)
     }
 }

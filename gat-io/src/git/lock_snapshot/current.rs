@@ -10,9 +10,8 @@ use gat_core::lock::{
 };
 use gat_core::selection::Selection;
 
-use super::checkout::Checkout;
 use super::validation::{Validation, ValidationCache};
-use super::{LockSnapshot, LockSnapshotError, ObjectBatch, ShardReader};
+use super::{LockSnapshot, LockSnapshotError, ShardReader};
 use crate::lock::{DecodedShard, merged_entries, retain_shard};
 use crate::{DesiredQuery, DesiredRefresh, PinnedDesired, StateStoreError};
 
@@ -118,9 +117,9 @@ impl<'a> CurrentShards<'a> {
         E: From<LockSnapshotError> + From<StateStoreError>,
     {
         let reader = snapshot.reader();
-        let mut blobs = ObjectBatch::new(&snapshot.repo, None);
-        let checkout = snapshot.comparison_checkout(&snapshot.shards);
-        let mut batch = checkout.as_ref().map(Checkout::batch);
+        let source = snapshot.comparison_source(&snapshot.shards);
+        let mut blobs = source.objects(&snapshot.repo);
+        let mut batch = source.checkout();
         for shard in &snapshot.shards {
             let blob = reader.read_blob(&mut blobs, shard, batch.as_mut())?;
             let (file, check) =
@@ -166,7 +165,7 @@ impl<'a> CurrentShards<'a> {
         let catalog = self.current.refresh();
         let batches: Vec<Vec<_>> = snapshot.read_shard_batches(
             &snapshot.shards,
-            snapshot.comparison_checkout(&snapshot.shards),
+            &snapshot.comparison_source(&snapshot.shards),
             |reader, id, blob| {
                 let (file, check) = reader.changed_file(id, blob, catalog, known)?;
                 let selected = file.map(|(id, file)| {
@@ -183,10 +182,14 @@ impl<'a> CurrentShards<'a> {
         let mut files = Vec::new();
         for (shard, (file, check)) in snapshot.shards.iter().zip(inputs) {
             self.validation.include(check);
-            if let Some((_, file)) = file {
-                files.push(file);
-            } else {
+            let Some((_, file)) = file else {
                 self.unmatched.remove(&shard.id);
+                continue;
+            };
+            // A filtered-out edit still leaves the current side unmatched,
+            // but needs no Git cursor in the ordered merge.
+            if !file.is_empty() {
+                files.push(file);
             }
         }
         let git = merged_entries(files.iter().map(ValidatedLockFile::entries));

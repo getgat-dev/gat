@@ -44,8 +44,6 @@ pub enum GitLocationError {
 #[derive(Clone)]
 pub struct GitLocation {
     parsed: gix::Url,
-    /// The decoded path, anchored at the destination for a local mount.
-    path: PathBuf,
 }
 
 impl std::fmt::Debug for GitLocation {
@@ -57,6 +55,14 @@ impl std::fmt::Debug for GitLocation {
 }
 
 impl GitLocation {
+    /// Direct opens and bare clones must use the same anchored path.
+    fn path(&self) -> &Path {
+        // HTTP queries and fragments can contain credentials. Gix retains
+        // both in `Url::path` and knows which delimiters were percent-encoded.
+        gix::path::from_byte_slice(self.parsed.path_query_fragment().path)
+            .expect("Git locations carry a validated platform path")
+    }
+
     /// Returns whether this location is opened directly or cloned.
     #[must_use]
     pub const fn kind(&self) -> GitLocationKind {
@@ -70,10 +76,8 @@ impl GitLocation {
     }
 
     /// Infers Gat's default mount-target basename.
-    pub fn repository_name(&self) -> Result<PathBuf, GitLocationError> {
-        repo_basename(&self.path)
-            .map(PathBuf::from)
-            .ok_or(GitLocationError::NoRepositoryName)
+    pub fn repository_name(&self) -> Result<&str, GitLocationError> {
+        repo_basename(self.path()).ok_or(GitLocationError::NoRepositoryName)
     }
 
     /// Return the spelling to save and the location to open. Only relative
@@ -84,15 +88,17 @@ impl GitLocation {
         directory: Option<&GatSubpath>,
     ) -> Result<(GitLocationSpec, Self), GitLocationError> {
         let mut location = parse_location(spec)?;
-        if location.kind() != GitLocationKind::LocalPath || location.path.is_absolute() {
+        if location.kind() != GitLocationKind::LocalPath || location.path().is_absolute() {
             return Ok((spec.clone(), location));
         }
         let directory = match directory.ok_or(GitLocationError::Invalid)? {
             GatSubpath::Root => Path::new(""),
             GatSubpath::Path(prefix) => Path::new(prefix.as_str()),
         };
-        let path = mount_path_from_root(directory, &location.path)?;
-        location.path = layout.root_path().join(&path);
+        let path = mount_path_from_root(directory, location.path())?;
+        location.parsed.path = gix::path::into_bstr(layout.root_path().join(&path))
+            .map_err(|_| GitLocationError::Invalid)?
+            .into_owned();
         Ok((GitLocationSpec::from_string(path), location))
     }
 }
@@ -140,10 +146,8 @@ fn mount_path_from_root(mut directory: &Path, path: &Path) -> Result<String, Git
 /// error because either may contain credentials.
 pub fn parse_location(spec: &GitLocationSpec) -> Result<GitLocation, GitLocationError> {
     let parsed = gix::url::parse(spec.as_location_str()).map_err(|_| GitLocationError::Invalid)?;
-    let path = gix::path::from_bstr(&parsed.path)
-        .map_err(|_| GitLocationError::Invalid)?
-        .into_owned();
-    Ok(GitLocation { parsed, path })
+    gix::path::from_byte_slice(&parsed.path).map_err(|_| GitLocationError::Invalid)?;
+    Ok(GitLocation { parsed })
 }
 
 /// Semantic stage at which repository cloning failed.
@@ -185,12 +189,12 @@ impl GitCloneError {
 
     fn new(
         kind: GitCloneErrorKind,
-        destination: &Path,
+        destination: Option<&Path>,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
         Self {
             kind,
-            destination: Some(destination.to_path_buf()),
+            destination: destination.map(Path::to_path_buf),
             source: Box::new(source),
         }
     }
@@ -201,11 +205,7 @@ impl GitCloneError {
         kind: GitCloneErrorKind,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
-        Self {
-            kind,
-            destination: None,
-            source: Box::new(source),
-        }
+        Self::new(kind, None, source)
     }
 }
 
@@ -232,7 +232,10 @@ impl std::error::Error for GitCloneError {
 
 // Clone destinations are privately owned staging directories. Cancellation here
 // cannot interrupt publication into a user's repository.
-fn check_interrupt(interrupt: &AtomicBool, destination: &Path) -> Result<(), GitCloneError> {
+fn check_interrupt(
+    interrupt: &AtomicBool,
+    destination: Option<&Path>,
+) -> Result<(), GitCloneError> {
     if interrupt.load(Ordering::Acquire) {
         Err(GitCloneError::new(
             GitCloneErrorKind::Cancelled,
@@ -260,7 +263,7 @@ fn clone_bare_impl(
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<(), GitCloneError> {
-    check_interrupt(interrupt, destination)?;
+    check_interrupt(interrupt, Some(destination))?;
     let mut prepare = gix::clone::PrepareFetch::new(
         location.parsed.clone(),
         destination,
@@ -268,13 +271,15 @@ fn clone_bare_impl(
         gix::create::Options::default(),
         gix::open::Options::default(),
     )
-    .map_err(|source| GitCloneError::new(GitCloneErrorKind::PrepareClone, destination, source))?;
+    .map_err(|source| {
+        GitCloneError::new(GitCloneErrorKind::PrepareClone, Some(destination), source)
+    })?;
     prepare
         .fetch_only(CloneProgress::new(progress), interrupt)
         .map_err(|source| {
             GitCloneError::new(
                 stage_or_cancelled(interrupt, GitCloneErrorKind::Fetch),
-                destination,
+                Some(destination),
                 source,
             )
         })?;
@@ -325,17 +330,18 @@ impl PreparedGitRepository {
         let super::GitReader { repo, root } = &self.reader;
         let (id, commit) = super::resolve_commit_with(repo, root, revision)?;
         let tree = commit.tree().map_err(GitProjectError::config)?;
-        let config = match tree.find_entry("gat.yaml") {
-            None => Config::default(),
-            Some(entry) if entry.mode().is_blob() => {
-                let blob = repo
-                    .find_blob(entry.object_id())
-                    .map_err(GitProjectError::config)?;
-                crate::ConfigStore::decode(&root.join("gat.yaml"), &blob.data)
-                    .map_err(GitProjectError::config)?
-            }
-            Some(_) => return Err(GitProjectError::InvalidConfigKind),
-        };
+        let config =
+            match super::find_unique_entry(&tree, "gat.yaml").map_err(GitProjectError::config)? {
+                None => Config::default(),
+                Some(entry) if entry.mode().is_blob() => {
+                    let blob = repo
+                        .find_blob(entry.object_id())
+                        .map_err(GitProjectError::config)?;
+                    crate::ConfigStore::decode(&root.join("gat.yaml"), &blob.data)
+                        .map_err(GitProjectError::config)?
+                }
+                Some(_) => return Err(GitProjectError::InvalidConfigKind),
+            };
         let snapshot =
             super::lock_snapshot::TreeReader::new(&self.reader).at_tree(&tree, revision)?;
         let lock = snapshot.read_project_lock()?;
@@ -385,11 +391,11 @@ pub fn prepare_git_repository(
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
-    let local = location.path.as_path();
-    check_interrupt(interrupt, local)?;
     if location.kind() == GitLocationKind::Clone {
         return prepare_bare_repository(location, interrupt, progress);
     }
+    check_interrupt(interrupt, None)?;
+    let local = location.path();
     let root = std::fs::canonicalize(local).map_err(|source| {
         if source.kind() == std::io::ErrorKind::NotFound {
             PrepareGitRepositoryError::LocalSourceMissing {
@@ -414,6 +420,7 @@ pub fn prepare_bare_repository(
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
+    check_interrupt(interrupt, None)?;
     let temporary = private_staging_dir("gat-bare-", None)
         .map_err(PrepareGitRepositoryError::CreateTemporary)?;
     prepare_bare_repository_in_owner(location, temporary, interrupt, progress)
@@ -447,7 +454,7 @@ fn prepare_bare_repository_in_owner(
     })
 }
 
-fn repo_basename(path: &Path) -> Option<std::ffi::OsString> {
+fn repo_basename(path: &Path) -> Option<&str> {
     let file_name = path.file_name()?;
     let file_name = if file_name == ".git" {
         path.parent()?.file_name()?
@@ -456,7 +463,7 @@ fn repo_basename(path: &Path) -> Option<std::ffi::OsString> {
     };
     let name = file_name.to_str()?;
     let name = name.strip_suffix(".git").unwrap_or(name);
-    (!name.is_empty()).then(|| std::ffi::OsString::from(name))
+    (!name.is_empty()).then_some(name)
 }
 
 #[cfg(test)]
@@ -521,12 +528,12 @@ mod tests {
             let (saved, location) =
                 GitLocation::for_mount(&layout, &input.into(), Some(&cwd)).unwrap();
             assert_eq!(saved.as_location_str(), expected);
-            assert_eq!(location.path, parent.path().join(expected));
+            assert_eq!(location.path(), parent.path().join(expected));
             let (again, reopened) =
                 GitLocation::for_mount(&layout, &saved, Some(&GatSubpath::Root)).unwrap();
             assert_eq!(again, saved);
             assert_eq!(reopened.kind(), GitLocationKind::LocalPath);
-            assert_eq!(reopened.path, location.path);
+            assert_eq!(reopened.path(), location.path());
         }
 
         for input in [
@@ -539,7 +546,7 @@ mod tests {
             let spec = GitLocationSpec::from(input);
             let (saved, location) = GitLocation::for_mount(&layout, &spec, Some(&cwd)).unwrap();
             assert_eq!(saved, spec);
-            assert_eq!(location.path, parse(input).unwrap().path);
+            assert_eq!(location.path(), parse(input).unwrap().path());
         }
     }
 
@@ -556,7 +563,7 @@ mod tests {
             r"..\models"
         };
         assert_eq!(saved.as_location_str(), expected);
-        assert_eq!(location.path, parent.path().join(expected));
+        assert_eq!(location.path(), parent.path().join(expected));
     }
 
     #[cfg(windows)]
@@ -584,11 +591,15 @@ mod tests {
             ("/tmp/my-repo/.git", "my-repo"),
             // hygiene-ok: URL strings are parsed only and never fetched.
             ("https://github.com/acme/my%20models.git", "my models"),
+            // hygiene-ok: synthetic HTTP suffixes are parsed without fetching.
+            (
+                "https://example.test/models.git?token=private#section",
+                "models",
+            ),
+            ("https://example.test/a%23b.git#private", "a#b"),
+            ("./local#models.git", "local#models"),
         ] {
-            assert_eq!(
-                parse(raw).unwrap().repository_name().unwrap(),
-                PathBuf::from(expected)
-            );
+            assert_eq!(parse(raw).unwrap().repository_name().unwrap(), expected);
         }
     }
 
@@ -613,8 +624,14 @@ mod tests {
         std::fs::write(&sentinel, b"preserve").unwrap();
         let interrupt = AtomicBool::new(true);
         let progress = ProgressHandle::default();
+        assert!(matches!(
+            prepare_git_repository(&location, &interrupt, &progress),
+            Err(PrepareGitRepositoryError::Clone(error))
+                if error.kind() == GitCloneErrorKind::Cancelled && error.destination().is_none()
+        ));
         let error = clone_bare_impl(&location, &destination, &interrupt, &progress).unwrap_err();
         assert_eq!(error.kind(), GitCloneErrorKind::Cancelled);
+        assert_eq!(error.destination(), Some(destination.as_path()));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
         let owner = tempfile::tempdir_in(parent.path()).unwrap();
         let staged = owner.path().to_path_buf();
@@ -776,13 +793,15 @@ mod tests {
     }
 
     #[test]
-    fn temporary_bare_clone_is_opened_once_and_removed_on_drop() {
+    fn temporary_bare_clone_uses_the_mount_anchor_and_is_removed_on_drop() {
         let source = test_support_git::empty_git_repo();
         std::fs::write(source.path().join("tracked"), b"content").unwrap();
         git(source.path(), &["add", "-A"]);
         git(source.path(), &["commit", "-q", "-m", "initial"]);
-        let spec = GitLocationSpec::from_string(file_url(source.path()));
-        let location = parse_location(&spec).unwrap();
+        let layout = crate::RepositoryLayout::at(source.path().parent().unwrap().to_path_buf());
+        let spec = GitLocationSpec::from(source.path().file_name().unwrap().to_str().unwrap());
+        let (_, location) =
+            GitLocation::for_mount(&layout, &spec, Some(&GatSubpath::Root)).unwrap();
         let parent = tempfile::tempdir().unwrap();
         let opens_before = super::super::test_support::repository_opens();
 

@@ -285,6 +285,82 @@ fn add_infers_the_repository_name_and_explicit_target_wins() {
 }
 
 #[test]
+fn mount_rejects_reserved_targets_and_projected_git_metadata_before_publication() {
+    let dest = git_repo();
+    let repo = gat_engine::test_support::repository(dest.path());
+    let empty = git_repo();
+    let reject = |request: MountRequest, expected: &str| {
+        let error = mount(&repo, request, &NoopProgress).unwrap_err();
+        let MountError::Workflow(source) = error else {
+            panic!("unexpected failure: {error:?}");
+        };
+        assert!(matches!(
+            *source,
+            gat_engine::MountWorkflowError::Path(
+                gat_engine::WorktreePathError::ForbiddenInfrastructurePath { path }
+            ) if path == expected
+        ));
+        assert!(!dest.path().join(".gat/mount-transaction.json").exists());
+        assert!(!dest.path().join(".gat/mount-transaction-rows").exists());
+    };
+    reject(
+        add_request(empty.path(), Some(".GaT"), ConfigScope::Project),
+        ".GaT",
+    );
+    assert!(
+        repo.load_project_config()
+            .unwrap()
+            .mounts
+            .by_name
+            .is_empty()
+    );
+
+    let source = source_repo(&[("model.bin", 'a')]);
+    mount(
+        &repo,
+        add_request(source.path(), Some("old"), ConfigScope::Project),
+        &NoopProgress,
+    )
+    .unwrap();
+    let config = repo.load_project_config().unwrap();
+    let broken = source_repo(&[("nested/.Git/config", 'b')]);
+    let request = MountUpdateRequest {
+        location: Some(broken.path().display().to_string().into()),
+        ..update_fields(Some("new"))
+    };
+    reject(MountRequest::Update(request), "new/nested/.Git/config");
+    assert_eq!(repo.load_project_config().unwrap(), config);
+    assert_eq!(desired_paths(&repo), [gp("old/model.bin")]);
+}
+
+#[test]
+fn a_preexisting_mount_on_a_reserved_target_can_still_be_removed() {
+    let dest = git_repo();
+    let repo = gat_engine::test_support::repository(dest.path());
+    let mut config = Config::default();
+    config
+        .mounts
+        .by_name
+        .insert("vendor".into(), mount_config(".gat"));
+    repo.write_config_fixture(&config).unwrap();
+    publish_lock(&repo, &[(".gat/file", 'a')]);
+    let request = MountRequest::Remove {
+        name: "vendor".into(),
+        scope: ConfigScope::Project,
+        detach_only: false,
+    };
+    mount(&repo, request, &NoopProgress).unwrap();
+    assert!(desired_paths(&repo).is_empty());
+    assert!(
+        repo.load_project_config()
+            .unwrap()
+            .mounts
+            .by_name
+            .is_empty()
+    );
+}
+
+#[test]
 fn add_rejects_root_owned_rows_without_mutating_config() {
     let source = source_repo(&[("asset.bin", 'd')]);
     let destination = git_repo();

@@ -50,6 +50,33 @@ const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
+#[derive(Debug, thiserror::Error)]
+enum RootEntryError {
+    #[error(transparent)]
+    Decode(#[from] gix::Error),
+    #[error("multiple entries named `{0}` in the Git root tree")]
+    Duplicate(&'static str),
+}
+
+/// A missing lock or config has a valid default. Gix's `find_entry`
+/// discards decoding errors, which could silently select that default.
+fn find_unique_entry<'repo, 'tree>(
+    tree: &'tree gix::Tree<'repo>,
+    name: &'static str,
+) -> Result<Option<gix::object::tree::EntryRef<'repo, 'tree>>, RootEntryError> {
+    let mut found = None;
+    for entry in tree.iter() {
+        let entry = entry?;
+        if entry.filename() == name {
+            if found.is_some() {
+                return Err(RootEntryError::Duplicate(name));
+            }
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
+
 /// Opaque, reusable access to one opened Git repository.
 ///
 /// Gix repository, object, tree, blob, ref, and walk values never cross this
@@ -146,8 +173,10 @@ impl GitReader {
 
     /// Lend each validated lock file or shard reachable from the selected commits.
     ///
-    /// Each distinct lock blob is read and certified once per call; the
-    /// working-tree and staged locks are not included.
+    /// Each distinct lock blob is read and certified once per call. History
+    /// also covers older shard layouts, so only individual documents are
+    /// validated here. Use [`LockSnapshot::read_lock`] to check the placement
+    /// and consistency of all files at one revision.
     ///
     /// # Errors
     ///
@@ -360,6 +389,26 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_or_duplicated_root_entries_are_not_treated_as_missing() {
+        let tmp = test_support_git::empty_git_repo();
+        let repo = gix::open(tmp.path()).unwrap();
+        let id = gix::ObjectId::null(repo.object_hash());
+        let tree = |bytes| gix::Tree::from_data(id, bytes, &repo);
+        let mut bytes = b"100644 gat.lock\0".to_vec();
+        bytes.extend_from_slice(id.as_slice());
+        let duplicate = tree(bytes.repeat(2));
+        assert!(matches!(
+            find_unique_entry(&duplicate, "gat.lock"),
+            Err(RootEntryError::Duplicate("gat.lock"))
+        ));
+        bytes.pop();
+        assert!(matches!(
+            find_unique_entry(&tree(bytes), "gat.lock"),
+            Err(RootEntryError::Decode(_))
+        ));
+    }
 
     #[test]
     fn resolve_commit_classifies_an_unborn_head_without_exposing_gix_types() {

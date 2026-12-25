@@ -208,7 +208,7 @@ impl MountWorkflowError {
     #[must_use]
     pub const fn recovery_failure_kind(&self) -> MountRecoveryFailureKind {
         match self {
-            Self::RecoveryConflict => MountRecoveryFailureKind::Conflict,
+            Self::RecoveryConflict | Self::Path(_) => MountRecoveryFailureKind::Conflict,
             Self::ReadJournal { .. } => MountRecoveryFailureKind::InterruptedTransaction,
             Self::StageRows { .. } | Self::WriteJournal { .. } | Self::Cleanup { .. } => {
                 MountRecoveryFailureKind::Persistence
@@ -376,13 +376,21 @@ impl From<SyncError> for RepoSnapshotError {
 
 type Result<T> = std::result::Result<T, RepoSnapshotError>;
 
+pub(crate) fn lock_after_recovery(
+    repo: &Repo,
+    progress: &dyn ProgressReporter,
+) -> Result<RepoLock> {
+    let guard = repo.acquire_configuration_lock_with_progress(progress)?;
+    repo.mounts().recover_pending_locked(&guard, progress)?;
+    repo.check_cancelled()?;
+    Ok(guard)
+}
+
 fn lock_and_load_config(
     repo: &Repo,
     progress: &dyn ProgressReporter,
 ) -> Result<(RepoLock, gat_core::config::Config)> {
-    let guard = repo.acquire_configuration_lock_with_progress(progress)?;
-    repo.mounts().recover_pending_locked(&guard, progress)?;
-    repo.check_cancelled()?;
+    let guard = lock_after_recovery(repo, progress)?;
     let config = repo.load_config()?;
     Ok((guard, config))
 }
@@ -500,13 +508,17 @@ impl Repo {
     where
         E: From<RepoSnapshotError> + From<crate::RepositoryStateError>,
     {
-        let (guard, config) = lock_and_load_config(self, progress)?;
+        let guard = lock_after_recovery(self, progress)?;
+        let config = self
+            .load_config_layers()
+            .and_then(crate::ConfigLayers::into_pinned)
+            .map_err(RepoSnapshotError::from)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
         let desired = crate::DesiredState::open(self, &config, force)?;
         drop(guard);
         loading.finish();
-        run(&config, desired)
+        run(&config.effective, desired)
     }
 
     /// Capture config and mutation state coherently, retaining repository
