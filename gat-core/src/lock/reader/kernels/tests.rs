@@ -2,24 +2,55 @@ use super::*;
 
 fn supported() -> Vec<Kernel> {
     [
-        Some(Kernel::scalar()),
+        Some(Backend::Scalar),
         #[cfg(target_arch = "x86_64")]
-        std::is_x86_feature_detected!("sse2").then_some(Kernel(Backend::Sse2)),
+        std::is_x86_feature_detected!("sse2").then_some(Backend::Sse2),
         #[cfg(target_arch = "x86_64")]
-        std::is_x86_feature_detected!("avx2").then_some(Kernel(Backend::Avx2)),
+        std::is_x86_feature_detected!("avx2").then_some(Backend::Avx2),
         #[cfg(target_arch = "aarch64")]
-        std::arch::is_aarch64_feature_detected!("neon").then_some(Kernel(Backend::Neon)),
+        std::arch::is_aarch64_feature_detected!("neon").then_some(Backend::Neon),
     ]
     .into_iter()
     .flatten()
+    .map(Kernel)
     .collect()
 }
 
+// Component certification is optional. Verify every positive claim independently,
+// then compare the required row facts, including on arbitrary non-UTF-8 input.
+fn observe(kernel: Kernel, hash: &[u8; 64], path: &[u8]) -> Option<([u8; 32], usize, bool)> {
+    let row = kernel.row(hash, path)?;
+    let lf = path
+        .iter()
+        .position(|&b| b == b'\n')
+        .expect("row requires LF");
+    let field = &path[..lf];
+    let field = field.strip_suffix(b"\r").unwrap_or(field);
+    assert_eq!(row.terminator, field.len()..lf + 1);
+    let is_special = |&b: &u8| b < 32 || b == b'\\';
+    if let Some(first) = field.iter().position(is_special) {
+        assert_eq!(row.specials.start, first);
+        assert!(!field[row.specials.end..].iter().any(is_special));
+    } else {
+        assert!(row.specials.is_empty());
+    }
+    if row.components_valid {
+        assert!(field.iter().all(|&b| b >= 32), "raw control in {field:?}");
+        assert!(
+            field
+                .split(|&b| b == b'/')
+                .all(|c| !matches!(c, b"" | b"." | b"..")),
+            "incorrectly certified {field:?}"
+        );
+    }
+    Some((row.oid, lf, !row.specials.is_empty()))
+}
+
 fn check(kernels: &[Kernel], hash: &[u8; 64], path: &[u8]) {
-    let expected = scalar(hash, path);
+    let expected = observe(Kernel::scalar(), hash, path);
     for kernel in kernels {
         assert_eq!(
-            kernel.row(hash, path),
+            observe(*kernel, hash, path),
             expected,
             "hash={hash:?}, path={path:?}"
         );
@@ -55,7 +86,7 @@ fn packing_preserves_every_byte_and_lane_order() {
             hash[2 * i + 1] = b"0123456789abcdef"[usize::from(*byte & 15)];
         }
         for kernel in &kernels {
-            assert_eq!(kernel.row(&hash, b"path\n"), Some((oid, 4, false)));
+            assert_eq!(observe(*kernel, &hash, b"path\n"), Some((oid, 4, false)));
         }
     }
 }
@@ -99,18 +130,148 @@ fn every_alignment_tail_and_special_position_respects_first_lf() {
                     // The expected digest and first LF are fixed by construction;
                     // avoid decoding/scanning them again in a scalar oracle per case.
                     for kernel in &kernels {
-                        assert_eq!(kernel.row(hash, &storage[alignment..]), expected);
+                        let path = &storage[alignment..];
+                        assert_eq!(observe(*kernel, hash, path), expected);
                         // The exact slice boundary exercises bounded tails.
-                        assert_eq!(
-                            kernel.row(hash, &storage[alignment..=alignment + len]),
-                            expected
-                        );
+                        let path = &path[..=len];
+                        assert_eq!(observe(*kernel, hash, path), expected);
                     }
                     storage[alignment + offset] = b'a';
                 }
             }
             check(&kernels, hash, &storage[alignment..alignment + len]);
             check(&kernels, hash, &storage[alignment..]);
+        }
+    }
+}
+
+// Equivalence with the scalar backend alone would also pass if the vector
+// kernels stopped certifying components or bounding the escape search.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+#[test]
+fn simd_certifies_path_structure_across_blocks() {
+    let mut kernels = supported();
+    kernels.retain(|kernel| !matches!(kernel.0, Backend::Scalar));
+    // AArch64 can also run on targets without NEON.
+    #[cfg(target_arch = "x86_64")]
+    assert!(!kernels.is_empty());
+    for len in 0..=32 {
+        let prefix = "a".repeat(len);
+        for suffix in [
+            "plain",
+            ".hidden/é.txt",
+            r"dir/label\x09suffix.bin",
+            r"\x00\x1f.../é.\x0d",
+            r"dir/\x09/long-directory-name/another/é\x1f/suffix.txt",
+            "media./clip.../img.tif",
+            "file..",
+            ".../dir./a../b.",
+        ] {
+            let field = format!("{prefix}{suffix}");
+            let escapes = field
+                .find('\\')
+                .map(|first| first..field.rfind('\\').unwrap() + 1);
+            for ending in ["\n", "\r\n"] {
+                // Lookahead into another row must not invalidate this one.
+                let input = format!("{field}{ending}//../\\\n");
+                for kernel in &kernels {
+                    let scan = kernel.row(&[b'0'; 64], input.as_bytes()).unwrap();
+                    assert!(scan.components_valid, "{input:?}");
+                    let range = (!scan.specials.is_empty()).then_some(scan.specials);
+                    assert_eq!(range, escapes, "{input:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn component_checks_span_blocks_and_preserve_decoded_paths() {
+    use crate::lexical_path::GatPathRef;
+    use crate::lock::{LockDomainError, LockError, VERSION};
+
+    let kernels = supported();
+    let hash = "0".repeat(64);
+    for len in 0..=65 {
+        let prefix = "a".repeat(len);
+        for suffix in [
+            "",
+            "/",
+            ".",
+            "..",
+            "/.",
+            "/..",
+            "//file",
+            "/./file",
+            "/../file",
+            "/.hidden/file.",
+            "/dir./...",
+            "/dir././file",
+            "/dir.../..",
+            "/dir.//file.",
+            r"/\x09/ok",
+            r"/\x09//file",
+            r"/../\x09",
+            "//this-component-extends-beyond-the-next-block",
+        ] {
+            let field = format!("{prefix}{suffix}");
+            let decoded = field.replace(r"\x09", "\t");
+            let expected = GatPathRef::parse_canonical(&decoded);
+            for ending in ["\n", "\r\n"] {
+                let text = format!("{VERSION}\n{hash}\t{field}{ending}");
+                for kernel in &kernels {
+                    let result = kernel.decode(Cow::Borrowed(&text));
+                    if let Ok(path) = expected {
+                        let view = result.unwrap();
+                        assert_eq!(view.rows().next().unwrap().0, path);
+                        assert_eq!(view.find(path.as_str()).unwrap().path, path);
+                    } else {
+                        assert!(
+                            matches!(
+                                result,
+                                Err(LockError::Domain(
+                                    LockDomainError::NonCanonicalPath { line: 2, path }
+                                    | LockDomainError::InvalidRowPath { line: 2, path, .. }
+                                )) if path == decoded
+                            ),
+                            "{field:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn raw_controls_still_require_a_terminator_before_path_validation() {
+    use crate::lock::{LockDomainError, LockError, MalformedRowReason, VERSION};
+
+    let kernels = supported();
+    for field in [
+        "a\tb",
+        "a\rb",
+        "a\0b",
+        "a\\x09/b\tc",
+        "escaped\\x09/another-vector-of-plain-bytes\tend",
+    ] {
+        let mut text = format!("{VERSION}\n{}\t{field}", "0".repeat(64));
+        for kernel in &kernels {
+            assert!(matches!(
+                kernel.decode(Cow::Borrowed(&text)),
+                Err(LockError::Domain(LockDomainError::MalformedRow {
+                    line: 2,
+                    reason: MalformedRowReason::MissingLineFeed,
+                }))
+            ));
+        }
+        text.push_str("\r\n");
+        for kernel in &kernels {
+            assert!(matches!(
+                kernel.decode(Cow::Borrowed(&text)),
+                Err(LockError::Domain(LockDomainError::NonCanonicalPath { line: 2, path }))
+                    if path == field
+            ));
         }
     }
 }
@@ -146,6 +307,8 @@ fn randomized_suffixes_match_the_independent_scalar_oracle() {
                     1 => b'\r',
                     2 => b'\\',
                     3 => 0,
+                    4..=7 => b'.',
+                    8..=11 => b'/',
                     _ => b'a',
                 };
             }
@@ -162,7 +325,7 @@ fn crlf_framing_does_not_hide_earlier_controls() {
         path.extend_from_slice(b"\r\n\\\0");
         for kernel in &kernels {
             assert_eq!(
-                kernel.row(&[b'0'; 64], &path),
+                observe(*kernel, &[b'0'; 64], &path),
                 Some(([0; 32], len + 1, false))
             );
         }
@@ -170,7 +333,7 @@ fn crlf_framing_does_not_hide_earlier_controls() {
             path[0] = b'\r';
             for kernel in &kernels {
                 assert_eq!(
-                    kernel.row(&[b'0'; 64], &path),
+                    observe(*kernel, &[b'0'; 64], &path),
                     Some(([0; 32], len + 1, true))
                 );
             }

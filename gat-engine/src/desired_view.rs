@@ -11,7 +11,7 @@
 //! callback errors retain their original type.
 
 use crate::repository::Repository as Repo;
-use gat_core::lock::Entry;
+use gat_core::lock::LockEntry;
 use gat_core::selection::Selection;
 use gat_io::{DesiredQuery, StateStore, StateStoreError};
 
@@ -70,7 +70,7 @@ impl<'a> DesiredView<'a> {
     pub fn visit_entries<E>(
         &self,
         selection: &Selection,
-        mut visit: impl FnMut(Entry) -> std::result::Result<(), E>,
+        mut visit: impl FnMut(LockEntry<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E>
     where
         E: From<crate::RepositoryStateError>,
@@ -87,11 +87,8 @@ impl<'a> DesiredView<'a> {
         }
 
         self.store
-            .with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-                while let Some(row) = rows.next()? {
-                    visit(row.into_entry()).map_err(Bridge::Callback)?;
-                }
-                Ok(())
+            .with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
+                rows.try_for_each(|row| visit(row).map_err(Bridge::Callback))
             })
             .map_err(|error| match error {
                 Bridge::State(error) => E::from(crate::RepositoryStateError::read(error)),
@@ -105,11 +102,12 @@ impl<'a> DesiredView<'a> {
 pub(crate) fn visit_current_desired_entries(
     repo: &Repo,
     selection: &Selection,
-    mut visit: impl FnMut(Entry),
+    mut visit: impl FnMut(LockEntry<'_>),
 ) -> Result<(), crate::RepositoryStateError> {
-    let mut store = StateStore::open(repo.layout()).map_err(crate::RepositoryStateError::open)?;
-    crate::workspace::sync::refresh_desired_index(repo, &mut store)
-        .map_err(crate::RepositoryStateError::refresh)?;
+    // Disjoint selection ranges can open separate statements during one listing.
+    let store = gat_io::PinnedDesired::open(repo.layout())
+        .map_err(crate::RepositoryStateError::from_open)?
+        .into_store();
     DesiredView::new(&store).visit_entries::<crate::RepositoryStateError>(selection, |entry| {
         visit(entry);
         Ok(())
@@ -119,6 +117,41 @@ pub(crate) fn visit_current_desired_entries(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn current_entries_keep_one_generation_across_selected_ranges() {
+        use gat_core::globs::GatGlobPattern;
+        use gat_core::lexical_path::{GatPath, GatSubpath};
+        use gat_core::lock::Lock;
+        use gat_core::oid::Oid;
+
+        let tmp = crate::test_harness::git_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut original = Lock::default();
+        for path in ["a/first", "z/last"] {
+            original.upsert(
+                GatPath::parse_canonical(path).unwrap(),
+                Oid::from_bytes([1; 32]),
+            );
+        }
+        repo.publish_lock_fixture(&original).unwrap();
+        let selection = Selection::from_scope_patterns(
+            GatSubpath::Root,
+            ["a/**", "z/**"]
+                .map(|pattern| GatGlobPattern::parse(pattern).unwrap())
+                .into(),
+            vec![],
+        );
+        let mut seen = Vec::new();
+        repo.visit_current_desired_entries(&selection, |row| {
+            seen.push(row.into_owned());
+            if seen.len() == 1 {
+                repo.publish_lock_fixture(&Lock::default()).unwrap();
+            }
+        })
+        .unwrap();
+        assert_eq!(seen, original.entries);
+    }
 
     /// [`DesiredView::visit_entries`] must
     /// observe the same rows a direct [`StateStore::with_desired_rows`]
@@ -143,7 +176,7 @@ mod tests {
         let mut seen = Vec::new();
         DesiredView::new(&store)
             .visit_entries(&Selection::default(), |row| {
-                seen.push(row.path);
+                seen.push(row.into_owned().path);
                 Ok::<(), crate::RepositoryStateError>(())
             })
             .unwrap();

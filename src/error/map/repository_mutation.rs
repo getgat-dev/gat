@@ -48,9 +48,19 @@ impl From<RepositoryMutationError> for Failure {
         let diagnostic = match &err {
             RepositoryMutationError::Stale => Diagnostic::new(
                 ErrorCode::Conflict,
-                "Tracked state changed during preparation",
+                "Repository state changed during preparation",
             )
             .with_hint(super::desired_revision::RERUN_HINT),
+            RepositoryMutationError::DirectoryConflict { ancestor, descendant } => Diagnostic::new(
+                ErrorCode::Conflict,
+                "Gat cannot track a path as both a file and a directory",
+            )
+            .with_subject(UserLine::path_text(ancestor))
+            .with_detail(UserLine::compose([
+                UserLine::path_text(descendant),
+                UserLine::authored(" requires this path to be a directory."),
+            ]))
+            .with_hint("Choose a different path, or use `gat rm --cached` to stop tracking the conflicting path first."),
             RepositoryMutationError::Acquire { source } => {
                 stage_diagnostic(source, "Gat couldn't start the repository update")
             }
@@ -85,6 +95,18 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("SENTINEL_LOW_LEVEL_MUTATION_DETAIL")]
     struct Sentinel;
+
+    #[test]
+    fn proposed_directory_conflict_is_a_single_line_path_conflict() {
+        let failure = Failure::from(RepositoryMutationError::DirectoryConflict {
+            ancestor: "src".into(),
+            descendant: "src/child\nSENTINEL_INJECTED_LINE".into(),
+        });
+        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("src/child"));
+        assert_eq!(detail.lines().count(), 1);
+    }
 
     #[test]
     fn engine_mutation_sources_are_retained_but_never_rendered() {

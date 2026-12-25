@@ -4,6 +4,7 @@ use super::selection::{self, ResolvedSelection};
 use super::transfer::TransferRequest;
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
+use gat_core::lock::LockEntry;
 use gat_core::name::{MountName, RemoteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
@@ -11,8 +12,8 @@ use gat_core::progress::{
 };
 use gat_engine::{
     DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
-    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
+    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
+    UnknownRemoteOverrideError, UploadError, visit_transfer_entries,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -178,14 +179,13 @@ pub fn push_with_desired_operation(
         if request.history.is_none() {
             let mut scope = selection::PushScope::new(&selection, routing.policy);
             publisher = publisher.with_worktree_recovery(desired_view, &selection, move |path| {
-                scope.excluded_by(path).is_none()
+                scope.excluded_by(path.as_borrowed()).is_none()
             });
         }
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),
-            routing,
             publisher: Some(publisher),
-            routes: TransferRoutes::new(remote),
+            routes: TransferRoutes::new(routing, remote),
             excluded_mounts: BTreeMap::new(),
             demand: ObjectDemand::new(
                 request.history.is_none().then_some(desired_view),
@@ -197,15 +197,13 @@ pub fn push_with_desired_operation(
                 destinations: BTreeMap::new(),
             },
         };
-        let walked = match &request.history {
-            None => visit_current_state_objects(desired_view, &selection, &mut |object| {
-                walk.visit(object)
-            })
-            .map(|()| false),
-            Some(history) => {
-                visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
-            }
-        };
+        let walked = visit_transfer_entries(
+            repo,
+            desired_view,
+            request.history.as_ref(),
+            &selection,
+            |entry| walk.visit(entry),
+        );
         (
             walked,
             walk.publisher,
@@ -263,8 +261,7 @@ pub fn push_with_desired_operation(
 struct PushWalk<'op, 'a> {
     /// Taken while admitting; absent once a failed publication ended the walk.
     publisher: Option<gat_engine::Publisher<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
     demand: ObjectDemand<'a, RemoteId>,
@@ -272,8 +269,8 @@ struct PushWalk<'op, 'a> {
 }
 
 impl PushWalk<'_, '_> {
-    fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
-        let path = &object.representative_path;
+    fn visit(&mut self, object: LockEntry<'_>) -> Result<(), PushError> {
+        let path = object.as_borrowed().path;
         if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {
@@ -290,17 +287,13 @@ impl PushWalk<'_, '_> {
             return Ok(());
         }
 
-        let remote = self.routes.resolve::<PushError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            path,
-        )?;
+        let remote = self.routes.resolve::<PushError>(path)?;
         let request = self.demand.route(object, remote, |prior| {
             if self.scope.excluded_by(prior).is_some() {
                 return Ok(None);
             }
             self.routes
-                .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
+                .resolve::<PushError>(prior)
                 .map(|route| Some(route.id()))
         })?;
         let publisher = self

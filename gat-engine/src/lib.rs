@@ -194,18 +194,20 @@ pub use maintenance::{
     DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
     LiveLockState, LockClean, LockMaintenanceState, LockRepair, LockRepairRequest,
     MaintenanceError, MaintenanceErrorKind, MaintenanceService, PreparedTxnStatus, RecoveryChoice,
-    RecoverySelectionFailure, StateClean, StateDbState, StateInspect, StateRepair,
-    TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason, TransactionState,
+    RecoverySelectionFailure, RepositoryInspection, StateClean, StateDbState, StateInspect,
+    StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
+    TransactionState,
 };
 pub use merge_driver::{MergeDriverError, MergeStage, merge_driver};
-pub(crate) use mount::{LockedMount, MountAdd, MountRemove, MountUpdate};
+pub(crate) use mount::{
+    LockedMount, MountAdd, MountRemove, MountSourceLocation, MountUpdate, PreparedMountSource,
+};
 pub use mount::{
-    MountMutationOutcome, MountRowSource, MountService, MountSourceError, MountSourceErrorKind,
-    MountSourceLocation, MountWorkflowError, PreparedMountSource,
+    MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind, MountWorkflowError,
 };
 pub use operation::Operation;
 pub use path_policy::{
-    EffectivePathPolicy, MountOwnership, PathPolicyError, ResolvedRemote,
+    EffectivePathPolicy, MountFileOwnership, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
 pub use remote_catalog::{
@@ -214,9 +216,10 @@ pub use remote_catalog::{
 pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
 pub use remote_session::RemoteSessionError;
+#[cfg(any(test, feature = "test-support"))]
+pub use repo_snapshot::acquire_operation_without_desired_state;
 pub use repo_snapshot::{
     MountRecoveryFailureKind, RepoSnapshotError, RepoSnapshotErrorKind, SnapshotFailureKind,
-    acquire_operation_without_desired_state,
 };
 pub use repository::{
     CacheLocationOrigin, ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure,
@@ -236,9 +239,9 @@ pub use transfer::{
     CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
     PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
     ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
-    SelectedObject, TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
+    TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
     UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
-    visit_current_state_objects, visit_history_objects,
+    visit_history_entries, visit_transfer_entries,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
@@ -375,8 +378,8 @@ pub mod test_support {
         reset_transfer_in_flight_high_water, transfer_admissions, transfer_in_flight_high_water,
     };
     pub use crate::workspace::sync::plan::test_support::merge_buffer_high_water;
+    pub use crate::workspace::sync::refresh_desired_index;
     pub use crate::workspace::sync::test_support::{dirty_rows_high_water, do_rematerialize_calls};
-    pub use crate::workspace::sync::{RefreshResult, refresh_desired_index};
 
     pub const LARGE_FILE_INGEST_THRESHOLD: u64 =
         crate::repository_mutation::LARGE_FILE_INGEST_THRESHOLD;

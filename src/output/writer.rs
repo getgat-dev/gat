@@ -162,19 +162,21 @@ impl<'a> Output<'a> {
         Ok(())
     }
 
-    /// Write machine-readable records to standard output through one buffered
-    /// pass, bypassing layout: records are data, not presentation.
+    /// Deliver a complete listing in one buffered pass without terminal layout.
     pub(crate) fn stdout_records(
         &mut self,
-        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+        encode: impl FnOnce(&mut io::BufWriter<&mut dyn Write>) -> io::Result<()>,
     ) -> Result<(), WriteFailure> {
         self.check_stream(Stream::Stdout)?;
         self.flush_stdout()?;
-        let destination = self.records.as_deref_mut().unwrap_or(&mut *self.stdout);
-        let mut buffered = io::BufWriter::new(destination);
-        let result = write(&mut buffered).and_then(|()| buffered.flush());
-        // A normal drop would retry any bytes left by a failed write.
-        drop(buffered.into_parts());
+        let destination: &mut dyn Write = match &mut self.records {
+            Some(records) => &mut **records,
+            None => self.stdout,
+        };
+        let mut writer = io::BufWriter::new(destination);
+        let result = encode(&mut writer).and_then(|()| writer.flush());
+        // Dropping a buffered writer would retry bytes after a write failure.
+        drop(writer.into_parts());
         result.map_err(|source| self.failure(Stream::Stdout, source))
     }
 

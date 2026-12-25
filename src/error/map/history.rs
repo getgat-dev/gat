@@ -43,7 +43,7 @@ pub(super) fn invalid_lock_snapshot_diagnostic(label: &str) -> Diagnostic {
         "A persisted gat.lock is not valid",
     )
     .with_subject(UserLine::identifier(label))
-    .with_hint("This revision's gat.lock was written by an incompatible tool or is corrupt.")
+    .with_hint("Check the selected lock for corruption or incompatible formatting.")
 }
 
 impl From<HistoryError> for Failure {
@@ -189,9 +189,9 @@ mod tests {
         tmp.commit_all("invalid lock");
         let repo = ::test_support::repository(tmp.path());
         let error = repo
-            .visit_history_lock_entries::<Box<dyn std::error::Error + Send + Sync>>(
+            .visit_history_lock_files::<Box<dyn std::error::Error + Send + Sync>>(
                 &gat_core::history::HistorySelection::conservative_default(),
-                |_, _| Ok(()),
+                |_| Ok(()),
             )
             .unwrap_err()
             .downcast::<HistoryError>()

@@ -1,44 +1,23 @@
-//! The one row-comparison engine `gat status` and `gat diff` share:
-//! given two path-ordered row streams, classify each path as added,
-//! removed, modified, or unchanged.
+//! Compare decoded Git and indexed rows for `gat status` and `gat diff`.
 //!
-//! The module merge-walks ordered rows with bounded comparison state so a
-//! narrowly scoped comparison does not materialize both whole states:
-//!
-//! - **Same shape** (both sides flat, or both sharded at the same depth):
-//!   compare logical shard by logical shard. Rows inside a shard are
-//!   path-ordered, and a path is deterministically placed, so a shard's
-//!   rows on one side can only ever pair with the same shard's rows on the
-//!   other. Two Git-persisted shards with the *same blob id* are
-//!   byte-identical and are skipped without parsing when the caller does
-//!   not need unchanged rows.
-//! - **Cross shape** (flat vs sharded, or different depths): a path's
-//!   shard on one side says nothing about its shard on the other, so this
-//!   falls back to one explicit full-logical comparison. That fallback is
-//!   deliberately kept out of the same-shape path so the ordinary case
-//!   pays nothing for it.
-//!
-//! Only the *output* is retained and sorted: `gat diff` keeps its `K`
-//! changed rows, `gat status` keeps the `N` rows it prints by definition.
-//! Neither duplicates its inputs to get there.
+//! The I/O layer validates the snapshots and chooses the read strategy.
+//! Row classification and ordering live in the lock domain.
 
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
-use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{Entry, LockShardId, LockShardLevels};
-use gat_core::oid::Oid;
+pub use gat_core::lock::{ChangedRow, RowChange, Unchanged};
 use gat_core::selection::Selection;
 use gat_io::{
-    DesiredQuery, DesiredRow, GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind,
-    SnapshotShard, StateStore, StateStoreError,
+    GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, PinnedDesired,
+    StateStoreError,
 };
-use std::collections::BTreeMap;
 
 /// Semantic stage at which a repository comparison failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CompareErrorKind {
     Repository,
     GitIndex,
+    UnmergedIndex,
     Revision(GitRevisionSpec),
     GitObject,
     InvalidSnapshot { label: String },
@@ -77,6 +56,7 @@ impl std::fmt::Display for CompareError {
         let stage = match self.kind {
             CompareErrorKind::Repository => "open the Git repository",
             CompareErrorKind::GitIndex => "read the Git index",
+            CompareErrorKind::UnmergedIndex => "compare an unmerged gat.lock",
             CompareErrorKind::Revision(_) => "resolve a Git revision",
             CompareErrorKind::GitObject => "read a persisted gat.lock from Git",
             CompareErrorKind::InvalidSnapshot { .. } => "validate a persisted gat.lock",
@@ -99,6 +79,7 @@ impl From<LockSnapshotError> for CompareError {
         let kind = match source.kind() {
             LockSnapshotErrorKind::OpenRepository => CompareErrorKind::Repository,
             LockSnapshotErrorKind::IndexLookup => CompareErrorKind::GitIndex,
+            LockSnapshotErrorKind::UnmergedIndex => CompareErrorKind::UnmergedIndex,
             LockSnapshotErrorKind::RevisionResolution => {
                 CompareErrorKind::Revision(GitRevisionSpec::from(source.operation()))
             }
@@ -144,365 +125,14 @@ impl From<crate::workspace::sync::SyncError> for CompareError {
 
 pub type Result<T> = std::result::Result<T, CompareError>;
 
-/// What happened to one path between the `from` and `to` states.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum RowChange {
-    /// Only in `to`.
-    Added { oid: Oid },
-    /// Only in `from`.
-    Removed,
-    /// In both, with different OIDs (content identity is OID-only).
-    Modified { oid: Oid },
-    /// In both with the same OID; only retained when the caller asks for
-    /// unchanged rows (`gat status`).
-    Unchanged { oid: Oid },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ChangedRow {
-    pub path: GatPath,
-    pub change: RowChange,
-}
-
-/// Whether a comparison retains unchanged paths (`gat status` prints every
-/// tracked path) or only changed ones (`gat diff`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unchanged {
-    Keep,
-    Drop,
-}
-
-impl Unchanged {
-    const fn keeps(self) -> bool {
-        matches!(self, Self::Keep)
-    }
-}
-
-/// Git rows borrow from a certified blob. SQLite rows and materialized
-/// shards already own their paths, which can move straight into the output.
-enum RowPath<'a> {
-    Borrowed(GatPathRef<'a>),
-    Owned(GatPath),
-}
-
-impl RowPath<'_> {
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Borrowed(path) => path.as_str(),
-            Self::Owned(path) => path.as_str(),
-        }
-    }
-
-    fn into_owned(self) -> GatPath {
-        match self {
-            Self::Borrowed(path) => path.to_owned(),
-            Self::Owned(path) => path,
-        }
-    }
-}
-
-struct MergeRow<'a> {
-    path: RowPath<'a>,
-    oid: Oid,
-}
-
-impl From<Entry> for MergeRow<'_> {
-    fn from(entry: Entry) -> Self {
-        Self {
-            path: RowPath::Owned(entry.path),
-            oid: entry.oid,
-        }
-    }
-}
-
-impl From<DesiredRow> for MergeRow<'_> {
-    fn from(row: DesiredRow) -> Self {
-        row.into_entry().into()
-    }
-}
-
-impl<'a> From<(GatPathRef<'a>, Oid)> for MergeRow<'a> {
-    fn from((path, oid): (GatPathRef<'a>, Oid)) -> Self {
-        Self {
-            path: RowPath::Borrowed(path),
-            oid,
-        }
-    }
-}
-
-/// Merge two path-ordered sources, retaining at most one pending row per side.
-/// Both persisted and current rows carry native OIDs; conversion from a
-/// desired-state row moves its fields without allocation.
-fn merge_ordered<'l, 'r>(
-    mut left: impl FnMut() -> Result<Option<MergeRow<'l>>>,
-    mut right: impl FnMut() -> Result<Option<MergeRow<'r>>>,
-    unchanged: Unchanged,
-    out: &mut Vec<ChangedRow>,
-) -> Result<()> {
-    let mut l = left()?;
-    let mut r = right()?;
-    while let Some(pair) = take_ordered(&mut l, &mut r, |from, to| {
-        from.path.as_str().cmp(to.path.as_str())
-    }) {
-        match pair {
-            OrderedPair::Left(from) => {
-                out.push(ChangedRow {
-                    path: from.path.into_owned(),
-                    change: RowChange::Removed,
-                });
-                l = left()?;
-            }
-            OrderedPair::Right(to) => {
-                out.push(ChangedRow {
-                    path: to.path.into_owned(),
-                    change: RowChange::Added { oid: to.oid },
-                });
-                r = right()?;
-            }
-            OrderedPair::Both(from, to) => {
-                let same = to.oid == from.oid;
-                if !same || unchanged.keeps() {
-                    let oid = to.oid;
-                    out.push(ChangedRow {
-                        path: match from.path {
-                            RowPath::Owned(path) => path,
-                            RowPath::Borrowed(_) => to.path.into_owned(),
-                        },
-                        change: if same {
-                            RowChange::Unchanged { oid }
-                        } else {
-                            RowChange::Modified { oid }
-                        },
-                    });
-                }
-                l = left()?;
-                r = right()?;
-            }
-        }
-    }
-    Ok(())
-}
-
-/// A merge step owns exactly the rows it consumes. The unconsumed row stays
-/// in its cursor; callers never reconstruct presence from parallel booleans.
-enum OrderedPair<L, R> {
-    Left(L),
-    Right(R),
-    Both(L, R),
-}
-
-fn take_ordered<L, R>(
-    left: &mut Option<L>,
-    right: &mut Option<R>,
-    compare: impl FnOnce(&L, &R) -> std::cmp::Ordering,
-) -> Option<OrderedPair<L, R>> {
-    match (left.take(), right.take()) {
-        (None, None) => None,
-        (Some(l), None) => Some(OrderedPair::Left(l)),
-        (None, Some(r)) => Some(OrderedPair::Right(r)),
-        (Some(l), Some(r)) => match compare(&l, &r) {
-            std::cmp::Ordering::Less => {
-                *right = Some(r);
-                Some(OrderedPair::Left(l))
-            }
-            std::cmp::Ordering::Greater => {
-                *left = Some(l);
-                Some(OrderedPair::Right(r))
-            }
-            std::cmp::Ordering::Equal => Some(OrderedPair::Both(l, r)),
-        },
-    }
-}
-
-fn entry_source<'a>(
-    entries: impl IntoIterator<Item = impl Into<MergeRow<'a>>>,
-) -> impl FnMut() -> Result<Option<MergeRow<'a>>> {
-    let mut iter = entries.into_iter();
-    move || Ok(iter.next().map(Into::into))
-}
-
-/// Pair shards by logical ID, retaining which side supplies each shard.
-/// Both inputs must already be sorted by id (as [`LockSnapshot::shards`] returns) -- this walks each vector
-/// once with two cursors, yielding one pair at a time instead of
-/// collecting every pair into a `Vec` first, so pairing every id present
-/// on either side costs `O(Q)` total time and `O(1)` extra space, not
-/// `O(Q^2)` time or an `O(Q)` intermediate allocation.
-struct ShardIdMerge<'a> {
-    left: &'a [SnapshotShard],
-    right: &'a [SnapshotShard],
-    li: usize,
-    ri: usize,
-}
-
-impl<'a> Iterator for ShardIdMerge<'a> {
-    type Item = OrderedPair<&'a SnapshotShard, &'a SnapshotShard>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match take_ordered(
-            &mut self.left.get(self.li),
-            &mut self.right.get(self.ri),
-            |l, r| l.id.cmp(&r.id),
-        )? {
-            OrderedPair::Left(l) => {
-                self.li += 1;
-                Some(OrderedPair::Left(l))
-            }
-            OrderedPair::Right(r) => {
-                self.ri += 1;
-                Some(OrderedPair::Right(r))
-            }
-            OrderedPair::Both(l, r) => {
-                self.li += 1;
-                self.ri += 1;
-                Some(OrderedPair::Both(l, r))
-            }
-        }
-    }
-}
-
-const fn merge_shards_by_id<'a>(
-    left: &'a [SnapshotShard],
-    right: &'a [SnapshotShard],
-) -> ShardIdMerge<'a> {
-    ShardIdMerge {
-        left,
-        right,
-        li: 0,
-        ri: 0,
-    }
-}
-
-/// Merge a logical shard pair while streaming at least one side.
-fn stream_shards(
-    from: &LockSnapshot,
-    to: &LockSnapshot,
-    pair: OrderedPair<&SnapshotShard, &SnapshotShard>,
-    selection: &Selection,
-    unchanged: Unchanged,
-    out: &mut Vec<ChangedRow>,
-) -> Result<()> {
-    match pair {
-        OrderedPair::Left(l) => from.with_shard_rows(l, selection, |left| {
-            merge_ordered(entry_source(left), || Ok(None), unchanged, out)
-        }),
-        OrderedPair::Right(r) => to.with_shard_rows(r, selection, |right| {
-            merge_ordered(|| Ok(None), entry_source(right), unchanged, out)
-        }),
-        OrderedPair::Both(l, r)
-            if selection.scope_path().is_some() || !from.shard_levels().is_flat() =>
-        {
-            // Release the left blob and validation index before opening the
-            // right. Scoped rows or one shard stay bounded without retaining
-            // two full backing blobs for a potentially tiny selection.
-            let left = from.shard_rows_selected(l, selection)?;
-            to.with_shard_rows(r, selection, |right| {
-                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
-            })
-        }
-        OrderedPair::Both(l, r) => from.with_shard_rows(l, selection, |left| {
-            to.with_shard_rows(r, selection, |right| {
-                merge_ordered(entry_source(left), entry_source(right), unchanged, out)
-            })
-        }),
-    }
-}
-
-/// Compare two persisted snapshots (`gat diff <rev1> <rev2>`, and
-/// `gat status`'s staged side when compared against another snapshot).
+/// Compare two immutable Git snapshots in path order.
 fn compare_snapshots(
     from: &LockSnapshot,
     to: &LockSnapshot,
     selection: &Selection,
     unchanged: Unchanged,
 ) -> Result<Vec<ChangedRow>> {
-    let mut out = Vec::new();
-    if from.shard_levels() == to.shard_levels() {
-        for pair in merge_shards_by_id(from.shards(), to.shards()) {
-            if let OrderedPair::Both(left, right) = &pair
-                && left.has_same_blob(right)
-            {
-                if unchanged.keeps() {
-                    from.with_shard_rows(left, selection, |rows| {
-                        for (path, oid) in rows {
-                            out.push(ChangedRow {
-                                path: path.to_owned(),
-                                change: RowChange::Unchanged { oid },
-                            });
-                        }
-                        Ok::<_, CompareError>(())
-                    })?;
-                }
-                continue;
-            }
-            stream_shards(from, to, pair, selection, unchanged, &mut out)?;
-        }
-        // Rows are ordered within each shard; only sharded output needs sorting.
-        if !from.shard_levels().is_flat() {
-            out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        }
-    } else {
-        // Cross-shape fallback (flat vs sharded, or different depths):
-        // hash placement gives no shard correspondence, so both sides are
-        // compared as one full logical state. Deliberately isolated here
-        // so same-shape comparisons above never pay for it.
-        merge_ordered(
-            entry_source(from.rows_sorted(selection)?),
-            entry_source(to.rows_sorted(selection)?),
-            unchanged,
-            &mut out,
-        )?;
-    }
-    Ok(out)
-}
-
-/// Compare a persisted snapshot (`from`) against current desired state
-/// (`to`, the refreshed `SQLite` mirror) -- `gat status`'s staged-vs-working
-/// comparison and `gat diff`'s revision-vs-working-tree comparison.
-///
-/// Current-state work scales with the selection: the `SQLite` side is
-/// narrowed by `Selection::scope_path()` and, on the same-shape plan, by
-/// logical shard, with `Selection::matches` as the residual authority.
-/// Merge every persisted shard against a stream of current-state groups
-/// already produced in ascending shard-id order, pairing shard ids with
-/// two cursors exactly as same-shape persisted-vs-persisted comparison
-/// does (`merge_shards_by_id`): `O(Q)` shard-id pairing, not `O(Q^2)`.
-/// `next_current_group` is a plain "give me the next current group, or
-/// `None`" callback, so this same merge drives both a bounded
-/// (`BTreeMap`-backed) scoped current read and an unbounded full
-/// traversal that only ever holds one shard's rows in memory
-/// (the state capability's grouped pull operation).
-fn merge_persisted_shards_with_current_groups(
-    from: &LockSnapshot,
-    selection: &Selection,
-    unchanged: Unchanged,
-    mut next_current_group: impl FnMut() -> Result<Option<(LockShardId, Vec<DesiredRow>)>>,
-    out: &mut Vec<ChangedRow>,
-) -> Result<()> {
-    let mut persisted = from.shards().iter();
-    let mut left = persisted.next();
-    let mut right = next_current_group()?;
-    while let Some(pair) = take_ordered(&mut left, &mut right, |shard, (id, _)| shard.id.cmp(id)) {
-        match pair {
-            OrderedPair::Left(shard) => {
-                from.with_shard_rows(shard, selection, |rows| {
-                    merge_ordered(entry_source(rows), || Ok(None), unchanged, out)
-                })?;
-                left = persisted.next();
-            }
-            OrderedPair::Right((_, rows)) => {
-                merge_ordered(|| Ok(None), entry_source(rows), unchanged, out)?;
-                right = next_current_group()?;
-            }
-            OrderedPair::Both(shard, (_, rows)) => {
-                from.with_shard_rows(shard, selection, |left| {
-                    merge_ordered(entry_source(left), entry_source(rows), unchanged, out)
-                })?;
-                left = persisted.next();
-                right = next_current_group()?;
-            }
-        }
-    }
-    Ok(())
+    Ok(from.compare_to(to, selection, unchanged)?)
 }
 
 /// Repository-bound semantic comparison service.
@@ -514,8 +144,7 @@ pub struct ComparisonService<'repo> {
 pub struct CurrentComparison<'repo> {
     repo: &'repo Repository,
     config: gat_core::config::Config,
-    store: StateStore,
-    levels: LockShardLevels,
+    pinned: PinnedDesired,
 }
 
 impl CurrentComparison<'_> {
@@ -539,8 +168,7 @@ impl CurrentComparison<'_> {
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
         compare_snapshot_with_current(
             &reader.staged_lock_snapshot()?,
-            &self.store,
-            self.levels,
+            &self.pinned,
             selection,
             unchanged,
         )
@@ -557,8 +185,7 @@ impl CurrentComparison<'_> {
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
         compare_snapshot_with_current(
             &reader.lock_snapshot_at(from)?,
-            &self.store,
-            self.levels,
+            &self.pinned,
             selection,
             unchanged,
         )
@@ -575,13 +202,11 @@ impl<'repo> ComparisonService<'repo> {
         &self,
         progress: &dyn gat_core::progress::ProgressReporter,
     ) -> std::result::Result<CurrentComparison<'repo>, crate::RepoSnapshotError> {
-        let (config, store, refreshed) =
-            crate::repo_snapshot::recover_and_pin_state(self.repo, progress)?;
+        let (config, pinned) = crate::repo_snapshot::recover_and_pin_state(self.repo, progress)?;
         Ok(CurrentComparison {
             repo: self.repo,
             config,
-            store,
-            levels: refreshed.shard_levels,
+            pinned,
         })
     }
 
@@ -595,109 +220,36 @@ impl<'repo> ComparisonService<'repo> {
     ) -> Result<Vec<ChangedRow>> {
         let reader = GitReader::open(self.repo.layout())
             .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
-        let from = reader.lock_snapshot_at(from)?;
-        let to = reader.lock_snapshot_at(to)?;
-        compare_snapshots(&from, &to, selection, unchanged)
+        if from == to {
+            // Resolve a moving ref only once, even when it names both sides.
+            let snapshot = reader.lock_snapshot_at(from)?;
+            return compare_snapshots(&snapshot, &snapshot, selection, unchanged);
+        }
+        let (before, after) = reader.lock_snapshots_at(from, to)?;
+        compare_snapshots(&before, &after, selection, unchanged)
     }
 }
 
 fn compare_snapshot_with_current(
     from: &LockSnapshot,
-    store: &StateStore,
-    current_levels: LockShardLevels,
+    pinned: &PinnedDesired,
     selection: &Selection,
     unchanged: Unchanged,
 ) -> Result<Vec<ChangedRow>> {
-    let mut out = Vec::new();
-    if from.shard_levels().is_flat() {
-        store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            let right = || Ok(rows.next()?.map(MergeRow::from));
-            match from.shards().first() {
-                Some(shard) => from.with_shard_rows(shard, selection, |left| {
-                    merge_ordered(entry_source(left), right, unchanged, &mut out)
-                }),
-                None => merge_ordered(|| Ok(None), right, unchanged, &mut out),
-            }
-        })?;
-        return Ok(out);
-    }
-    if from.shard_levels() == current_levels && !from.is_empty() {
-        if selection.scope_path().is_none() {
-            // Unscoped, sharded: SQLite has no lexical range to narrow
-            // with, so storage would scan every current row regardless.
-            // Rather than collecting that whole scan into a `BTreeMap`,
-            // stream it ordered by each row's own stored shard id and
-            // merge one shard-id group at a time -- bounded by one
-            // shard, never by the whole current state.
-            let residual = if selection.is_unrestricted() {
-                None
-            } else {
-                Some(selection)
-            };
-            store.with_nonflat_shard_groups(residual, |mut groups| {
-                merge_persisted_shards_with_current_groups(
-                    from,
-                    selection,
-                    unchanged,
-                    || Ok(groups.next_group()?),
-                    &mut out,
-                )
-            })?;
-        } else {
-            // Scoped: one indexed query already narrows to the candidate
-            // current rows in scope, grouped here by the same shard id
-            // its writer placed it under (`LockShardId::for_path`) -- not one
-            // query per persisted shard id, and never an unscoped
-            // enumeration of every shard SQLite currently holds. The
-            // result is bounded by the scope, so collecting it is fine.
-            let mut current_by_shard: BTreeMap<LockShardId, Vec<DesiredRow>> = BTreeMap::new();
-            store.with_desired_rows(
-                DesiredQuery::for_selection(selection),
-                |mut rows| -> Result<()> {
-                    while let Some(row) = rows.next()? {
-                        let shard_id = LockShardId::for_path(&row.path, current_levels);
-                        current_by_shard.entry(shard_id).or_default().push(row);
-                    }
-                    Ok(())
-                },
-            )?;
-            let mut current_iter = current_by_shard.into_iter();
-            merge_persisted_shards_with_current_groups(
-                from,
-                selection,
-                unchanged,
-                || Ok(current_iter.next()),
-                &mut out,
-            )?;
-        }
-        // Hash-based shard order does not preserve global path order.
-        out.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    } else {
-        // Shapes differ (or nothing is persisted yet): the persisted side
-        // is materialized as one ordered logical state -- the explicit
-        // fallback -- while the current side still streams from SQLite
-        // rather than being materialized alongside it.
-        let left_rows = from.rows_sorted(selection)?;
-        store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            merge_ordered(
-                entry_source(left_rows),
-                || Ok(rows.next()?.map(MergeRow::from)),
-                unchanged,
-                &mut out,
-            )
-        })?;
-    }
-    Ok(out)
+    from.compare_with_current(pinned, selection, unchanged)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_core::lexical_path::GatSubpath;
+    use gat_core::lexical_path::{GatPath, GatSubpath};
+    use gat_core::lock::{Entry, Lock, LockShardId, LockShardLevels};
+    use gat_core::oid::Oid;
+    use gat_io::StateStore;
     use std::error::Error as _;
 
-    fn gp(path: &str) -> gat_core::lexical_path::GatPath {
-        gat_core::lexical_path::GatPath::parse_canonical(path).unwrap()
+    fn gp(path: &str) -> GatPath {
+        GatPath::parse_canonical(path).unwrap()
     }
 
     fn layout(root: &std::path::Path) -> gat_io::RepositoryLayout {
@@ -708,13 +260,8 @@ mod tests {
         Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
     }
 
-    /// Derives a valid, distinct [`Oid`](gat_core::oid::Oid) from an
-    /// arbitrary test token via BLAKE3, rather than requiring `token` to
-    /// already be (a length-64-dividing repetition of) valid hex -- so
-    /// tests can name fixture OIDs with short, readable, non-hex tokens
-    /// (e.g. `"c-new"`) instead of hand-crafted hex strings.
-    fn oid(token: &str) -> gat_core::oid::Oid {
-        gat_core::oid::Oid::from_hex(blake3::hash(token.as_bytes()).to_hex().as_str()).unwrap()
+    fn oid(token: &str) -> Oid {
+        Oid::from_bytes(*blake3::hash(token.as_bytes()).as_bytes())
     }
 
     fn entry(path: &str, token: &str) -> Entry {
@@ -724,45 +271,39 @@ mod tests {
         }
     }
 
-    fn track_paths(
-        root: &std::path::Path,
-        repo: &crate::repository::Repository,
-        paths: &[std::path::PathBuf],
-    ) {
-        let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        for path in paths {
-            let content = std::fs::read(root.join(path)).unwrap();
-            let (ingested, _) = repo
-                .resolved_cache_root()
-                .unwrap()
-                .writer()
-                .ingest(content.as_slice())
-                .unwrap();
-            lock.upsert(gp(path.to_str().unwrap()), ingested.oid);
+    fn comparison_lock() -> Lock {
+        Lock {
+            entries: (0..12)
+                .map(|i| {
+                    let path = format!("data/f{i:03}.bin");
+                    entry(&path, &path)
+                })
+                .collect(),
         }
-        repo.publish_lock_fixture(&lock).unwrap();
     }
 
-    fn refreshed_desired_store(
-        repo: &crate::repository::Repository,
-    ) -> std::result::Result<StateStore, crate::workspace::sync::SyncError> {
-        let mut store = StateStore::open(repo.layout())?;
-        crate::workspace::sync::refresh_desired_index(repo, &mut store)?;
-        Ok(store)
+    fn two_shard_lock(first: &str) -> Lock {
+        Lock {
+            entries: vec![
+                // Both numbered paths belong to 00.tsv.
+                entry("file-0000344.bin", first),
+                entry("file-0000388.bin", "unchanged"),
+                entry("outside\t.bin", "other shard"),
+            ],
+        }
+    }
+
+    fn stage_lock(root: &std::path::Path, lock: &Lock, levels: LockShardLevels) -> LockSnapshot {
+        let layout = layout(root);
+        gat_io::lock_test_support::write_lock_externally(&layout, lock, levels).unwrap();
+        crate::test_harness::git(root, &["add", "-A"]);
+        let staged = LockSnapshot::staged(&layout).unwrap();
+        assert_eq!(staged.shard_levels(), levels);
+        staged
     }
 
     const fn is_change(row: &ChangedRow) -> bool {
         !matches!(row.change, RowChange::Unchanged { .. })
-    }
-
-    fn merge(left: Vec<Entry>, right: Vec<Entry>, unchanged: Unchanged) -> Vec<ChangedRow> {
-        let mut out = Vec::new();
-        merge_ordered(entry_source(left), entry_source(right), unchanged, &mut out).unwrap();
-        out
-    }
-
-    fn shard(id: &str) -> gat_io::SnapshotShard {
-        gat_io::SnapshotShard::for_test(LockShardId::parse_canonical(id).unwrap())
     }
 
     #[test]
@@ -793,32 +334,27 @@ mod tests {
     }
 
     #[test]
-    fn two_revision_comparison_opens_git_once() {
+    fn flat_revision_comparison_opens_git_once_and_reads_each_blob_once() {
         use crate::test_harness::{commit_all, test_repo};
-        use gat_core::lock::{Lock, LockShardLevels};
 
         let tmp = test_repo();
-        let root = tmp.path().to_path_buf();
-        let repo = crate::test_harness::repository(&root);
-        let mut lock = Lock::default();
-        lock.upsert(gp("file.bin"), Oid::from_hex(&"1".repeat(64)).unwrap());
-        gat_io::StateStore::publish_repository_for_test(
-            repo.layout(),
-            &lock,
-            LockShardLevels::FLAT,
-        )
-        .unwrap();
-        commit_all(&root, "first lock");
-        lock.upsert(gp("file.bin"), Oid::from_hex(&"2".repeat(64)).unwrap());
-        gat_io::StateStore::publish_repository_for_test(
-            repo.layout(),
-            &lock,
-            LockShardLevels::FLAT,
-        )
-        .unwrap();
-        commit_all(&root, "second lock");
+        let repo = crate::test_harness::repository(tmp.path());
+        let commit = |lock: &Lock, message| {
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                lock,
+                LockShardLevels::FLAT,
+            )
+            .unwrap();
+            commit_all(tmp.path(), message);
+        };
+        let mut lock = comparison_lock();
+        commit(&lock, "first lock");
+        lock.entries[0].oid = oid("changed");
+        commit(&lock, "second lock");
 
-        let before = gat_io::git_test_support::repository_opens();
+        let opens = gat_io::git_test_support::repository_opens();
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
         let rows = repo
             .comparisons()
             .revisions(
@@ -829,252 +365,94 @@ mod tests {
             )
             .unwrap();
 
-        assert_eq!(rows.len(), 1);
-        assert_eq!(gat_io::git_test_support::repository_opens() - before, 1);
-    }
-
-    /// Pairs every shard id present on either side, in id order.
-    #[test]
-    fn merge_shards_by_id_pairs_shared_ids_and_reports_one_sided_ids() {
-        let left = vec![
-            shard("gat.lock/aa.tsv"),
-            shard("gat.lock/bb.tsv"),
-            shard("gat.lock/dd.tsv"),
-        ];
-        let right = vec![
-            shard("gat.lock/bb.tsv"),
-            shard("gat.lock/cc.tsv"),
-            shard("gat.lock/dd.tsv"),
-        ];
-        let ids: Vec<(Option<String>, Option<String>)> = merge_shards_by_id(&left, &right)
-            .map(|pair| match pair {
-                OrderedPair::Left(l) => (Some(l.id.to_canonical_string()), None),
-                OrderedPair::Right(r) => (None, Some(r.id.to_canonical_string())),
-                OrderedPair::Both(l, r) => (
-                    Some(l.id.to_canonical_string()),
-                    Some(r.id.to_canonical_string()),
-                ),
-            })
-            .collect();
         assert_eq!(
-            ids,
-            vec![
-                (Some("gat.lock/aa.tsv".to_string()), None),
-                (
-                    Some("gat.lock/bb.tsv".to_string()),
-                    Some("gat.lock/bb.tsv".to_string())
-                ),
-                (None, Some("gat.lock/cc.tsv".to_string())),
-                (
-                    Some("gat.lock/dd.tsv".to_string()),
-                    Some("gat.lock/dd.tsv".to_string())
-                ),
-            ]
-        );
-    }
-
-    #[test]
-    fn merge_shards_by_id_handles_disjoint_and_empty_sides() {
-        assert_eq!(merge_shards_by_id(&[], &[]).count(), 0);
-        let left = vec![shard("gat.lock/aa.tsv"), shard("gat.lock/bb.tsv")];
-        assert_eq!(merge_shards_by_id(&left, &[]).count(), 2);
-        assert_eq!(merge_shards_by_id(&[], &left).count(), 2);
-    }
-
-    #[test]
-    fn merge_classifies_added_removed_modified_and_unchanged() {
-        let left = vec![
-            entry("gone.bin", "a"),
-            entry("same.bin", "b"),
-            entry("changed.bin", "c"),
-        ];
-        let mut left_sorted = left;
-        left_sorted.sort_by(|a, b| a.path.cmp(&b.path));
-        let right = vec![
-            entry("changed.bin", "c2"),
-            entry("new.bin", "d"),
-            entry("same.bin", "b"),
-        ];
-
-        let changed = merge(left_sorted.clone(), right.clone(), Unchanged::Drop);
-        assert_eq!(
-            changed,
-            vec![
-                ChangedRow {
-                    path: gp("changed.bin"),
-                    change: RowChange::Modified { oid: oid("c2") }
+            rows,
+            [ChangedRow {
+                path: gp("data/f000.bin"),
+                change: RowChange::Modified {
+                    oid: oid("changed")
                 },
-                ChangedRow {
-                    path: gp("gone.bin"),
-                    change: RowChange::Removed
-                },
-                ChangedRow {
-                    path: gp("new.bin"),
-                    change: RowChange::Added { oid: oid("d") }
-                },
-            ]
+            }]
         );
-
-        let all = merge(left_sorted, right, Unchanged::Keep);
-        assert_eq!(all.len(), 4);
-        assert!(all.iter().any(|row| row
-            == &ChangedRow {
-                path: gp("same.bin"),
-                change: RowChange::Unchanged { oid: oid("b") }
-            }));
-        assert_eq!(all.iter().filter(|row| is_change(row)).count(), 3);
-    }
-
-    /// Changed-only and all-row traversals classify the same four cases and
-    /// emit paths in lexical order.
-    #[test]
-    fn changed_and_all_traversals_classify_consistently() {
-        let mut from = vec![
-            entry("keep.bin", "a"),
-            entry("removed.bin", "b"),
-            entry("modified.bin", "c"),
-        ];
-        from.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut to = vec![
-            entry("keep.bin", "a"),
-            entry("modified.bin", "c-new"),
-            entry("added.bin", "d"),
-        ];
-        to.sort_by(|a, b| a.path.cmp(&b.path));
-
-        let changed = merge(from.clone(), to.clone(), Unchanged::Drop);
+        assert_eq!(gat_io::git_test_support::repository_opens() - opens, 1);
         assert_eq!(
-            changed.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-            vec!["added.bin", "modified.bin", "removed.bin"]
+            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - reads,
+            2
         );
-        assert!(changed.iter().all(is_change));
-
-        let all = merge(from, to, Unchanged::Keep);
-        assert_eq!(
-            all.iter().map(|r| r.path.as_str()).collect::<Vec<_>>(),
-            vec!["added.bin", "keep.bin", "modified.bin", "removed.bin"]
-        );
-        let by_path: std::collections::HashMap<&str, &RowChange> =
-            all.iter().map(|r| (r.path.as_str(), &r.change)).collect();
-        assert!(matches!(by_path["added.bin"], RowChange::Added { .. }));
-        assert!(matches!(by_path["keep.bin"], RowChange::Unchanged { .. }));
-        assert!(matches!(
-            by_path["modified.bin"],
-            RowChange::Modified { .. }
-        ));
-        assert!(matches!(by_path["removed.bin"], RowChange::Removed));
     }
 
     #[test]
-    fn merged_output_is_lexically_ordered() {
-        let from = vec![entry("z.bin", "a")];
-        let mut to = vec![
-            entry("b.bin", "b"),
-            entry("a.bin", "c"),
-            entry("m.bin", "d"),
-        ];
-        to.sort_by(|a, b| a.path.cmp(&b.path));
-        let changed = merge(from, to, Unchanged::Drop);
-        let paths: Vec<&str> = changed.iter().map(|r| r.path.as_str()).collect();
-        let mut sorted = paths.clone();
-        sorted.sort_unstable();
-        assert_eq!(paths, sorted);
-        assert_eq!(paths, vec!["a.bin", "b.bin", "m.bin", "z.bin"]);
-    }
+    fn unchanged_current_rows_borrow_their_paths_across_layouts() {
+        use gat_core::lock::test_probes;
 
-    #[test]
-    fn matching_snapshot_rows_reuse_the_owned_path_on_either_side() {
-        let path = gp("data/é\t.bin");
-        for owned_left in [true, false] {
-            let owned = entry(path.as_str(), "original");
-            let allocation = owned.path.as_str().as_ptr();
-            let borrowed = (path.as_borrowed(), oid("changed"));
-            let mut out = Vec::new();
-            if owned_left {
-                merge_ordered(
-                    entry_source([owned]),
-                    entry_source([borrowed]),
+        let tmp = crate::test_harness::test_repo();
+        let layout = layout(tmp.path());
+        let lock = two_shard_lock("same");
+        let depths = [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()];
+        for from in depths {
+            let snapshot = stage_lock(tmp.path(), &lock, from);
+            for to in depths {
+                gat_io::StateStore::publish_repository_for_test(&layout, &lock, to).unwrap();
+                let current = PinnedDesired::open(&layout).unwrap();
+                let before = test_probes::owned_entries();
+                let diff = compare_snapshot_with_current(
+                    &snapshot,
+                    &current,
+                    &Selection::root(),
                     Unchanged::Drop,
-                    &mut out,
                 )
                 .unwrap();
-            } else {
-                merge_ordered(
-                    entry_source([borrowed]),
-                    entry_source([owned]),
-                    Unchanged::Drop,
-                    &mut out,
-                )
-                .unwrap();
+                assert!(diff.is_empty());
+                assert_eq!(test_probes::owned_entries() - before, 0);
             }
-            assert_eq!(out.len(), 1);
-            assert_eq!(out[0].path.as_str().as_ptr(), allocation);
+        }
+    }
+
+    #[test]
+    fn diff_only_materializes_reported_paths_across_lock_shapes() {
+        use gat_core::lock::test_probes;
+
+        let tmp = crate::test_harness::test_repo();
+        let stage = |depth, token| {
+            stage_lock(
+                tmp.path(),
+                &two_shard_lock(token),
+                LockShardLevels::new(depth).unwrap(),
+            )
+        };
+        let flat = stage(0, "before");
+        let left = stage(1, "before");
+        let right = stage(1, "after");
+        assert_eq!(left.shards().len(), 2);
+        let diff = |from: &LockSnapshot, to: &LockSnapshot, selection: &Selection| {
+            let before = test_probes::owned_entries();
+            let rows = compare_snapshots(from, to, selection, Unchanged::Drop).unwrap();
+            assert_eq!(test_probes::owned_entries() - before, rows.len());
+            rows
+        };
+        let all = Selection::root();
+        let unchanged = scoped_selection(std::path::Path::new("file-0000388.bin"));
+        assert!(diff(&flat, &left, &all).is_empty());
+        assert!(diff(&left, &right, &unchanged).is_empty());
+        for (from, to, token) in [
+            (&left, &right, "after"),
+            (&flat, &right, "after"),
+            (&right, &flat, "before"),
+        ] {
             assert_eq!(
-                out[0].change,
-                RowChange::Modified {
-                    oid: oid(if owned_left { "changed" } else { "original" })
-                }
+                diff(from, to, &all),
+                [ChangedRow {
+                    path: gp("file-0000344.bin"),
+                    change: RowChange::Modified { oid: oid(token) }
+                }]
             );
         }
     }
 
     #[test]
-    fn ordered_merge_preserves_failure_and_does_not_read_ahead() {
-        let mut calls = 0;
-        let mut right_calls = 0;
-        let mut output = Vec::new();
-        let error = merge_ordered(
-            || {
-                calls += 1;
-                if calls == 1 {
-                    Ok(Some(entry("a", "a").into()))
-                } else {
-                    Err(CompareError::new(
-                        CompareErrorKind::GitObject,
-                        std::io::Error::other("cursor failure"),
-                    ))
-                }
-            },
-            || {
-                right_calls += 1;
-                Ok(Some(entry("z", "z").into()))
-            },
-            Unchanged::Keep,
-            &mut output,
-        )
-        .unwrap_err();
-        assert_eq!(error.kind(), &CompareErrorKind::GitObject);
-        assert_eq!(calls, 2);
-        assert_eq!(right_calls, 1);
-        assert_eq!(output.len(), 1);
-        assert_eq!(output[0].path.as_str(), "a");
-        assert_eq!(output[0].change, RowChange::Removed);
-    }
-
-    #[test]
-    fn merge_handles_empty_sides() {
-        assert!(merge(Vec::new(), Vec::new(), Unchanged::Keep).is_empty());
-        assert_eq!(
-            merge(vec![entry("a", "1")], Vec::new(), Unchanged::Drop),
-            vec![ChangedRow {
-                path: gp("a"),
-                change: RowChange::Removed
-            }]
-        );
-        assert_eq!(
-            merge(Vec::new(), vec![entry("a", "1")], Unchanged::Drop),
-            vec![ChangedRow {
-                path: gp("a"),
-                change: RowChange::Added { oid: oid("1") }
-            }]
-        );
-    }
-
-    #[test]
-    fn unchanged_scoped_snapshots_skip_blobs_and_keep_mode_streams_selected_rows() {
+    fn identical_snapshots_are_validated_once_before_skipping_shared_blobs() {
         let tmp = crate::test_harness::test_repo();
-        let layout = layout(tmp.path());
-        let lock = gat_core::lock::Lock {
+        let lock = Lock {
             entries: vec![
                 entry("data/a", "a"),
                 entry("data/b", "b"),
@@ -1082,9 +460,16 @@ mod tests {
             ],
         };
         for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
-            gat_io::StateStore::publish_repository_for_test(&layout, &lock, levels).unwrap();
-            crate::test_harness::git(tmp.path(), &["add", "-A"]);
-            let snapshot = LockSnapshot::staged(&layout).unwrap();
+            let snapshot = stage_lock(tmp.path(), &lock, levels);
+            let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+            let before = reads();
+            let missing = scoped_selection(std::path::Path::new("absent"));
+            assert!(
+                compare_snapshots(&snapshot, &snapshot, &missing, Unchanged::Drop)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(reads() - before, snapshot.shards().len());
             for scope in ["data", "data/a", "absent"] {
                 let selection = scoped_selection(std::path::Path::new(scope));
                 let before = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
@@ -1119,279 +504,696 @@ mod tests {
         }
     }
 
-    /// Structural coverage for current-vs-persisted access plans, not just
-    /// output equivalence: an unscoped ("full")
-    /// comparison must stream the current side through exactly one
-    /// shard-grouped cursor, never through the bounded scoped query path
-    /// (which would mean collecting the whole current state into a
-    /// `BTreeMap` first), while a scoped comparison must do the opposite.
     #[test]
-    fn full_and_scoped_current_comparison_use_disjoint_access_plans() {
-        use crate::test_harness::{commit_all, git, test_repo};
-        use std::path::PathBuf;
+    fn current_diff_reads_only_changed_shards_from_the_pinned_generation() {
+        use gat_io::state_test_support::{shard_identities_call_counts, snapshot};
 
-        let tmp = test_repo();
-        let root = tmp.path().to_path_buf();
-        let repo = crate::test_harness::repository(&root);
-        let mut config = repo
-            .load_config_scoped(gat_core::config::ConfigScope::Project)
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let before = two_shard_lock("before");
+        let staged = stage_lock(tmp.path(), &before, levels);
+        assert_eq!(staged.shards().len(), 2);
+
+        // Start with an indexed lock. Refresh just the edited shard and
+        // pin that generation before another writer restores the original.
+        drop(PinnedDesired::open(repo.layout()).unwrap());
+        gat_io::lock_test_support::write_lock_externally(
+            repo.layout(),
+            &two_shard_lock("after"),
+            levels,
+        )
+        .unwrap();
+        let current = repo
+            .comparisons()
+            .current(&gat_core::progress::NoopProgress)
             .unwrap();
-        config.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(2).unwrap());
-        repo.save_config_scoped(&config, gat_core::config::ConfigScope::Project)
+        StateStore::publish_repository_for_test(repo.layout(), &before, levels).unwrap();
+
+        let catalog_reads = shard_identities_call_counts();
+        let (_, paths, shards, rows, _) = snapshot();
+        let diff = current
+            .staged_with_current(&Selection::root(), Unchanged::Drop)
             .unwrap();
-        let paths: Vec<PathBuf> = (0..12)
-            .map(|i| {
-                let rel = PathBuf::from(format!("data/f{i:03}.bin"));
-                std::fs::create_dir_all(root.join("data")).unwrap();
-                std::fs::write(root.join(&rel), format!("content-{i}")).unwrap();
-                rel
-            })
-            .collect();
-        track_paths(&root, &repo, &paths);
-        commit_all(&root, "sharded baseline");
-        git(&root, &["add", "-A"]);
-
-        let gix_repo = root;
-        let staged = LockSnapshot::staged(&layout(&gix_repo)).unwrap();
-        assert!(!staged.shard_levels().is_flat());
-        let store = refreshed_desired_store(&repo).unwrap();
-
-        // Unscoped: must go through the shard-grouped streaming cursor
-        // exactly once, never through the (bounded, scoped) desired-rows
-        // query path.
-        let before = gat_io::state_test_support::snapshot();
-        compare_snapshot_with_current(
-            &staged,
-            &store,
-            staged.shard_levels(),
-            &Selection::root(),
-            Unchanged::Keep,
-        )
-        .unwrap();
-        let (_, desired_rows_calls, shard_group_calls, _, _) =
-            gat_io::state_test_support::snapshot();
+        let (_, new_paths, new_shards, new_rows, _) = snapshot();
         assert_eq!(
-            desired_rows_calls - before.1,
-            0,
-            "an unscoped comparison must never collect current rows through the bounded scoped path"
+            diff,
+            [ChangedRow {
+                path: gp("file-0000344.bin"),
+                change: RowChange::Modified { oid: oid("after") },
+            }]
         );
+        assert_eq!(shard_identities_call_counts(), catalog_reads);
         assert_eq!(
-            shard_group_calls - before.2,
-            1,
-            "an unscoped comparison must open exactly one shard-grouped current cursor"
-        );
-
-        // Scoped: must go through the bounded desired-rows query path
-        // exactly once, never through the full shard-grouped scan.
-        let selection = scoped_selection(std::path::Path::new("data/f000.bin"));
-        let before = gat_io::state_test_support::snapshot();
-        compare_snapshot_with_current(
-            &staged,
-            &store,
-            staged.shard_levels(),
-            &selection,
-            Unchanged::Keep,
-        )
-        .unwrap();
-        let (_, desired_rows_calls, shard_group_calls, _, _) =
-            gat_io::state_test_support::snapshot();
-        assert_eq!(
-            shard_group_calls - before.2,
-            0,
-            "a scoped comparison must never fall back to a full shard-grouped scan"
-        );
-        assert!(
-            desired_rows_calls - before.1 >= 1,
-            "a scoped comparison must read the current side through the bounded desired-rows path"
+            (new_paths - paths, new_shards - shards, new_rows - rows),
+            (0, 1, 2)
         );
     }
 
-    /// A full (unscoped) comparison against a **flat** persisted snapshot
-    /// must not take the sharded full-scan plan
-    /// (`with_nonflat_shard_groups`/`merge_persisted_shards_with_current_groups`)
-    /// at all: the one persisted shard is the whole repository, so
-    /// grouping by shard id buys nothing there, and treating it as a
-    /// generic "shard" would still mean parsing/buffering the entire
-    /// shard as a `Vec<Entry>` in one go. Assert both structural
-    /// invariants for this case: exactly one shard
-    /// blob is ever parsed, and the current side goes through the same
-    /// `with_desired_rows` cursor a scoped read uses, never through
-    /// `with_nonflat_shard_groups`.
     #[test]
-    fn full_flat_comparison_streams_instead_of_buffering_the_whole_shard() {
-        use crate::test_harness::{commit_all, git, test_repo};
-        use std::path::PathBuf;
-
-        let tmp = test_repo();
-        let root = tmp.path().to_path_buf();
-        let repo = crate::test_harness::repository(&root);
-        let paths: Vec<PathBuf> = (0..12)
-            .map(|i| {
-                let rel = PathBuf::from(format!("f{i:03}.bin"));
-                std::fs::write(root.join(&rel), format!("content-{i}")).unwrap();
-                rel
-            })
-            .collect();
-        track_paths(&root, &repo, &paths);
-        commit_all(&root, "flat baseline");
-        git(&root, &["add", "-A"]);
-
-        let gix_repo = root;
-        let staged = LockSnapshot::staged(&layout(&gix_repo)).unwrap();
-        assert!(staged.shard_levels().is_flat());
-        let store = refreshed_desired_store(&repo).unwrap();
-
-        let shards_before = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
-        let store_before = gat_io::state_test_support::snapshot();
-        let rows = compare_snapshot_with_current(
-            &staged,
-            &store,
-            staged.shard_levels(),
-            &Selection::root(),
-            Unchanged::Keep,
-        )
-        .unwrap();
-        assert_eq!(rows.len(), 12);
-        assert_eq!(
-            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - shards_before,
-            1,
-            "a full flat comparison must parse the single persisted shard exactly once"
+    fn current_diff_includes_one_sided_shards_in_path_order() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let before = Lock {
+            entries: vec![entry("z", "removed")],
+        };
+        let after = Lock {
+            entries: vec![entry("a", "added")],
+        };
+        let staged = stage_lock(tmp.path(), &before, levels);
+        assert_ne!(
+            staged.shards()[0].id,
+            LockShardId::for_path(&gp("a"), levels)
         );
-        let (_, desired_rows_calls, shard_group_calls, _, _) =
-            gat_io::state_test_support::snapshot();
+        gat_io::lock_test_support::write_lock_externally(repo.layout(), &after, levels).unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let diff =
+            compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Drop)
+                .unwrap();
         assert_eq!(
-            shard_group_calls - store_before.2,
-            0,
-            "a full flat comparison must never open a shard-grouped current cursor"
-        );
-        assert!(
-            desired_rows_calls - store_before.1 >= 1,
-            "a full flat comparison must read the current side through the ordinary desired-rows cursor"
+            diff,
+            [
+                ChangedRow {
+                    path: gp("a"),
+                    change: RowChange::Added { oid: oid("added") }
+                },
+                ChangedRow {
+                    path: gp("z"),
+                    change: RowChange::Removed
+                },
+            ]
         );
     }
 
-    /// The persisted-vs-persisted counterpart of the test above: a full
-    /// (unscoped) comparison between two **flat** persisted snapshots
-    /// must merge-walk both single shards directly
-    /// ([`stream_shards`]) rather than collecting either whole
-    /// shard into a `Vec<Entry>` first. Assert exactly one
-    /// shard blob is parsed per side (two total), not more.
     #[test]
-    fn full_flat_persisted_comparison_streams_both_shards_instead_of_buffering_them() {
-        use crate::test_harness::{commit_all, test_repo};
-        use std::path::PathBuf;
-
-        let tmp = test_repo();
-        let root = tmp.path().to_path_buf();
-        let repo = crate::test_harness::repository(&root);
-        let paths: Vec<PathBuf> = (0..12)
-            .map(|i| {
-                let rel = PathBuf::from(format!("f{i:03}.bin"));
-                std::fs::write(root.join(&rel), format!("content-{i}")).unwrap();
-                rel
-            })
-            .collect();
-        track_paths(&root, &repo, &paths);
-        commit_all(&root, "flat rev1");
-
-        std::fs::write(root.join("f000.bin"), "content-0-changed").unwrap();
-        track_paths(&root, &repo, &[PathBuf::from("f000.bin")]);
-        commit_all(&root, "flat rev2");
-
-        let gix_repo = root;
-        let rev1 = LockSnapshot::at_rev(
-            &layout(&gix_repo),
-            &gat_core::git::GitRevisionSpec::from("HEAD~1"),
-        )
-        .unwrap();
-        let rev2 = LockSnapshot::at_rev(
-            &layout(&gix_repo),
-            &gat_core::git::GitRevisionSpec::from("HEAD"),
-        )
-        .unwrap();
-        assert!(rev1.shard_levels().is_flat());
-        assert!(rev2.shard_levels().is_flat());
-
-        let shards_before = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
-        let rows = compare_snapshots(&rev1, &rev2, &Selection::root(), Unchanged::Drop).unwrap();
+    fn dense_current_diffs_match_across_batches_and_scopes() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(2).unwrap();
+        let make = |range: std::ops::Range<usize>, token| Lock {
+            entries: range
+                .map(|i| entry(&format!("dir/{i:03}"), token))
+                .collect(),
+        };
+        let from = stage_lock(tmp.path(), &make(0..64, "before"), levels);
+        assert!(from.shards().len() > 32);
+        let layout = layout(tmp.path());
+        gat_io::lock_test_support::write_lock_externally(&layout, &make(1..65, "after"), levels)
+            .unwrap();
+        let current = PinnedDesired::open(&layout).unwrap();
+        let compare = |selection: &Selection| {
+            compare_snapshot_with_current(&from, &current, selection, Unchanged::Drop).unwrap()
+        };
+        let expected = compare(&Selection::root());
+        assert_eq!(expected.len(), 65);
+        assert_eq!(expected[0].change, RowChange::Removed);
+        assert_eq!(expected[64].change, RowChange::Added { oid: oid("after") });
+        assert!(
+            expected[1..64]
+                .iter()
+                .all(|row| row.change == RowChange::Modified { oid: oid("after") })
+        );
+        assert_eq!(compare(&Selection::root()), expected);
         assert_eq!(
-            rows.len(),
-            1,
-            "only the one changed path should be reported"
+            compare(&scoped_selection(std::path::Path::new("dir"))),
+            expected
         );
         assert_eq!(
-            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - shards_before,
-            2,
-            "a full flat persisted comparison must parse exactly one shard blob per side"
+            compare(&scoped_selection(std::path::Path::new("dir/012"))),
+            expected[12..13]
+        );
+        assert!(compare(&scoped_selection(std::path::Path::new("missing"))).is_empty());
+    }
+
+    #[test]
+    fn scoped_diff_keeps_additions_when_the_git_shard_has_no_selected_rows() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let old = entry("file-0000344.bin", "content");
+        let new = entry("file-0000388.bin", "content");
+        assert_eq!(
+            LockShardId::for_path(&old.path, levels),
+            LockShardId::for_path(&new.path, levels)
+        );
+        let from = stage_lock(tmp.path(), &Lock { entries: vec![old] }, levels);
+        let layout = layout(tmp.path());
+        let selection = scoped_selection(std::path::Path::new(new.path.as_str()));
+        let after = Lock { entries: vec![new] };
+        gat_io::lock_test_support::write_lock_externally(&layout, &after, levels).unwrap();
+        let current = PinnedDesired::open(&layout).unwrap();
+        let rows =
+            compare_snapshot_with_current(&from, &current, &selection, Unchanged::Drop).unwrap();
+        assert_eq!(
+            rows,
+            [ChangedRow {
+                path: gp("file-0000388.bin"),
+                change: RowChange::Added {
+                    oid: oid("content")
+                },
+            }]
         );
     }
 
-    /// A `--path`-scoped comparison between a flat snapshot and a sharded
-    /// one (cross-shape) must parse the flat side's single shard exactly
-    /// once, without an eager read that is discarded before the cross-shape plan.
+    #[test]
+    fn scoped_diff_reports_removals_when_every_current_shard_matches() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut before = two_shard_lock("same");
+        let from = stage_lock(tmp.path(), &before, levels);
+        assert_eq!(from.shards().len(), 2);
+        let gone = before.entries.pop().unwrap();
+        let layout = layout(tmp.path());
+        gat_io::lock_test_support::write_lock_externally(&layout, &before, levels).unwrap();
+        let current = PinnedDesired::open(&layout).unwrap();
+        let compare = |path| {
+            compare_snapshot_with_current(
+                &from,
+                &current,
+                &scoped_selection(std::path::Path::new(path)),
+                Unchanged::Drop,
+            )
+            .unwrap()
+        };
+        assert!(compare("file-0000344.bin").is_empty());
+        assert_eq!(
+            compare(gone.path.as_str()),
+            [ChangedRow {
+                path: gone.path,
+                change: RowChange::Removed
+            }]
+        );
+    }
+
+    #[test]
+    fn sharded_comparisons_use_the_index_that_matches_the_selection() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let lock = comparison_lock();
+        let staged = stage_lock(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+
+        let include = |pattern| {
+            Selection::from_scope_patterns(
+                GatSubpath::Root,
+                vec![gat_core::globs::GatGlobPattern::parse(pattern).unwrap()],
+                Vec::new(),
+            )
+        };
+        let compare = |selection: &Selection, unchanged| {
+            let (_, queries, shard_queries, rows, _) = gat_io::state_test_support::snapshot();
+            let matches =
+                compare_snapshot_with_current(&staged, &current, selection, unchanged).unwrap();
+            let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
+            (
+                matches,
+                (paths - queries, shards - shard_queries, reads - rows),
+            )
+        };
+
+        // Count path queries, shard queries and candidate rows in that order.
+        let (diff, work) = compare(&Selection::root(), Unchanged::Drop);
+        assert!(diff.is_empty());
+        assert_eq!(work, (0, 0, 0));
+
+        let (all, work) = compare(&Selection::root(), Unchanged::Keep);
+        assert_eq!(all.len(), lock.entries.len());
+        assert_eq!(work, (1, 0, lock.entries.len()));
+
+        // A scope and equivalent root-relative includes all seek a single
+        // candidate. A leading wildcard requires filtering every row.
+        let by_path = (1, 0, 1);
+        for (selection, expected) in [
+            (
+                scoped_selection(std::path::Path::new("data/f000.bin")),
+                by_path,
+            ),
+            (include("data/f000.*"), by_path),
+            (include("data/f000.bin"), by_path),
+            (include("**/f000.bin"), (1, 0, lock.entries.len())),
+        ] {
+            let (diff, work) = compare(&selection, Unchanged::Drop);
+            assert!(diff.is_empty());
+            assert_eq!(work, (0, 0, 0));
+            let (matches, work) = compare(&selection, Unchanged::Keep);
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].path.as_str(), "data/f000.bin");
+            assert_eq!(work, expected);
+        }
+    }
+
+    #[test]
+    fn flat_comparison_reads_one_blob_and_one_current_path_cursor() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let lock = comparison_lock();
+        let staged = stage_lock(tmp.path(), &lock, LockShardLevels::FLAT);
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+
+        let blobs = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
+        let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
+        let rows =
+            compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Keep)
+                .unwrap();
+
+        assert_eq!(rows.len(), lock.entries.len());
+        assert_eq!(
+            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - blobs,
+            1
+        );
+        let (_, queries, shard_queries, candidates, _) = gat_io::state_test_support::snapshot();
+        assert_eq!(queries - paths, 1);
+        assert_eq!(shard_queries - shards, 0);
+        assert_eq!(candidates - reads, rows.len());
+    }
+
     #[test]
     fn cross_shape_scoped_comparison_parses_the_flat_side_only_once() {
-        use crate::test_harness::{git, test_repo};
-        use gat_core::lock::Lock;
-
-        let tmp = test_repo();
-        let root = tmp.path().to_path_buf();
-        let layout = gat_io::RepositoryLayout::at(root.clone());
-
-        let mut flat_lock = Lock::default();
-        flat_lock.upsert_many([
-            Entry {
-                path: gp("foo"),
-                oid: Oid::from_hex(&format!("{:064x}", 1)).unwrap(),
-            },
-            Entry {
-                path: gp("foo-sibling.bin"),
-                oid: Oid::from_hex(&format!("{:064x}", 2)).unwrap(),
-            },
-        ]);
-        gat_io::StateStore::publish_repository_for_test(
-            &layout,
-            &flat_lock,
-            gat_core::lock::LockShardLevels::new(0).unwrap(),
-        )
-        .unwrap();
-        git(&root, &["add", "-A"]);
-        let flat = LockSnapshot::staged(&layout).unwrap();
-        assert!(flat.shard_levels().is_flat());
-
-        std::fs::remove_file(root.join("gat.lock")).unwrap();
-        let mut sharded_lock = Lock::default();
-        sharded_lock.upsert(gp("foo"), Oid::from_hex(&format!("{:064x}", 3)).unwrap());
-        gat_io::StateStore::publish_repository_for_test(
-            &layout,
-            &sharded_lock,
-            gat_core::lock::LockShardLevels::new(1).unwrap(),
-        )
-        .unwrap();
-        git(&root, &["add", "-A"]);
-        let sharded = LockSnapshot::staged(&layout).unwrap();
-        assert_eq!(
-            sharded.shard_levels(),
-            gat_core::lock::LockShardLevels::new(1).unwrap()
-        );
-        assert_eq!(
-            sharded.shards().len(),
-            1,
-            "the sharded fixture must have exactly one populated shard, so \
-             the assertion below isolates the flat side's read count"
-        );
+        let tmp = crate::test_harness::test_repo();
+        let mut lock = Lock {
+            entries: vec![entry("foo", "before"), entry("foo-sibling.bin", "other")],
+        };
+        let flat = stage_lock(tmp.path(), &lock, LockShardLevels::FLAT);
+        lock.entries = vec![entry("foo", "after")];
+        let sharded = stage_lock(tmp.path(), &lock, LockShardLevels::new(1).unwrap());
+        assert_eq!(sharded.shards().len(), 1);
 
         let selection = scoped_selection(std::path::Path::new("foo"));
-        let shards_before = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
         let rows = compare_snapshots(&flat, &sharded, &selection, Unchanged::Drop).unwrap();
-        assert_eq!(rows.len(), 1, "foo's oid differs on each side");
         assert_eq!(
-            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - shards_before,
-            2,
-            "the flat side's single shard must be parsed exactly once (plus \
-             the sharded side's one populated shard), not once for the \
-             discarded exact-scope attempt and again in the cross-shape fallback"
+            rows,
+            [ChangedRow {
+                path: gp("foo"),
+                change: RowChange::Modified { oid: oid("after") },
+            }]
         );
+        assert_eq!(
+            gat_io::git_lock_snapshot_test_support::shard_blob_reads() - reads,
+            2
+        );
+    }
+
+    #[test]
+    fn scoped_flat_diffs_validate_beyond_the_selected_range_on_both_sides() {
+        let tmp = crate::test_harness::test_repo();
+        let lock = Lock {
+            entries: vec![entry("a", "kept")],
+        };
+        let valid = stage_lock(tmp.path(), &lock, LockShardLevels::FLAT);
+        let scope = scoped_selection(std::path::Path::new("a"));
+        let malformed = format!("{}{}\tz//bad\n", lock, oid("bad"));
+        std::fs::write(tmp.path().join("gat.lock"), malformed).unwrap();
+        crate::test_harness::git(tmp.path(), &["add", "-A"]);
+        let staged = LockSnapshot::staged(&layout(tmp.path())).unwrap();
+        for policy in [Unchanged::Drop, Unchanged::Keep] {
+            for (from, to) in [(&valid, &staged), (&staged, &valid), (&staged, &staged)] {
+                let error = compare_snapshots(from, to, &scope, policy).unwrap_err();
+                assert!(matches!(
+                    error.kind(),
+                    CompareErrorKind::InvalidSnapshot { .. }
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn comparison_cannot_filter_out_a_misplaced_row() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut lock = Lock {
+            entries: vec![entry("a.bin", "a")],
+        };
+        let previous = stage_lock(tmp.path(), &lock, levels);
+        let id = previous.shards()[0].id;
+        let layout = layout(tmp.path());
+        let pinned = PinnedDesired::open(&layout).unwrap();
+
+        let other = entry("z.bin", "z");
+        assert_ne!(id, LockShardId::for_path(&other.path, levels));
+        lock.entries.push(other);
+        std::fs::write(tmp.path().join(id.to_canonical_string()), lock.to_string()).unwrap();
+        crate::test_harness::git(tmp.path(), &["add", "-A"]);
+        let staged = LockSnapshot::staged(&layout).unwrap();
+        let scope = scoped_selection(std::path::Path::new("a.bin"));
+        for result in [
+            compare_snapshots(&previous, &staged, &scope, Unchanged::Drop),
+            compare_snapshots(&staged, &previous, &scope, Unchanged::Drop),
+            compare_snapshot_with_current(&staged, &pinned, &scope, Unchanged::Keep),
+            compare_snapshot_with_current(&staged, &pinned, &scope, Unchanged::Drop),
+        ] {
+            assert!(matches!(
+                result.unwrap_err().kind(),
+                CompareErrorKind::InvalidSnapshot { .. }
+            ));
+        }
+    }
+
+    // Write each file separately so the normal writer cannot reject the
+    // invalid logical lock before the reader sees it.
+    fn write_single_entry_shard(root: &std::path::Path, levels: LockShardLevels, row: Entry) {
+        let id = LockShardId::for_path(&row.path, levels);
+        let lock = Lock { entries: vec![row] };
+        std::fs::write(root.join(id.to_canonical_string()), lock.to_string()).unwrap();
+    }
+
+    fn conflicting_revision(
+        root: &std::path::Path,
+        levels: LockShardLevels,
+    ) -> (LockSnapshot, [Entry; 3]) {
+        std::fs::create_dir(root.join("gat.lock")).unwrap();
+        let rows = [
+            entry("file-0000344.bin", "parent"),
+            entry("file-0000344.bin/part", "child"),
+            entry("other", "same"),
+        ];
+        for row in &rows {
+            write_single_entry_shard(root, levels, row.clone());
+        }
+        crate::test_harness::commit_all(root, "a file is also a directory");
+        let snapshot = LockSnapshot::at_rev(&layout(root), &"HEAD".into()).unwrap();
+        assert_eq!(snapshot.shards().len(), rows.len());
+        (snapshot, rows)
+    }
+
+    fn assert_invalid_head(result: Result<Vec<ChangedRow>>) {
+        assert!(matches!(result.unwrap_err().kind(),
+            CompareErrorKind::InvalidSnapshot { label } if label.contains("HEAD")
+        ));
+    }
+
+    #[test]
+    fn comparisons_reject_cross_shard_conflicts_before_selection() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let (invalid, [parent, child, other]) = conflicting_revision(tmp.path(), levels);
+        let selection = scoped_selection(std::path::Path::new("other"));
+
+        // Retain the parent, retain the child, then replace both.
+        for retained in [Some(parent), Some(child), None] {
+            let valid = Lock {
+                entries: std::iter::once(other.clone()).chain(retained).collect(),
+            };
+            let staged = stage_lock(tmp.path(), &valid, levels);
+            // Even with a known-good neighbor, the new paths need validation.
+            compare_snapshots(&staged, &staged, &selection, Unchanged::Drop).unwrap();
+            let current = PinnedDesired::open(repo.layout()).unwrap();
+            for mode in [Unchanged::Keep, Unchanged::Drop] {
+                assert_invalid_head(compare_snapshots(&staged, &invalid, &selection, mode));
+                assert_invalid_head(compare_snapshots(&invalid, &staged, &selection, mode));
+                assert_invalid_head(compare_snapshot_with_current(
+                    &invalid, &current, &selection, mode,
+                ));
+                assert_invalid_head(compare_snapshot_with_current(
+                    &invalid,
+                    &current,
+                    &Selection::root(),
+                    mode,
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn identical_and_content_only_diffs_reject_untouched_conflicts() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let (invalid, [parent, child, other]) = conflicting_revision(tmp.path(), levels);
+        let selection = scoped_selection(std::path::Path::new("other"));
+        write_single_entry_shard(tmp.path(), levels, entry(child.path.as_str(), "edited"));
+        crate::test_harness::git(tmp.path(), &["add", "-A"]);
+        let edited = LockSnapshot::staged(&layout(tmp.path())).unwrap();
+        for policy in [Unchanged::Drop, Unchanged::Keep] {
+            for scope in [&selection, &Selection::root()] {
+                assert_invalid_head(compare_snapshots(&invalid, &invalid, scope, policy));
+                assert_invalid_head(compare_snapshots(&invalid, &edited, scope, policy));
+            }
+        }
+
+        // Renaming within one shard leaves both the ID and row count
+        // unchanged. Only comparing decoded names reveals the path change.
+        let alternate = entry("file-0000388.bin", "parent");
+        assert_eq!(
+            LockShardId::for_path(&alternate.path, levels),
+            LockShardId::for_path(&parent.path, levels)
+        );
+        let renamed = Lock {
+            entries: vec![child, alternate, other],
+        };
+        let staged = stage_lock(tmp.path(), &renamed, levels);
+        assert_invalid_head(compare_snapshots(
+            &invalid,
+            &staged,
+            &selection,
+            Unchanged::Drop,
+        ));
+        assert_invalid_head(compare_snapshots(
+            &staged,
+            &invalid,
+            &selection,
+            Unchanged::Drop,
+        ));
+    }
+
+    #[test]
+    fn a_later_rename_preserves_an_earlier_content_edit() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let edited = "file-0000344.bin";
+        let old = "file-0000043.bin";
+        let new = "file-0000633.bin";
+        // The content edit in 00.tsv precedes the rename in fe.tsv.
+        // In path order, the edit falls between the two rename rows.
+        let shard = |path: &str| LockShardId::for_path(&gp(path), levels);
+        assert!(shard(edited) < shard(old));
+        assert_eq!(shard(old), shard(new));
+        let stage = |path: &str, version: &str| {
+            let lock = Lock {
+                entries: vec![entry(edited, version), entry(path, "same")],
+            };
+            stage_lock(tmp.path(), &lock, levels)
+        };
+        let before = stage(old, "before");
+        let after = stage(new, "after");
+        let diff = |selection: &Selection| {
+            compare_snapshots(&before, &after, selection, Unchanged::Drop).unwrap()
+        };
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        let rows = diff(&Selection::root());
+        assert_eq!(reads() - start, 4, "read each differing blob once");
+        assert_eq!(
+            rows,
+            [
+                ChangedRow {
+                    path: gp(old),
+                    change: RowChange::Removed,
+                },
+                ChangedRow {
+                    path: gp(edited),
+                    change: RowChange::Modified { oid: oid("after") },
+                },
+                ChangedRow {
+                    path: gp(new),
+                    change: RowChange::Added { oid: oid("same") },
+                },
+            ]
+        );
+        let scope = scoped_selection(std::path::Path::new(edited));
+        assert_eq!(diff(&scope), rows[1..2]);
+    }
+
+    #[test]
+    fn an_edited_parent_conflicts_with_an_edited_or_new_child_before_selection() {
+        let tmp = crate::test_harness::test_repo();
+        let root = tmp.path();
+        let levels = LockShardLevels::new(1).unwrap();
+        let (invalid, [parent, child, other]) = conflicting_revision(root, levels);
+        let scope = scoped_selection(std::path::Path::new(other.path.as_str()));
+        let edited = entry(parent.path.as_str(), "edited");
+
+        // Both conflicting shards changed content. Neither can be skipped.
+        write_single_entry_shard(root, levels, edited.clone());
+        write_single_entry_shard(root, levels, entry(child.path.as_str(), "edited"));
+        crate::test_harness::git(root, &["add", "-A"]);
+        let both = LockSnapshot::staged(&layout(root)).unwrap();
+        assert_invalid_head(compare_snapshots(&invalid, &both, &scope, Unchanged::Drop));
+
+        // The parent still has identical names when a later shard adds
+        // or removes the child. Only the HEAD snapshot is invalid now.
+        let lock = Lock {
+            entries: vec![edited, other],
+        };
+        let valid = stage_lock(root, &lock, levels);
+        assert_invalid_head(compare_snapshots(&valid, &invalid, &scope, Unchanged::Drop));
+        assert_invalid_head(compare_snapshots(&invalid, &valid, &scope, Unchanged::Drop));
+    }
+
+    #[test]
+    fn file_and_directory_replacements_validate_each_revision_separately() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let lock = |name| Lock {
+            entries: vec![entry("other", "same"), entry(name, "same")],
+        };
+        for (old, new, expected_reads) in [
+            ("weights", "weights/part", 3),
+            ("weights/part", "weights", 2),
+        ] {
+            let from = stage_lock(tmp.path(), &lock(old), levels);
+            let to = stage_lock(tmp.path(), &lock(new), levels);
+            let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+            let before = reads();
+            let diff = compare_snapshots(&from, &to, &Selection::root(), Unchanged::Drop).unwrap();
+            assert_eq!(
+                reads() - before,
+                expected_reads,
+                "only the first comparison must read the shared shard"
+            );
+            assert!(
+                diff.iter()
+                    .map(|r| r.path.as_str())
+                    .eq(["weights", "weights/part"])
+            );
+            let all = compare_snapshots(&from, &to, &Selection::root(), Unchanged::Keep).unwrap();
+            assert!(all.iter().filter(|row| is_change(row)).eq(&diff));
+            let current = PinnedDesired::open(repo.layout()).unwrap();
+            let comparison =
+                compare_snapshot_with_current(&from, &current, &Selection::root(), Unchanged::Keep)
+                    .unwrap();
+            assert_eq!(comparison, all);
+            assert_eq!(comparison.len(), 3);
+        }
+    }
+
+    #[test]
+    fn a_validated_revision_can_prove_a_subset_of_its_paths() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let known = stage_lock(tmp.path(), &two_shard_lock("before"), levels);
+        let selection = scoped_selection(std::path::Path::new("missing"));
+        compare_snapshots(&known, &known, &selection, Unchanged::Drop).unwrap();
+
+        let mut subset = two_shard_lock("after");
+        subset.entries.remove(1);
+        let shorter = stage_lock(tmp.path(), &subset, levels);
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let before = reads();
+        assert!(
+            compare_snapshots(&known, &shorter, &selection, Unchanged::Drop)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(reads() - before, 2, "only the two versions of 00.tsv");
+
+        let changes =
+            compare_snapshots(&shorter, &known, &Selection::root(), Unchanged::Drop).unwrap();
+        assert!(
+            changes
+                .iter()
+                .map(|row| row.path.as_str())
+                .eq(["file-0000344.bin", "file-0000388.bin"])
+        );
+        assert!(matches!(changes[0].change, RowChange::Modified { .. }));
+        assert!(matches!(changes[1].change, RowChange::Added { .. }));
+    }
+
+    #[test]
+    fn a_validated_neighbor_can_rule_out_conflicts_for_new_paths() {
+        let tmp = crate::test_harness::test_repo();
+        let levels = LockShardLevels::new(1).unwrap();
+        let mut original = two_shard_lock("same");
+        original.entries.remove(1);
+        let before = stage_lock(tmp.path(), &original, levels);
+        let after = stage_lock(tmp.path(), &two_shard_lock("same"), levels);
+        let root = Selection::root();
+        compare_snapshots(&before, &before, &root, Unchanged::Drop).unwrap();
+
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        let changes = compare_snapshots(&before, &after, &root, Unchanged::Drop).unwrap();
+        assert_eq!(reads() - start, 2, "the shared shard has no directories");
+        assert_eq!(
+            changes,
+            [ChangedRow {
+                path: gp("file-0000388.bin"),
+                change: RowChange::Added {
+                    oid: oid("unchanged")
+                },
+            }]
+        );
+    }
+
+    #[test]
+    fn a_summary_collision_does_not_hide_later_paths_or_force_a_rescan() {
+        let tmp = crate::test_harness::test_repo();
+        let root = tmp.path();
+        let levels = LockShardLevels::new(1).unwrap();
+        // In ae.tsv the directory a0 and the file b0 collide in both
+        // masks. The file z0539 follows that collision. z0 is in fd.tsv.
+        let mut lock = Lock {
+            entries: ["a0/f169", "b0", "z0", "z0539"]
+                .map(|name| entry(name, "same"))
+                .into(),
+        };
+        let known = stage_lock(root, &lock, levels);
+        let scope = scoped_selection(std::path::Path::new("missing"));
+        compare_snapshots(&known, &known, &scope, Unchanged::Drop).unwrap();
+
+        lock.entries.insert(1, entry("a0/f510", "added"));
+        let sibling = stage_lock(root, &lock, levels);
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let start = reads();
+        compare_snapshots(&known, &sibling, &scope, Unchanged::Drop).unwrap();
+        assert_eq!(reads() - start, 2, "only the two versions of ae.tsv");
+
+        write_single_entry_shard(root, levels, entry("z0539/part", "conflict"));
+        crate::test_harness::commit_all(root, "a conflict after the collision");
+        let invalid = LockSnapshot::at_rev(&layout(root), &"HEAD".into()).unwrap();
+        assert_invalid_head(compare_snapshots(
+            &invalid,
+            &sibling,
+            &scope,
+            Unchanged::Drop,
+        ));
+    }
+
+    #[test]
+    fn content_only_diff_skips_shared_files_and_status_reuses_verified_paths() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let previous = stage_lock(tmp.path(), &two_shard_lock("before"), levels);
+        let staged = stage_lock(tmp.path(), &two_shard_lock("after"), levels);
+        let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads;
+        let before = reads();
+        let changes =
+            compare_snapshots(&previous, &staged, &Selection::root(), Unchanged::Drop).unwrap();
+        assert_eq!(changes.len(), 1);
+        assert_eq!(reads() - before, 3, "validate the shared file once");
+        let before = reads();
+        assert_eq!(
+            compare_snapshots(&previous, &staged, &Selection::root(), Unchanged::Drop).unwrap(),
+            changes
+        );
+        assert_eq!(reads() - before, 2, "only one changed file on each side");
+
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let parses = gat_io::lock_test_support::file_validation_parses;
+        let count = parses();
+        let clean =
+            compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Keep)
+                .unwrap();
+        assert_eq!(parses() - count, 0);
+        assert_eq!(clean.len(), 3);
+        assert!(clean.iter().all(|r| !is_change(r)));
+        let dirty =
+            compare_snapshot_with_current(&previous, &current, &Selection::root(), Unchanged::Keep)
+                .unwrap();
+        assert_eq!(parses() - count, 1);
+        assert_eq!(dirty.len(), 3);
+        assert!(dirty.iter().filter(|r| is_change(r)).eq(&changes));
     }
 
     /// Both persisted comparisons and current-state refresh enforce path order.
@@ -1457,7 +1259,27 @@ mod tests {
         assert!(
             compare_snapshots(&committed, &changed, &Selection::root(), Unchanged::Drop).is_err()
         );
-        assert!(refreshed_desired_store(&repo).is_err());
+        assert!(PinnedDesired::open(repo.layout()).is_err());
+
+        // A valid current shard cannot certify a different Git blob.
+        gat_io::lock_test_support::write_lock_externally(
+            repo.layout(),
+            &comparison_lock(),
+            LockShardLevels::FLAT,
+        )
+        .unwrap();
+        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let invalid = compare_snapshot_with_current(
+            &committed,
+            &current,
+            &Selection::root(),
+            Unchanged::Drop,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            invalid.kind(),
+            CompareErrorKind::InvalidSnapshot { .. }
+        ));
     }
 }
 
@@ -1465,7 +1287,11 @@ mod tests {
 mod coherent_context_tests {
     use super::*;
     use gat_core::config::Config;
+    use gat_core::lexical_path::GatPath;
+    use gat_core::lock::Entry;
+    use gat_core::oid::Oid;
     use gat_core::progress::NoopProgress;
+    use gat_io::StateStore;
 
     #[test]
     fn current_context_keeps_configuration_and_rows_and_does_not_reload_for_cache() {

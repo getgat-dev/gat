@@ -17,6 +17,14 @@ impl From<CompareError> for Failure {
                 ),
                 err,
             ),
+            CompareErrorKind::UnmergedIndex => Self::with_source(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "gat.lock has unresolved merge conflicts",
+                )
+                .with_hint("Resolve the conflicts and stage the result in Git."),
+                err,
+            ),
             CompareErrorKind::Revision(revision) => Self::with_source(
                 history::unresolved_revision_diagnostic(revision.as_str()),
                 err,
@@ -105,6 +113,33 @@ mod tests {
         format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, "1".repeat(64)).into_bytes()
     }
 
+    #[test]
+    fn unmerged_lock_reports_a_conflict_and_keeps_index_details_private() {
+        let repo = ::test_support::git_repo_with_initial_commit();
+        for token in ["a", "b"] {
+            repo.write(
+                "gat.lock",
+                format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, token.repeat(64)),
+            );
+            repo.commit_all(token);
+        }
+        test_support_git::run_git(repo.path(), &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD^"]);
+        let layout = gat_io::RepositoryLayout::at(repo.path().to_path_buf());
+        let error: CompareError = gat_io::LockSnapshot::staged(&layout)
+            .err()
+            .expect("an add/add conflict has no staged lock")
+            .into();
+        assert_eq!(error.kind(), &CompareErrorKind::UnmergedIndex);
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "gat.lock has unresolved merge conflicts"
+        );
+        assert!(failure.diagnostic().hints()[0].contains("stage"));
+        crate::error::map::assert_sentinel_hidden_but_retained(&failure, "unmerged index entry");
+    }
+
     /// An unreadable Git index fails the staged snapshot as a Git index
     /// failure. Gix's index errors carry no caller-controlled text, so the
     /// reader's own technical operation stands in as the hidden marker.
@@ -154,10 +189,7 @@ mod tests {
         std::fs::remove_file(&object).unwrap();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
         let snapshot = gat_io::LockSnapshot::at_rev(&layout, &SENTINEL.into()).unwrap();
-        let error: CompareError = snapshot
-            .rows_sorted(&gat_core::selection::Selection::root())
-            .unwrap_err()
-            .into();
+        let error: CompareError = snapshot.read_lock().unwrap_err().into();
         assert_eq!(error.kind(), &CompareErrorKind::GitObject);
         let failure = Failure::from(error);
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
@@ -168,11 +200,11 @@ mod tests {
         crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
     }
 
-    /// A committed `gat.lock` that is not a valid lock names the snapshot,
+    /// An invalid staged or committed lock names the snapshot,
     /// while the validator's explanation, which quotes the offending path,
     /// stays technical.
     #[test]
-    fn invalid_committed_lock_names_the_snapshot_and_hides_its_content() {
+    fn invalid_git_lock_names_the_snapshot_and_hides_its_content() {
         const SENTINEL: &str = "SENTINEL-compare-invalid-path";
         let tmp = tempfile::tempdir().unwrap();
         let unsorted = format!(
@@ -183,24 +215,31 @@ mod tests {
         );
         repository_with_committed_lock(tmp.path(), unsorted.as_bytes());
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
-        let snapshot = gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap();
-        let error: CompareError = snapshot
-            .rows_sorted(&gat_core::selection::Selection::root())
-            .unwrap_err()
-            .into();
-        assert!(
-            matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
-            "{:?}",
-            error.kind()
-        );
-        let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
-        assert_eq!(
-            failure.diagnostic().summary(),
-            "A persisted gat.lock is not valid"
-        );
-        assert_eq!(failure.diagnostic().subject(), Some("gat.lock at `HEAD`"));
-        crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        for (snapshot, label) in [
+            (
+                gat_io::LockSnapshot::at_rev(&layout, &"HEAD".into()).unwrap(),
+                "gat.lock at `HEAD`",
+            ),
+            (
+                gat_io::LockSnapshot::staged(&layout).unwrap(),
+                "staged gat.lock",
+            ),
+        ] {
+            let error: CompareError = snapshot.read_lock().unwrap_err().into();
+            assert!(
+                matches!(error.kind(), CompareErrorKind::InvalidSnapshot { .. }),
+                "{:?}",
+                error.kind()
+            );
+            let failure = Failure::from(error);
+            assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "A persisted gat.lock is not valid"
+            );
+            assert_eq!(failure.diagnostic().subject(), Some(label));
+            crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        }
     }
 
     #[test]

@@ -13,5 +13,13 @@ Rows use `A` for added, `M` for modified, and `D` for removed paths. Use
 | One | That revision against the current lock. |
 | Two | The two committed snapshots. |
 
+Gat validates both complete locks before reporting changes. A path filter
+cannot hide a malformed row or a file/directory conflict in another shard.
+Gat stores recent validation results in `gat-validated-locks` in the local
+Git directory. It can skip unchanged shards when a previous validation and
+the changed paths rule out conflicts. The first comparison of unfamiliar
+revisions may read every shard. You can delete this file at any time.
+Comparisons also work in read-only repositories.
+
 To compare the working lock with Git’s staged lock, use {{command:status}}. For the commit and upload sequence,
 see [Branching and merging](/guides/branching-and-merging#typical-workflows).

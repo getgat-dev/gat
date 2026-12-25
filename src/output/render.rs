@@ -197,7 +197,7 @@ mod tests {
                         scope,
                         listing: {
                             let mut paths = crate::output::ReportPaths::new(false);
-                            paths.push(GatPath::parse_canonical("data.bin").unwrap());
+                            paths.push(|| GatPath::parse_canonical("data.bin").unwrap());
                             crate::output::FileListing::Report(paths)
                         },
                     },
@@ -222,10 +222,8 @@ mod tests {
                         checked: 1,
                         missing: vec![gat_command::MissingRemoteObject {
                             requires_mount_scope: false,
-                            object: gat_engine::SelectedObject {
-                                oid: gat_core::oid::Oid::from_bytes([7; 32]),
-                                representative_path: GatPath::parse_canonical("data.bin").unwrap(),
-                            },
+                            oid: gat_core::oid::Oid::from_bytes([7; 32]),
+                            representative_path: GatPath::parse_canonical("data.bin").unwrap(),
                             remote_name: "origin".into(),
                             route: None,
                         }],

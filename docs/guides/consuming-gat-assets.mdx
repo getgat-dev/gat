@@ -19,6 +19,21 @@ repository for metadata, and its Gat storage for bytes. The source must have
 committed its lock and uploaded the referenced objects. See
 [how Git metadata and Gat storage work together](/concepts/how-gat-works#follow-one-file-through-a-change).
 
+Gat reads both `gat.lock` and `gat.yaml` from the selected commit. For a local
+source, commit any changes you want to import first.
+
+You can use a local checkout or a bare Git repository. When you supply a
+relative path to `gat mount add` or `gat mount update --url`, Gat resolves it
+from your current directory and saves it relative to the destination
+repository root. Later updates can run from any subdirectory.
+On Windows, use a relative path such as `../models` or a full path such as
+`D:/models`. Drive-relative paths such as `D:models` depend on the working
+directory on that drive and Gat rejects them.
+
+If an older mount saved a path relative to a subdirectory, run
+`gat mount update NAME --url PATH` once from that subdirectory. Use the
+original mount name and relative path.
+
 ## Mount and use upstream data
 
 Replace the source URL below with your asset repository.
@@ -31,6 +46,11 @@ Replace the source URL below with your asset repository.
 
     `models` is the mount name; `vendor/models` is its target directory.
     Without a target, Gat uses the source repository name (`model-assets/`).
+
+    Choose a target outside the reserved names at the repository root
+    (`.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore`).
+    Gat also rejects `.git` anywhere in the target or imported paths.
+    These checks ignore ASCII case and apply to updates too.
   </Step>
   <Step title="Check storage setup">
     ```sh
@@ -88,6 +108,11 @@ saved list; see [Mount options](/commands/mount#gat-mount-update).
 Repository named selections do not apply to mount source filters.
 
 ## Pin the upstream version
+
+Without a saved revision, Gat reads the source repository's `HEAD`.
+For a remote URL, Gat fetches a bare clone. Use the source branch name
+such as `main` or `refs/heads/main`. If an existing mount uses a
+remote-tracking name such as `origin/main`, update it with `--rev main`.
 
 Choose a revision when adding or updating a mount. Replace `<commit-hash>`
 with the full hash for a fixed version:

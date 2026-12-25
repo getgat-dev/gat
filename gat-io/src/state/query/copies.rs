@@ -6,9 +6,11 @@ use super::{
     DESIRED_PATHS_FROM, DESIRED_RANGE_SQL, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
     descendant_range,
 };
-use crate::state::{Result, StateStore, decode_path, materialized::prior_identity, text_column};
+use crate::state::{
+    Result, StateStore, decode_path, decode_path_ref, materialized::prior_identity, text_column,
+};
 use crate::worktree::FileIdentity;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::cell::OnceCell;
@@ -91,7 +93,7 @@ impl<'a> CopyQuery<'a> {
                 let Some(step) = absent(&path) else {
                     return Ok(false);
                 };
-                if let Some(parent) = step.skipped_ancestor(&path) {
+                if let Some(parent) = step.skipped_ancestor(path.as_borrowed()) {
                     lower = descendant_range(parent.as_str()).1;
                     continue;
                 }
@@ -248,14 +250,17 @@ impl<'a> EarlierCopies<'a> {
     pub fn visit(
         &self,
         oid: Oid,
-        before: &GatPath,
-        mut visit: impl FnMut(&GatPath) -> bool,
+        before: GatPathRef<'_>,
+        mut visit: impl FnMut(GatPathRef<'_>) -> bool,
     ) -> Result<()> {
         if !self.recorded.may_contain(&oid) {
             return Ok(());
         }
         self.query.visit_rows(oid, None, None, |name, _| {
-            Ok(name < before.as_str() && visit(&decode_path(name.to_owned(), "selected copy")?))
+            if name >= before.as_str() {
+                return Ok(false);
+            }
+            Ok(visit(decode_path_ref(name, "selected copy")?))
         })
     }
 }
@@ -472,10 +477,14 @@ mod tests {
         let mut found = Vec::new();
         for id in [oid, other] {
             earlier
-                .visit(id, &path(if id == oid { "z" } else { "y" }), |name| {
-                    found.push(name.clone());
-                    true
-                })
+                .visit(
+                    id,
+                    path(if id == oid { "z" } else { "y" }).as_borrowed(),
+                    |name| {
+                        found.push(name.to_owned());
+                        true
+                    },
+                )
                 .unwrap();
         }
         assert_eq!(found, [path("skip0")]);

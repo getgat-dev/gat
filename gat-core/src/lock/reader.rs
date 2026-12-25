@@ -1,9 +1,13 @@
 //! Single-pass v1 decoding and complete single-file certification.
 mod kernels;
 
-use super::{InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
+use super::codec::PathOrder;
+use super::{EntryRef, InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
+use crate::lexical_path::{GatPath, GatPathRef};
 use crate::oid::Oid;
+use crate::selection::Selection;
 use std::borrow::Cow;
+use std::ops::Range;
 
 #[derive(Debug)]
 struct Row {
@@ -14,9 +18,16 @@ struct Row {
     oid: Oid,
 }
 
+impl Row {
+    fn append_to(&mut self, path: &str, paths: &mut String) {
+        self.start = paths.len();
+        paths.push_str(path);
+    }
+}
+
 /// A completely validated, strictly path-ordered lock file.
 ///
-/// Ordinary paths borrow the source. Escaped paths occupy one shared arena.
+/// Paths borrow the source or a shared buffer of decoded names.
 /// Construction validates every row and all single-file invariants before any
 /// consumer can iterate. The view certifies no cross-file placement invariants.
 #[derive(Debug)]
@@ -37,18 +48,68 @@ impl<'a> ValidatedLockFile<'a> {
         kernels::Kernel::selected().decode(Cow::Owned(source))
     }
 
-    // Keep the row loop in the feature-enabled caller: ordinary inline hints
+    /// Retain just the decoded paths and IDs when multiple files stay live.
+    pub fn parse_compact(source: &str) -> Result<ValidatedLockFile<'static>> {
+        ValidatedLockFile::parse(source).map(|view| view.into_compact(None))
+    }
+
+    /// Retain the selected rows independently of the source, with one shared
+    /// buffer for their paths. With no selection, retain the entire file.
+    #[must_use]
+    pub fn into_compact(mut self, selection: Option<&Selection>) -> ValidatedLockFile<'static> {
+        let range = self.scope_range(selection.and_then(Selection::scope_path));
+        let mut rows = std::mem::take(&mut self.rows);
+        let count = rows.len();
+        rows.truncate(range.end);
+        rows.drain(..range.start);
+        if let Some(scope) = selection.filter(|s| s.has_globs()) {
+            rows.retain(|row| scope.matches_str(self.path(row)));
+        }
+
+        let mut paths = String::new();
+        if rows.len() == count {
+            // Escaped paths are already decoded in the arena.
+            paths = self.arena;
+            for row in &mut rows {
+                if let Some(offset) = row.start.checked_sub(self.source.len()) {
+                    row.start = offset;
+                } else {
+                    let path = &self.source[row.start..row.start + row.len];
+                    row.append_to(path, &mut paths);
+                }
+            }
+        } else {
+            // A partial view must discard unselected names and row slots.
+            rows.shrink_to_fit();
+            for row in &mut rows {
+                row.append_to(self.path(row), &mut paths);
+            }
+        }
+        ValidatedLockFile {
+            source: Cow::Owned(paths),
+            arena: String::new(),
+            rows,
+        }
+    }
+
+    // Keep the row loop in the feature-enabled caller. Ordinary inline hints
     // leave this large body out of line and force a per-row SIMD call boundary.
     #[allow(clippy::inline_always)]
     #[inline(always)]
     fn decode_with(
         source: Cow<'a, str>,
-        row: impl Fn(&[u8; 64], &[u8]) -> Option<([u8; 32], usize, bool)>,
+        row: impl Fn(&[u8; 64], &[u8]) -> Option<kernels::RowScan>,
     ) -> Result<Self> {
+        let mut result = Self {
+            source,
+            arena: String::new(),
+            rows: Vec::new(),
+        };
+        let source = &result.source;
         if source.is_empty() {
             return Err(LockDomainError::Empty.into());
         }
-        let Some(header) = source
+        let Some(body) = source
             .strip_prefix(VERSION)
             .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
         else {
@@ -58,29 +119,22 @@ impl<'a> ValidatedLockFile<'a> {
             }
             .into());
         };
-        let mut pos = source.len() - header.len();
-        let mut result = Self {
-            source,
-            arena: String::new(),
-            rows: Vec::new(),
-        };
-        let mut stack: Vec<usize> = Vec::new();
-        while pos < result.source.len() {
+        let mut bytes = body.as_bytes();
+        let mut order = PathOrder::default();
+        while !bytes.is_empty() {
             let line = result.rows.len() + 2;
-            let bytes = result.source.as_bytes();
             let malformed = |reason| LockDomainError::MalformedRow { line, reason };
-            if bytes.get(pos + 64) != Some(&b'\t') {
+            let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
                 return Err(malformed(MalformedRowReason::InvalidSeparator).into());
-            }
-            let hash: &[u8; 64] = bytes[pos..pos + 64].try_into().expect("fixed hash width");
-            let start = pos + 65;
-            let Some((oid, len, has_special)) = row(hash, &bytes[start..]) else {
+            };
+            let start = source.len() - rest.len();
+            let Some(scan) = row(hash, rest) else {
                 // Only the cold error path distinguishes digest errors from truncation.
                 if crate::hex::decode::<32>(hash).is_none() {
                     return Err(LockDomainError::InvalidOid {
                         line,
                         // `lines` also drops a framing CR.
-                        path: result.source[start..]
+                        path: source[start..]
                             .lines()
                             .next()
                             .unwrap_or_default()
@@ -91,79 +145,35 @@ impl<'a> ValidatedLockFile<'a> {
                 }
                 return Err(malformed(MalformedRowReason::MissingLineFeed).into());
             };
-            let field = &result.source[start..start + len];
-            let field = field.strip_suffix('\r').unwrap_or(field);
-            let arena_start = result.arena.len();
-            let arena = has_special && field.contains('\\');
-            let path = if arena {
-                decode_escaped(field, &mut result.arena).ok_or_else(|| {
+            let field = &source[start..start + scan.terminator.start];
+            let (path, offset) = if scan.specials.is_empty() {
+                (field, start)
+            } else {
+                let start = result.arena.len();
+                decode_escaped(field, scan.specials, &mut result.arena).ok_or_else(|| {
                     LockDomainError::NonCanonicalPath {
                         line,
                         path: field.to_owned(),
                     }
                 })?;
-                &result.arena[arena_start..]
+                (&result.arena[start..], source.len() + start)
+            };
+            if scan.components_valid {
+                // All backslashes have been decoded or rejected. Keep the
+                // SIMD proof in sync with the canonical path grammar.
+                debug_assert!(GatPathRef::parse_canonical(path).is_ok());
             } else {
-                field
-            };
-            if !arena && has_special {
-                return Err(LockDomainError::NonCanonicalPath {
-                    line,
-                    path: path.to_owned(),
-                }
-                .into());
+                super::codec::validate_path(path, line)?;
             }
-            super::codec::validate_path(path, line)?;
             if let Some(previous) = result.rows.last() {
-                let previous = result.path(previous);
-                match previous.cmp(path) {
-                    std::cmp::Ordering::Equal => {
-                        return Err(LockDomainError::DuplicatePath {
-                            path: path.to_owned(),
-                            line: Some(line),
-                        }
-                        .into());
-                    }
-                    std::cmp::Ordering::Greater => {
-                        return Err(malformed(MalformedRowReason::UnorderedPath {
-                            path: path.to_owned(),
-                        })
-                        .into());
-                    }
-                    std::cmp::Ordering::Less => {}
-                }
-                // Retain possible ancestors across intervening siblings such
-                // as `a`, `a-`, `a/b`. Most rows never enter the stack.
-                while stack
-                    .last()
-                    .is_some_and(|&i| !path.starts_with(result.path(&result.rows[i])))
-                {
-                    stack.pop();
-                }
-                if previous.len() < path.len() && path.starts_with(previous) {
-                    stack.push(result.rows.len() - 1);
-                }
-                if let Some(&i) = stack.last()
-                    && path.as_bytes().get(result.rows[i].len) == Some(&b'/')
-                {
-                    return Err(LockDomainError::DirectoryPrefixConflict {
-                        ancestor: result.path(&result.rows[i]).to_owned(),
-                        descendant: path.to_owned(),
-                    }
-                    .into());
-                }
+                order.check_next(result.path(previous), path, Some(line))?;
             }
-            let row = Row {
-                start: if arena {
-                    result.source.len() + arena_start
-                } else {
-                    start
-                },
+            result.rows.push(Row {
+                start: offset,
                 len: path.len(),
-                oid: Oid::from_bytes(oid),
-            };
-            result.rows.push(row);
-            pos = start + len + 1;
+                oid: Oid::from_bytes(scan.oid),
+            });
+            bytes = &rest[scan.terminator.end..];
         }
         #[cfg(any(test, feature = "test-support"))]
         test_probes::record_file_validation_parse();
@@ -178,54 +188,125 @@ impl<'a> ValidatedLockFile<'a> {
         }
     }
 
-    /// Iterate borrowed semantic rows after complete certification.
+    fn entry(&self, row: &Row) -> EntryRef<'_> {
+        EntryRef {
+            path: GatPathRef::from_validated(self.path(row)),
+            oid: row.oid,
+        }
+    }
+
+    /// Number of certified rows retained in this view.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    /// Borrow the certified entries, including their decoded object IDs.
+    pub fn entries(
+        &self,
+    ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator + '_ {
+        self.scoped_entries(None)
+    }
+
+    fn search(&self, path: &str) -> std::result::Result<usize, usize> {
+        self.rows.binary_search_by(|row| self.path(row).cmp(path))
+    }
+
+    // A certified file cannot contain both a path and its descendants.
+    fn scope_range(&self, scope: Option<&GatPath>) -> Range<usize> {
+        let Some(scope) = scope else {
+            return 0..self.len();
+        };
+        let prefix = scope.as_str();
+        let start = match self.search(prefix) {
+            Ok(index) => return index..index + 1,
+            Err(index) => index,
+        };
+
+        // Skip siblings such as a.png that sort between a and a/child.
+        let start = start
+            + self.rows[start..].partition_point(|row| {
+                self.path(row)
+                    .strip_prefix(prefix)
+                    .is_some_and(|suffix| suffix < "/")
+            });
+        let count = self.rows[start..]
+            .partition_point(|row| super::codec::is_directory_prefix(prefix, self.path(row)));
+        start..start + count
+    }
+
+    /// Borrow the named file or all its descendants, before any glob
+    /// matching. A root scope yields the entire certified file.
+    pub fn scoped_entries(
+        &self,
+        scope: Option<&GatPath>,
+    ) -> impl ExactSizeIterator<Item = EntryRef<'_>> + DoubleEndedIterator {
+        self.rows[self.scope_range(scope)]
+            .iter()
+            .map(|row| self.entry(row))
+    }
+
+    /// Borrow selected entries in path order after complete validation.
+    pub fn selected_entries(
+        &self,
+        selection: Option<&Selection>,
+    ) -> impl DoubleEndedIterator<Item = EntryRef<'_>> {
+        let filter = selection.filter(|s| s.has_globs());
+        self.scoped_entries(selection.and_then(Selection::scope_path))
+            .filter(move |entry| filter.is_none_or(|s| s.matches_str(entry.path.as_str())))
+    }
+
+    /// Iterate borrowed paths with their object IDs by value.
+    #[must_use = "consume the iterator to visit the validated rows"]
     pub fn rows(
         &self,
-    ) -> impl ExactSizeIterator<Item = (crate::lexical_path::GatPathRef<'_>, Oid)> + '_ {
-        self.rows.iter().map(|row| self.borrow_row(row))
+    ) -> impl ExactSizeIterator<Item = (GatPathRef<'_>, Oid)> + DoubleEndedIterator + '_ {
+        self.entries().map(|entry| (entry.path, entry.oid))
+    }
+
+    /// Iterate OIDs in row order, including duplicates, without resolving paths.
+    #[must_use = "consume the iterator to visit the validated OIDs"]
+    pub fn oids(&self) -> impl ExactSizeIterator<Item = Oid> + '_ {
+        self.rows.iter().map(|row| row.oid)
+    }
+
+    /// Yield the same IDs as [`Self::oids`] without retaining the source or
+    /// the decoded paths.
+    pub fn into_oids(self) -> impl ExactSizeIterator<Item = Oid> + use<> {
+        self.rows.into_iter().map(|row| row.oid)
     }
 
     /// Find an exact decoded path in logarithmic time after complete certification.
     #[must_use]
-    pub fn find(&self, path: &str) -> Option<(crate::lexical_path::GatPathRef<'_>, Oid)> {
-        let index = self
-            .rows
-            .binary_search_by(|row| self.path(row).cmp(path))
-            .ok()?;
-        Some(self.borrow_row(&self.rows[index]))
-    }
-
-    fn borrow_row(&self, row: &Row) -> (crate::lexical_path::GatPathRef<'_>, Oid) {
-        (
-            crate::lexical_path::GatPathRef::from_validated(self.path(row)),
-            row.oid,
-        )
+    pub fn find(&self, path: &str) -> Option<EntryRef<'_>> {
+        let index = self.search(path).ok()?;
+        Some(self.entry(&self.rows[index]))
     }
 }
 
-pub(super) fn decode_escaped(field: &str, arena: &mut String) -> Option<()> {
+// The scan located the first special byte. Search only up to the supplied
+// bound, copying the plain prefix and suffix directly into the arena.
+fn decode_escaped(field: &str, specials: Range<usize>, arena: &mut String) -> Option<()> {
     let bytes = field.as_bytes();
     let mut start = 0;
-    let mut pos = 0;
-    while pos < bytes.len() {
-        if bytes[pos] < 32 {
+    let mut next = Some(specials.start);
+    while let Some(at) = next {
+        // A raw control, a truncated escape or a value above 0x1f is invalid.
+        let [b'\\', b'x', high @ (b'0' | b'1'), low, ..] = bytes[at..] else {
             return None;
-        }
-        if bytes[pos] != b'\\' {
-            pos += 1;
-            continue;
-        }
-        arena.push_str(&field[start..pos]);
-        if bytes.get(pos + 1) != Some(&b'x') {
-            return None;
-        }
-        let value = crate::hex::decode_pair(*bytes.get(pos + 2)?, *bytes.get(pos + 3)?)?;
-        if value >= 32 {
-            return None;
+        };
+        let value = crate::hex::decode_pair(high, low)?;
+        if start != at {
+            arena.push_str(&field[start..at]);
         }
         arena.push(char::from(value));
-        pos += 4;
-        start = pos;
+        start = at + 4;
+        next = (start..specials.end).find(|&i| matches!(bytes[i], 0..=31 | b'\\'));
     }
     arena.push_str(&field[start..]);
     Some(())
@@ -235,7 +316,19 @@ pub(super) fn decode_escaped(field: &str, arena: &mut String) -> Option<()> {
 #[doc(hidden)]
 pub mod test_probes {
     use std::cell::Cell;
-    thread_local! { static FILE_VALIDATIONS: Cell<usize> = const { Cell::new(0) }; }
+    thread_local! {
+        static FILE_VALIDATIONS: Cell<usize> = const { Cell::new(0) };
+        static OWNED_ENTRIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn record_owned_entry() {
+        OWNED_ENTRIES.with(|n| n.set(n.get() + 1));
+    }
+
+    pub fn owned_entries() -> usize {
+        OWNED_ENTRIES.with(Cell::get)
+    }
+
     pub(super) fn record_file_validation_parse() {
         FILE_VALIDATIONS.with(|n| n.set(n.get() + 1));
     }
@@ -336,11 +429,89 @@ mod tests {
     }
 
     #[test]
+    fn complete_compaction_reuses_decoded_escapes() {
+        let text = document(&[r"one\x09", r"two\x0a"]);
+        let view = ValidatedLockFile::parse(&text).unwrap();
+        let storage = view.arena.as_ptr();
+        let compact = view.into_compact(None);
+        assert_eq!(compact.source.as_ptr(), storage);
+        assert!(
+            compact
+                .entries()
+                .map(|entry| entry.path.as_str())
+                .eq(["one\t", "two\n"])
+        );
+    }
+
+    #[test]
+    fn scoped_iteration_and_compaction_match_a_full_scan_in_decoded_order() {
+        use crate::globs::GatGlobPattern;
+        use crate::lexical_path::GatSubpath;
+
+        let text = document(&[
+            "a",
+            "d!",
+            "d.old",
+            r"d/\x09é",
+            "d/a.bin",
+            "d/b.bin",
+            "d0",
+            "data",
+            "é/a",
+        ]);
+        let view = ValidatedLockFile::parse(&text).unwrap();
+        let scoped = |name| GatSubpath::parse_canonical(name).unwrap();
+        let filtered = Selection::from_scope_patterns(
+            scoped("d"),
+            vec![GatGlobPattern::parse("*.bin").unwrap()],
+            vec![GatGlobPattern::parse("b.bin").unwrap()],
+        );
+        let selections = [".", "a", "d", "d/\té", "data", "missing", "é"]
+            .map(|name| Selection::from_scope_patterns(scoped(name), Vec::new(), Vec::new()));
+        for selection in selections.iter().chain([&filtered]) {
+            let expected = || {
+                view.entries()
+                    .filter(|entry| selection.matches_str(entry.path.as_str()))
+            };
+            assert!(view.selected_entries(Some(selection)).eq(expected()));
+            let compact = ValidatedLockFile::parse(&text)
+                .unwrap()
+                .into_compact(Some(selection));
+            assert!(compact.entries().eq(expected()));
+        }
+    }
+
+    #[test]
+    fn compact_selection_discards_unmatched_source_and_decoded_paths() {
+        let text = document(&[r"ignored/\x09", "ignored/a", r"keep/\x09é", "keep/a"]);
+        let selection = Selection::from_scope_patterns(
+            crate::lexical_path::GatSubpath::parse_canonical("keep").unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let selected = ValidatedLockFile::parse(&text)
+            .unwrap()
+            .into_compact(Some(&selection));
+        let paths = selected.entries().map(|entry| entry.path.as_str());
+        assert!(paths.eq(["keep/\té", "keep/a"]));
+        assert_eq!(
+            selected.source.len() + selected.arena.len(),
+            "keep/\té".len() + "keep/a".len()
+        );
+        assert_eq!(
+            selected.find("keep/\té").unwrap().oid,
+            Oid::from_bytes([0xaa; 32])
+        );
+        assert_eq!(selected.find("ignored/\t"), None);
+    }
+
+    #[test]
     fn all_controls_and_unicode_roundtrip_through_shared_arena() {
         let mut paths = vec![
             "C:foo".to_owned(),
             " leading and trailing ".to_owned(),
             "a\"quote".to_owned(),
+            "controls/\0\té\r\n".to_owned(),
             "日本語/é\u{7f}\u{2028}".to_owned(),
         ];
         paths.extend((0..32).map(|n| format!("control/{}file", char::from(n))));
@@ -364,7 +535,7 @@ mod tests {
             let path = view.path(row);
             let escaped = path.bytes().any(|b| b < 32);
             assert_eq!(row.start >= text.len(), escaped);
-            assert_eq!(view.find(path).unwrap().0.as_str(), path);
+            assert_eq!(view.find(path).unwrap().path.as_str(), path);
             if !escaped {
                 assert_eq!(path.as_ptr(), text[row.start..].as_ptr());
             }
@@ -374,56 +545,18 @@ mod tests {
             owned.rows().collect::<Vec<_>>(),
             view.rows().collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn ordered_prefix_stack_agrees_with_pairwise_reference() {
-        let names = [
-            "a",
-            "a.b",
-            "a/b",
-            "a/b/c",
-            "a/b.c",
-            "a0",
-            "b",
-            "b/c",
-            "é",
-            "日本語",
-            "C:foo",
-            "a\0",
-            "a\t",
-            "a\"",
-            " space ",
-        ];
-        for a in names {
-            for b in names {
-                for c in names {
-                    let mut paths = [a, b, c];
-                    paths.sort_unstable();
-                    let conflict = (0..3).any(|i| {
-                        ((i + 1)..3).any(|j| {
-                            paths[i] == paths[j]
-                                || super::super::codec::is_directory_prefix(paths[i], paths[j])
-                        })
-                    });
-                    let lock = Lock {
-                        entries: paths
-                            .iter()
-                            .map(|p| Entry {
-                                path: GatPath::parse_canonical(p).unwrap(),
-                                oid: Oid::from_bytes([0; 32]),
-                            })
-                            .collect(),
-                    };
-                    assert_eq!(
-                        ValidatedLockFile::parse(&lock.to_string()).is_err(),
-                        conflict,
-                        "{paths:?}"
-                    );
-                }
-            }
+        let compact = ValidatedLockFile::parse_compact(&text).unwrap();
+        assert!(compact.entries().eq(view.entries()));
+        for entry in view.entries() {
+            assert_eq!(compact.find(entry.path.as_str()), Some(entry));
         }
-        assert!(ValidatedLockFile::parse(&document(&["z", "a"])).is_err());
+        let materialized = Lock::parse(&text).unwrap();
+        assert!(
+            view.rows().eq(materialized
+                .entries
+                .iter()
+                .map(|entry| (entry.path.as_borrowed(), entry.oid)))
+        );
     }
 
     // Row-level kernel equivalence (every digest byte, every special position,

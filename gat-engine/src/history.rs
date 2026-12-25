@@ -7,8 +7,7 @@ use std::path::Path;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec, GitTimestamp};
 use gat_core::history::HistorySelection;
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use crate::repository::Repository;
 
@@ -205,20 +204,20 @@ impl Repository {
             .map_err(|HistoryCallbackError(error)| error)
     }
 
-    /// Streams borrowed historical lock rows after collecting and deduplicating
-    /// the selected commit IDs in deterministic order.
-    pub fn visit_history_lock_entries<E>(
+    /// Lend each distinct lock file or shard once, after complete validation.
+    /// Callers can read paths or only object IDs while the blob is resident.
+    pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
-        mut visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+        mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<HistoryVisitStats, E>
     where
         E: From<HistoryError> + From<gat_core::lock::LockError>,
     {
         let reader = self.history_reader().map_err(E::from)?;
         reader
-            .visit_history_lock_entries::<HistoryCallbackError<E>>(selection, |path, oid| {
-                visit(path, oid).map_err(HistoryCallbackError)
+            .visit_history_lock_files::<HistoryCallbackError<E>>(selection, |file| {
+                visit(file).map_err(HistoryCallbackError)
             })
             .map(HistoryVisitStats::from_io)
             .map_err(|HistoryCallbackError(error)| error)

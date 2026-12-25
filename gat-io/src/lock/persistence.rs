@@ -6,20 +6,26 @@
 //! read from and written to disk.
 
 use super::{
-    Entry, Lock, LockDomainError, LockError, LockShardId, LockShardLevels, OnDiskKind,
-    PersistenceError,
+    DecodedShard, Entry, EntryRef, Lock, LockDomainError, LockError, LockShardId, LockShardLevels,
+    OnDiskKind, PersistenceError, ValidatedLock,
 };
-use gat_core::lock::validated::OrderedEntries;
+use gat_core::lexical_path::GatPathRef;
+use gat_core::lock::validated::{OrderedEntries, ValidatedLockFile};
+use gat_core::oid::Oid;
+use rayon::iter::Either;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub use super::Result;
 
+mod observation;
+pub(crate) use observation::{ObservedShards, observe_shards};
 mod reshape;
 mod shard;
+pub(crate) use shard::CheckoutPaths;
 
 use reshape::reshape_transactional;
 #[cfg(any(test, feature = "test-support"))]
@@ -142,21 +148,12 @@ fn remove_other_representation(path: &Path, kind: LeafKind) -> Result<()> {
     }
 }
 
-/// [`crate::file_state::coherent_observation`] of a text read, keeping both
-/// the read's and the coherence check's failures typed as [`LockError`].
-fn coherent_read_to_string(
-    path: &Path,
-    op: impl FnOnce() -> Result<String>,
-) -> Result<crate::file_state::CoherentObservation<String>> {
-    crate::file_state::coherent_observation(path, |_| op())
-}
-
 /// Shard rows grouped by shard id with each shard's file path (its fan-out
 /// directories already confirmed), plus the shard-relative paths that must
 /// exist after publication.
 type ShardBuckets<'a> = (
     Vec<(LockShardId, PathBuf, Vec<&'a Entry>)>,
-    std::collections::HashSet<std::path::PathBuf>,
+    HashSet<PathBuf>,
 );
 
 /// A reshape proven necessary by an unlocked shape observation and confirmed
@@ -165,7 +162,7 @@ type ShardBuckets<'a> = (
 /// published lock before allowing another writer to proceed.
 #[must_use = "a prepared lock reshape must be applied or dropped explicitly"]
 pub struct PendingLockReshape {
-    root: std::path::PathBuf,
+    root: PathBuf,
     target: LockShardLevels,
     lock: crate::atomic::RepoLock,
 }
@@ -276,7 +273,7 @@ pub(crate) struct FullShardEvidence<'lock> {
 pub(crate) enum EvidenceRows<'lock> {
     Flat(OrderedEntries<'lock>),
     Shard(Vec<&'lock Entry>),
-    Validated(gat_core::lock::validated::ValidatedLockFile<'static>),
+    Validated(ValidatedLockFile<'static>),
 }
 
 impl<'lock> FullShardEvidence<'lock> {
@@ -306,14 +303,12 @@ impl EvidenceRows<'_> {
         match self {
             Self::Flat(entries) => entries.rows().count(),
             Self::Shard(entries) => entries.len(),
-            Self::Validated(view) => view.rows().len(),
+            Self::Validated(view) => view.len(),
         }
     }
 
     /// Borrow the certified rows represented by the publication or observation.
-    pub(crate) fn rows(
-        &self,
-    ) -> impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'_>, gat_core::oid::Oid)> {
+    pub(crate) fn rows(&self) -> impl Iterator<Item = (GatPathRef<'_>, Oid)> {
         let (flat, sorted, validated) = match self {
             EvidenceRows::Flat(entries) => (Some(entries), &[][..], None),
             EvidenceRows::Shard(entries) => (None, entries.as_slice(), None),
@@ -323,11 +318,7 @@ impl EvidenceRows<'_> {
             .flat_map(OrderedEntries::rows)
             .chain(sorted.iter().copied())
             .map(|entry| (entry.path.as_borrowed(), entry.oid))
-            .chain(
-                validated
-                    .into_iter()
-                    .flat_map(gat_core::lock::validated::ValidatedLockFile::rows),
-            )
+            .chain(validated.into_iter().flat_map(ValidatedLockFile::rows))
     }
 }
 
@@ -425,7 +416,7 @@ fn existing_content_proof(
     if meta.len() != rendered.len() as u64 {
         return Ok(None);
     }
-    let observation = coherent_read_to_string(path, || {
+    let observation = crate::file_state::coherent_observation(path, |_| {
         #[cfg(test)]
         race_test_hooks::fire_before_read(path);
         #[cfg(any(test, feature = "test-support"))]
@@ -531,37 +522,46 @@ pub(crate) struct ShardFile {
     /// shard's repository-relative path (e.g. `"gat.lock/12/34.tsv"`).
     pub(crate) shard_id: LockShardId,
     /// Absolute path to the shard file on disk.
-    pub(crate) full_path: std::path::PathBuf,
+    pub(crate) full_path: PathBuf,
+}
+
+impl ShardFile {
+    fn flat(path: &Path) -> Self {
+        Self {
+            shard_id: LockShardId::flat(),
+            full_path: path.to_path_buf(),
+        }
+    }
 }
 
 /// Enumerate every shard file currently backing `<root>/gat.lock`, sorted
 /// by shard id. A flat `gat.lock` is the degenerate one-shard case; nothing
 /// tracked yet is zero shards.
 ///
-/// A missing live path may also be the crash window between a reshape's two
-/// commit renames, so that slow path fails closed on a pending reshape (see
-/// [`reshape::fail_if_pending_reshape`]) instead of reporting an empty lock.
-/// An existing live path is always a complete representation and pays for
-/// no transaction lookup.
+/// Removing the last shard can leave an empty directory. Like a missing
+/// live path, it represents an empty lock only when no reshape is pending.
+/// A populated lock needs no transaction lookup.
 pub(crate) fn list_shard_files(root: &Path) -> Result<Vec<ShardFile>> {
     let path = root.join("gat.lock");
-    if let Some(files) = list_shard_files_at(&path)? {
+    let files = list_shard_files_at(&path)?;
+    if !files.is_empty() {
         return Ok(files);
     }
+    #[cfg(test)]
+    if let Some(hook) = LOAD_MISSING_PATH_HOOK.with(|cell| cell.borrow_mut().take()) {
+        hook();
+    }
     reshape::fail_if_pending_reshape(root)?;
-    Ok(list_shard_files_at(&path)?.unwrap_or_default())
+    // A concurrent reshape may have completed and cleared its transaction.
+    list_shard_files_at(&path)
 }
 
-/// `None` means nothing exists at `path`.
-fn list_shard_files_at(path: &Path) -> Result<Option<Vec<ShardFile>>> {
-    Ok(match no_follow_leaf_kind(path)? {
-        None => None,
-        Some(LeafKind::File) => Some(vec![ShardFile {
-            shard_id: LockShardId::flat(),
-            full_path: path.to_path_buf(),
-        }]),
-        Some(LeafKind::Directory) => Some(discover_shard_files(path)?),
-    })
+fn list_shard_files_at(path: &Path) -> Result<Vec<ShardFile>> {
+    match no_follow_leaf_kind(path)? {
+        None => Ok(Vec::new()),
+        Some(LeafKind::File) => Ok(vec![ShardFile::flat(path)]),
+        Some(LeafKind::Directory) => discover_shard_files(path),
+    }
 }
 
 /// Every shard file under the shard directory `dir` (the live `gat.lock/`
@@ -608,231 +608,389 @@ fn discover_shard_files(dir: &Path) -> Result<Vec<ShardFile>> {
 /// adopt the current on-disk lock as canonical (recovery, repair, or the
 /// result of a reshape). Applies the same whole-lock validation as [`load`].
 pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence<'static>> {
-    let files = list_shard_files(root)?;
-    let shards = read_certified_shards(&files, true)?;
+    let observed = observe_shards(root, |_| None)?;
+    #[cfg(any(test, feature = "test-support"))]
+    for _ in &observed.changed {
+        super::test_support::record_full_shard_text_read();
+        super::test_support::record_full_lock_evidence_shard_read();
+    }
     Ok(FullLockEvidence {
-        shards: shards
-            .into_iter()
-            .map(|shard| FullShardEvidence {
-                evidence: shard.evidence.expect("evidence requested"),
-                entries: EvidenceRows::Validated(shard.view),
-            })
-            .collect(),
+        shards: observed.changed,
     })
+}
+
+/// Equal names must set the same bit in every mask. An overlap only
+/// calls for an exact ordered check. It never proves a conflict.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+struct NameSet {
+    lengths: u64,
+    endings: u64,
+    middles_by_length: u64,
+}
+
+impl NameSet {
+    const fn observe(&mut self, name: &str) {
+        let bytes = name.as_bytes();
+        let len = bytes.len();
+        self.lengths |= 1 << (len % 64);
+        self.endings |= 1 << (bytes[len - 1] % 64);
+        // Numbered files and directories often agree in both length and
+        // ending. Fold the length and middle byte into a joint mask.
+        let middle = bytes[len / 2] as usize;
+        self.middles_by_length |= 1 << ((len ^ middle) % 64);
+    }
+
+    const fn include(&mut self, other: Self) {
+        self.lengths |= other.lengths;
+        self.endings |= other.endings;
+        self.middles_by_length |= other.middles_by_length;
+    }
+
+    const fn disjoint(self, other: Self) -> bool {
+        self.lengths & other.lengths == 0
+            || self.endings & other.endings == 0
+            || self.middles_by_length & other.middles_by_length == 0
+    }
+}
+
+/// Combine only across distinct IDs at one depth. Correct placement
+/// then excludes duplicates across files.
+#[derive(Clone, Copy, Default, Serialize, Deserialize)]
+pub(crate) struct PathSummary {
+    files: NameSet,
+    directories: NameSet,
+}
+
+impl PathSummary {
+    pub(crate) fn for_file(
+        id: LockShardId,
+        file: &ValidatedLockFile<'_>,
+    ) -> gat_core::lock::Result<Self> {
+        let mut summary = Self::default();
+        if !id.is_flat() {
+            let mut previous = "";
+            for (path, _) in file.rows() {
+                id.validate_path(path)?;
+                // Later additions need the complete masks even when this
+                // file already required an exact check.
+                summary.observe_path(path, |dir| previous.starts_with(dir));
+                previous = path.as_str();
+            }
+        }
+        Ok(summary)
+    }
+
+    /// Once a directory (including its trailing slash) is known, every
+    /// ancestor is already represented in this summary or the validated base.
+    pub(crate) fn observe_path(
+        &mut self,
+        path: GatPathRef<'_>,
+        known_directory: impl Fn(&str) -> bool,
+    ) {
+        let path = path.as_str();
+        self.files.observe(path);
+        for (end, _) in path.rmatch_indices('/') {
+            if known_directory(&path[..=end]) {
+                break;
+            }
+            self.directories.observe(&path[..end]);
+        }
+    }
+
+    pub(crate) const fn include(&mut self, other: Self) {
+        self.files.include(other.files);
+        self.directories.include(other.directories);
+    }
+
+    pub(crate) const fn disjoint(self) -> bool {
+        self.files.disjoint(self.directories)
+    }
+
+    /// The base has already passed a whole-lock check, so only names
+    /// introduced by this change can create a new conflict.
+    pub(crate) const fn can_extend(self, added: Self) -> bool {
+        added.disjoint()
+            && self.files.disjoint(added.directories)
+            && self.directories.disjoint(added.files)
+    }
 }
 
 /// Own coherent input until validation and consumption have both completed.
-struct ResidentShard {
-    view: gat_core::lock::validated::ValidatedLockFile<'static>,
-    evidence: Option<ShardEvidence>,
-    placement_error: Option<gat_core::lock::LockError>,
+pub(crate) struct ResidentShard<E = ()> {
+    id: LockShardId,
+    view: ValidatedLockFile<'static>,
+    evidence: E,
+    // A cross-shard duplicate takes precedence. Only malformed shards
+    // need storage for the deferred path and placement diagnostic.
+    placement_error: Option<Box<gat_core::lock::LockError>>,
+    summary: PathSummary,
 }
 
-fn read_certified_shards(files: &[ShardFile], with_evidence: bool) -> Result<Vec<ResidentShard>> {
-    // Collect results in shard order before reporting errors; parallel workers
-    // must not make the selected diagnostic depend on scheduling.
-    let results: Vec<_> = files
-        .par_iter()
-        .map(|file| {
-            let observation = coherent_read_to_string(&file.full_path, || {
-                #[cfg(any(test, feature = "test-support"))]
-                super::identity::race_test_hooks::fire_before_read(&file.full_path);
-                std::fs::read_to_string(&file.full_path)
-                    .map_err(|source| LockError::io("reading", &file.full_path, source))
-            })?;
-            decode_resident_shard(file, observation, with_evidence)
-        })
-        .collect();
-    let mut shards = results.into_iter().collect::<Result<Vec<_>>>()?;
+fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
+    #[cfg(any(test, feature = "test-support"))]
+    super::identity::race_test_hooks::fire_before_read(path);
+    std::fs::read(path).map_err(|source| LockError::io("reading", path, source))
+}
+
+/// Read each batch into one reusable buffer. A flat file owns its
+/// source directly. Sharded inputs only retain decoded paths and IDs.
+fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
+    use std::io::Read;
+
+    let path = &file.full_path;
+    if file.shard_id.is_flat() {
+        let observation =
+            crate::file_state::coherent_observation(path, |_| read_shard_bytes(path))?;
+        return decode_resident_shard(file, observation.value, ());
+    }
+    crate::file_state::coherent_observation(path, |stat| {
+        #[cfg(any(test, feature = "test-support"))]
+        super::identity::race_test_hooks::fire_before_read(path);
+        buffer.clear();
+        if let Ok(len) = usize::try_from(stat.size) {
+            buffer
+                .try_reserve(len.saturating_add(1))
+                .map_err(|error| LockError::io("reading", path, std::io::Error::other(error)))?;
+        }
+        std::fs::File::open(path)
+            .and_then(|mut source| source.read_to_end(buffer))
+            .map_err(|source| LockError::io("reading", path, source))
+    })?;
+    let text = std::str::from_utf8(buffer).map_err(|error| corrupt_shard(path, error))?;
+    let view = ValidatedLockFile::parse_compact(text)
+        .map_err(|error| corrupt_shard(path, LockError::from(error)))?;
+    Ok(ResidentShard::from_decoded((file.shard_id, view), ()))
+}
+
+/// Read the files in parallel and certify the whole set before exposing any row.
+fn read_files(files: &[ShardFile]) -> Result<ValidatedLock> {
+    // A flat or empty lock needs neither a Rayon pool nor a batch of buffers.
+    let shards = match files {
+        [] => return Ok(ValidatedLock::default()),
+        [file] => vec![read_file(file, &mut Vec::new())?],
+        _ => read_batches(files)?,
+    };
     #[cfg(any(test, feature = "test-support"))]
     for _ in files {
         super::test_support::record_full_shard_text_read();
-        if with_evidence {
-            super::test_support::record_full_lock_evidence_shard_read();
-        }
     }
-    certify_resident_shards(&mut shards)?;
-    Ok(shards)
+    ValidatedLock::from_shards(shards)
 }
 
-fn decode_resident_shard(
-    file: &ShardFile,
-    observation: crate::file_state::CoherentObservation<String>,
-    with_evidence: bool,
-) -> Result<ResidentShard> {
-    let evidence = with_evidence.then(|| ShardEvidence {
-        shard_id: file.shard_id,
-        identity: super::identity::hash_shard_bytes(observation.value.as_bytes()),
-        proof: observation.proof,
-    });
-    let view = gat_core::lock::validated::ValidatedLockFile::from_owned(observation.value)
-        .map_err(|err| corrupt_shard(&file.full_path, LockError::from(err)))?;
-    let placement_error = if file.shard_id.is_flat() {
-        None
-    } else {
-        view.rows()
-            .find_map(|(path, _)| check_shard_placement(file.shard_id, path.as_str()).err())
-    };
-    Ok(ResidentShard {
-        view,
-        evidence,
-        placement_error,
-    })
+fn read_batches(files: &[ShardFile]) -> Result<Vec<ResidentShard>> {
+    // Collect results in shard order before reporting errors. Parallel workers
+    // must not make the selected diagnostic depend on scheduling.
+    // Keep one input buffer per batch alive through the parallel read.
+    // Releasing large buffers mid-read can leave the much smaller decoded
+    // rows resident in worker arenas even after GC consumes them.
+    let batch = files.len().div_ceil(rayon::current_num_threads()).max(1);
+    let mut buffers = vec![Vec::new(); files.len().div_ceil(batch)];
+    let results: Vec<_> = files
+        .par_chunks(batch)
+        .zip(buffers.par_iter_mut())
+        .flat_map_iter(|(chunk, buffer)| chunk.iter().map(move |file| read_file(file, buffer)))
+        .collect();
+    drop(buffers);
+    results.into_iter().collect()
 }
 
-/// Merge borrowed rows, retaining only one pending head per shard. This merge
-/// can be repeated for emission without reading or decoding source bytes again.
-pub(crate) fn merged_rows<'a>(
-    rows: impl Iterator<
-        Item = impl Iterator<Item = (gat_core::lexical_path::GatPathRef<'a>, gat_core::oid::Oid)>,
-    >,
-) -> impl Iterator<
-    Item = (
-        gat_core::lexical_path::GatPathRef<'a>,
-        gat_core::oid::Oid,
-        usize,
-    ),
-> {
-    let mut cursors: Vec<_> = rows.collect();
-    let mut heap = BinaryHeap::new();
-    for (owner, cursor) in cursors.iter_mut().enumerate() {
-        if let Some((path, oid)) = cursor.next() {
-            heap.push(Reverse(MergeHead {
-                path,
-                shard_idx: owner,
-                oid,
-            }));
-        }
+impl ValidatedLock {
+    /// Complete Git and filesystem snapshots share the same cross-shard checks.
+    pub(crate) fn from_shards(mut shards: Vec<ResidentShard>) -> Result<Self> {
+        certify_shards(&mut shards)?;
+        debug_assert!(shards.is_sorted_by_key(|s| s.id));
+        Ok(Self {
+            files: shards
+                .into_iter()
+                .map(|shard| (shard.id, shard.view))
+                .collect(),
+        })
     }
-    std::iter::from_fn(move || {
-        let mut head = heap.peek_mut()?;
-        let path = head.0.path;
-        let oid = head.0.oid;
-        let owner = head.0.shard_idx;
-        if let Some((next, oid)) = cursors[owner].next() {
-            // Replace the minimum in place: one heap repair instead of pop+push.
-            *head = Reverse(MergeHead {
-                path: next,
-                shard_idx: owner,
-                oid,
-            });
-        } else {
-            std::collections::binary_heap::PeekMut::pop(head);
-        }
-        Some((path, oid, owner))
-    })
 }
 
-fn certify_resident_shards(shards: &mut [ResidentShard]) -> Result<()> {
-    if let [shard] = shards {
-        // The view has already certified all single-file invariants.
-        return shard
-            .placement_error
-            .take()
-            .map_or(Ok(()), |error| Err(error.into()));
+/// A partial refresh also compares changed paths with the indexed ones.
+fn certify_shards<E>(shards: &mut [ResidentShard<E>]) -> Result<()> {
+    if shards.len() > 1 && can_skip_merge(shards) {
+        return Ok(());
     }
-    let mut previous: Option<&str> = None;
-    let mut stack: Vec<&str> = Vec::new();
-    let mut prefix_error = None;
-    for (path, _, _) in merged_rows(shards.iter().map(|shard| shard.view.rows())) {
-        let path = path.as_str();
-        if let Some(previous) = previous {
-            if previous == path {
-                return Err(LockDomainError::PathInMultipleShards {
-                    path: path.to_owned(),
-                }
-                .into());
-            }
-            let lcp = previous
-                .bytes()
-                .zip(path.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            while stack.last().is_some_and(|s| s.len() > lcp) {
-                stack.pop();
-            }
-            if let Some(&ancestor) = stack.last()
-                && path.as_bytes().get(ancestor.len()) == Some(&b'/')
-                && prefix_error.is_none()
-            {
-                prefix_error = Some(LockDomainError::DirectoryPrefixConflict {
-                    ancestor: ancestor.to_owned(),
-                    descendant: path.to_owned(),
-                });
-            }
-        }
-        stack.push(path);
-        previous = Some(path);
+    certify_resident_shards(shards)
+}
+
+fn can_skip_merge<E>(shards: &[ResidentShard<E>]) -> bool {
+    // At a uniform depth a correctly placed path can occur in only one
+    // shard, provided the sorted IDs are distinct.
+    if !shards.is_sorted_by(|a, b| a.id.levels() == b.id.levels() && a.id < b.id) {
+        return false;
     }
-    // Preserve duplicate > placement > directory-conflict precedence. Placement
-    // was computed in the workers; only selecting a stored error is serial.
+    let mut summary = PathSummary::default();
     for shard in shards {
-        if let Some(error) = shard.placement_error.take() {
-            return Err(error.into());
+        // A duplicate must still outrank a misplaced row.
+        if shard.placement_error.is_some() {
+            return false;
+        }
+        summary.include(shard.summary);
+    }
+    summary.disjoint()
+}
+
+fn decode_resident_shard<E>(
+    file: &ShardFile,
+    bytes: Vec<u8>,
+    evidence: E,
+) -> Result<ResidentShard<E>> {
+    let path = &file.full_path;
+    let text = String::from_utf8(bytes).map_err(|err| corrupt_shard(path, err.utf8_error()))?;
+    ResidentShard::parse(file.shard_id, text, evidence)
+        .map_err(|err| corrupt_shard(path, LockError::from(err)))
+}
+
+impl<E> ResidentShard<E> {
+    fn parse(id: LockShardId, text: String, evidence: E) -> gat_core::lock::Result<Self> {
+        let file = ValidatedLockFile::from_owned(text)?;
+        Ok(Self::from_decoded(retain_shard(id, file), evidence))
+    }
+
+    pub(crate) fn from_decoded((id, view): DecodedShard, evidence: E) -> Self {
+        let (summary, placement_error) = match PathSummary::for_file(id, &view) {
+            Ok(summary) => (summary, None),
+            Err(error) => (PathSummary::default(), Some(Box::new(error))),
+        };
+        Self {
+            id,
+            view,
+            evidence,
+            placement_error,
+            summary,
         }
     }
-    if let Some(error) = prefix_error {
-        return Err(error.into());
-    }
-    Ok(())
 }
 
-/// One shard's pending head row in the k-way merge below, ordered by
-/// `path` first (then `shard_idx` as an arbitrary but deterministic
-/// tiebreak) so a [`std::collections::BinaryHeap`] of these can select
-/// the next row across every shard in `O(log shards)` instead of a
-/// linear scan over every shard's head each time.
-struct MergeHead<P> {
-    path: P,
-    oid: gat_core::oid::Oid,
+/// Keep a single flat input directly. Release each encoded shard before
+/// combining files so the full input never has to coexist.
+pub(crate) fn retain_shard(id: LockShardId, file: ValidatedLockFile<'static>) -> DecodedShard {
+    if id.is_flat() {
+        (id, file)
+    } else {
+        (id, file.into_compact(None))
+    }
+}
+
+/// Merge sorted shard rows, keeping one pending head per nonempty shard.
+/// The returned shard index identifies the input cursor that supplied the row.
+pub(crate) fn merged_rows<'a, T>(
+    rows: impl ExactSizeIterator<Item = impl Iterator<Item = (GatPathRef<'a>, T)>>,
+) -> impl Iterator<Item = (GatPathRef<'a>, T, usize)> {
+    // A flat lock or a one-shard refresh is already ordered.
+    if rows.len() <= 1 {
+        return Either::Left(rows.flatten().map(|(path, value)| (path, value, 0)));
+    }
+    let mut cursors: Vec<_> = rows
+        .enumerate()
+        .map(|(shard_idx, cursor)| {
+            cursor.map(move |(path, value)| {
+                Reverse(MergeHead {
+                    path,
+                    shard_idx,
+                    value,
+                })
+            })
+        })
+        .collect();
+    let mut heap: BinaryHeap<_> = cursors.iter_mut().filter_map(Iterator::next).collect();
+    Either::Right(std::iter::from_fn(move || {
+        let mut head = heap.peek_mut()?;
+        // Replacing the minimum in place needs only one heap repair.
+        let Reverse(row) = match cursors[head.0.shard_idx].next() {
+            Some(next) => std::mem::replace(&mut *head, next),
+            None => std::collections::binary_heap::PeekMut::pop(head),
+        };
+        Some((row.path, row.value, row.shard_idx))
+    }))
+}
+
+/// Path-only consumers can leave the digest out of every heap entry.
+pub(crate) fn merged_paths<'a>(
+    rows: impl ExactSizeIterator<Item = impl Iterator<Item = (GatPathRef<'a>, Oid)>>,
+) -> impl Iterator<Item = GatPathRef<'a>> {
+    let paths = rows.map(|cursor| cursor.map(|(path, _)| (path, ())));
+    merged_rows(paths).map(|(path, (), _)| path)
+}
+
+fn certify_resident_shards<E>(shards: &mut [ResidentShard<E>]) -> Result<()> {
+    // Results are in shard order even when workers finish out of order.
+    // Only a duplicate across files outranks the first placement error.
+    let placement = shards
+        .iter_mut()
+        .find_map(|shard| shard.placement_error.take())
+        .map_or(Ok(()), |error| Err((*error).into()));
+    if shards.len() < 2 {
+        // Each view already certified its own rows.
+        return placement;
+    }
+
+    let mut paths =
+        merged_paths(shards.iter().map(|shard| shard.view.rows())).map(GatPathRef::as_str);
+    let order = super::validate_sorted_paths(paths.by_ref()).map_err(LockError::from);
+    match order {
+        Err(LockError::Domain(LockDomainError::DuplicatePath { path, .. })) => {
+            return Err(LockDomainError::PathInMultipleShards { path }.into());
+        }
+        Err(LockError::Domain(LockDomainError::DirectoryPrefixConflict {
+            ref descendant, ..
+        })) => {
+            // Resume at the first conflict. Its descendant may itself
+            // be duplicated by the very next row.
+            let mut previous = descendant.as_str();
+            for path in paths {
+                if previous == path {
+                    return Err(LockDomainError::PathInMultipleShards {
+                        path: path.to_owned(),
+                    }
+                    .into());
+                }
+                previous = path;
+            }
+        }
+        _ => {}
+    }
+    placement.and(order)
+}
+
+/// The path and shard index determine the merge order independently of the
+/// value. A shard can have only one pending row.
+struct MergeHead<'a, T> {
+    path: GatPathRef<'a>,
     shard_idx: usize,
+    value: T,
 }
 
-impl<P: AsRef<str>> PartialEq for MergeHead<P> {
+impl<T> PartialEq for MergeHead<'_, T> {
     fn eq(&self, other: &Self) -> bool {
-        self.path.as_ref() == other.path.as_ref() && self.shard_idx == other.shard_idx
+        self.path == other.path && self.shard_idx == other.shard_idx
     }
 }
-impl<P: AsRef<str>> Eq for MergeHead<P> {}
-impl<P: AsRef<str>> PartialOrd for MergeHead<P> {
+impl<T> Eq for MergeHead<'_, T> {}
+impl<T> PartialOrd for MergeHead<'_, T> {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
     }
 }
-impl<P: AsRef<str>> Ord for MergeHead<P> {
+impl<T> Ord for MergeHead<'_, T> {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_merge_head_comparison();
         self.path
-            .as_ref()
-            .cmp(other.path.as_ref())
+            .cmp(&other.path)
             .then_with(|| self.shard_idx.cmp(&other.shard_idx))
     }
 }
 
-pub(crate) fn check_shard_placement(shard: LockShardId, path: &str) -> gat_core::lock::Result<()> {
-    // `path` comes straight from a validated row cursor/visitor, so hash the
-    // borrowed canonical text without allocating a temporary `GatPath`.
-    let expected_shard_id = gat_core::lock::validated::shard_id_for_path(path, shard.levels());
-    if expected_shard_id != shard {
-        return Err(LockDomainError::MisplacedShardRow {
-            path: path.to_string(),
-            actual: shard.to_canonical_string(),
-            expected: expected_shard_id.to_canonical_string(),
-        }
-        .into());
-    }
-    Ok(())
-}
-
-/// Order-independent consumers can walk certified shards directly, without
-/// a second heap merge or allocating any owned paths.
-pub(super) fn visit_oids(root: &Path, mut visit: impl FnMut(gat_core::oid::Oid)) -> Result<()> {
-    for shard in read_certified_shards(&list_shard_files(root)?, false)? {
-        for (_, oid) in shard.view.rows() {
-            visit(oid);
-        }
-    }
+/// No path lookup or ordered traversal is needed after certification.
+pub(super) fn visit_oids(root: &Path, visit: impl FnMut(Oid)) -> Result<()> {
+    // GC must fail if a discovered shard disappears. Retrying discovery
+    // could turn a transient absence into a smaller keep set.
+    let lock = read_files(&list_shard_files(root)?)?;
+    lock.into_oids().for_each(visit);
     Ok(())
 }
 
@@ -840,39 +998,20 @@ pub(crate) fn visit_lock_rows_validated(
     root: &Path,
     exact_path: Option<&str>,
     keep: impl Fn(&str) -> bool,
-    mut visit: impl FnMut(&Entry) -> Result<()>,
+    mut visit: impl FnMut(EntryRef<'_>) -> Result<()>,
 ) -> Result<()> {
-    visit_borrowed_rows(root, exact_path, |path, oid| {
-        if keep(path.as_str()) {
-            visit(&super::entry_from_validated_parts(path, oid))?;
+    let mut visit = |entry: EntryRef<'_>| {
+        if keep(entry.path.as_str()) {
+            visit(entry)?;
         }
         Ok(())
-    })
-}
-
-/// Certify all source bytes and cross-shard invariants before callbacks.
-/// The borrowed paths remain valid only while visiting the resident views.
-pub(super) fn visit_borrowed_rows<E: From<LockError>>(
-    root: &Path,
-    exact_path: Option<&str>,
-    mut visit: impl FnMut(
-        gat_core::lexical_path::GatPathRef<'_>,
-        gat_core::oid::Oid,
-    ) -> std::result::Result<(), E>,
-) -> std::result::Result<(), E> {
-    let resident = read_certified_shards(&list_shard_files(root)?, false)?;
-    if let Some((path, oid)) =
-        exact_path.and_then(|exact| resident.iter().find_map(|shard| shard.view.find(exact)))
-    {
-        #[cfg(any(test, feature = "test-support"))]
-        super::test_support::record_selected_shard_parse();
-        return visit(path, oid);
+    };
+    let lock = read(root)?;
+    if let Some(entry) = exact_path.and_then(|exact| lock.find(exact)) {
+        return visit(entry);
     }
     // An absent exact path may be a directory selection.
-    for (path, oid, _) in merged_rows(resident.iter().map(|shard| shard.view.rows())) {
-        visit(path, oid)?;
-    }
-    Ok(())
+    lock.ordered_entries(None).try_for_each(visit)
 }
 
 /// The shape (and, if sharded, the fan-out depth) `<root>/gat.lock` is
@@ -993,10 +1132,10 @@ pub(crate) fn acquire_current_or_target_shape(
 /// transactional reshape recovery/inspection code that needs the same parse
 /// and cross-shard invariant checks [`load`] applies, but against a
 /// transaction-scoped path rather than the live `<root>/gat.lock` location.
-pub(crate) fn load_shape_at(path: &Path, shape: OnDiskShape) -> Result<Lock> {
+pub(super) fn read_shape_at(path: &Path, shape: OnDiskShape) -> Result<ValidatedLock> {
     match shape {
-        OnDiskShape::Flat => load_file(path),
-        OnDiskShape::Sharded(_) => load_sharded(path),
+        OnDiskShape::Flat => read_files(&[ShardFile::flat(path)]),
+        OnDiskShape::Sharded(_) => read_files(&discover_shard_files(path)?),
     }
 }
 
@@ -1050,44 +1189,30 @@ fn render_ordered_entries<'a>(entries: impl Iterator<Item = &'a Entry>, out: &mu
     }
 }
 
-/// Read and fully validate `<root>/gat.lock` in whatever shape is on disk;
-/// an empty lock when nothing is tracked yet.
-///
-/// Dispatches on the live path's own kind rather than [`on_disk_shape`],
-/// which would descend a shard branch only to infer a depth that
-/// [`load_sharded`] does not need. Only a missing live path pays for the
-/// pending-reshape check. A shard that vanishes mid-read (a concurrent
-/// reshape replaced the tree) is retried once from the new live shape.
 pub(super) fn load(root: &Path) -> Result<Lock> {
-    let path = root.join("gat.lock");
-    let load_kind = |kind| match kind {
-        LeafKind::File => load_file(&path),
-        LeafKind::Directory => load_sharded(&path),
+    read(root).map(ValidatedLock::into_lock)
+}
+
+pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
+    read_with_levels(root).map(|(_, lock)| lock)
+}
+
+/// Report the depth of the same files that supplied the rows. No files
+/// means no physical depth, even though the logical lock is empty.
+pub(super) fn read_with_levels(root: &Path) -> Result<(Option<LockShardLevels>, ValidatedLock)> {
+    let read_once = || {
+        let files = list_shard_files(root)?;
+        // Discovery has already rejected mixed depths.
+        let levels = files.first().map(|file| file.shard_id.levels());
+        read_files(&files)
+            .map_err(preserve_missing_shard_error)
+            .map(|lock| (levels, lock))
     };
-    for attempt in 0..2 {
-        let loaded = if let Some(kind) = no_follow_leaf_kind(&path)? {
-            load_kind(kind)
-        } else {
-            // A concurrent reshape may complete and clean up its transaction
-            // before the pending-reshape check runs, so the live path must be
-            // observed again after that check.
-            #[cfg(test)]
-            if let Some(hook) = LOAD_MISSING_PATH_HOOK.with(|cell| cell.borrow_mut().take()) {
-                hook();
-            }
-            reshape::fail_if_pending_reshape(root)?;
-            match no_follow_leaf_kind(&path)? {
-                Some(kind) => load_kind(kind),
-                None => return Ok(Lock::default()),
-            }
-        };
-        match loaded {
-            Ok(lock) => return Ok(lock),
-            Err(err) if attempt == 0 && err.is_not_found_race() => {}
-            Err(err) => return Err(err),
-        }
+    // A reshape can move a file after discovery. Retry the whole observation.
+    match read_once() {
+        Err(err) if err.is_not_found_race() => read_once(),
+        result => result,
     }
-    unreachable!("two-attempt retry loop must return or continue at most once")
 }
 
 /// Publishes `lock` at `<root>/gat.lock` in the shape `shard_levels` calls
@@ -1124,31 +1249,14 @@ pub(crate) fn save_for_shape_with_publication<'lock>(
     let path = root.join("gat.lock");
     let shards = match shape {
         OnDiskShape::Flat => vec![save_file_atomic_with_publication(lock, &path)?],
-        OnDiskShape::Sharded(levels) => save_sharded_with_publication(lock, &path, levels, true)?,
+        OnDiskShape::Sharded(levels) => {
+            if lock.rows().next().is_none() {
+                reshape::cleanup_completed_reshape(root)?;
+            }
+            save_sharded_with_publication(lock, &path, levels, true)?
+        }
     };
     Ok(FullLockEvidence { shards })
-}
-
-/// Read and validate every shard file under the shard directory `dir` (the
-/// live tree or a staged reshape destination). Shards are read in parallel,
-/// then certified as one lock: a path tracked by two shards, a directory
-/// prefix conflict across shards, and a row stored in a shard other than
-/// the one its path hashes to are all rejected.
-fn load_sharded(dir: &Path) -> Result<Lock> {
-    let files = discover_shard_files(dir)?;
-    let shards = read_certified_shards(&files, false).map_err(preserve_missing_shard_error)?;
-    // Release each source/arena as its required owned output is materialized,
-    // rather than retaining every source alongside the complete owned lock.
-    let mut entries = Vec::new();
-    for shard in shards {
-        entries.extend(
-            shard
-                .view
-                .rows()
-                .map(|(path, oid)| super::entry_from_validated_parts(path, oid)),
-        );
-    }
-    Ok(Lock { entries })
 }
 
 /// Coherent observation deliberately abstracts failed stat calls. Recover a
@@ -1270,56 +1378,60 @@ fn stream_ordered_shard<'rows>(
     entries: impl Iterator<Item = &'rows Entry>,
     shard_id: Option<LockShardId>,
 ) -> Result<Option<ShardEvidence>> {
-    let (tmp, identified) = stream_lock_tmp(path, shard_id, |out| {
-        for entry in entries {
-            gat_core::lock::encoding::write_row(out, entry).map_err(stream_write_failed(path))?;
-        }
-        Ok(())
-    })?;
+    let mut stream = LockStream::new(path, shard_id)?;
+    for entry in entries {
+        stream.write(entry.as_borrowed())?;
+    }
+    let (tmp, identified) = stream.finish()?;
     persist_streamed(tmp, path, identified)
 }
 
 /// Bytes buffered between a streamed lock document and its temp file.
 const STREAM_BUFFER_BYTES: usize = 256 * 1024;
 
-/// The buffered, optionally hashing writer [`stream_lock_tmp`] hands to the
-/// row encoder.
-type StreamOut<'sink, 'file> =
-    std::io::BufWriter<&'sink mut HashingWriter<&'file mut std::fs::File>>;
+/// An unpublished lock document. Dropping it discards the temporary file,
+/// including when a borrowed row source fails partway through publication.
+struct LockStream<'path> {
+    path: &'path Path,
+    out: std::io::BufWriter<HashingWriter<tempfile::NamedTempFile>>,
+}
 
-/// Stream a lock document destined for `path` into a synced sibling temp
-/// file: the header, then whatever rows `write_rows` encodes. With a
-/// `shard_id`, BLAKE3 hashes the exact bytes the file accepted in the same
-/// pass, so the published identity never needs a second read.
-fn stream_lock_tmp(
-    path: &Path,
-    shard_id: Option<LockShardId>,
-    write_rows: impl FnOnce(&mut StreamOut<'_, '_>) -> Result<()>,
-) -> Result<(
-    tempfile::NamedTempFile,
-    Option<(LockShardId, super::ShardContentIdentity)>,
-)> {
-    use std::io::Write as _;
-
-    let mut tmp = crate::atomic::create_atomic_tmp(path)?;
-    let mut sink = HashingWriter {
-        writer: tmp.as_file_mut(),
-        hasher: shard_id.map(|_| blake3::Hasher::new()),
-    };
-    {
-        let mut out = std::io::BufWriter::with_capacity(STREAM_BUFFER_BYTES, &mut sink);
+impl<'path> LockStream<'path> {
+    fn new(path: &'path Path, shard_id: Option<LockShardId>) -> Result<Self> {
+        let sink = HashingWriter {
+            writer: crate::atomic::create_atomic_tmp(path)?,
+            shard: shard_id.map(|id| (id, blake3::Hasher::new())),
+        };
+        let mut out = std::io::BufWriter::with_capacity(STREAM_BUFFER_BYTES, sink);
         gat_core::lock::encoding::write_header(&mut out).map_err(stream_write_failed(path))?;
-        write_rows(&mut out)?;
-        out.flush().map_err(stream_write_failed(path))?;
+        Ok(Self { path, out })
     }
-    let identified = shard_id.zip(sink.hasher).map(|(shard_id, hasher)| {
-        (
-            shard_id,
-            super::ShardContentIdentity::from_bytes(*hasher.finalize().as_bytes()),
-        )
-    });
-    crate::atomic::sync_atomic_tmp(&tmp, path)?;
-    Ok((tmp, identified))
+
+    fn write(&mut self, entry: EntryRef<'_>) -> Result<()> {
+        gat_core::lock::encoding::write_row(&mut self.out, entry)
+            .map_err(stream_write_failed(self.path))
+    }
+
+    fn finish(
+        self,
+    ) -> Result<(
+        tempfile::NamedTempFile,
+        Option<(LockShardId, super::ShardContentIdentity)>,
+    )> {
+        let Self { path, out } = self;
+        // Flush the buffer before hashing the last block and syncing its file.
+        let HashingWriter { writer: tmp, shard } = out
+            .into_inner()
+            .map_err(|error| stream_write_failed(path)(error.into_error()))?;
+        crate::atomic::sync_atomic_tmp(&tmp, path)?;
+        let identified = shard.map(|(shard_id, hasher)| {
+            (
+                shard_id,
+                super::ShardContentIdentity::from_bytes(*hasher.finalize().as_bytes()),
+            )
+        });
+        Ok((tmp, identified))
+    }
 }
 
 fn stream_write_failed(path: &Path) -> impl Fn(std::io::Error) -> LockError + '_ {
@@ -1332,8 +1444,8 @@ fn stream_write_failed(path: &Path) -> impl Fn(std::io::Error) -> LockError + '_
     }
 }
 
-/// Publish a temp file from [`stream_lock_tmp`], minting evidence only when
-/// its identity was computed.
+/// Publish a synced temp file, minting evidence only when its identity was
+/// computed.
 fn persist_streamed(
     tmp: tempfile::NamedTempFile,
     path: &Path,
@@ -1372,7 +1484,7 @@ fn prepare_sharded_buckets<'a>(
             .or_default()
             .push(entry);
     }
-    let mut kept = std::collections::HashSet::with_capacity(buckets.len());
+    let mut kept = HashSet::with_capacity(buckets.len());
     let mut targets = Vec::with_capacity(buckets.len());
     for (shard_id, entries) in buckets {
         let rel = relative_shard_path(&shard_id)
@@ -1413,8 +1525,7 @@ fn save_sharded_with_publication<'lock>(
     )
 }
 
-/// Read an arbitrary lock-format file (used for `gat.lock` itself via
-/// `load`). Empty lock if the file doesn't exist yet.
+/// Read a self-contained document. A missing file represents the empty lock.
 pub(super) fn load_file(path: &Path) -> Result<Lock> {
     let Some(text) = read_file_if_present(path)? else {
         return Ok(Lock::default());
@@ -1521,6 +1632,11 @@ pub fn save_sparse_shards(
             }
         }
     }
+    // Even a move can remove the last shard before its replacement lands.
+    // Retire completed records while the live lock still proves completion.
+    if !doomed.is_empty() {
+        reshape::cleanup_completed_reshape(root)?;
+    }
     for file in &doomed {
         shard::remove_file(file)?;
     }
@@ -1556,9 +1672,11 @@ pub fn save_sparse_shards(
 }
 
 /// Remove an emptied lock in either shape, without following links.
-fn remove_empty_lock(path: &Path) -> Result<()> {
-    match no_follow_leaf_kind(path)? {
-        Some(kind) => remove_leaf(path, kind),
+fn remove_empty_lock(root: &Path) -> Result<()> {
+    reshape::cleanup_completed_reshape(root)?;
+    let path = root.join("gat.lock");
+    match no_follow_leaf_kind(&path)? {
+        Some(kind) => remove_leaf(&path, kind),
         None => Ok(()),
     }
 }
@@ -1578,11 +1696,11 @@ pub fn publish_flat_shard(
 ) -> Result<Option<ShardEvidence>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let path = root.join("gat.lock");
     if entries.is_empty() {
-        remove_empty_lock(&path)?;
+        remove_empty_lock(root)?;
         return Ok(None);
     }
+    let path = root.join("gat.lock");
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_flat_shard_publish(entries.len());
     let rendered = render_entries(entries);
@@ -1597,43 +1715,39 @@ pub fn publish_flat_shard(
     )?))
 }
 
-/// [`publish_flat_shard`] for rows pulled one at a time from `next_row` (in
-/// ascending path order, `Ok(None)` at the end), so memory is bounded by the
-/// largest row plus a fixed buffer rather than the row count. The identity
-/// is hashed while streaming. A failing source leaves the existing lock in
-/// place.
+/// Write rows borrowed from the ordered desired cursor while each one is
+/// live. The first row opens the stream so an empty result needs no scratch
+/// file. A failing source leaves the existing lock in place.
 ///
 /// Always writes: detecting unchanged content would require retaining the
 /// previous complete content, which is what streaming avoids.
 pub fn publish_flat_shard_streaming(
     layout: &crate::RepositoryLayout,
-    mut next_row: impl FnMut() -> Result<Option<Entry>>,
+    visit_rows: impl FnOnce(&mut dyn FnMut(EntryRef<'_>) -> Result<()>) -> Result<()>,
 ) -> Result<Option<ShardEvidence>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     let path = root.join("gat.lock");
-    let Some(first) = next_row()? else {
-        remove_empty_lock(&path)?;
-        return Ok(None);
-    };
     #[cfg(any(test, feature = "test-support"))]
     let mut row_count = 0usize;
-    let (tmp, identified) = stream_lock_tmp(&path, Some(LockShardId::flat()), |out| {
-        let mut row = Some(first);
-        while let Some(entry) = row {
-            gat_core::lock::encoding::write_row(out, &entry).map_err(stream_write_failed(&path))?;
-            #[cfg(any(test, feature = "test-support"))]
-            {
-                row_count += 1;
-                test_support::observe_max_retained_flat_publish_rows(1);
-            }
-            // Release the current owned path before the source materializes
-            // another potentially large row.
-            drop(entry);
-            row = next_row()?;
+    let mut stream = None;
+    visit_rows(&mut |entry| {
+        let out = match &mut stream {
+            Some(out) => out,
+            None => stream.insert(LockStream::new(&path, Some(LockShardId::flat()))?),
+        };
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            row_count += 1;
+            test_support::observe_max_retained_flat_publish_rows(1);
         }
-        Ok(())
+        out.write(entry)
     })?;
+    let Some(stream) = stream else {
+        remove_empty_lock(root)?;
+        return Ok(None);
+    };
+    let (tmp, identified) = stream.finish()?;
     remove_other_representation(&path, LeafKind::File)?;
     let published = persist_streamed(tmp, &path, identified)?;
     #[cfg(any(test, feature = "test-support"))]
@@ -1645,13 +1759,13 @@ pub fn publish_flat_shard_streaming(
 /// the file. Only bytes accepted by the destination contribute to its identity.
 struct HashingWriter<W> {
     writer: W,
-    hasher: Option<blake3::Hasher>,
+    shard: Option<(LockShardId, blake3::Hasher)>,
 }
 
 impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         let written = self.writer.write(bytes)?;
-        if let Some(hasher) = &mut self.hasher {
+        if let Some((_, hasher)) = &mut self.shard {
             hasher.update(&bytes[..written]);
         }
         Ok(written)

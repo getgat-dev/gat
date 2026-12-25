@@ -7,6 +7,7 @@ use crate::state::{
     materialized::prior_identity, optional_blob_column, text_column,
 };
 use crate::worktree::FileIdentity;
+use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::selection::Selection;
 use std::collections::VecDeque;
@@ -29,13 +30,23 @@ impl<'a> SelectedRow<'a> {
     }
 }
 
-/// Desired and prior identities from the same ledger row.
+/// Desired and prior identities for one checkout path.
 pub enum CheckoutRow {
     Desired {
         entry: Entry,
         prior: Option<MaterializedRow>,
     },
     Removed(MaterializedRow),
+}
+
+impl CheckoutRow {
+    #[must_use]
+    pub const fn path(&self) -> &GatPath {
+        match self {
+            Self::Desired { entry, .. } => &entry.path,
+            Self::Removed(prior) => prior.path(),
+        }
+    }
 }
 
 /// A resumable scan of a single desired and materialized generation.
@@ -78,7 +89,7 @@ impl CheckoutRows<'_> {
                     proof: identity.proof,
                 };
                 if let Some(bytes) = desired {
-                    let oid = decode_oid(bytes, &path, "desired-state row")?;
+                    let oid = decode_oid(bytes, path.as_borrowed(), "desired-state row")?;
                     let prior = prior.map(|identity| materialized(path.clone(), identity));
                     emit(CheckoutRow::Desired {
                         entry: Entry { path, oid },

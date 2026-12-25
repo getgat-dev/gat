@@ -1,7 +1,7 @@
-//! Crash-safe `gat.lock` reshaping. The complete destination is staged and
-//! verified outside the live path, a durable transaction record is
-//! published, and the commit is two renames: the old live representation
-//! aside as a backup, then the staged one into place.
+//! Crash-safe `gat.lock` reshaping. A replacement is staged and verified
+//! outside the live path before publishing a durable transaction record.
+//! The first rename moves the old lock aside, and the second promotes the
+//! replacement. An empty sharded lock needs only the first rename.
 //!
 //! Ordinary reads that find the live path missing call
 //! [`fail_if_pending_reshape`], so an interrupted reshape fails closed
@@ -11,37 +11,31 @@
 //! [`cleanup_completed_reshape`], discards scratch proven harmless and
 //! cannot restore a live path.
 
+#[cfg(any(test, feature = "test-support"))]
+use super::Lock;
 use super::{
-    Lock, LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
-    load_shape_at, on_disk_shape_at, save_file_atomic, save_sharded,
+    LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
+    on_disk_shape_at, read_shape_at, save_file_atomic, save_sharded,
 };
+use crate::lock::ValidatedLock;
 use crate::lock::reshape_record::{
     PREPARED_PHASE, PreparedRecord, TxnRecord, read_record, reshape_root, transaction_directories,
 };
+use gat_core::lock::Entry;
 use gat_core::lock::validated::OrderedEntries;
 use std::path::{Path, PathBuf};
 
-/// A flat staged lock is already in path order. Sharded loads group
-/// entries by shard, so compare those through a borrowed lookup table.
-fn same_entries(staged: &Lock, expected: &OrderedEntries<'_>, shape: OnDiskShape) -> bool {
-    if shape == OnDiskShape::Flat {
-        return expected.rows().eq(&staged.entries);
-    }
-    let mut remaining: std::collections::HashMap<_, _> = expected
-        .rows()
-        .map(|entry| (&entry.path, &entry.oid))
-        .collect();
+/// Compare in path order without materializing a second lock or path index.
+fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
     staged
-        .entries
-        .iter()
-        .all(|entry| remaining.remove(&entry.path) == Some(&entry.oid))
-        && remaining.is_empty()
+        .ordered_entries(None)
+        .eq(expected.rows().map(Entry::as_borrowed))
 }
 
 /// Transactionally replace the live `<root>/gat.lock` with `lock` in the
 /// shape `target` calls for; a no-op when the live shape already matches.
-/// The live path is only ever changed by the two atomic commit renames,
-/// after every byte of the new shape was written and verified.
+/// The live path changes only by atomic rename after all replacement bytes
+/// have been written and verified.
 ///
 /// # Errors
 ///
@@ -63,14 +57,13 @@ pub(super) fn reshape_transactional(
     let (txn_dir, staging_path) =
         prepare_and_commit_first_rename(root, lock, source_shape, target_shape)?;
 
-    // 4b. Second commit rename: promote the staged target into place.
-    std::fs::rename(&staging_path, &live_path)
-        .map_err(|source| LockError::io("promoting", &staging_path, source))?;
-    crate::atomic::sync_dir(root);
+    if let Some(staging_path) = staging_path {
+        std::fs::rename(&staging_path, &live_path)
+            .map_err(|source| LockError::io("promoting", &staging_path, source))?;
+        crate::atomic::sync_dir(root);
+    }
 
-    // 5. Cleanup: the transaction is fully committed once the live
-    // path holds the new representation, regardless of whether this
-    // last step completes -- recovery finishes it if it doesn't.
+    // The change is committed even if cleanup has to finish later.
     cleanup_txn_dir(&txn_dir);
     Ok(())
 }
@@ -84,18 +77,14 @@ fn live_shape(root: &Path) -> Result<(PathBuf, OnDiskShape)> {
     }
 }
 
-/// Steps 1-4a of [`reshape_transactional`]: stage the destination,
-/// validate it, publish the durable transaction record, then run only the
-/// first commit rename (live -> backup). Shared with
-/// `simulate_crash_after_first_rename`. Returns the transaction directory
-/// and staging path for the second rename.
+/// Prepare any replacement, then move the live lock aside. Return the
+/// transaction directory and the staged path if a second rename is needed.
 fn prepare_and_commit_first_rename(
     root: &Path,
     lock: &OrderedEntries<'_>,
     source_shape: OnDiskShape,
     target_shape: OnDiskShape,
-) -> Result<(PathBuf, PathBuf)> {
-    let live_path = root.join("gat.lock");
+) -> Result<(PathBuf, Option<PathBuf>)> {
     let root_dir = reshape_root(root);
     std::fs::create_dir_all(&root_dir)
         .map_err(|source| LockError::io("creating", &root_dir, source))?;
@@ -110,8 +99,15 @@ fn prepare_and_commit_first_rename(
     let txn_dir = root_dir.join(&txn_id);
     std::fs::create_dir_all(&txn_dir)
         .map_err(|source| LockError::io("creating", &txn_dir, source))?;
-    let staging_path = txn_dir.join("new");
     let backup_path = txn_dir.join("backup");
+    // Zero shards have no physical depth. Moving the old lock aside commits
+    // the empty set atomically. No recovery record is needed on either side
+    // of that rename, and the transaction directory is disposable throughout.
+    if matches!(target_shape, OnDiskShape::Sharded(_)) && lock.rows().next().is_none() {
+        move_live_aside(root, &backup_path)?;
+        return Ok((txn_dir, None));
+    }
+    let staging_path = txn_dir.join("new");
     let record_path = txn_dir.join("txn.json");
 
     // 1. Stage the complete destination outside the live path.
@@ -132,13 +128,13 @@ fn prepare_and_commit_first_rename(
             },
         ));
     }
-    let staged_lock = load_shape_at(&staging_path, target_shape).map_err(|err| {
+    let staged_lock = read_shape_at(&staging_path, target_shape).map_err(|err| {
         LockError::Persistence(PersistenceError::StagedLockInvalid {
             staging_path: staging_path.clone(),
             source: Box::new(err),
         })
     })?;
-    if !same_entries(&staged_lock, lock, target_shape) {
+    if !same_entries(&staged_lock, lock) {
         return Err(LockError::Persistence(
             PersistenceError::StagedOidMapMismatch { staging_path },
         ));
@@ -159,22 +155,24 @@ fn prepare_and_commit_first_rename(
     crate::atomic::sync_dir(&txn_dir);
     crate::atomic::sync_dir(&root_dir);
 
-    // 4a. First commit rename: move the old live representation aside
-    // as a backup.
-    std::fs::rename(&live_path, &backup_path)
+    move_live_aside(root, &backup_path)?;
+    Ok((txn_dir, Some(staging_path)))
+}
+
+fn move_live_aside(root: &Path, backup_path: &Path) -> Result<()> {
+    let live_path = root.join("gat.lock");
+    std::fs::rename(&live_path, backup_path)
         .map_err(|source| LockError::io("moving aside", &live_path, source))?;
     crate::atomic::sync_dir(root);
-
-    Ok((txn_dir, staging_path))
+    Ok(())
 }
 
 fn cleanup_txn_dir(txn_dir: &Path) {
     let _ = std::fs::remove_dir_all(txn_dir);
 }
 
-/// Test-only: reproduce the crash window between a reshape's two commit
-/// renames (after `rename(live, backup)`, before `rename(staged, live)`)
-/// without exposing transaction internals.
+/// Test-only crash immediately after moving the live lock aside, before
+/// any staged replacement is promoted or scratch is cleaned up.
 #[cfg(any(test, feature = "test-support"))]
 pub fn simulate_crash_after_first_rename(
     root: &Path,
@@ -187,14 +185,12 @@ pub fn simulate_crash_after_first_rename(
     Ok(())
 }
 
-/// Before a new reshape, discard leftover transactions that are harmless
-/// (they never touched the live path) or fully committed (the live lock is
-/// valid). Never invoked from a read path, and cheap when nothing is left.
+/// Before reshaping or removing the last lock file, discard unrecorded
+/// scratch and fully committed transactions. Otherwise a completed record
+/// would make a later empty lock look interrupted. Never run on reads.
 ///
 /// Incapable of restoring a missing live path: a transaction interrupted
-/// between the commit renames is preserved and reported. Callers reach this
-/// only after [`super::on_disk_shape`] has already failed closed on that
-/// state, so this is a second line of defense.
+/// between the commit renames is preserved and reported.
 pub fn cleanup_completed_reshape(root: &Path) -> Result<()> {
     let mut transactions = transaction_directories(root)?.peekable();
     if transactions.peek().is_none() {
@@ -219,12 +215,9 @@ pub fn cleanup_completed_reshape(root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Remove only transaction scratch proven disposable: pre-record staging
-/// directories that never touched the live path, prepared records whose
-/// first commit rename never ran and therefore left the live path intact,
-/// and fully committed transactions whose promoted live path already
-/// exists. Interrupted or malformed transactions are preserved exactly as
-/// found for explicit inspection/recovery.
+/// Remove unrecorded scratch (including committed empty locks) and prepared
+/// transactions with an intact live lock. Interrupted or malformed
+/// transactions are preserved for explicit inspection and recovery.
 pub fn clean_disposable_reshape_scratch(root: &Path) -> Result<usize> {
     let mut transactions = transaction_directories(root)?.peekable();
     if transactions.peek().is_none() {
@@ -274,7 +267,7 @@ pub fn recover_prepared_reshape(
     let live_path = root.join("gat.lock");
     if live_path.exists()
         && let Some(shape) = on_disk_shape_at(&live_path)?
-        && load_shape_at(&live_path, shape).is_ok()
+        && read_shape_at(&live_path, shape).is_ok()
     {
         return Err(LockError::Persistence(PersistenceError::LiveAlreadyValid {
             live_path: live_path.clone(),
@@ -299,7 +292,7 @@ pub fn recover_prepared_reshape(
             },
         ));
     }
-    load_shape_at(&candidate_path, expected_shape).map_err(|err| {
+    read_shape_at(&candidate_path, expected_shape).map_err(|err| {
         LockError::Persistence(PersistenceError::CandidateInvalid {
             candidate_path: candidate_path.clone(),
             source: Box::new(err),
@@ -335,9 +328,8 @@ pub fn recover_prepared_reshape(
 ///
 /// A valid durable record proves a live representation existed when the
 /// transaction was prepared, so with the live path missing it is never
-/// "nothing tracked", whether or not the backup exists yet. Only scratch
-/// from a crash before any record was published (no `txn.json`) is
-/// harmless and ignored.
+/// "nothing tracked", whether or not the backup exists yet. Scratch without
+/// a record needs no recovery, including after an atomic removal.
 pub fn fail_if_pending_reshape(root: &Path) -> Result<()> {
     for txn_dir in transaction_directories(root)? {
         fail_if_txn_dir_is_pending(root, &txn_dir?)?;
@@ -428,9 +420,12 @@ fn cleanup_completed_txn_dir(root: &Path, txn_dir: &Path, live_valid: bool) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::Entry;
     use crate::lock::persistence::load;
     use crate::lock::persistence::tests::save;
+    use crate::lock::{
+        Entry, LiveLockInvalidReason, LiveLockState, PreparedReshapeStatus, ReshapeTransactionKind,
+        maintenance::inspect,
+    };
 
     fn sample_lock() -> Lock {
         let mut lock = Lock::default();
@@ -470,17 +465,20 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
         ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let matches = |lock: &Lock| {
+                save(lock, tmp.path(), shape.shard_levels()).unwrap();
+                let staged = read_shape_at(&tmp.path().join("gat.lock"), shape).unwrap();
+                same_entries(&staged, &ordered)
+            };
             let mut staged = expected.clone();
-            if shape == OnDiskShape::Flat {
-                staged.entries.reverse();
-            }
-            assert!(same_entries(&staged, &ordered, shape));
+            assert!(matches(&staged));
             let original = staged.entries[0].oid;
             staged.entries[0].oid = gat_core::oid::Oid::from_bytes([17; 32]);
-            assert!(!same_entries(&staged, &ordered, shape));
+            assert!(!matches(&staged));
             staged.entries[0].oid = original;
             staged.entries.pop();
-            assert!(!same_entries(&staged, &ordered, shape));
+            assert!(!matches(&staged));
         }
     }
 
@@ -565,6 +563,52 @@ mod tests {
             ))
         );
         assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
+    }
+
+    #[test]
+    fn reshaping_to_zero_shards_removes_the_live_lock() {
+        let target = LockShardLevels::new(2).unwrap();
+        let empty = Lock::default();
+        for (source, original) in [
+            (LockShardLevels::FLAT, Lock::default()),
+            (LockShardLevels::FLAT, sample_lock()),
+            (LockShardLevels::new(1).unwrap(), sample_lock()),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            save(&original, root, source).unwrap();
+            reshape_transactional(root, &empty.ordered_entries(), target).unwrap();
+
+            assert!(!root.join("gat.lock").exists());
+            let (report, view) = inspect(root).unwrap();
+            assert!(matches!(report.live, LiveLockState::Missing));
+            assert!(report.transactions.is_empty());
+            assert!(view.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn interrupted_cleanup_of_zero_shards_leaves_only_disposable_scratch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        save(&sample_lock(), root, LockShardLevels::new(1).unwrap()).unwrap();
+        simulate_crash_after_first_rename(root, &Lock::default(), LockShardLevels::new(2).unwrap())
+            .unwrap();
+
+        assert!(super::super::on_disk_shape(root).unwrap().is_none());
+        assert!(load(root).unwrap().entries.is_empty());
+        let (report, view) = inspect(root).unwrap();
+        assert!(view.unwrap().is_empty());
+        assert_eq!(report.transactions.len(), 1);
+        assert!(matches!(
+            report.transactions[0].kind,
+            ReshapeTransactionKind::ScratchOnly
+        ));
+        let txn = reshape_root(root).join(&report.transactions[0].id);
+        assert!(txn.join("backup").is_dir());
+        assert_eq!(clean_disposable_reshape_scratch(root).unwrap(), 1);
+        assert!(!txn.exists());
+        assert!(load(root).unwrap().entries.is_empty());
     }
 
     /// Write a prepared `<txn>/txn.json` record without running
@@ -1020,13 +1064,58 @@ mod tests {
         std::fs::create_dir_all(&orphan).unwrap();
         std::fs::write(orphan.join("new"), "partial garbage").unwrap();
 
-        assert_eq!(super::super::on_disk_shape(tmp.path()).unwrap(), None);
-        assert!(load(tmp.path()).unwrap().entries.is_empty());
-        assert!(
-            super::super::list_shard_files(tmp.path())
-                .unwrap()
-                .is_empty()
-        );
+        for empty_directory in [false, true] {
+            if empty_directory {
+                std::fs::create_dir(tmp.path().join("gat.lock")).unwrap();
+            }
+            assert_eq!(super::super::on_disk_shape(tmp.path()).unwrap(), None);
+            assert!(load(tmp.path()).unwrap().entries.is_empty());
+            assert!(
+                super::super::list_shard_files(tmp.path())
+                    .unwrap()
+                    .is_empty()
+            );
+            let (report, lock) = inspect(tmp.path()).unwrap();
+            assert!(matches!(report.live, LiveLockState::Missing));
+            assert!(lock.unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn empty_shard_directory_cannot_mask_a_prepared_or_malformed_reshape() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = sample_lock();
+        let levels = LockShardLevels::new(1).unwrap();
+        let (txn, staged, backup) =
+            write_prepared_txn(root, OnDiskShape::Flat, OnDiskShape::Sharded(levels));
+        save_file_atomic(&lock.ordered_entries(), &backup).unwrap();
+        save_sharded(&lock.ordered_entries(), &staged, levels).unwrap();
+        std::fs::create_dir(root.join("gat.lock")).unwrap();
+
+        for malformed in [false, true] {
+            if malformed {
+                std::fs::write(txn.join("txn.json"), b"{").unwrap();
+            }
+            assert!(matches!(load(root), Err(LockError::Persistence(_))));
+            let (report, view) = inspect(root).unwrap();
+            assert!(view.is_none());
+            assert!(matches!(
+                report.live,
+                LiveLockState::Invalid {
+                    reason: LiveLockInvalidReason::NeitherFileNorShardTree
+                }
+            ));
+            let kind = &report.transactions[0].kind;
+            if malformed {
+                assert!(matches!(kind, ReshapeTransactionKind::Malformed { .. }));
+            } else {
+                assert!(matches!(kind, ReshapeTransactionKind::Prepared(state)
+                    if state.status == PreparedReshapeStatus::AmbiguousRecovery));
+            }
+            assert_eq!(clean_disposable_reshape_scratch(root).unwrap(), 0);
+            assert!(backup.is_file() && staged.is_dir());
+        }
     }
 
     /// A valid, durable `PREPARED` transaction record is itself proof
@@ -1064,73 +1153,52 @@ mod tests {
         ));
     }
 
-    /// Pins the exact race `load`'s optimized missing-path branch
-    /// must not lose: a reader observes the live path as genuinely
-    /// missing (the crash window after the first commit rename), then
-    /// a concurrent reshape runs its *entire* remaining commit --
-    /// second rename plus transaction cleanup -- before the reader
-    /// gets to `fail_if_pending_reshape`. Since that cleanup removes
-    /// the only evidence a reshape was ever pending, the reader's
-    /// `fail_if_pending_reshape` call sees nothing and could otherwise
-    /// fall straight through to `Ok(Lock::default())`
-    /// without ever re-checking whether the live path had come back.
-    /// Uses the test-only `set_load_missing_path_hook_for_test` seam to
-    /// land the race deterministically instead of depending on thread
-    /// scheduling.
+    /// Complete the reshape after the reader sees the missing live path
+    /// but before its transaction scan. Cleanup removes all evidence of the
+    /// first rename, so only a second observation can find the live lock.
+    fn finish_reshape_before_record_scan(root: &Path, lock: &Lock, levels: LockShardLevels) {
+        save(lock, root, LockShardLevels::FLAT).unwrap();
+        let (txn, staged) = prepare_and_commit_first_rename(
+            root,
+            &lock.ordered_entries(),
+            OnDiskShape::Flat,
+            OnDiskShape::Sharded(levels),
+        )
+        .unwrap();
+        let live = root.join("gat.lock");
+        assert!(!live.exists());
+        super::super::set_load_missing_path_hook_for_test(move || {
+            std::fs::rename(staged.expect("nonempty target"), live).unwrap();
+            std::fs::remove_dir_all(txn).unwrap();
+        });
+    }
+
     #[test]
     fn load_reobserves_the_live_path_if_a_reshape_completes_in_the_missing_path_window() {
         let tmp = tempfile::tempdir().unwrap();
         let lock = sample_lock();
-        save(
-            &lock,
-            tmp.path(),
-            crate::lock::LockShardLevels::new(0).unwrap(),
-        )
-        .unwrap();
+        finish_reshape_before_record_scan(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
+        assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
+        assert!(tmp.path().join("gat.lock").is_dir());
+    }
 
-        let (txn_dir, staging_path, backup_path) = write_prepared_txn(
-            tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
-        );
-        save_sharded(
-            &lock.ordered_entries(),
-            &staging_path,
-            LockShardLevels::new(2).unwrap(),
-        )
-        .unwrap();
-        let live_path = tmp.path().join("gat.lock");
-        // Reproduce the crash window: first commit rename already ran
-        // (old flat file moved aside to `backup_path`), second commit
-        // rename (`staging_path` -> live) hasn't happened yet -- the
-        // live path is genuinely missing right now, exactly what a
-        // reader's `is_file`/`is_dir` checks would observe.
-        std::fs::rename(&live_path, &backup_path).unwrap();
-        assert!(!live_path.exists());
+    #[test]
+    fn inspection_observes_the_promoted_lock_when_reshape_finishes_before_the_record_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = sample_lock();
+        let target = LockShardLevels::new(2).unwrap();
+        finish_reshape_before_record_scan(tmp.path(), &lock, target);
 
-        let txn_dir_for_hook = txn_dir;
-        let staging_path_for_hook = staging_path;
-        let live_path_for_hook = live_path.clone();
-        super::super::set_load_missing_path_hook_for_test(move || {
-            // The concurrent reshape finishes: promote the staged
-            // target into place, then fully clean up its transaction
-            // directory -- all before the paused reader resumes and
-            // calls `fail_if_pending_reshape`, which will therefore
-            // find nothing pending at all.
-            std::fs::rename(&staging_path_for_hook, &live_path_for_hook).unwrap();
-            std::fs::remove_dir_all(&txn_dir_for_hook).unwrap();
-        });
-
-        let reloaded = load(tmp.path()).unwrap();
-        assert_eq!(
-            oids(&reloaded),
-            oids(&lock),
-            "a reshape that completes inside the reader's missing-path window must be \
-             observed, not silently reported as an empty lock"
+        let (report, view) = inspect(tmp.path()).unwrap();
+        assert!(report.transactions.is_empty());
+        assert!(
+            matches!(report.live, LiveLockState::Valid { shard_levels, entries }
+            if shard_levels == target && entries == lock.entries.len())
         );
         assert!(
-            live_path.is_dir(),
-            "the reshape's completed sharded representation must be left in place"
+            view.unwrap()
+                .ordered_entries(None)
+                .eq(lock.entries.iter().map(Entry::as_borrowed))
         );
     }
 }

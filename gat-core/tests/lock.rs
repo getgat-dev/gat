@@ -1,5 +1,5 @@
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::{Entry, Lock, validated::ValidatedLockFile};
 use gat_core::oid::Oid;
 
 fn path(value: &str) -> GatPath {
@@ -115,7 +115,6 @@ fn prefix_removal_keeps_sibling_prefixes_distinct() {
 
 #[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
-    use gat_core::lock::validated::ValidatedLockFile;
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",
     ];
@@ -129,12 +128,9 @@ fn escaped_paths_roundtrip_in_decoded_order() {
     assert!(text.contains("a\"file"));
     assert_eq!(Lock::parse(&text).unwrap(), lock);
     let view = ValidatedLockFile::parse(&text).unwrap();
-    let mut cursor = view.rows();
+    let mut cursor = view.entries();
     for expected in &lock.entries {
-        assert_eq!(
-            cursor.next(),
-            Some((expected.path.as_borrowed(), expected.oid))
-        );
+        assert_eq!(cursor.next(), Some(expected.as_borrowed()));
     }
     assert!(cursor.next().is_none());
     let reversed = format!(
@@ -153,24 +149,23 @@ fn escaped_paths_roundtrip_in_decoded_order() {
 }
 
 #[test]
-fn malformed_file_never_invokes_callbacks() {
-    use gat_core::lock::validated::visit_rows_validated;
+fn every_file_view_rejects_malformed_rows_after_a_valid_prefix() {
     let oid = oid('a');
     for suffix in [
         format!("{oid}\ta\n"),
         format!("{oid}\ta.b\n{oid}\ta/b\n"),
         format!("{oid}\tz\\x2f\n"),
         format!("{oid}\t0\n"),
+        format!("{oid}\tz"),
+        format!("{}g\tz\n", "a".repeat(63)),
     ] {
         let text = format!("{}\n{oid}\ta\n{suffix}", gat_core::lock::VERSION);
+        assert!(ValidatedLockFile::parse(&text).is_err(), "{suffix:?}");
         assert!(
-            visit_rows_validated(
-                &text,
-                |_, _| panic!("selection before certification"),
-                |_| panic!("emission before certification")
-            )
-            .is_err()
+            ValidatedLockFile::parse_compact(&text).is_err(),
+            "{suffix:?}"
         );
+        assert!(ValidatedLockFile::from_owned(text).is_err(), "{suffix:?}");
     }
 }
 
@@ -191,8 +186,30 @@ fn writer_sorts_paths_and_escapes_with_the_v1_grammar() {
 }
 
 #[test]
+fn certified_oids_preserve_order_and_repeated_values() {
+    let lock = Lock {
+        entries: vec![
+            entry("a", 'c'),
+            entry("b\t", 'a'),
+            entry("c\n", 'c'),
+            entry("d", 'b'),
+        ],
+    };
+    let text = lock.to_string();
+    let view = ValidatedLockFile::parse(&text).unwrap();
+    assert_eq!(view.oids().len(), lock.entries.len());
+    assert!(view.oids().eq(lock.entries.iter().map(|entry| entry.oid)));
+
+    let ids = {
+        let source = lock.to_string();
+        ValidatedLockFile::parse(&source).unwrap().into_oids()
+    };
+    assert_eq!(ids.len(), lock.entries.len());
+    assert!(ids.eq(view.oids()));
+}
+
+#[test]
 fn certified_lookup_uses_decoded_paths_and_handles_missing_keys() {
-    use gat_core::lock::validated::ValidatedLockFile;
     let lock = Lock {
         entries: [
             "a\tfile",
@@ -212,7 +229,7 @@ fn certified_lookup_uses_decoded_paths_and_handles_missing_keys() {
     for expected in &lock.entries {
         assert_eq!(
             view.find(expected.path.as_str()),
-            Some((expected.path.as_borrowed(), expected.oid))
+            Some(expected.as_borrowed())
         );
     }
     for missing in [

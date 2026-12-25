@@ -36,12 +36,13 @@ use std::borrow::Cow;
 use std::collections::VecDeque;
 
 use super::{
-    Connection, DesiredRow, DesiredStateWrite, Entry, Result, StateResultExt, StateStore,
-    StateStoreError, decode_desired_row, descendant_range, params_from_iter, sql_chunk_size,
-    sql_placeholders,
+    Connection, DesiredStateWrite, Entry, Result, StateResultExt, StateStore, StateStoreError,
+    decode_desired_row, descendant_range, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 use gat_core::globs::GlobBound;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::validated::is_directory_prefix;
+use gat_core::lock::{EntryRef, LockEntry, LockShardId};
 use gat_core::selection::Selection;
 
 /// Which candidate rows the storage layer should retrieve, before any
@@ -109,25 +110,24 @@ pub enum DesiredWalk {
 impl DesiredWalk {
     // Both cursors must move strictly forward. Seeking to an unrelated
     // prefix could either revisit the current row or lose unrelated rows.
-    fn skipped_ancestor(self, path: &GatPath) -> Option<GatPath> {
+    fn skipped_ancestor(self, path: GatPathRef<'_>) -> Option<GatPath> {
         match self {
-            Self::SkipBelow(dir) if path != &dir && path.is_or_under(&dir) => Some(dir),
+            Self::SkipBelow(dir) if is_directory_prefix(dir.as_str(), path.as_str()) => Some(dir),
             _ => None,
         }
     }
 
-    /// Walk the paths of a loaded `lock` in their order, passing over what
-    /// `visit` skips. [`StateStore::walk_desired_paths`] is the same walk
-    /// over the store. Skipped paths are never decoded.
-    pub fn over_lock<E>(
-        lock: &gat_core::lock::Lock,
-        mut visit: impl FnMut(&GatPath) -> std::result::Result<Self, E>,
+    /// Walk in storage order, skipping consecutive descendants of each
+    /// requested directory. A later shard may visit that directory again.
+    pub fn over_paths<'a, E>(
+        paths: impl Iterator<Item = GatPathRef<'a>>,
+        mut visit: impl FnMut(GatPathRef<'a>) -> std::result::Result<Self, E>,
     ) -> std::result::Result<(), E> {
-        let mut entries = lock.entries.iter().peekable();
-        while let Some(entry) = entries.next() {
-            if let Some(directory) = visit(&entry.path)?.skipped_ancestor(&entry.path) {
-                while entries
-                    .next_if(|entry| entry.path.is_or_under(&directory))
+        let mut paths = paths.peekable();
+        while let Some(path) = paths.next() {
+            if let Some(directory) = visit(path)?.skipped_ancestor(path) {
+                while paths
+                    .next_if(|path| is_directory_prefix(directory.as_str(), path.as_str()))
                     .is_some()
                 {}
             }
@@ -180,6 +180,17 @@ impl<'a> DesiredQuery<'a> {
     pub fn exact(paths: impl IntoIterator<Item = &'a GatPath>) -> Self {
         Self {
             span: DesiredSpan::Exact(super::sorted_unique_paths(paths)),
+            residual: None,
+        }
+    }
+
+    /// Strict parents of `path`, borrowing each prefix from the same key.
+    pub(super) fn ancestors(path: &'a GatPath) -> Self {
+        let mut parents: Vec<_> = path.ancestors().skip(1).map(GatPathRef::as_str).collect();
+        // Each parent is a shorter prefix, so reversing gives unique keys in path order.
+        parents.reverse();
+        Self {
+            span: DesiredSpan::Exact(parents),
             residual: None,
         }
     }
@@ -552,6 +563,17 @@ pub(super) fn at_most_retired(conn: &Connection, limit: usize) -> Result<bool> {
     Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
 }
 
+/// Probe the live path index only as far as the caller's change set warrants.
+pub(super) fn at_most_desired(conn: &Connection, limit: usize) -> Result<bool> {
+    let mut probe =
+        conn.prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?;
+    Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
+}
+
+// The explicit non-flat predicate lets SQLite use the partial shard index
+// even though the shard ID is a parameter.
+const NONFLAT_SHARD_SQL: &str = "SELECT path, desired_oid FROM state
+    WHERE desired_shard_id = ?1 AND desired_shard_id <> 'gat.lock' ORDER BY path";
 const DESIRED_ALL_SQL: &str =
     "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
 const PRIMARY_ALL_SQL: &str =
@@ -593,11 +615,10 @@ fn exact_chunk_sql(chunk_len: usize) -> String {
     )
 }
 
-/// A `path`-ordered cursor over desired-state rows, produced by
-/// [`StateStore::with_desired_rows`]. Rows are decoded one at a
-/// time and already residual-filtered; nothing beyond one chunk of an
-/// exact lookup is ever held in memory, so a full traversal streams
-/// rather than materializing a `Vec<Entry>`/[`gat_core::lock::Lock`] first.
+/// A path-ordered, selection-filtered cursor from
+/// [`StateStore::with_desired_rows`]. A single range lends each row directly
+/// from its statement. Exact and union queries keep at most one page of
+/// selected entries per input stream.
 pub struct DesiredRows<'a> {
     source: RowSource<'a>,
     residual: Option<&'a Selection>,
@@ -637,7 +658,7 @@ struct ExactCursor<'a, P> {
     conn: &'a Connection,
     paths: Vec<P>,
     next: usize,
-    buffer: std::vec::IntoIter<DesiredRow>,
+    buffer: std::vec::IntoIter<Entry>,
 }
 
 impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
@@ -660,7 +681,7 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
 
     /// Fetch just one chunk, even if it is empty. In a union, the next
     /// range may sort before the following exact chunk.
-    fn fill(&mut self) -> Result<()> {
+    fn fill(&mut self, residual: Option<&Selection>) -> Result<()> {
         let end = (self.next + sql_chunk_size(1)).min(self.paths.len());
         let chunk = &self.paths[self.next..end];
         let sql = exact_chunk_sql(chunk.len());
@@ -670,23 +691,34 @@ impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
             .conn
             .prepare_cached(&sql)
             .state_context("preparing desired-state exact cursor")?;
-        let rows = stmt
+        let mut rows = stmt
             .query(params_from_iter(chunk.iter().map(AsRef::as_ref)))
             .state_context("querying desired-state exact rows")?;
-        self.buffer = decode_page(rows)?.into_iter();
+        let mut page = Vec::new();
+        while let Some(entry) = next_candidate(&mut rows)? {
+            if selected(entry, residual) {
+                page.push(entry.into());
+            }
+        }
+        self.buffer = page.into_iter();
         self.next = end;
         Ok(())
     }
 }
 
-fn decode_page(mut rows: rusqlite::Rows<'_>) -> Result<Vec<DesiredRow>> {
-    let mut decoded = Vec::new();
-    while let Some(row) = rows.next().state_context("reading desired-state row")? {
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_candidate_row_visited();
-        decoded.push(decode_desired_row(row)?);
-    }
-    Ok(decoded)
+/// Validate every candidate while its row is live, including rejected
+/// paths. Count storage reads here, independent of cursor buffering.
+fn next_candidate<'a>(rows: &'a mut rusqlite::Rows<'_>) -> Result<Option<EntryRef<'a>>> {
+    let Some(row) = rows.next().state_context("reading desired-state row")? else {
+        return Ok(None);
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::record_candidate_row_visited();
+    decode_desired_row(row).map(Some)
+}
+
+fn selected(entry: EntryRef<'_>, residual: Option<&Selection>) -> bool {
+    residual.is_none_or(|s| s.matches_str(entry.path.as_str()))
 }
 
 /// Page size for one bounded fetch of a union plan's range stream --
@@ -703,7 +735,7 @@ pub(super) const RANGE_STREAM_PAGE_ROWS: usize = 512;
 struct RangeStream<'a> {
     conn: &'a Connection,
     ranges: VecDeque<LexicalRange>,
-    buffer: std::vec::IntoIter<DesiredRow>,
+    buffer: std::vec::IntoIter<Entry>,
 }
 
 impl RangeStream<'_> {
@@ -715,7 +747,7 @@ impl RangeStream<'_> {
             .or_else(|| self.ranges.front().map(|range| range.lower.as_str()))
     }
 
-    fn fill(&mut self) -> Result<()> {
+    fn fill(&mut self, residual: Option<&Selection>) -> Result<()> {
         let range = &mut self.ranges[0];
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_sql_statement_prepared();
@@ -723,13 +755,23 @@ impl RangeStream<'_> {
             .conn
             .prepare_cached(DESIRED_RANGE_SQL)
             .state_context("preparing desired-state union range cursor")?;
-        let rows = stmt
+        let mut rows = stmt
             .query((&range.lower, &range.upper, RANGE_STREAM_PAGE_ROWS as i64))
             .state_context("querying desired-state union range rows")?;
-        let page = decode_page(rows)?;
-        if page.len() == RANGE_STREAM_PAGE_ROWS {
-            range.resume_after(page[RANGE_STREAM_PAGE_ROWS - 1].path.as_str());
-        } else {
+        let mut page = Vec::new();
+        let mut seen = 0;
+        while let Some(entry) = next_candidate(&mut rows)? {
+            seen += 1;
+            // The SQL limit counts candidates, even when the last row
+            // or the whole page is excluded.
+            if seen == RANGE_STREAM_PAGE_ROWS {
+                range.resume_after(entry.path.as_str());
+            }
+            if selected(entry, residual) {
+                page.push(entry.into());
+            }
+        }
+        if seen < RANGE_STREAM_PAGE_ROWS {
             self.ranges.pop_front();
         }
         self.buffer = page.into_iter();
@@ -755,7 +797,7 @@ impl<'a> UnionCursor<'a> {
         Self { ranges, exact }
     }
 
-    fn next_row(&mut self) -> Result<Option<DesiredRow>> {
+    fn next_row(&mut self, residual: Option<&Selection>) -> Result<Option<Entry>> {
         loop {
             // Recompare after every fetch: a missing key or empty range
             // can change which stream has the earlier lower bound.
@@ -768,12 +810,12 @@ impl<'a> UnionCursor<'a> {
                 if let Some(row) = self.ranges.buffer.next() {
                     return Ok(Some(row));
                 }
-                self.ranges.fill()?;
+                self.ranges.fill(residual)?;
             } else if exact.is_some() {
                 if let Some(row) = self.exact.buffer.next() {
                     return Ok(Some(row));
                 }
-                self.exact.fill()?;
+                self.exact.fill(residual)?;
             } else {
                 return Ok(None);
             }
@@ -787,46 +829,57 @@ impl DesiredRows<'_> {
     /// [`Selection`] rejects are skipped here rather than being handed to
     /// the caller, so storage narrowing can safely return a superset.
     #[allow(clippy::should_implement_trait)]
-    pub fn next(&mut self) -> Result<Option<DesiredRow>> {
-        loop {
-            let row = match &mut self.source {
-                RowSource::Empty => return Ok(None),
-                RowSource::Range(rows) => {
-                    match rows.next().state_context("reading desired-state row")? {
-                        None => return Ok(None),
-                        Some(row) => {
-                            #[cfg(any(test, feature = "test-support"))]
-                            test_support::record_candidate_row_visited();
-                            decode_desired_row(row)?
-                        }
-                    }
-                }
-                // `ExactCursor` and `RangeStream` already record
-                // each raw SQLite row as it is decoded off a statement, at
-                // actual storage-row consumption time rather than here --
-                // buffering a whole chunk/page ahead of yielding it as a
-                // logical row would otherwise let the counter understate
-                // (or mistime) how much storage work an early exit like
-                // `desired_any()` actually did.
-                RowSource::Exact(cursor) => {
-                    while cursor.buffer.as_slice().is_empty() && cursor.next < cursor.paths.len() {
-                        cursor.fill()?;
-                    }
-                    let Some(row) = cursor.buffer.next() else {
-                        return Ok(None);
-                    };
-                    row
-                }
-                RowSource::Union(cursor) => match cursor.next_row()? {
-                    None => return Ok(None),
-                    Some(row) => row,
-                },
-            };
-            match self.residual {
-                Some(selection) if !selection.matches(&row.path) => {}
-                _ => return Ok(Some(row)),
-            }
+    pub fn next(&mut self) -> Result<Option<Entry>> {
+        self.map_next(|entry: LockEntry<'_>| entry.into_owned())
+    }
+
+    /// Visit each selected entry, propagating only read errors.
+    pub fn for_each(self, mut visit: impl FnMut(LockEntry<'_>)) -> Result<()> {
+        self.try_for_each(|row| {
+            visit(row);
+            Ok(())
+        })
+    }
+
+    /// Visit each selected entry in order. A streaming statement lends
+    /// its current row. A buffered page can transfer ownership directly.
+    pub fn try_for_each<E>(
+        mut self,
+        mut visit: impl FnMut(LockEntry<'_>) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StateStoreError>,
+    {
+        while let Some(result) = self.map_next(&mut visit)? {
+            result?;
         }
+        Ok(())
+    }
+
+    /// Consume one selected row while a streaming path can still be borrowed.
+    pub(super) fn map_next<T>(
+        &mut self,
+        map: impl FnOnce(LockEntry<'_>) -> T,
+    ) -> Result<Option<T>> {
+        let entry = match &mut self.source {
+            RowSource::Empty => None,
+            RowSource::Range(rows) => {
+                while let Some(row) = next_candidate(rows)? {
+                    if selected(row, self.residual) {
+                        return Ok(Some(map(LockEntry::Borrowed(row))));
+                    }
+                }
+                return Ok(None);
+            }
+            RowSource::Exact(cursor) => {
+                while cursor.buffer.as_slice().is_empty() && cursor.next < cursor.paths.len() {
+                    cursor.fill(self.residual)?;
+                }
+                cursor.buffer.next()
+            }
+            RowSource::Union(cursor) => cursor.next_row(self.residual)?,
+        };
+        Ok(entry.map(|row| map(LockEntry::Owned(row))))
     }
 }
 
@@ -895,7 +948,7 @@ pub(super) fn desired_rows_on(conn: &Connection, query: DesiredQuery<'_>) -> Res
     with_desired_rows_on(conn, query, |mut rows| {
         let mut entries = Vec::new();
         while let Some(row) = rows.next()? {
-            entries.push(row.into_entry());
+            entries.push(row);
         }
         Ok(entries)
     })
@@ -907,7 +960,7 @@ pub(super) fn desired_rows_on(conn: &Connection, query: DesiredQuery<'_>) -> Res
 /// must never degrade into loading a matching row set just to ask
 /// `is_empty()`.
 pub(super) fn desired_any_on(conn: &Connection, query: DesiredQuery<'_>) -> Result<bool> {
-    with_desired_rows_on(conn, query, |mut rows| Ok(rows.next()?.is_some()))
+    with_desired_rows_on(conn, query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
 }
 
 /// One `COUNT(*)` over an `All` (`scope = None`) or `Scope` span, so a
@@ -948,7 +1001,7 @@ pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Re
         (DesiredSpan::Empty, _) => Ok(0),
         _ => with_desired_rows_on(conn, query, |mut rows| {
             let mut n: u64 = 0;
-            while rows.next()?.is_some() {
+            while rows.map_next(|_| ())?.is_some() {
                 n += 1;
             }
             Ok(n)
@@ -958,36 +1011,31 @@ pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Re
 
 impl StateStore {
     /// Walk desired paths in lexical order, seeking past skipped subtrees.
-    /// One read transaction keeps every seek on a coherent snapshot.
+    /// Reuse a pinned snapshot or open one read transaction for the whole walk.
     /// The callback must not write through this store or open another transaction.
-    /// Callback failures stop the walk and release the snapshot.
+    /// Callback failures stop the walk and release only a snapshot it opened.
     pub fn walk_desired_paths<E>(
         &self,
-        mut visit: impl FnMut(&GatPath) -> std::result::Result<DesiredWalk, E>,
+        mut visit: impl FnMut(GatPathRef<'_>) -> std::result::Result<DesiredWalk, E>,
     ) -> std::result::Result<(), E>
     where
         E: From<StateStoreError>,
     {
-        let snapshot = self
-            .conn
-            .unchecked_transaction()
-            .state_context("opening desired-path walk snapshot")
-            .map_err(E::from)?;
+        let snapshot = self.read_snapshot()?;
         {
-            let mut statement = snapshot
+            let mut statement = self
+                .conn
                 .prepare_cached(DESIRED_PATHS_FROM)
-                .state_context("preparing desired-path walk")
-                .map_err(E::from)?;
+                .state_context("preparing desired-path walk")?;
             let mut lower = String::new();
             'seek: loop {
                 let mut rows = statement
                     .query([lower.as_str()])
-                    .state_context("seeking in desired-path walk")
-                    .map_err(E::from)?;
+                    .state_context("seeking in desired-path walk")?;
                 while let Some(row) = rows.next().state_context("reading desired path")? {
                     let raw = super::text_column(row, 0).state_context("reading desired path")?;
-                    let path = super::decode_path(raw.to_owned(), "desired-state row")?;
-                    if let Some(directory) = visit(&path)?.skipped_ancestor(&path) {
+                    let path = super::decode_path_ref(raw, "desired-state row")?;
+                    if let Some(directory) = visit(path)?.skipped_ancestor(path) {
                         lower = descendant_range(directory.as_str()).1;
                         continue 'seek;
                     }
@@ -995,10 +1043,12 @@ impl StateStore {
                 break;
             }
         }
-        snapshot
-            .commit()
-            .state_context("closing desired-path walk snapshot")
-            .map_err(E::from)
+        if let Some(snapshot) = snapshot {
+            snapshot
+                .commit()
+                .state_context("closing desired-path walk snapshot")?;
+        }
+        Ok(())
     }
 
     /// The cursor-oriented core of desired-state reads: run `f` against a
@@ -1014,6 +1064,33 @@ impl StateStore {
         E: From<StateStoreError>,
     {
         with_desired_rows_on(&self.conn, query, f)
+    }
+
+    /// Lend the rows of one shard from the refreshed catalog in path order.
+    /// The flat shard covers the entire desired state.
+    pub fn visit_desired_shard(
+        &self,
+        id: LockShardId,
+        visit: impl FnMut(LockEntry<'_>),
+    ) -> Result<()> {
+        if id.is_flat() {
+            return self.with_desired_rows(DesiredQuery::all(), |rows| rows.for_each(visit));
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            test_support::record_desired_shard_call();
+            test_support::record_sql_statement_prepared();
+        }
+        let mut stmt = self
+            .conn
+            .prepare_cached(NONFLAT_SHARD_SQL)
+            .state_context("preparing desired shard query")?;
+        let id = super::CanonicalShardIdBuf::encode(id);
+        DesiredRows {
+            source: RowSource::range(&mut stmt, [id.as_str()])?,
+            residual: None,
+        }
+        .for_each(visit)
     }
 
     /// The collecting wrapper over [`Self::with_desired_rows`], for
@@ -1057,140 +1134,6 @@ impl DesiredStateWrite<'_> {
     }
 }
 
-/// One current-state row decoded during a full, shard-grouped traversal:
-/// the *stored* `desired_shard_id` a writer already placed this row
-/// under, next to its [`DesiredRow`]. Carrying the stored id (rather than
-/// recomputing it from `row.path` and a shard-depth argument) lets a full
-/// comparison group rows by shard without knowing or assuming the current
-/// shard depth.
-struct ShardedDesiredRow {
-    shard_id: crate::lock::LockShardId,
-    row: DesiredRow,
-}
-
-/// A full desired-state traversal, ordered by `(desired_shard_id, path)`
-/// using each row's already-stored shard id, produced by
-/// [`StateStore::with_nonflat_shard_groups`]. Rows are decoded and
-/// residual-filtered one at a time; [`Self::next_group`] then drains
-/// exactly one shard-id's worth of rows into a `Vec`, so a full
-/// current-vs-persisted comparison consumes one logical shard at a time
-/// instead of collecting every current row into a whole-state map first.
-pub struct CurrentShardGroups<'a> {
-    rows: rusqlite::Rows<'a>,
-    residual: Option<&'a Selection>,
-    pending: Option<ShardedDesiredRow>,
-    shard_ids: super::ShardIdDecoder,
-}
-
-impl CurrentShardGroups<'_> {
-    fn next_row(&mut self) -> Result<Option<ShardedDesiredRow>> {
-        loop {
-            let Some(row) = self
-                .rows
-                .next()
-                .state_context("reading desired-state row")?
-            else {
-                return Ok(None);
-            };
-            let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
-            let path: String = row.get(1).state_context("reading desired-state row")?;
-            let raw = shard_value
-                .as_str_or_null()
-                .map_err(rusqlite::Error::from)
-                .state_context("reading desired-state row")?
-                .ok_or_else(|| StateStoreError::InvalidRow {
-                    detail: format!("desired-state row {path:?} has no desired_shard_id"),
-                })?;
-            let shard_id = self.shard_ids.decode(raw)?;
-            let row = ShardedDesiredRow {
-                shard_id,
-                row: super::decode_desired_row_raw(
-                    path,
-                    super::blob_column(row, 2).state_context("reading desired-state row")?,
-                )?,
-            };
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_candidate_row_visited();
-            match self.residual {
-                Some(selection) if !selection.matches(&row.row.path) => {}
-                _ => return Ok(Some(row)),
-            }
-        }
-    }
-
-    /// The next shard-id group in `(shard_id, path)` order: every
-    /// consecutive row sharing one `shard_id`, or `None` once the
-    /// traversal is exhausted. Only that one group's rows are buffered;
-    /// the first row of the next group is held in `pending` rather than
-    /// discarded, so calling this repeatedly drains the whole traversal
-    /// without ever holding two groups' rows at once.
-    pub fn next_group(&mut self) -> Result<Option<(crate::lock::LockShardId, Vec<DesiredRow>)>> {
-        let first = match self.pending.take() {
-            Some(row) => row,
-            None => match self.next_row()? {
-                None => return Ok(None),
-                Some(row) => row,
-            },
-        };
-        let shard_id = first.shard_id;
-        let mut entries = vec![first.row];
-        loop {
-            match self.next_row()? {
-                None => break,
-                Some(row) if row.shard_id == shard_id => entries.push(row.row),
-                Some(row) => {
-                    self.pending = Some(row);
-                    break;
-                }
-            }
-        }
-        Ok(Some((shard_id, entries)))
-    }
-}
-
-// The partial index also contains retired rows. Seek directly to the
-// non-null keys and retain the predicate SQLite needs to select the index.
-const NONFLAT_GROUPS_SQL: &str = "SELECT desired_shard_id, path, desired_oid FROM state
-    WHERE desired_shard_id IS NOT NULL AND desired_shard_id <> 'gat.lock'
-    ORDER BY desired_shard_id, path";
-
-impl StateStore {
-    /// Open a shard-grouped traversal for a non-flat current lock (see
-    /// `CurrentShardGroups`), optionally residual-filtered by
-    /// `selection`. Used only for an unscoped comparison: a scoped read
-    /// already narrows through [`Self::with_desired_rows`] and stays
-    /// bounded by the scope, so it has no need for this shard-ordered
-    /// full scan.
-    pub fn with_nonflat_shard_groups<T, E>(
-        &self,
-        residual: Option<&Selection>,
-        f: impl FnOnce(CurrentShardGroups<'_>) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E>
-    where
-        E: From<StateStoreError>,
-    {
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_current_shard_groups_call();
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_sql_statement_prepared();
-        let mut stmt = self
-            .conn
-            .prepare(NONFLAT_GROUPS_SQL)
-            .state_context("preparing full shard-grouped desired-state cursor")
-            .map_err(E::from)?;
-        let rows = stmt
-            .query([])
-            .state_context("opening full shard-grouped desired-state cursor")
-            .map_err(E::from)?;
-        f(CurrentShardGroups {
-            rows,
-            residual,
-            pending: None,
-            shard_ids: super::ShardIdDecoder::default(),
-        })
-    }
-}
-
 /// Test-only structural instrumentation for the desired-state access
 /// plans this module chooses between: not timing benchmarks,
 /// but counters a test can assert against to catch a regression back
@@ -1208,7 +1151,7 @@ pub mod test_support {
     thread_local! {
         static SQL_STATEMENTS_PREPARED: Cell<usize> = const { Cell::new(0) };
         static DESIRED_ROWS_CALLS: Cell<usize> = const { Cell::new(0) };
-        static CURRENT_SHARD_GROUPS_CALLS: Cell<usize> = const { Cell::new(0) };
+        static DESIRED_SHARD_CALLS: Cell<usize> = const { Cell::new(0) };
         static CANDIDATE_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
         static EXISTING_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
         static REMOVE_PATHS_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -1294,21 +1237,16 @@ pub mod test_support {
         DESIRED_ROWS_CALLS.with(|c| c.set(c.get() + 1));
     }
 
-    pub fn record_current_shard_groups_call() {
-        CURRENT_SHARD_GROUPS_CALLS.with(|c| c.set(c.get() + 1));
+    pub fn record_desired_shard_call() {
+        DESIRED_SHARD_CALLS.with(|c| c.set(c.get() + 1));
     }
 
     pub fn record_candidate_row_visited() {
         CANDIDATE_ROWS_VISITED.with(|c| c.set(c.get() + 1));
     }
 
-    /// Record one already-persisted `state` row read by
-    /// `StateStore::find_directory_conflict`
-    /// (either its sparse per-path candidate lookups or its bulk ordered
-    /// merge-walk) -- distinct from [`record_sql_statement_prepared`],
-    /// since a single statement can still stream an unbounded number of
-    /// rows: a test asserting "sparse for a small changed set" must
-    /// count rows actually visited, not just statements prepared.
+    /// Count rows examined during directory conflict checks. A single
+    /// SQL statement can still read the entire desired mirror.
     pub fn record_existing_row_visited() {
         EXISTING_ROWS_VISITED.with(|c| c.set(c.get() + 1));
     }
@@ -1352,18 +1290,14 @@ pub mod test_support {
         )
     }
 
-    /// `(sql_statements_prepared, with_desired_rows calls,
-    /// with_nonflat_shard_groups calls, desired candidate rows visited,
-    /// existing rows visited by
-    /// ``find_directory_conflict``)` on this thread so far -- a test takes
-    /// a reading before and after the call under test and asserts on the
-    /// delta, rather than on an absolute count shared across the whole
-    /// test binary.
+    /// Per-thread counts of SQL statements, desired row walks, non-flat
+    /// shard queries, candidate rows and indexed rows examined for directory
+    /// conflicts. Tests compare snapshots across one operation.
     pub fn snapshot() -> (usize, usize, usize, usize, usize) {
         (
             SQL_STATEMENTS_PREPARED.with(Cell::get),
             DESIRED_ROWS_CALLS.with(Cell::get),
-            CURRENT_SHARD_GROUPS_CALLS.with(Cell::get),
+            DESIRED_SHARD_CALLS.with(Cell::get),
             CANDIDATE_ROWS_VISITED.with(Cell::get),
             EXISTING_ROWS_VISITED.with(Cell::get),
         )
@@ -1466,14 +1400,11 @@ mod tests {
     fn both_cursors_ignore_skips_outside_the_current_subtree() {
         let paths = ["a", "a.txt", "a/b", "b", "c"];
         let (_tmp, store) = store_with(&paths);
-        let lock = gat_core::lock::Lock {
-            entries: paths.iter().map(|name| entry(name, 1)).collect(),
-        };
         for from_store in [false, true] {
             let mut visited = Vec::new();
-            let mut visit = |path: &GatPath| -> Result<DesiredWalk> {
+            let mut visit = |path: GatPathRef<'_>| -> Result<DesiredWalk> {
                 assert!(visited.len() < paths.len(), "cursor went backwards");
-                visited.push(path.to_string());
+                visited.push(path.as_str().to_owned());
                 Ok(DesiredWalk::SkipBelow(gp(match path.as_str() {
                     "a" => "a",
                     "a.txt" => "c",
@@ -1483,10 +1414,27 @@ mod tests {
             if from_store {
                 store.walk_desired_paths(&mut visit).unwrap();
             } else {
-                DesiredWalk::over_lock(&lock, &mut visit).unwrap();
+                let paths = paths
+                    .into_iter()
+                    .map(|s| GatPathRef::parse_canonical(s).unwrap());
+                DesiredWalk::over_paths(paths, &mut visit).unwrap();
             }
             assert_eq!(visited, paths);
         }
+    }
+
+    #[test]
+    fn walk_reuses_and_preserves_a_pinned_snapshot_across_seeks() {
+        let (tmp, reader) = store_with(&["a/one", "a/two", "z"]);
+        reader.pin_snapshot().unwrap();
+        let mut writer = StateStore::open(&Repo::at(tmp.path().to_path_buf())).unwrap();
+        writer
+            .upsert_desired_for_test(&[entry("b", 4)], LockShardLevels::FLAT)
+            .unwrap();
+
+        assert_eq!(walk_skipping(&reader, &["a"]), ["a/one", "z"]);
+        reader.release_snapshot().unwrap();
+        assert_eq!(walk_skipping(&reader, &["a"]), ["a/one", "b", "z"]);
     }
 
     #[test]
@@ -1927,6 +1875,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ancestor_query_visits_only_strict_parents_in_path_order() {
+        let (_tmp, store) = store_with(&["a", "a.b", "a/b", "a/b/c", "a/b/c/d", "a/bb"]);
+        let visited = candidate_rows_visited_delta(|| {
+            let target = gp("a/b/c");
+            let query = DesiredQuery::ancestors(&target);
+            assert_eq!(paths(store.desired_rows(query).unwrap()), ["a", "a/b"]);
+            assert!(
+                !store
+                    .desired_any(DesiredQuery::ancestors(&gp("a")))
+                    .unwrap()
+            );
+        });
+        assert_eq!(visited, 2);
+    }
+
     /// An exact lookup longer than one `IN (...)` chunk must still yield
     /// every requested row exactly once, in global `path` order -- chunking
     /// is an implementation detail of the access path, not a visible
@@ -2026,6 +1990,27 @@ mod tests {
             plan.exact,
             vec!["README.bin".to_string(), "data".to_string()]
         );
+    }
+
+    #[test]
+    fn union_range_resumes_after_a_fully_rejected_page_without_owning_it() {
+        use gat_core::lock::test_probes::owned_entries;
+
+        let mut names: Vec<_> = (0..RANGE_STREAM_PAGE_ROWS)
+            .map(|i| format!("dir/{i:04}.txt"))
+            .collect();
+        names.extend(["dir/last.bin".to_owned(), "other.txt".to_owned()]);
+        let refs: Vec<_> = names.iter().map(String::as_str).collect();
+        let (_tmp, store) = store_with(&refs);
+        let filter = selection(None, &["**/*.bin"], &[]);
+        let query = DesiredQuery::from_candidate_bounds([
+            CandidateBound::prefix("dir/"),
+            CandidateBound::exact("other.txt"),
+        ])
+        .with_residual(&filter);
+        let before = owned_entries();
+        assert_eq!(paths(store.desired_rows(query).unwrap()), ["dir/last.bin"]);
+        assert_eq!(owned_entries() - before, 1);
     }
 
     #[test]
@@ -2466,6 +2451,68 @@ mod tests {
     }
 
     #[test]
+    fn visits_borrow_streamed_rows_and_move_buffered_entries() -> Result<()> {
+        use gat_core::lock::test_probes::owned_entries;
+
+        let (_tmp, store) = store_with(&["a.bin", "b.txt", "c.bin"]);
+        let filter = selection(None, &["*.bin"], &[]);
+        let selected = DesiredQuery::all().with_residual(&filter);
+        let before = owned_entries();
+        let mut ids = Vec::new();
+        store.with_desired_rows(selected.clone(), |rows| -> Result<()> {
+            rows.try_for_each(|row| {
+                ids.push(row.as_borrowed().oid);
+                Ok(())
+            })
+        })?;
+        assert_eq!(ids, [Oid::from_bytes([1; 32]), Oid::from_bytes([3; 32])]);
+        assert_eq!(store.desired_count(selected)?, 2);
+        assert_eq!(owned_entries(), before);
+
+        let keys = [gp("a.bin"), gp("c.bin")];
+        let mut retained = Vec::new();
+        store.with_desired_rows(DesiredQuery::exact(&keys), |rows| -> Result<()> {
+            rows.try_for_each(|row| {
+                retained.push(row.into_owned());
+                Ok(())
+            })
+        })?;
+        assert_eq!(retained, [entry("a.bin", 1), entry("c.bin", 3)]);
+        assert_eq!(owned_entries() - before, keys.len());
+        Ok(())
+    }
+
+    #[test]
+    fn row_visits_stop_at_the_first_error_and_validate_before_filtering() {
+        let (_tmp, store) = store_with(&["a.bin", "z.txt"]);
+        store
+            .conn
+            .execute(
+                "UPDATE state SET path = 'z/../bad.txt' WHERE path = 'z.txt'",
+                [],
+            )
+            .unwrap();
+        let filter = selection(None, &["*.bin"], &[]);
+        let query = DesiredQuery::all().with_residual(&filter);
+        let visited = candidate_rows_visited_delta(|| {
+            let result: Result<()> = store.with_desired_rows(query.clone(), |rows| {
+                rows.try_for_each(|_| {
+                    Err(StateStoreError::InvalidRow {
+                        detail: "stop".into(),
+                    })
+                })
+            });
+            assert!(
+                matches!(result, Err(StateStoreError::InvalidRow { detail }) if detail == "stop")
+            );
+        });
+        assert_eq!(visited, 1);
+        let result: Result<()> =
+            store.with_desired_rows(query, |rows| rows.try_for_each(|_| Ok(())));
+        assert!(matches!(result, Err(StateStoreError::InvalidRow { .. })));
+    }
+
+    #[test]
     fn desired_any_stops_at_the_first_row_and_reports_emptiness() {
         let (_tmp, store) = store_with(&["data/a.bin"]);
         assert!(store.desired_any(DesiredQuery::scope(&gp("data"))).unwrap());
@@ -2639,74 +2686,62 @@ mod tests {
         (tmp, store)
     }
 
-    /// A full shard-grouped traversal must yield every row exactly once,
-    /// grouped so that every row in one group shares the same *stored*
-    /// `desired_shard_id`, groups themselves in ascending shard-id order,
-    /// and rows within a group in `path` order -- the ordering the
-    /// same-shape merge in `commands::compare` depends on.
     #[test]
-    fn current_shard_groups_partitions_rows_by_their_stored_shard_id() {
-        let all: Vec<&str> = vec![
-            "data/aaa.bin",
-            "data/bbb.bin",
-            "data/ccc.bin",
-            "other/ddd.bin",
-            "other/eee.bin",
-            "z.bin",
-        ];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(2).unwrap());
-
-        let groups = store
-            .with_nonflat_shard_groups(
-                None,
-                |mut groups| -> Result<Vec<(crate::lock::LockShardId, Vec<DesiredRow>)>> {
-                    let mut out = Vec::new();
-                    while let Some((id, entries)) = groups.next_group()? {
-                        out.push((id, entries));
-                    }
-                    Ok(out)
-                },
-            )
+    fn touched_shards_and_streaming_queries_report_the_same_invalid_path() {
+        let levels = LockShardLevels::new(1).unwrap();
+        let (_tmp, store) = store_sharded_with(&["a.bin"], levels);
+        let id = LockShardId::for_path(&gp("a.bin"), levels);
+        store
+            .conn
+            .execute("UPDATE state SET path = '../bad.bin'", [])
             .unwrap();
-
-        // Groups are in ascending shard-id order.
-        let ids: Vec<crate::lock::LockShardId> = groups.iter().map(|(id, _)| *id).collect();
-        let mut sorted_ids = ids.clone();
-        sorted_ids.sort();
-        assert_eq!(ids, sorted_ids);
-
-        // Every row appears exactly once, and lands in the group its
-        // stored `desired_shard_id` says it should.
-        let mut seen: Vec<String> = Vec::new();
-        for (id, entries) in &groups {
-            let mut prev: Option<&str> = None;
-            for e in entries {
-                assert_eq!(
-                    LockShardId::for_path(&e.path, LockShardLevels::new(2).unwrap()),
-                    *id
-                );
-                if let Some(prev) = prev {
-                    assert!(
-                        prev < e.path.as_str(),
-                        "rows within a group must be path-ordered"
-                    );
-                }
-                prev = Some(e.path.as_str());
-                seen.push(e.path.to_string());
-            }
-        }
-        seen.sort();
-        let mut expected: Vec<_> = all.iter().map(std::string::ToString::to_string).collect();
-        expected.sort();
-        assert_eq!(seen, expected);
+        let streamed = store.desired_rows(DesiredQuery::all()).unwrap_err();
+        let single = store
+            .visit_desired_shard(id, |_| panic!("invalid path escaped"))
+            .unwrap_err();
+        assert_eq!(streamed.to_string(), single.to_string());
+        let touched = store
+            .desired_rows_by_shard_ids(&std::collections::BTreeSet::from([id]))
+            .unwrap_err();
+        assert!(matches!(streamed, StateStoreError::InvalidRow { .. }));
+        assert_eq!(streamed.to_string(), touched.to_string());
     }
 
     #[test]
-    fn shard_groups_seek_past_retired_rows_without_sorting() {
+    fn desired_shard_visits_only_its_rows_in_path_order_and_borrows_every_path() {
+        let paths: Vec<_> = (0..512).rev().map(|n| format!("p/{n:03}")).collect();
+        let refs: Vec<_> = paths.iter().map(String::as_str).collect();
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+            let (_tmp, store) = store_sharded_with(&refs, levels);
+            let mut expected = std::collections::BTreeMap::new();
+            for path in paths.iter().rev() {
+                let id = LockShardId::for_path(&gp(path), levels);
+                expected
+                    .entry(id)
+                    .or_insert_with(Vec::new)
+                    .push(path.as_str());
+            }
+            for (id, group) in expected {
+                let mut expected = group.into_iter();
+                store
+                    .visit_desired_shard(id, |row| {
+                        let LockEntry::Borrowed(entry) = row else {
+                            panic!("a streaming shard query must lend its paths")
+                        };
+                        assert_eq!(Some(entry.path.as_str()), expected.next());
+                    })
+                    .unwrap();
+                assert_eq!(expected.next(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn desired_shard_seeks_past_retired_rows_without_sorting() {
         use rusqlite::StatementStatus::{Sort, VmStep};
 
-        let (_tmp, store) =
-            store_sharded_with(&["live"], crate::lock::LockShardLevels::new(1).unwrap());
+        let levels = LockShardLevels::new(1).unwrap();
+        let (_tmp, store) = store_sharded_with(&["live"], levels);
         store
             .conn
             .execute_batch(
@@ -2715,63 +2750,13 @@ mod tests {
              SELECT printf('old-%05d', i), zeroblob(32) FROM n",
             )
             .unwrap();
-        let mut stmt = store.conn.prepare(NONFLAT_GROUPS_SQL).unwrap();
-        let first: String = stmt.query_row([], |row| row.get(1)).unwrap();
+        let id = LockShardId::for_path(&gp("live"), levels);
+        let mut stmt = store.conn.prepare(NONFLAT_SHARD_SQL).unwrap();
+        let first: String = stmt
+            .query_row([id.to_canonical_string()], |row| row.get(0))
+            .unwrap();
         assert_eq!(first, "live");
         assert_eq!(stmt.get_status(Sort), 0);
         assert!(stmt.get_status(VmStep) < 1000);
-    }
-
-    /// A residual [`Selection`] must be applied to every row a
-    /// shard-grouped traversal yields, exactly like [`DesiredRows`].
-    #[test]
-    fn current_shard_groups_applies_the_residual_selection() {
-        let all: Vec<&str> = vec!["data/a.bin", "data/b.txt", "other/c.bin"];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(1).unwrap());
-        let selection = selection(None, &["**/*.bin"], &[]);
-
-        let paths: Vec<String> = store
-            .with_nonflat_shard_groups(Some(&selection), |mut groups| -> Result<Vec<String>> {
-                let mut out = Vec::new();
-                while let Some((_, entries)) = groups.next_group()? {
-                    out.extend(entries.into_iter().map(|e| e.path.to_string()));
-                }
-                Ok(out)
-            })
-            .unwrap();
-        let mut paths = paths;
-        paths.sort();
-        assert_eq!(paths, vec!["data/a.bin", "other/c.bin"]);
-    }
-
-    /// The parse-once-per-group cache introduced for this cursor must
-    /// never let a malformed `desired_shard_id` slip through: since
-    /// `ShardIdDecoder` only reuses the previous row's typed
-    /// id when the raw spelling still matches it, a spelling change --
-    /// including a change *into* garbage -- always re-parses and fails
-    /// immediately, rather than being silently reused from the last
-    /// good group or skipped.
-    #[test]
-    fn current_shard_groups_fails_on_the_first_row_of_a_malformed_shard_group() {
-        let all: Vec<&str> = vec!["data/aaa.bin", "data/bbb.bin", "other/ccc.bin"];
-        let (_tmp, store) = store_sharded_with(&all, crate::lock::LockShardLevels::new(2).unwrap());
-        store
-            .conn
-            .execute(
-                "UPDATE state SET desired_shard_id = 'not-a-shard-id' WHERE path = 'other/ccc.bin'",
-                [],
-            )
-            .unwrap();
-
-        let err = store
-            .with_nonflat_shard_groups(None, |mut groups| -> Result<()> {
-                while groups.next_group()?.is_some() {}
-                Ok(())
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, StateStoreError::InvalidRow { .. }),
-            "expected an InvalidRow failure, got {err:?}"
-        );
     }
 }

@@ -100,11 +100,29 @@ impl<'a> GatPathRef<'a> {
         })
     }
 
+    /// Whether this path equals the prefix or lies below it.
+    #[must_use]
+    pub fn is_or_under(self, prefix: &GatPath) -> bool {
+        relative_path(self.as_str(), prefix.as_str()).is_some()
+    }
+
     /// Copies a certified path once, without validating it again.
     #[must_use]
     #[inline]
     pub fn to_owned(self) -> GatPath {
         GatPath(self.0.to_owned())
+    }
+}
+
+impl<'a> From<&'a GatPath> for GatPathRef<'a> {
+    fn from(path: &'a GatPath) -> Self {
+        path.as_borrowed()
+    }
+}
+
+impl From<GatPathRef<'_>> for GatPath {
+    fn from(path: GatPathRef<'_>) -> Self {
+        path.to_owned()
     }
 }
 
@@ -210,7 +228,7 @@ impl GatPath {
     /// include `data.bin`.
     #[must_use]
     pub fn is_or_under(&self, prefix: &Self) -> bool {
-        self.strip_prefix(prefix).is_some()
+        self.as_borrowed().is_or_under(prefix)
     }
 
     /// Borrows the component-relative suffix, or `Root` for an exact match.

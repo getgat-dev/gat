@@ -91,8 +91,8 @@ use crate::repository_layout::RepositoryLayout;
 use crate::sql::{
     for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
 };
-use gat_core::lexical_path::GatPath;
-use gat_core::lock::{CanonicalDesiredIdentity, Entry, Lock};
+use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::{CanonicalDesiredIdentity, Entry, EntryRef, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::cell::RefCell;
@@ -150,7 +150,7 @@ pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult,
+    MaterializationPreparationError, MountMutationSession, MountReplayResult, PinnedDesired,
     PreparedMaterialization, PreparedRepositoryMove,
 };
 #[cfg(any(test, feature = "test-support"))]
@@ -430,7 +430,7 @@ impl std::fmt::Debug for MaterializedRow {
 fn decode_row_raw(path: String, oid: &[u8], proof: Option<&[u8]>) -> Result<MaterializedRow> {
     let path = decode_path(path, "materialized-state row")?;
     Ok(MaterializedRow {
-        oid: decode_oid(oid, &path, "materialized-state row")?,
+        oid: decode_oid(oid, path.as_borrowed(), "materialized-state row")?,
         path,
         proof: proof.and_then(decode_stat_proof),
     })
@@ -452,10 +452,27 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
 /// Ordered shard queries encounter consecutive rows with the same spelling.
 /// Cache only the last certified ID, and revalidate every spelling change.
 #[derive(Default)]
-struct ShardIdDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
+struct ShardRowDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
 
-impl ShardIdDecoder {
-    fn decode(&mut self, raw: &str) -> Result<LockShardId> {
+impl ShardRowDecoder {
+    /// Touched-shard publication selects the shard ID, canonical path
+    /// and desired object ID, in that order.
+    fn decode<'a>(&mut self, row: &'a rusqlite::Row<'_>) -> Result<(LockShardId, EntryRef<'a>)> {
+        let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
+        let path = text_column(row, 1).state_context("reading desired-state row")?;
+        let raw = shard_value
+            .as_str_or_null()
+            .map_err(rusqlite::Error::from)
+            .state_context("reading desired-state row")?
+            .ok_or_else(|| StateStoreError::InvalidRow {
+                detail: format!("desired-state row {path:?} has no desired_shard_id"),
+            })?;
+        let id = self.decode_id(raw)?;
+        let oid = blob_column(row, 2).state_context("reading desired-state row")?;
+        Ok((id, decode_desired_row_raw(path, oid)?))
+    }
+
+    fn decode_id(&mut self, raw: &str) -> Result<LockShardId> {
         if let Some((previous, id)) = &self.0
             && previous.as_bytes() == raw.as_bytes()
         {
@@ -474,22 +491,32 @@ impl ShardIdDecoder {
 /// own `map_err` (mirrors [`decode_shard_id`]'s role for shard IDs).
 /// `context` names the column/row kind being decoded (e.g.
 /// `"materialized-state row"`, `"directory-conflict row"`) for the
-/// resulting error detail. Takes ownership of the SQLite-provided
-/// `String` rather than borrowing, since every caller already holds an
-/// owned value fresh out of `rusqlite`.
+/// resulting error detail.
 pub(crate) fn decode_path(raw: String, context: &str) -> Result<GatPath> {
-    GatPath::from_canonical_string(raw).map_err(|source| StateStoreError::InvalidRow {
-        detail: format!("{context} has invalid path: {source}"),
-    })
+    GatPath::from_canonical_string(raw).map_err(|source| invalid_path(context, source))
 }
 
-fn decode_oid(bytes: &[u8], path: &GatPath, context: &str) -> Result<Oid> {
+fn decode_path_ref<'a>(raw: &'a str, context: &str) -> Result<GatPathRef<'a>> {
+    GatPathRef::parse_canonical(raw).map_err(|source| invalid_path(context, source))
+}
+
+fn invalid_path(
+    context: &str,
+    source: gat_core::lexical_path::LexicalPathError,
+) -> StateStoreError {
+    StateStoreError::InvalidRow {
+        detail: format!("{context} has invalid path: {source}"),
+    }
+}
+
+fn decode_oid(bytes: &[u8], path: GatPathRef<'_>, context: &str) -> Result<Oid> {
     bytes
         .try_into()
         .map(Oid::from_bytes)
         .map_err(|_| StateStoreError::InvalidRow {
             detail: format!(
-                "{context} {path:?}: invalid oid length {} (expected 32 bytes)",
+                "{context} {:?}: invalid oid length {} (expected 32 bytes)",
+                path.as_str(),
                 bytes.len()
             ),
         })
@@ -545,16 +572,16 @@ fn decode_materialized_row(row: &rusqlite::Row<'_>) -> Result<MaterializedRow> {
     decode_row_raw(path, oid, proof)
 }
 
-fn decode_desired_row(row: &rusqlite::Row<'_>) -> Result<DesiredRow> {
-    let path = row.get(0).state_context("reading desired-state row")?;
+fn decode_desired_row<'a>(row: &'a rusqlite::Row<'_>) -> Result<EntryRef<'a>> {
+    let path = text_column(row, 0).state_context("reading desired-state row")?;
     let oid = blob_column(row, 1).state_context("reading desired-state row")?;
     decode_desired_row_raw(path, oid)
 }
 
-fn decode_desired_row_raw(path: String, oid: &[u8]) -> Result<DesiredRow> {
-    let path = decode_path(path, "desired-state row")?;
-    Ok(DesiredRow {
-        oid: decode_oid(oid, &path, "desired-state row")?,
+fn decode_desired_row_raw<'a>(path: &'a str, oid: &[u8]) -> Result<EntryRef<'a>> {
+    let path = decode_path_ref(path, "desired-state row")?;
+    Ok(EntryRef {
+        oid: decode_oid(oid, path, "desired-state row")?,
         path,
     })
 }
@@ -587,28 +614,6 @@ fn load_materialized_rows<P: rusqlite::Params>(
         entries.push(decode_materialized_row(row)?);
     }
     Ok(entries)
-}
-
-/// One decoded desired-state row: a canonical path and a native [`Oid`].
-/// [`Self::into_entry`] moves both fields into the lock interchange type
-/// without allocating or converting the OID to hexadecimal text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DesiredRow {
-    pub path: GatPath,
-    pub oid: Oid,
-}
-
-impl DesiredRow {
-    /// Converts to the [`Entry`] interchange form, only where one is
-    /// actually needed (e.g. writing `gat.lock`, comparing against
-    /// another `Entry`-shaped source).
-    #[must_use]
-    pub fn into_entry(self) -> Entry {
-        Entry {
-            path: self.path,
-            oid: self.oid,
-        }
-    }
 }
 
 /// One explicit desired-state write transaction, used by sharded `gat rm` and
@@ -696,38 +701,16 @@ impl StateStore {
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
     /// connection can write again.
-    pub(crate) fn release_snapshot(&self) -> Result<()> {
+    fn release_snapshot(&self) -> Result<()> {
         self.conn
             .execute_batch("ROLLBACK")
             .state_context("releasing desired-state snapshot")
     }
 
-    /// Begin a deferred read transaction on this connection and
-    /// immediately touch the `state` table, pinning the WAL snapshot this
-    /// connection sees to exactly the commit that existed at the moment
-    /// this call returns -- every later read through `self` (including
-    /// [`Self::desired_rows`]/[`Self::with_desired_rows`] called much
-    /// later) observes that same generation, never a newer one a
-    /// concurrent mount mutation commits afterward.
-    ///
-    /// A plain (non-transactional) connection has no snapshot at all --
-    /// each individual `SELECT` sees whatever is newest at the moment it
-    /// runs, so a `store` captured alongside an older `config` could still
-    /// read newer desired rows if a mount mutation committed in between
-    /// capture and read. Pinning here, while the caller still holds the
-    /// `RepoLock` that guarantees no mutation is concurrently committing
-    /// (the engine's coherent snapshot acquisition barrier does this),
-    /// makes `config` and every later read from this store provably the
-    /// same repository generation for the rest of this store's lifetime.
-    ///
-    /// Once pinned, `self` must only be used for reads: a write would try
-    /// to upgrade this held read transaction, and `SQLite` fails such a
-    /// write with `SQLITE_BUSY_SNAPSHOT` as soon as any concurrent commit
-    /// has landed since the snapshot was taken. Dropping `self` without an
-    /// explicit `COMMIT`/`ROLLBACK` is safe -- `SQLite` implicitly rolls the
-    /// open (read-only, so no-op) transaction back when the connection
-    /// closes.
-    pub fn pin_snapshot(&self) -> Result<()> {
+    /// Read once under the repository lock to pin this connection to the
+    /// just-refreshed generation. A deferred transaction alone still lets
+    /// a later writer commit before the first read establishes the snapshot.
+    fn pin_snapshot(&self) -> Result<()> {
         self.conn
             .execute_batch("BEGIN DEFERRED")
             .state_context("beginning a pinned desired-state snapshot")?;
@@ -771,6 +754,16 @@ impl StateStore {
     /// connections can create WAL coordination files.
     pub fn open_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
         Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_ONLY)
+    }
+
+    /// Pin an existing, read-only ledger to the generation visible under the
+    /// caller's repository lock. Missing or uninitialized state stays absent.
+    pub fn open_pinned_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        let store = Self::open_if_exists(repo)?;
+        if let Some(store) = &store {
+            store.pin_snapshot()?;
+        }
+        Ok(store)
     }
 
     /// Cache repair can work without a ledger, including a database that
@@ -928,6 +921,19 @@ mod tests {
     }
 
     #[test]
+    fn shard_decoder_revalidates_a_changed_spelling() {
+        let mut decoder = ShardRowDecoder::default();
+        let valid = "gat.lock/aa.tsv";
+        let id = LockShardId::parse_canonical(valid).unwrap();
+        assert_eq!(decoder.decode_id(valid).unwrap(), id);
+        assert_eq!(decoder.decode_id(valid).unwrap(), id);
+        assert!(matches!(
+            decoder.decode_id("gat.lock/az.tsv"),
+            Err(StateStoreError::InvalidRow { .. })
+        ));
+    }
+
+    #[test]
     fn cache_repair_checks_for_a_busy_writer_without_holding_a_transaction() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_owned());
@@ -974,7 +980,7 @@ mod tests {
         let root = repo.resolve_cache_root(None);
         let batch = root.deferred_client().repair_files(
             repo.worktree_client().source(),
-            &[&entries],
+            &[&entries.each_ref().map(Entry::as_borrowed)],
             Some(&store),
             |_| panic!("a failed query cannot complete a search"),
         );
@@ -1530,7 +1536,7 @@ mod tests {
                     |mut rows| -> Result<Vec<Entry>> {
                         let mut collected = Vec::new();
                         while let Some(row) = rows.next()? {
-                            collected.push(row.into_entry());
+                            collected.push(row);
                         }
                         Ok(collected)
                     },
@@ -1889,6 +1895,7 @@ mod tests {
             let shape_lock = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
 
             crate::lock::flat_publish_test_support::reset_flat_shard_publish_counters();
+            let owned = gat_core::lock::test_probes::owned_entries();
             store
                 .publish_desired_move::<DesiredPublishTestError>(
                     &repo,
@@ -1898,6 +1905,11 @@ mod tests {
                 )
                 .unwrap();
             if depth == 0 {
+                assert_eq!(
+                    gat_core::lock::test_probes::owned_entries(),
+                    owned,
+                    "the writer should encode every path directly from the SQLite cursor"
+                );
                 assert_eq!(
                     crate::lock::flat_publish_test_support::flat_shard_publish_calls(),
                     1

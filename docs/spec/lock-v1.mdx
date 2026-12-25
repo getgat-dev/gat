@@ -181,6 +181,15 @@ Flat versus sharded layout, valid shard depth, and accepted line-ending differen
 do not affect equivalence. Semantic comparisons SHOULD compare maps rather than raw
 bytes; [gat diff](/commands/diff) provides this comparison.
 
+Gat validates both complete inputs before reporting a comparison, including
+unchanged shards and paths outside the selection. A previous validation
+applies to the same immutable Git snapshot when the validation rules,
+layout, and complete mapping from shard IDs to blob IDs match. With one
+validated snapshot, Gat checks every changed file before filtering.
+Removing paths cannot introduce conflicts. For new paths, Gat can reuse
+the earlier validation if the file names and directory prefixes cannot
+overlap. Inconclusive checks require an exact comparison of the paths.
+
 ## Three-way merge
 
 Merge independently for each path in the union of ancestor, ours, and theirs.

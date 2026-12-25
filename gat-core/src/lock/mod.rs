@@ -7,6 +7,7 @@
 //! narrow [`validated`] facade.
 
 mod codec;
+mod diff;
 /// Canonical byte serialization for resident and streaming destinations.
 pub mod encoding;
 mod error;
@@ -16,7 +17,8 @@ mod reader;
 mod shard;
 
 pub(crate) use codec::EscapedPath;
-pub use codec::{Entry, Lock, VERSION};
+pub use codec::{Entry, EntryBuffer, EntryRef, Lock, LockEntry, VERSION};
+pub use diff::{ChangedRow, LockDiff, RowChange, Unchanged};
 pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
 pub use identity::{
     CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,
@@ -37,13 +39,13 @@ pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsE
 /// ```
 pub mod validated {
     pub use super::codec::{
-        OrderedEntries, entry_from_validated_parts, exceeds_directory_upper_bound,
-        is_directory_prefix, validate_sorted_paths, visit_rows_validated,
+        OrderedEntries, exceeds_directory_upper_bound, is_directory_prefix, validate_entry_windows,
+        validate_sorted_paths,
     };
+    pub use super::merge::merge_validated_files;
     pub use super::reader::ValidatedLockFile;
 
-    /// Compute the shard identity for row text whose canonical path form was
-    /// already proven by this facade's parser/visitor contract.
+    /// Compute the shard identity for a canonical path from a [`ValidatedLockFile`].
     ///
     /// This hashes the borrowed row directly, avoiding a temporary
     /// [`crate::lexical_path::GatPath`] allocation in storage readers.

@@ -3,7 +3,7 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use crate::presentation::UserLine;
 use gat_command::MountError;
-use gat_engine::MountSourceErrorKind;
+use gat_engine::{LockFailureKind, MountSourceErrorKind};
 
 fn mount_scope_diagnostic(
     code: ErrorCode,
@@ -28,10 +28,10 @@ impl From<MountError> for Failure {
             MountError::RootOwnedAssets { ref path } => Self::expected(
                 Diagnostic::new(
                     ErrorCode::MountOwnedPath,
-                    "That target already holds root-owned assets",
+                    "The mount target conflicts with a root-owned path",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint("Choose a target without existing root-owned paths in `gat.lock`."),
+                .with_hint("Choose a target with no root-owned file at, above, or below it in `gat.lock`."),
             ),
             MountError::NotFound { ref name } => Self::expected(
                 Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")
@@ -165,9 +165,19 @@ impl From<MountError> for Failure {
                     ),
                     err,
                 ),
-                MountSourceErrorKind::ClonePrepare
-                | MountSourceErrorKind::CloneFetch
-                | MountSourceErrorKind::CloneCheckout => {
+                MountSourceErrorKind::LoadLock(kind) => {
+                    let mut diagnostic = super::super::repository::repository_access_diagnostic(
+                        gat_engine::RepositoryAccessFailureKind::Lock(kind),
+                    )
+                    .with_detail("The affected lock belongs to the mount source repository.");
+                    if kind == LockFailureKind::Corrupt {
+                        diagnostic = diagnostic.without_hints().with_hint(
+                            "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
+                        );
+                    }
+                    Self::with_source(diagnostic, err)
+                }
+                MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
                     let url = crate::redaction::RedactedUrl::render(location.as_location_str());
                     Self::with_source(
                         Diagnostic::new(
@@ -406,6 +416,14 @@ mod tests {
             (
                 MountSourceErrorKind::OpenRepository,
                 ErrorCode::FilesystemUnavailable,
+            ),
+            (
+                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Corrupt),
+                ErrorCode::StateCorrupt,
+            ),
+            (
+                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Unavailable),
+                ErrorCode::StateUnavailable,
             ),
             (
                 MountSourceErrorKind::LoadConfig,

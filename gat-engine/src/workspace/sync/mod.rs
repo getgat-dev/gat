@@ -15,7 +15,7 @@
 //!   before a transfer. Only `execute` changes files and their recorded OIDs.
 //! - `desired_index` keeps the `SQLite` mirror of `gat.lock` current.
 
-pub(crate) mod desired_index;
+mod desired_index;
 mod error;
 mod execute;
 mod follow_up;
@@ -31,10 +31,9 @@ use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressActivity;
 use gat_core::progress::ProgressHandle;
-use gat_io::LockStore;
+use gat_io::{LockStore, ValidatedLock};
 
-#[cfg(any(test, feature = "test-support"))]
-pub use desired_index::RefreshResult;
+pub use desired_index::refresh as refresh_desired_index;
 pub(crate) use error::Result;
 pub use error::{
     CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncError, SyncErrorKind,
@@ -43,20 +42,6 @@ pub use error::{
 pub use pass::{SyncPass, SyncTransfers};
 
 use gat_io::StateStore;
-
-/// Refresh the desired-state mirror from the checked-out `gat.lock`.
-///
-/// # Errors
-///
-/// Fails when the repository lock cannot be acquired, `gat.lock` is
-/// unreadable or invalid, or the state database fails.
-#[doc(hidden)]
-pub fn refresh_desired_index(
-    repo: &Repo,
-    store: &mut StateStore,
-) -> Result<desired_index::RefreshResult> {
-    desired_index::refresh(repo, store)
-}
 
 /// How hard `plan` checks a working-tree file against the materialized
 /// state before deciding to replace/remove it.
@@ -667,8 +652,16 @@ fn sync_local(
     progress: Option<SyncProgress<'_>>,
 ) -> Result<(SyncOutcome, Option<FileCredits>)> {
     if opts.dry_run {
-        return plan_dry_run(operation, opts, progress.map(|p| p.files))
-            .map(|outcome| (outcome, None));
+        let (repo, snapshot, session) = operation.split_for_sync();
+        let progress = progress.map(|p| p.files);
+        let outcome = PreviewState::open(repo, progress)?.plan(
+            snapshot.config(),
+            snapshot.cache_root(),
+            session,
+            opts,
+            progress,
+        )?;
+        return Ok((outcome, None));
     }
     apply_sync(operation, opts, progress, 0)
 }
@@ -690,66 +683,84 @@ fn apply_sync(
     }
 }
 
-/// `--dry-run`'s read-only path: it never registers cache usage, creates or
-/// writes the materialized-state database, or persists a desired-mirror
-/// refresh. Missing or uninitialized state counts as empty. Supported older
-/// schemas are read in place. The desired side comes from a fresh `gat.lock`.
-fn plan_dry_run(
-    operation: &mut crate::operation::Operation<'_>,
-    opts: &SyncOptions,
-    progress: Option<&gat_core::progress::ProgressHandle>,
-) -> Result<SyncOutcome> {
-    let (repo, snapshot, session) = operation.split_for_sync();
-    let cfg = snapshot.config();
-    let cache_root = snapshot.cache_root();
-    let merge_window = session.limits().sync.merge_window;
+/// A preview never creates or refreshes the desired mirror. Missing or
+/// uninitialized state counts as empty. Supported older schemas are read in place.
+pub(crate) struct PreviewState<'repo> {
+    repo: &'repo Repo,
+    store: Option<StateStore>,
+    desired_lock: ValidatedLock,
+}
 
-    set_phase(progress, ProgressActivity::LoadingMaterializedState);
-    let store = StateStore::open_if_exists(repo.layout())?;
-    // `gat system repair state` can rebuild the materialized ledger without
-    // proving it reflects the working tree and records that in the database.
-    // While the flag is set, trust-state reconciliation must validate.
-    let policy = opts
-        .policy
-        .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
-    set_phase(progress, ProgressActivity::LoadingTrackedState);
-    let desired_lock = LockStore::load_repository(repo.layout())?;
-    set_phase(progress, ProgressActivity::ValidatingWorkingTree);
-    // Tally while streaming: collecting a plan would retain one action per
-    // selected path (every path under `--rematerialize`) just to count it.
-    let checkout = store
-        .as_ref()
-        .map(|store| plan::Checkout::with_lock(store, &opts.selection, Some(&desired_lock)));
-    let mut sink = execute::DryRunPlanSink::new(repo);
-    if policy.validation() == Validation::Validate
-        && let Some(view) = &checkout
-    {
-        sink = sink.with_spellings(&view.spellings);
+impl<'repo> PreviewState<'repo> {
+    pub(crate) fn open(repo: &'repo Repo, progress: Option<&ProgressHandle>) -> Result<Self> {
+        set_phase(progress, ProgressActivity::LoadingMaterializedState);
+        let store = StateStore::open_pinned_if_exists(repo.layout())?;
+        set_phase(progress, ProgressActivity::LoadingTrackedState);
+        let desired_lock = LockStore::read_repository(repo.layout())?;
+        Ok(Self {
+            repo,
+            store,
+            desired_lock,
+        })
     }
-    session
-        .cache_session_mut()
-        .sync_scoped_cache(cache_root, |cache| {
-            plan::plan_into_sink(
-                repo,
-                cache,
-                plan::DesiredSource::Lock {
-                    checkout: checkout.as_ref(),
-                    lock: &desired_lock,
-                },
-                &opts.selection,
-                policy,
-                merge_window,
-                &mut PlanTarget {
-                    force: opts.force,
-                    sink: &mut sink,
-                    progress: progress.map(SyncProgress::all),
-                },
-            )
-        })?;
-    set_phase(progress, ProgressActivity::PlanningChanges);
-    let mut outcome = sink.finish()?;
-    outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock)?;
-    Ok(outcome)
+
+    pub(crate) fn plan(
+        self,
+        cfg: &gat_core::config::Config,
+        cache_root: &gat_io::CacheRoot,
+        session: &mut crate::session::Session,
+        opts: &SyncOptions,
+        progress: Option<&ProgressHandle>,
+    ) -> Result<SyncOutcome> {
+        let Self {
+            repo,
+            store,
+            desired_lock,
+        } = self;
+        let merge_window = session.limits().sync.merge_window;
+        // `gat system repair state` can rebuild the materialized ledger without
+        // proving it reflects the working tree and records that in the database.
+        // While the flag is set, trust-state reconciliation must validate.
+        let policy = opts
+            .policy
+            .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
+        set_phase(progress, ProgressActivity::ValidatingWorkingTree);
+        // Tally while streaming: collecting a plan would retain one action per
+        // selected path (every path under `--rematerialize`) just to count it.
+        let checkout = store
+            .as_ref()
+            .map(|store| plan::Checkout::with_lock(store, &opts.selection, Some(&desired_lock)));
+        let mut sink = execute::DryRunPlanSink::new(repo);
+        if policy.validation() == Validation::Validate
+            && let Some(view) = &checkout
+        {
+            sink = sink.with_spellings(&view.spellings);
+        }
+        session
+            .cache_session_mut()
+            .sync_scoped_cache(cache_root, |cache| {
+                plan::plan_into_sink(
+                    repo,
+                    cache,
+                    plan::DesiredSource::Lock {
+                        checkout: checkout.as_ref(),
+                        lock: &desired_lock,
+                    },
+                    &opts.selection,
+                    policy,
+                    merge_window,
+                    &mut PlanTarget {
+                        force: opts.force,
+                        sink: &mut sink,
+                        progress: progress.map(SyncProgress::all),
+                    },
+                )
+            })?;
+        set_phase(progress, ProgressActivity::PlanningChanges);
+        let mut outcome = sink.finish()?;
+        outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock)?;
+        Ok(outcome)
+    }
 }
 
 /// Opens the state store, refreshes its desired mirror once, and proves the
@@ -765,9 +776,9 @@ fn open_revalidated_store(
     set_phase(progress, ProgressActivity::LoadingMaterializedState);
     let mut store = StateStore::open(repo.layout())?;
     set_phase(progress, ProgressActivity::LoadingTrackedState);
-    let refreshed = desired_index::refresh(repo, &mut store)?;
+    let identity = refresh_desired_index(repo, &mut store)?.identity();
     guard
-        .require_desired_identity(refreshed.desired_identity)
+        .require_desired_identity(identity)
         .map_err(crate::repository_state::DesiredRevisionError::from)?;
     Ok(store)
 }
@@ -976,6 +987,54 @@ mod tests {
         SyncOptions {
             policy: ReconciliationPolicy::TrustState,
             ..Default::default()
+        }
+    }
+
+    #[test]
+    fn preview_owns_only_selected_entries_while_gitignore_sees_every_path() {
+        use gat_core::lexical_path::GatSubpath;
+        use gat_core::lock::{Entry, Lock, LockShardLevels, test_probes};
+        use gat_core::selection::Selection;
+
+        for depth in [0, 1, 2] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let oid = test_fixtures::ingest(&repo, &b"cached"[..]).oid;
+            let lock = Lock {
+                entries: ["a.bin", "data/a\t.bin", "data/b.bin", "z.bin"]
+                    .map(|path| Entry {
+                        path: GatPath::parse_canonical(path).unwrap(),
+                        oid,
+                    })
+                    .into(),
+            };
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                &lock,
+                LockShardLevels::new(depth).unwrap(),
+            )
+            .unwrap();
+
+            for (scope, count) in [("none", 0), ("a.bin", 1), ("data", 2)] {
+                let selection = Selection::from_scope_patterns(
+                    GatSubpath::normalize(scope).unwrap(),
+                    vec![],
+                    vec![],
+                );
+                let before = test_probes::owned_entries();
+                let outcome = sync(
+                    &repo,
+                    &SyncOptions {
+                        dry_run: true,
+                        selection,
+                        ..trust_state_opts()
+                    },
+                )
+                .unwrap();
+                assert_eq!(outcome.materialized, count);
+                assert_eq!(test_probes::owned_entries() - before, count);
+                assert_eq!(outcome.gitignore.unwrap().count, lock.entries.len());
+            }
         }
     }
 

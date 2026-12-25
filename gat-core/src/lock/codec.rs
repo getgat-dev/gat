@@ -1,14 +1,13 @@
-//! `gat.lock`'s pure semantic model: the digest-first lock-v1 codec,
-//! canonical-path/OID row validation, strictly ordered row
-//! visitors, and the [`Entry`]/[`Lock`] value types themselves, together
-//! with every mutation ([`Lock::upsert`], [`Lock::remove_prefix`], ...)
-//! that only ever touches already-parsed in-memory state.
+//! The [`Entry`] and [`Lock`] types, in-memory mutations, and path validation
+//! shared by the lock-v1 reader and resident locks.
 //!
 //! Nothing here touches a filesystem, `SQLite`, or any other I/O boundary.
 //! Flat/sharded persistence, crash-safe reshape, and stat-proven identity
 //! observation are owned by `gat-io`.
 
-use crate::lock::error::{LockDomainError, Result};
+use crate::lock::error::{LockDomainError, MalformedRowReason, Result};
+use std::cmp::Ordering;
+
 pub const VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
 /// Canonical control-only escaping for an unquoted lock path.
@@ -35,24 +34,140 @@ pub struct Entry {
     pub oid: crate::oid::Oid,
 }
 
-/// Materialize an owned entry from a certified canonical path and decoded OID.
-/// The borrowed path is copied only at this boundary. Kept inlinable for
-/// storage readers that materialize each selected row across the crate boundary.
+/// A lock entry borrowing its canonical path, with the decoded object ID inline.
+/// Convert to [`Entry`] only when the path must outlive the input.
 ///
 /// ```compile_fail
-/// use gat_core::lock::validated::entry_from_validated_parts;
+/// use gat_core::lock::EntryRef;
 /// use gat_core::oid::Oid;
-/// entry_from_validated_parts("../outside", Oid::from_bytes([0; 32]));
+/// EntryRef { path: "../outside", oid: Oid::from_bytes([0; 32]) };
 /// ```
-#[must_use]
-#[inline]
-pub fn entry_from_validated_parts(
-    path: crate::lexical_path::GatPathRef<'_>,
-    oid: crate::oid::Oid,
-) -> Entry {
-    Entry {
-        path: path.to_owned(),
-        oid,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EntryRef<'a> {
+    pub path: crate::lexical_path::GatPathRef<'a>,
+    pub oid: crate::oid::Oid,
+}
+
+/// Retain borrowed rows in insertion order without allocating a string
+/// per path. This buffer makes no ordering or whole-lock guarantees.
+#[derive(Debug, Default)]
+pub struct EntryBuffer {
+    paths: String,
+    rows: Vec<(usize, crate::oid::Oid)>,
+}
+
+impl<'a> FromIterator<EntryRef<'a>> for EntryBuffer {
+    fn from_iter<I: IntoIterator<Item = EntryRef<'a>>>(entries: I) -> Self {
+        let mut rows = Self::new();
+        for entry in entries {
+            rows.push(entry);
+        }
+        rows
+    }
+}
+
+impl EntryBuffer {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            paths: String::new(),
+            rows: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.rows.is_empty()
+    }
+
+    pub fn push(&mut self, entry: EntryRef<'_>) {
+        self.paths.push_str(entry.path.as_str());
+        self.rows.push((self.paths.len(), entry.oid));
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(move |(index, &(end, oid))| {
+                let start = if index == 0 {
+                    0
+                } else {
+                    self.rows[index - 1].0
+                };
+                // Only complete canonical paths can enter through push.
+                let name = &self.paths[start..end];
+                EntryRef {
+                    path: crate::lexical_path::GatPathRef::from_validated(name),
+                    oid,
+                }
+            })
+    }
+}
+
+impl Entry {
+    #[must_use]
+    pub fn as_borrowed(&self) -> EntryRef<'_> {
+        EntryRef {
+            path: self.path.as_borrowed(),
+            oid: self.oid,
+        }
+    }
+}
+
+impl From<EntryRef<'_>> for Entry {
+    #[inline]
+    fn from(entry: EntryRef<'_>) -> Self {
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_probes::record_owned_entry();
+        Self {
+            path: entry.path.to_owned(),
+            oid: entry.oid,
+        }
+    }
+}
+
+/// A tracked entry from a validated file or the desired index.
+/// Consumers inspect either source by reference and take ownership
+/// only when a path must outlive its source.
+#[derive(Debug)]
+pub enum LockEntry<'a> {
+    Borrowed(EntryRef<'a>),
+    Owned(Entry),
+}
+
+impl LockEntry<'_> {
+    #[must_use]
+    pub fn as_borrowed(&self) -> EntryRef<'_> {
+        match self {
+            Self::Borrowed(entry) => *entry,
+            Self::Owned(entry) => entry.as_borrowed(),
+        }
+    }
+
+    #[must_use]
+    pub fn into_owned(self) -> Entry {
+        match self {
+            Self::Borrowed(entry) => entry.into(),
+            Self::Owned(entry) => entry,
+        }
+    }
+}
+
+impl From<Entry> for LockEntry<'_> {
+    fn from(entry: Entry) -> Self {
+        Self::Owned(entry)
+    }
+}
+
+impl<'a> From<EntryRef<'a>> for LockEntry<'a> {
+    fn from(entry: EntryRef<'a>) -> Self {
+        Self::Borrowed(entry)
     }
 }
 
@@ -90,6 +205,14 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
         && path.starts_with(ancestor)
 }
 
+// Compare through the end of the shorter name. A tie proves one name is
+// a prefix of the other. The byte span may split a UTF-8 character in the
+// longer name, so it cannot be sliced as a string.
+fn compare_prefix(left: &str, right: &str) -> Ordering {
+    let len = left.len().min(right.len());
+    left.as_bytes()[..len].cmp(&right.as_bytes()[..len])
+}
+
 /// Whether `path >= format!("{ancestor}0")` -- i.e. `path` has reached or
 /// passed `ancestor`'s exclusive directory-descendant upper bound (see
 /// [`validate_sorted_paths`]) -- computed by comparing
@@ -98,29 +221,14 @@ pub fn is_directory_prefix(ancestor: &str, path: &str) -> bool {
 /// candidates during ordered directory-conflict checks.
 #[must_use]
 pub fn exceeds_directory_upper_bound(path: &str, ancestor: &str) -> bool {
-    let a = ancestor.as_bytes();
-    let p = path.as_bytes();
-    let common = a.len().min(p.len());
-    match p[..common].cmp(&a[..common]) {
-        std::cmp::Ordering::Less => false,
-        std::cmp::Ordering::Greater => true,
-        std::cmp::Ordering::Equal => p.get(a.len()).is_some_and(|&next| next >= b'0'),
+    match compare_prefix(path, ancestor) {
+        Ordering::Less => false,
+        Ordering::Greater => true,
+        Ordering::Equal => path
+            .as_bytes()
+            .get(ancestor.len())
+            .is_some_and(|&next| next >= b'0'),
     }
-}
-
-/// Certify every row and whole-file invariant before invoking either callback.
-pub fn visit_rows_validated(
-    text: &str,
-    mut select: impl FnMut(&str, crate::oid::Oid) -> Result<bool>,
-    mut visit: impl FnMut(Entry) -> Result<()>,
-) -> Result<()> {
-    let view = super::reader::ValidatedLockFile::parse(text)?;
-    for (path, oid) in view.rows() {
-        if select(path.as_str(), oid)? {
-            visit(entry_from_validated_parts(path, oid))?;
-        }
-    }
-    Ok(())
 }
 
 /// Fails on a duplicate or a `/`-delimited directory-prefix conflict among
@@ -128,8 +236,8 @@ pub fn visit_rows_validated(
 /// have a tracked file *and* tracked descendants under it at once). `paths`
 /// must already be in `str` order (as `GatPath` order is).
 ///
-/// Retains string-prefix candidates, including non-adjacent ancestors such as
-/// `a`, `a-`, `a/b`; each candidate is pushed and popped at most once.
+/// In the sequence `a`, `a-`, `a/b`, the validator remembers `a` across
+/// the intervening `a-`. Each candidate is pushed and popped at most once.
 ///
 /// # Errors
 ///
@@ -140,37 +248,125 @@ pub fn visit_rows_validated(
 ///
 /// If `paths` is not in `str` order, which would let conflicts go undetected.
 pub fn validate_sorted_paths<'a>(paths: impl Iterator<Item = &'a str>) -> Result<()> {
-    let mut previous: Option<&str> = None;
-    let mut candidates: Vec<&str> = Vec::new();
+    let mut previous = None;
+    let mut order = PathOrder::default();
     for path in paths {
         if let Some(previous) = previous {
-            if previous == path {
-                return Err(LockDomainError::DuplicatePath {
-                    path: path.to_owned(),
-                    line: None,
-                }
-                .into());
-            }
-            assert!(previous < path, "paths must be in `str` order");
-            while candidates.last().is_some_and(|p| !path.starts_with(p)) {
-                candidates.pop();
-            }
-            if previous.len() < path.len() && path.starts_with(previous) {
-                candidates.push(previous);
-            }
-            if let Some(&ancestor) = candidates.last()
-                && path.as_bytes().get(ancestor.len()) == Some(&b'/')
-            {
-                return Err(LockDomainError::DirectoryPrefixConflict {
-                    ancestor: ancestor.to_owned(),
-                    descendant: path.to_owned(),
-                }
-                .into());
-            }
+            order.check_next(previous, path, None)?;
         }
         previous = Some(path);
     }
     Ok(())
+}
+
+/// Check the global order of decoded lock entries arriving in fallible
+/// batches. Retain just the previous name and its possible parent lengths.
+///
+/// # Errors
+///
+/// Propagates batch failures and rejects duplicates, out-of-order names,
+/// and file/directory conflicts, including across batch boundaries.
+pub fn validate_entry_windows<E>(
+    windows: impl Iterator<Item = std::result::Result<Vec<Entry>, E>>,
+) -> std::result::Result<(), E>
+where
+    E: From<super::LockError>,
+{
+    let mut order = PathOrder::default();
+    let mut previous = None::<crate::lexical_path::GatPath>;
+    let mut row = 0;
+    for window in windows {
+        for entry in window? {
+            row += 1;
+            if let Some(previous) = &previous {
+                order.check_next(previous.as_str(), entry.path.as_str(), Some(row))?;
+            }
+            previous = Some(entry.path);
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct PathOrder {
+    // Every candidate is a prefix of the previous path. Its byte length
+    // suffices even when the reader's escape arena moves between rows.
+    prefixes: Vec<usize>,
+}
+
+impl PathOrder {
+    /// Check consecutive paths. File input has a line number and can be
+    /// unordered. Resident callers guarantee sorted input.
+    #[allow(
+        clippy::inline_always,
+        reason = "keep the common case of unrelated names in the row loop"
+    )]
+    #[inline(always)]
+    pub(super) fn check_next(
+        &mut self,
+        previous: &str,
+        path: &str,
+        line: Option<usize>,
+    ) -> Result<()> {
+        let prefix_order = compare_prefix(previous, path);
+        match prefix_order.then_with(|| previous.len().cmp(&path.len())) {
+            Ordering::Equal => {
+                return Err(LockDomainError::DuplicatePath {
+                    path: path.to_owned(),
+                    line,
+                }
+                .into());
+            }
+            Ordering::Greater => {
+                let line = line.expect("paths must be in `str` order");
+                return Err(LockDomainError::MalformedRow {
+                    line,
+                    reason: MalformedRowReason::UnorderedPath {
+                        path: path.to_owned(),
+                    },
+                }
+                .into());
+            }
+            Ordering::Less => {}
+        }
+        // Only the longest matching prefix needs checking. Any shorter
+        // candidate already matched the same next byte in the previous row.
+        let bytes = path.as_bytes();
+        let extends_previous = prefix_order.is_eq();
+        let len = if extends_previous {
+            previous.len()
+        } else {
+            while self
+                .prefixes
+                .last()
+                .is_some_and(|&len| !bytes.starts_with(&previous.as_bytes()[..len]))
+            {
+                self.prefixes.pop();
+            }
+            let Some(&len) = self.prefixes.last() else {
+                return Ok(());
+            };
+            len
+        };
+
+        // Strict ordering guarantees a byte after the prefix. A byte below
+        // '/' leaves room for descendants. A byte above '/' rules them out.
+        match bytes[len].cmp(&b'/') {
+            Ordering::Equal => {
+                return Err(LockDomainError::DirectoryPrefixConflict {
+                    ancestor: previous[..len].to_owned(),
+                    descendant: path.to_owned(),
+                }
+                .into());
+            }
+            Ordering::Less if extends_previous => self.prefixes.push(len),
+            Ordering::Greater if !extends_previous => {
+                self.prefixes.pop();
+            }
+            _ => {}
+        }
+        Ok(())
+    }
 }
 
 /// A reusable path-ordered view. Only unordered input needs a reference
@@ -232,10 +428,7 @@ impl Lock {
     pub fn parse(text: &str) -> Result<Self> {
         let view = super::reader::ValidatedLockFile::parse(text)?;
         Ok(Self {
-            entries: view
-                .rows()
-                .map(|(path, oid)| entry_from_validated_parts(path, oid))
-                .collect(),
+            entries: view.entries().map(Entry::from).collect(),
         })
     }
 
@@ -336,6 +529,34 @@ impl std::fmt::Display for Lock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn buffered_entries_preserve_names_and_order_across_reads() {
+        let entries = [entry("z", 1), entry("tab\t/é", 2), entry("a", 3)];
+        let rows: EntryBuffer = entries.iter().map(Entry::as_borrowed).collect();
+        assert!(!rows.is_empty());
+        assert_eq!(rows.len(), entries.len());
+        assert_eq!(rows.entries().nth(1), Some(entries[1].as_borrowed()));
+        assert!(rows.entries().eq(entries.iter().map(Entry::as_borrowed)));
+    }
+
+    #[test]
+    fn path_order_retains_only_reachable_directory_prefixes() {
+        let mut order = PathOrder::default();
+        order.check_next("a", "a-", None).unwrap();
+        order.check_next("a-", "a--", None).unwrap();
+        assert_eq!(order.prefixes, [1, 2]);
+
+        // "a-/" is behind the cursor, but "a/" is still ahead.
+        order.check_next("a--", "a-0", None).unwrap();
+        assert_eq!(order.prefixes, [1]);
+        order.check_next("a-0", "a-01", None).unwrap();
+        assert_eq!(order.prefixes, [1]);
+
+        order.check_next("a-01", "a0", None).unwrap();
+        order.check_next("a0", "a0é", None).unwrap();
+        assert!(order.prefixes.is_empty());
+    }
 
     fn entry(path: &str, byte: u8) -> Entry {
         Entry {

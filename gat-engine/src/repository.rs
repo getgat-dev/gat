@@ -296,6 +296,19 @@ struct CapturedConfig {
     revision: Option<gat_io::ConfigRevision>,
 }
 
+/// Effective policy plus the scope documents that established it. Add
+/// retains this while it releases the configuration lock to ingest files.
+pub(crate) struct PinnedConfig {
+    pub(crate) effective: Config,
+    revisions: [Option<gat_io::ConfigRevision>; 3],
+}
+
+impl PinnedConfig {
+    pub(crate) fn require_current(&self, repo: &Repository) -> Result<(), RepositoryError> {
+        repo.check_config_revisions(self.revisions.each_ref().map(Option::as_ref))
+    }
+}
+
 impl ConfigLayers {
     const fn index(scope: ConfigScope) -> usize {
         match scope {
@@ -330,6 +343,14 @@ impl ConfigLayers {
         let mut config = Config::merge_layers(self.layers.map(|layer| layer.config));
         self.overrides.apply_to(&mut config);
         validate_effective(config)
+    }
+
+    pub(crate) fn into_pinned(mut self) -> Result<PinnedConfig, RepositoryError> {
+        let revisions = self.layers.each_mut().map(|layer| layer.revision.take());
+        Ok(PinnedConfig {
+            effective: self.into_effective()?,
+            revisions,
+        })
     }
 
     pub fn candidate_effective(
@@ -436,7 +457,8 @@ impl Repository {
         Ok(RepositoryMutationAccess { _lock: lock })
     }
 
-    fn require_desired_revision(
+    /// The caller must hold repository mutation authority through the change.
+    pub(crate) fn require_desired_revision(
         &self,
         expected: &crate::repository_state::DesiredRevision,
     ) -> Result<(), crate::repository_state::DesiredRevisionError> {
@@ -547,7 +569,7 @@ impl Repository {
     pub fn visit_current_desired_entries(
         &self,
         selection: &gat_core::selection::Selection,
-        visit: impl FnMut(gat_core::lock::Entry),
+        visit: impl FnMut(gat_core::lock::LockEntry<'_>),
     ) -> Result<(), crate::RepositoryStateError> {
         crate::desired_view::visit_current_desired_entries(self, selection, visit)
     }
@@ -729,10 +751,7 @@ impl Repository {
         )
     }
 
-    /// Loads only this repository's project `gat.yaml`.
-    ///
-    /// This is the source-repository config acquisition used by mount
-    /// planning; decoding remains owned by [`gat_io::ConfigStore`].
+    /// Loads only this repository's working-tree project `gat.yaml`.
     pub fn load_project_config(&self) -> std::result::Result<Config, RepositoryError> {
         self.load_config_scoped(ConfigScope::Project)
     }
@@ -754,9 +773,21 @@ impl Repository {
                 return Err(RepositoryError::UndefinedResourceRemote { name: name.clone() });
             }
         }
+        self.check_config_revisions(
+            layers
+                .layers
+                .each_ref()
+                .map(|layer| layer.revision.as_ref()),
+        )
+    }
+
+    fn check_config_revisions(
+        &self,
+        revisions: [Option<&gat_io::ConfigRevision>; 3],
+    ) -> Result<(), RepositoryError> {
         let global_config_dir = self.global_config_dir();
         for check_scope in ConfigScope::ALL {
-            if let Some(revision) = &layers.layers[ConfigLayers::index(check_scope)].revision {
+            if let Some(revision) = revisions[ConfigLayers::index(check_scope)] {
                 let current = revision
                     .is_current(self.layout(), check_scope, global_config_dir.as_deref())
                     .map_err(|error| config_load_error(check_scope, error))?;

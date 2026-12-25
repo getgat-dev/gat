@@ -49,6 +49,8 @@ pub mod test_support {
 
 use super::remote_catalog::{RemoteCatalog, RemoteId};
 use gat_core::config::{Config, MountOwner};
+use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::validated::exceeds_directory_upper_bound;
 use std::collections::HashMap;
 
 /// This module's own `Result` alias.
@@ -114,7 +116,7 @@ impl<T> PathPrefixMap<T> {
     /// no configured prefix matches.
     fn longest_prefix(
         &self,
-        path: &gat_core::lexical_path::GatPath,
+        path: GatPathRef<'_>,
     ) -> Option<(&gat_core::lexical_path::GatPath, &T)> {
         if self.entries.is_empty() {
             return None;
@@ -137,6 +139,54 @@ pub struct MountOwnership {
     mounts: PathPrefixMap<gat_core::name::MountName>,
 }
 
+/// A write must also leave every directory leading to a mount available.
+/// Only writers need the targets in path order.
+pub struct MountFileOwnership<'a> {
+    ownership: &'a MountOwnership,
+    targets: Vec<MountOwner<'a>>,
+}
+
+impl MountFileOwnership<'_> {
+    /// A mount owning this file or requiring it to be a directory.
+    #[must_use]
+    pub fn conflict_for_file(&self, path: &GatPath) -> Option<MountOwner<'_>> {
+        self.ownership.owner_for_path(path).or_else(|| {
+            // The last target before `a0` is under `a/` if any target is.
+            // A punctuation sibling such as `a-` sorts before that range.
+            let end = self.targets.partition_point(|owner| {
+                !exceeds_directory_upper_bound(owner.target.as_str(), path.as_str())
+            });
+            self.targets[..end]
+                .last()
+                .copied()
+                .filter(|owner| owner.target.is_or_under(path))
+        })
+    }
+
+    /// Whether recursive discovery could return an owned or blocking file.
+    #[must_use]
+    pub fn overlaps_selection(
+        &self,
+        directory: Option<&GatPath>,
+        glob: Option<&gat_core::globs::GatGlobPattern>,
+    ) -> bool {
+        let Some(glob) = glob else {
+            return directory.map_or(!self.targets.is_empty(), |dir| {
+                self.conflict_for_file(dir).is_some()
+            });
+        };
+        if directory.is_some_and(|path| self.ownership.owner_for_path(path).is_some()) {
+            return true;
+        }
+        self.targets.iter().any(|owner| {
+            let target = owner.target;
+            directory.is_none_or(|dir| target.is_or_under(dir))
+                && (glob.can_match_descendant(target.as_str())
+                    || target.ancestors().any(|path| glob.matches(path.as_str())))
+        })
+    }
+}
+
 impl MountOwnership {
     /// Validate effective mount targets and compile indexed ownership.
     pub fn new(mounts: &gat_core::config::MountsConfig) -> Result<Self> {
@@ -154,29 +204,37 @@ impl MountOwnership {
 
     /// The mount containing or equal to this path, or none for root ownership.
     #[must_use]
-    pub fn owner_for_path(&self, path: &gat_core::lexical_path::GatPath) -> Option<MountOwner<'_>> {
+    pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {
         self.mounts
-            .longest_prefix(path)
+            .longest_prefix(path.into())
             .map(|(target, name)| MountOwner { name, target })
     }
 
-    /// Whether a recursive selection could include a mount-owned file.
-    /// Ignore rules and actual contents are resolved by discovery.
+    /// Borrow the configured targets for repeated write checks without
+    /// copying their names or indexing every parent directory.
     #[must_use]
-    pub fn overlaps_selection(
-        &self,
-        directory: Option<&gat_core::lexical_path::GatPath>,
-        glob: Option<&gat_core::globs::GatGlobPattern>,
-    ) -> bool {
-        if directory.is_some_and(|path| self.owner_for_path(path).is_some()) {
-            return true;
+    pub fn for_file_writes(&self) -> MountFileOwnership<'_> {
+        let mut targets: Vec<_> = self
+            .mounts
+            .entries
+            .iter()
+            .map(|(target, name)| MountOwner { target, name })
+            .collect();
+        targets.sort_unstable_by_key(|owner| owner.target);
+        MountFileOwnership {
+            ownership: self,
+            targets,
         }
-        self.mounts.entries.keys().any(|target| {
-            directory.is_none_or(|dir| target.is_or_under(dir))
-                && glob.is_none_or(|glob| {
-                    glob.matches(target.as_str()) || glob.can_match_descendant(target.as_str())
-                })
-        })
+    }
+
+    /// A move into an otherwise root-owned directory only needs projected
+    /// file checks if a mount is nested there.
+    #[must_use]
+    pub fn has_target_under(&self, directory: &GatPath) -> bool {
+        self.mounts
+            .entries
+            .keys()
+            .any(|target| target.is_or_under(directory))
     }
 }
 
@@ -451,10 +509,7 @@ impl EffectivePathPolicy {
     /// is the only match -- identical semantics to `MountsConfig::owner_of`,
     /// but indexed rather than a linear scan.
     #[must_use]
-    pub fn owner_for_path<'a>(
-        &'a self,
-        path: &gat_core::lexical_path::GatPath,
-    ) -> Option<MountOwner<'a>> {
+    pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {
         self.mounts.owner_for_path(path)
     }
 
@@ -471,18 +526,18 @@ impl EffectivePathPolicy {
     /// and only the explicit override path can fail: an invalid `--remote`
     /// name is propagated as `Err` instead of
     /// silently producing a `ResolvedRemote` with no id.
-    pub fn resolved_remote_for_path(
+    pub fn resolved_remote_for_path<'p>(
         &self,
         catalog: &RemoteCatalog,
         explicit: Option<&gat_core::name::RemoteName>,
-        path: &gat_core::lexical_path::GatPath,
+        path: impl Into<GatPathRef<'p>>,
     ) -> std::result::Result<Option<ResolvedRemote>, UnknownRemoteOverrideError> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_route_resolution();
         if let Some(name) = explicit {
             return Ok(Some(ResolvedRemote::from_explicit_name(catalog, name)?));
         }
-        if let Some((_, compiled)) = self.routes.longest_prefix(path) {
+        if let Some((_, compiled)) = self.routes.longest_prefix(path.into()) {
             return Ok(Some(ResolvedRemote::from_compiled(
                 compiled.remote_id,
                 Some(compiled.id),
@@ -821,6 +876,26 @@ mod tests {
         assert!(policy.owner_for_path(&gp("vendor/models")).is_some());
         // Segment-aware: `vendor/models2` is not within `vendor/models`.
         assert_eq!(policy.owner_for_path(&gp("vendor/models2/a.bin")), None);
+    }
+
+    #[test]
+    fn file_writes_reserve_mount_parents_without_claiming_siblings() {
+        let mounts = MountsConfig {
+            by_name: BTreeMap::from([
+                ("before".into(), mount("a-")),
+                ("nested".into(), mount("a/b/c")),
+                ("after".into(), mount("a0")),
+            ]),
+        };
+        let ownership = MountOwnership::new(&mounts).unwrap();
+        let files = ownership.for_file_writes();
+        for path in ["a", "a/b", "a/b/c", "a/b/c/file"] {
+            assert_eq!(files.conflict_for_file(&gp(path)).unwrap().name, "nested");
+        }
+        for path in ["a.", "a/b-", "a/b/c0", "a/local"] {
+            assert!(files.conflict_for_file(&gp(path)).is_none());
+        }
+        assert!(ownership.owner_for_path(&gp("a")).is_none());
     }
 
     /// `owner_for_path` (used by `add`/`mv`/`rm`/push

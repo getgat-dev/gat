@@ -7,12 +7,12 @@
 
 use crate::SyncError;
 use crate::cache_session::CacheSession;
-use crate::repository::Repository;
+use crate::repository::{PinnedConfig, Repository, RepositoryError};
 use gat_core::config::{Config, IngestStrategy};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::Entry;
+use gat_core::lock::{Entry, LockDomainError, LockEntry};
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
@@ -115,7 +115,7 @@ impl RepositoryStateError {
         }
     }
 
-    fn from_open(error: DesiredStateOpenError) -> Self {
+    pub(crate) fn from_open(error: DesiredStateOpenError) -> Self {
         match error {
             DesiredStateOpenError::Open(source) => Self::open(source),
             DesiredStateOpenError::Refresh(source) => Self::refresh(source.into()),
@@ -165,8 +165,13 @@ pub struct Publication(());
 /// Semantic mutation stages for desired/materialized repository state.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryMutationError {
-    #[error("desired state changed during preparation")]
+    #[error("repository state changed during preparation")]
     Stale,
+    #[error("the update would track a file as a directory")]
+    DirectoryConflict {
+        ancestor: String,
+        descendant: String,
+    },
     #[error("could not acquire repository mutation state")]
     Acquire {
         #[source]
@@ -225,18 +230,25 @@ impl RepositoryMutationError {
     }
 
     fn publish(source: DesiredPublicationError) -> Self {
-        let source = publication_failure(source);
+        let source = match source {
+            DesiredPublicationError::Lock(gat_io::LockError::Domain(
+                LockDomainError::DirectoryPrefixConflict {
+                    ancestor,
+                    descendant,
+                },
+            )) => {
+                return Self::DirectoryConflict {
+                    ancestor,
+                    descendant,
+                };
+            }
+            DesiredPublicationError::State(source) => source.into(),
+            DesiredPublicationError::Lock(source) => source.into(),
+            DesiredPublicationError::Atomic(source) => source.into(),
+        };
         Self::Publish {
             source: Box::new(source),
         }
-    }
-}
-
-fn publication_failure(source: DesiredPublicationError) -> SyncError {
-    match source {
-        DesiredPublicationError::State(source) => source.into(),
-        DesiredPublicationError::Lock(source) => source.into(),
-        DesiredPublicationError::Atomic(source) => source.into(),
     }
 }
 
@@ -252,7 +264,7 @@ fn preparation_failure(source: MaterializationPreparationError) -> SyncError {
 /// immutable effective-config snapshot.
 pub struct DesiredState<'repo, 'config> {
     repo: &'repo Repository,
-    config: &'config Config,
+    config: &'config PinnedConfig,
     cache_root: gat_io::CacheRoot,
     gatignore: GatIgnore,
     session: DesiredStateSession<'repo>,
@@ -261,7 +273,7 @@ pub struct DesiredState<'repo, 'config> {
 impl<'repo, 'config> DesiredState<'repo, 'config> {
     pub(crate) fn open(
         repo: &'repo Repository,
-        config: &'config Config,
+        config: &'config PinnedConfig,
         force: bool,
     ) -> Result<Self, RepositoryStateError> {
         let gatignore = if force {
@@ -276,7 +288,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok(Self {
             repo,
             config,
-            cache_root: repo.resolved_cache_root_from(config),
+            cache_root: repo.resolved_cache_root_from(&config.effective),
             gatignore,
             session,
         })
@@ -325,12 +337,39 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok(self.session.is_git_tracked(path)?)
     }
 
-    pub fn into_mutation(self) -> Result<DesiredMutation<'repo, 'config>, RepositoryMutationError> {
+    /// Recheck both ownership and desired state after unlocked preparation.
+    /// An empty mount can reserve a target without changing any lock rows.
+    /// Keep configuration authority until publication and reconciliation finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryMutationError::Stale`] if the captured state has
+    /// changed, or propagates acquisition, recovery and callback failures.
+    pub fn with_mutation<T, E>(
+        self,
+        publish: impl FnOnce(&mut DesiredMutation<'repo, 'config>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<crate::RepoSnapshotError> + From<RepositoryMutationError>,
+    {
+        let _guard = crate::repo_snapshot::lock_after_recovery(
+            self.repo,
+            &gat_core::progress::NoopProgress,
+        )?;
+        self.config
+            .require_current(self.repo)
+            .map_err(|error| match error {
+                RepositoryError::ConfigurationChanged { .. } => {
+                    E::from(RepositoryMutationError::Stale)
+                }
+                error => E::from(crate::RepoSnapshotError::from(error)),
+            })?;
+        let config = &self.config.effective;
         let session = self
             .session
-            .into_mutation(self.config.lock.shard_levels())
+            .into_mutation(config.lock.shard_levels())
             .map_err(RepositoryMutationError::acquire)?;
-        Ok(DesiredMutation::new(self.repo, self.config, session))
+        publish(&mut DesiredMutation::new(self.repo, config, session))
     }
 }
 
@@ -358,7 +397,7 @@ impl MaterializationSession<'_, '_, '_> {
         files: Vec<GatPath>,
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<MaterializedEntry>, RepositoryStateError> {
-        let strategy = self.desired.config.cache.ingest_strategy();
+        let strategy = self.desired.config.effective.cache.ingest_strategy();
         self.cache
             .prepare_materializations(
                 &self.desired.session,
@@ -432,13 +471,16 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         self.session
             .prepare_move(src, dst)
             .map(|plan| plan.map(|plan| PreparedMove { plan }))
-            .map_err(RepositoryMutationError::read)
+            .map_err(|error| match error {
+                DesiredPublicationError::State(source) => RepositoryMutationError::read(source),
+                error => RepositoryMutationError::publish(error),
+            })
     }
 
     pub fn resolve_removals<'a>(
         &mut self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        remove: impl FnMut(&GatPath) -> bool,
+        remove: impl FnMut(LockEntry<'_>) -> bool,
     ) -> Result<(), RepositoryMutationError> {
         self.session
             .resolve_removals(scopes, remove)

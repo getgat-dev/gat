@@ -24,7 +24,7 @@ rust-version = "1.95"
 [workspace.dependencies]
 anyhow = "1"
 blake3 = "1.8"
-clap = "4.6"
+clap = "4.6.7"
 fs2 = "0.4"
 futures = "0.3"
 gat = { path = "." }
@@ -32,7 +32,7 @@ gat-command = { path = "gat-command" }
 gat-core = { path = "gat-core" }
 gat-engine = { path = "gat-engine" }
 gat-io = { path = "gat-io" }
-gix = { version = "0.91", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "pack-cache-lru-dynamic", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation"] }
+gix = { version = "0.91", default-features = false, features = ["index", "attributes", "excludes", "dirwalk", "revision", "pack-cache-lru-dynamic", "parallel", "sha1", "sha256", "blocking-network-client", "blocking-http-transport-reqwest-rust-tls", "worktree-mutation", "zlib-sirocco"] }
 indicatif = "0.18"
 opendal = "0.60"
 # Must resolve to the same reqsign-core as opendal: gat-io downcasts opendal's
@@ -40,6 +40,7 @@ opendal = "0.60"
 reqsign-core = "4.0"
 rayon = "1.12"
 rusqlite = { version = "0.44", features = ["bundled"] }
+rustix = { version = "1.1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1.0"
 tempfile = "3.27"
@@ -126,7 +127,7 @@ vt100 = "0.18"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 # Exercise independent terminal and pipe destinations on the real CLI.
-rustix = { version = "1.1", features = ["fs", "pty", "termios"] }
+rustix = { workspace = true, features = ["pty", "termios"] }
 
 [lints]
 workspace = true

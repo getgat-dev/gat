@@ -8,8 +8,7 @@ use std::rc::Rc;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::history::HistorySelection;
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use crate::RepositoryLayout;
 
@@ -38,9 +37,9 @@ pub use integration::{
     MergeAttributes,
 };
 pub use location::{
-    GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind,
-    PrepareBareGitRepositoryError, PrepareGitWorktreeError, PreparedBareGitRepository,
-    PreparedGitWorktree, parse_location, prepare_bare_repository, prepare_worktree,
+    GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind, GitProject,
+    GitProjectError, PrepareGitRepositoryError, PreparedGitRepository, parse_location,
+    prepare_bare_repository, prepare_git_repository,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
@@ -50,6 +49,33 @@ pub use lock_snapshot::{LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, 
 const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+#[derive(Debug, thiserror::Error)]
+enum RootEntryError {
+    #[error(transparent)]
+    Decode(#[from] gix::Error),
+    #[error("multiple entries named `{0}` in the Git root tree")]
+    Duplicate(&'static str),
+}
+
+/// A missing lock or config has a valid default. Gix's `find_entry`
+/// discards decoding errors, which could silently select that default.
+fn find_unique_entry<'repo, 'tree>(
+    tree: &'tree gix::Tree<'repo>,
+    name: &'static str,
+) -> Result<Option<gix::object::tree::EntryRef<'repo, 'tree>>, RootEntryError> {
+    let mut found = None;
+    for entry in tree.iter() {
+        let entry = entry?;
+        if entry.filename() == name {
+            if found.is_some() {
+                return Err(RootEntryError::Duplicate(name));
+            }
+            found = Some(entry);
+        }
+    }
+    Ok(found)
+}
 
 /// Opaque, reusable access to one opened Git repository.
 ///
@@ -98,7 +124,7 @@ impl GitReader {
     /// Returns [`LockSnapshotError`] when the index cannot be read or its
     /// `gat.lock` entries do not form one valid lock shape.
     pub fn staged_lock_snapshot(&self) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::staged_with(Rc::clone(&self.repo), &self.root)
+        LockSnapshot::staged_with(self)
     }
 
     /// Reads `gat.lock` at one revision through this opened repository.
@@ -111,7 +137,21 @@ impl GitReader {
         &self,
         revision: &GitRevisionSpec,
     ) -> Result<LockSnapshot, LockSnapshotError> {
-        LockSnapshot::at_rev_with(Rc::clone(&self.repo), &self.root, revision)
+        lock_snapshot::TreeReader::new(self).at_rev(revision)
+    }
+
+    /// Resolve two revision manifests through one bounded object cache.
+    /// Most directories of a wide lock are identical on both sides. Drop
+    /// the cache before reading any potentially large lock blobs.
+    pub fn lock_snapshots_at(
+        &self,
+        from: &GitRevisionSpec,
+        to: &GitRevisionSpec,
+    ) -> Result<(LockSnapshot, LockSnapshot), LockSnapshotError> {
+        let mut trees = lock_snapshot::TreeReader::for_comparison(self);
+        let before = trees.at_rev(from)?;
+        let after = trees.at_rev(to)?;
+        Ok((before, after))
     }
 
     /// Visits each selected commit exactly once in deterministic ID order.
@@ -131,24 +171,26 @@ impl GitReader {
         history::visit_history_commits_with(&self.repo, selection, visit)
     }
 
-    /// Visits selected entries from every distinct historical `gat.lock`.
+    /// Lend each validated lock file or shard reachable from the selected commits.
     ///
-    /// Each distinct lock blob is read and certified once per call; the
-    /// working-tree and staged locks are not included.
+    /// Each distinct lock blob is read and certified once per call. History
+    /// also covers older shard layouts, so only individual documents are
+    /// validated here. Use [`LockSnapshot::read_lock`] to check the placement
+    /// and consistency of all files at one revision.
     ///
     /// # Errors
     ///
     /// Returns the visitor's error, a [`GitHistoryError`] when history cannot
     /// be traversed, or a lock error when a historical lock is invalid.
-    pub fn visit_history_lock_entries<E>(
+    pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
-        visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<HistoryStats, E>
     where
         E: From<GitHistoryError> + From<gat_core::lock::LockError>,
     {
-        history::visit_history_lock_entries_with(&self.repo, selection, visit)
+        history::visit_history_lock_files_with(&self.repo, selection, visit)
     }
 }
 
@@ -288,13 +330,7 @@ pub fn resolve_commit(
     layout: &RepositoryLayout,
     revision: &GitRevisionSpec,
 ) -> Result<GitCommitId, ResolveCommitError> {
-    resolve_commit_at_path(layout.root_path(), revision)
-}
-
-fn resolve_commit_at_path(
-    root: &Path,
-    revision: &GitRevisionSpec,
-) -> Result<GitCommitId, ResolveCommitError> {
+    let root = layout.root_path();
     let revision_text = revision.as_str();
     let repo = gix::open(root).map_err(|source| ResolveCommitError {
         kind: ResolveCommitErrorKind::OpenRepository,
@@ -302,19 +338,25 @@ fn resolve_commit_at_path(
         revision: revision_text.to_string(),
         source: Some(Box::new(source)),
     })?;
-    let commit =
-        resolve_commit_object(&repo, revision_text).map_err(|source| ResolveCommitError {
-            kind: ResolveCommitErrorKind::ResolveRevision,
-            root: root.to_path_buf(),
-            revision: revision_text.to_string(),
-            source: Some(source),
-        })?;
-    semantic_commit_id(commit.id).ok_or_else(|| ResolveCommitError {
-        kind: ResolveCommitErrorKind::UnsupportedHashKind,
+    resolve_commit_with(&repo, root, revision.as_str()).map(|(id, _)| id)
+}
+
+fn resolve_commit_with<'repo>(
+    repo: &'repo gix::Repository,
+    root: &Path,
+    revision: &str,
+) -> Result<(GitCommitId, gix::Commit<'repo>), ResolveCommitError> {
+    let error = |kind, source| ResolveCommitError {
+        kind,
         root: root.to_path_buf(),
-        revision: revision_text.to_string(),
-        source: None,
-    })
+        revision: revision.to_owned(),
+        source,
+    };
+    let commit = resolve_commit_object(repo, revision)
+        .map_err(|source| error(ResolveCommitErrorKind::ResolveRevision, Some(source)))?;
+    let id = semantic_commit_id(commit.id)
+        .ok_or_else(|| error(ResolveCommitErrorKind::UnsupportedHashKind, None))?;
+    Ok((id, commit))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -347,6 +389,26 @@ pub mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_or_duplicated_root_entries_are_not_treated_as_missing() {
+        let tmp = test_support_git::empty_git_repo();
+        let repo = gix::open(tmp.path()).unwrap();
+        let id = gix::ObjectId::null(repo.object_hash());
+        let tree = |bytes| gix::Tree::from_data(id, bytes, &repo);
+        let mut bytes = b"100644 gat.lock\0".to_vec();
+        bytes.extend_from_slice(id.as_slice());
+        let duplicate = tree(bytes.repeat(2));
+        assert!(matches!(
+            find_unique_entry(&duplicate, "gat.lock"),
+            Err(RootEntryError::Duplicate("gat.lock"))
+        ));
+        bytes.pop();
+        assert!(matches!(
+            find_unique_entry(&tree(bytes), "gat.lock"),
+            Err(RootEntryError::Decode(_))
+        ));
+    }
 
     #[test]
     fn resolve_commit_classifies_an_unborn_head_without_exposing_gix_types() {

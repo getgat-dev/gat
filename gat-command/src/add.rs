@@ -1,4 +1,4 @@
-use crate::ownership::{OwnershipError, assert_root_owned};
+use crate::ownership::{OwnershipError, assert_root_file};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::{GatGlobPattern, GlobError};
 use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
@@ -10,8 +10,8 @@ use gat_core::progress::{
 };
 use gat_engine::{
     AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
-    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, RepositoryStateError,
-    WorktreePathError,
+    MountFileOwnership, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
+    RepositoryStateError, WorktreePathError,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -126,8 +126,9 @@ fn add_with_limits(
     limits: &AddLimits,
 ) -> Result<AddOutcome> {
     repo.with_add_state(request.force, progress, |cfg, desired| {
+        let ownership = MountOwnership::new(&cfg.mounts)?;
         let mut selection = AddSelection {
-            policy: MountOwnership::new(&cfg.mounts)?,
+            policy: ownership.for_file_writes(),
             directories: HashSet::new(),
             proposed: Vec::new(),
             exclusions: Vec::new(),
@@ -184,11 +185,13 @@ fn add_with_limits(
             });
         }
 
-        let mut desired = desired.into_mutation()?;
-        adding.set_activity(ProgressActivity::PublishingDesiredState);
-        let published = desired.publish_upserts(added)?;
-        adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
-        desired.reconcile_gitignore(published, &proposed)?;
+        desired.with_mutation(|desired| -> Result<()> {
+            adding.set_activity(ProgressActivity::PublishingDesiredState);
+            let published = desired.publish_upserts(added)?;
+            adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
+            desired.reconcile_gitignore(published, &proposed)?;
+            Ok(())
+        })?;
         adding.finish();
 
         Ok(AddOutcome {
@@ -200,7 +203,7 @@ fn add_with_limits(
 }
 
 struct AddSelection<'a> {
-    policy: MountOwnership,
+    policy: MountFileOwnership<'a>,
     directories: HashSet<Option<GatPathRef<'a>>>,
     // Each argument proposes the Git rule that covers it. Reconciliation
     // keeps only the rules that cover a tracked path.
@@ -327,10 +330,10 @@ fn add_selectors<'a>(
 
 fn assert_addable(
     context: &AddContext<'_, '_, '_, '_>,
-    policy: &MountOwnership,
+    policy: &MountFileOwnership<'_>,
     path: &GatPath,
 ) -> Result<()> {
-    assert_root_owned(policy, path)?;
+    assert_root_file(policy, path)?;
     if context.desired.is_gatignored(path) {
         return Err(AddError::IgnoredByGatignore { path: path.clone() });
     }
@@ -425,7 +428,7 @@ impl AddSelection<'_> {
                 Ok(())
             })?;
             for candidate in &candidates {
-                assert_root_owned(&self.policy, candidate)?;
+                assert_root_file(&self.policy, candidate)?;
             }
             for candidate in candidates {
                 queue(candidate)?;

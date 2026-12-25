@@ -1,17 +1,45 @@
 use gat_core::{
     lexical_path::GatPath,
-    lock::{Entry, Lock},
+    lock::{
+        Entry, Lock, LockDomainError, LockError, MalformedRowReason, VERSION,
+        encoding::append_row,
+        validated::{ValidatedLockFile, validate_sorted_paths},
+    },
     oid::Oid,
 };
 
 #[test]
-fn resident_validation_matches_pairwise_tree_invariants_in_any_order() {
-    let paths: Vec<_> = [
-        "a", "a-", "a--", "a.", "a/b", "a/b/c", "a0", "ab", "ab/c", "é", "é/x", "a\n", "a\n/b",
+fn resident_and_file_validation_match_pairwise_tree_invariants() {
+    let paths = [
+        "a",
+        "a-",
+        "a--",
+        "a.",
+        "a.b",
+        "a/b",
+        "a/b/c",
+        "a/b.c",
+        "a0",
+        "ab",
+        "ab/c",
+        "b",
+        "b/c",
+        "e",
+        "é",
+        "é/x",
+        "ë",
+        "日本語",
+        "C:foo",
+        "a\0",
+        "a\n",
+        "a\n/b",
+        "a\t",
+        "a\t-",
+        "a\t/b",
+        "a\"",
+        " space ",
     ]
-    .into_iter()
-    .map(|p| GatPath::parse_canonical(p).unwrap())
-    .collect();
+    .map(|p| GatPath::parse_canonical(p).unwrap());
     assert!(Lock::default().validate().is_ok());
     for a in &paths {
         for b in &paths {
@@ -33,14 +61,76 @@ fn resident_validation_matches_pairwise_tree_invariants_in_any_order() {
                         .collect(),
                 };
                 assert_eq!(lock.validate().is_ok(), valid, "{selected:?}");
+                let text = lock.to_string();
+                assert_eq!(
+                    ValidatedLockFile::parse(&text).is_ok(),
+                    valid,
+                    "{selected:?}"
+                );
+                assert_eq!(Lock::parse(&text).is_ok(), valid, "{selected:?}");
             }
         }
     }
 }
 
 #[test]
+fn order_errors_report_decoded_paths_and_file_locations() {
+    let errors = |paths: &[&str]| {
+        let mut text = format!("{VERSION}\n");
+        for path in paths {
+            let entry = Entry {
+                path: GatPath::parse_canonical(path).unwrap(),
+                oid: Oid::from_bytes([1; 32]),
+            };
+            append_row(&mut text, &entry);
+        }
+        [
+            ValidatedLockFile::parse(&text).unwrap_err(),
+            Lock::parse(&text).unwrap_err(),
+        ]
+    };
+
+    for error in errors(&["é\t", "é\t"]) {
+        assert!(matches!(
+            error,
+            LockError::Domain(LockDomainError::DuplicatePath { path, line: Some(3) })
+                if path == "é\t"
+        ));
+    }
+    assert!(matches!(
+        validate_sorted_paths(["é\t", "é\t"].into_iter()),
+        Err(LockError::Domain(LockDomainError::DuplicatePath { path, line: None }))
+            if path == "é\t"
+    ));
+
+    for error in errors(&["é\t", "é\0"]) {
+        assert!(matches!(
+            error,
+            LockError::Domain(LockDomainError::MalformedRow {
+                line: 3,
+                reason: MalformedRowReason::UnorderedPath { path },
+            }) if path == "é\0"
+        ));
+    }
+
+    // Pop two longer prefixes before recovering the escaped ancestor.
+    for error in errors(&["é\t", "é\t-", "é\t--", "é\t---", "é\t/file"]) {
+        assert!(matches!(
+            error,
+            LockError::Domain(LockDomainError::DirectoryPrefixConflict { ancestor, descendant })
+                if ancestor == "é\t" && descendant == "é\t/file"
+        ));
+    }
+}
+
+#[test]
+#[should_panic(expected = "paths must be in `str` order")]
+fn sorted_path_validator_requires_ordered_input() {
+    validate_sorted_paths(["z", "a"].into_iter()).unwrap();
+}
+
+#[test]
 fn ordered_directory_validation_matches_pairwise_conflicts() {
-    use gat_core::lock::{LockDomainError, LockError, validated::validate_sorted_paths};
     let pool = [
         "a", "a!", "a!/b", "a.b", "a/b", "a/b/c", "a0", "b", "é", "é\n", "é\n/x", "é/x",
     ];

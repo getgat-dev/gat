@@ -10,8 +10,7 @@ use std::path::Path;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec, GitTimestamp};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow};
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use super::BoxedSource;
 
@@ -420,10 +419,10 @@ where
 }
 
 /// The lock shape is discovered from each commit tree.
-pub(super) fn visit_history_lock_entries_with<E>(
+pub(super) fn visit_history_lock_files_with<E>(
     repo: &gix::Repository,
     selection: &HistorySelection,
-    mut visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+    mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
 ) -> Result<HistoryStats, E>
 where
     E: From<GitHistoryError> + From<gat_core::lock::LockError>,
@@ -437,16 +436,18 @@ where
         let tree = commit
             .tree()
             .map_err(|source| E::from(traversal("reading commit tree", source)))?;
-        let Some(entry) = tree.find_entry("gat.lock") else {
+        let Some(entry) = super::find_unique_entry(&tree, "gat.lock")
+            .map_err(|source| E::from(traversal("reading commit tree", source)))?
+        else {
             return Ok(());
         };
         let entry_oid = entry.object_id();
-        if entry.mode().is_blob() && seen.blobs.insert(entry_oid) {
-            visit_lock_blob(repo, entry_oid, &mut visit)?;
-        } else if entry.mode().is_tree() {
+        if entry.mode().is_tree() {
             for oid in seen.unseen_shard_blobs(repo, entry_oid).map_err(E::from)? {
                 visit_lock_blob(repo, oid, &mut visit)?;
             }
+        } else if seen.record_blob(&entry).map_err(E::from)? {
+            visit_lock_blob(repo, entry_oid, &mut visit)?;
         }
         Ok(())
     })
@@ -461,6 +462,26 @@ struct SeenLockContent {
 }
 
 impl SeenLockContent {
+    /// Validate each occurrence before deduplicating. A symlink can point
+    /// to the same Git blob as a previously visited regular file.
+    fn record_blob(
+        &mut self,
+        entry: &gix::object::tree::EntryRef<'_, '_>,
+    ) -> Result<bool, GitHistoryError> {
+        #[derive(Debug, thiserror::Error)]
+        #[error("unsupported Git mode {0:o} in historical gat.lock")]
+        struct UnsupportedMode(gix::object::tree::EntryMode);
+
+        if !entry.mode().is_blob() {
+            return Err(invalid_snapshot(
+                format!("gat.lock object {}", entry.oid()),
+                "expected a regular file",
+                UnsupportedMode(entry.mode()),
+            ));
+        }
+        Ok(self.blobs.insert(entry.object_id()))
+    }
+
     /// Return the unseen lock blobs below a sharded `gat.lock` tree in
     /// breadth-first order. The whole tree is read before any blob, so a
     /// malformed tree fails before its rows are visited.
@@ -489,7 +510,7 @@ impl SeenLockContent {
                     if self.trees.insert(oid) {
                         pending.push_back(oid);
                     }
-                } else if entry.mode().is_blob() && self.blobs.insert(oid) {
+                } else if self.record_blob(&entry)? {
                     blobs.push(oid);
                 }
             }
@@ -501,7 +522,7 @@ impl SeenLockContent {
 fn visit_lock_blob<E>(
     repo: &gix::Repository,
     blob_oid: gix::ObjectId,
-    visit: &mut dyn FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+    visit: &mut dyn FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
 ) -> Result<(), E>
 where
     E: From<GitHistoryError> + From<gat_core::lock::LockError>,
@@ -518,11 +539,7 @@ where
             source,
         ))
     })?;
-    let view = gat_core::lock::validated::ValidatedLockFile::parse(text)?;
-    for (path, oid) in view.rows() {
-        visit(path, oid)?;
-    }
-    Ok(())
+    visit(&ValidatedLockFile::parse(text)?)
 }
 
 #[cfg(test)]
@@ -706,8 +723,8 @@ mod tests {
 
         let mut paths = BTreeSet::new();
         let stats = reader(root.path())
-            .visit_history_lock_entries::<HistoryLockTestError>(&selection, |path, _| {
-                paths.insert(path.as_str().to_string());
+            .visit_history_lock_files::<HistoryLockTestError>(&selection, |file| {
+                paths.extend(file.entries().map(|entry| entry.path.as_str().to_owned()));
                 Ok(())
             })
             .unwrap();
@@ -1884,7 +1901,7 @@ mod ownership_tests {
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
-        lock.upsert(lock_path("data/c.bin"), lock_oid('c'));
+        lock.upsert(lock_path("data/c.bin"), lock_oid('b'));
         crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
@@ -1896,9 +1913,15 @@ mod ownership_tests {
         let before = crate::lock::test_support::file_validation_parses();
         let mut kept = Vec::new();
         let stats = reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |path, _| {
-                if path.starts_with("data/") {
-                    kept.push(path.to_owned());
+            .visit_history_lock_files::<Box<dyn std::error::Error>>(&head_only(), |file| {
+                assert!(
+                    file.oids()
+                        .eq([lock_oid('a'), lock_oid('b'), lock_oid('b')])
+                );
+                for entry in file.entries() {
+                    if entry.path.starts_with("data/") {
+                        kept.push(entry.path.to_owned());
+                    }
                 }
                 Ok(())
             })
@@ -1950,8 +1973,8 @@ mod ownership_tests {
             commit_all(tmp.path(), &format!("bad lock {index}"));
 
             let error = reader(tmp.path())
-                .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| {
-                    panic!("invalid history emitted a row")
+                .visit_history_lock_files::<Box<dyn std::error::Error>>(&head_only(), |_| {
+                    panic!("invalid history exposed a lock file")
                 })
                 .unwrap_err();
             assert!(
@@ -1972,7 +1995,7 @@ mod ownership_tests {
         commit_all(tmp.path(), "invalid utf8 lock");
 
         let error = reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| Ok(()))
+            .visit_history_lock_files::<Box<dyn std::error::Error>>(&head_only(), |_| Ok(()))
             .unwrap_err();
 
         assert_eq!(
@@ -2004,7 +2027,7 @@ mod ownership_tests {
             .visit_history_commits::<GitHistoryError>(&head_only(), |_| Ok(()))
             .unwrap();
         reader
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| Ok(()))
+            .visit_history_lock_files::<Box<dyn std::error::Error>>(&head_only(), |_| Ok(()))
             .unwrap();
 
         assert_eq!(crate::git::test_support::repository_opens() - before, 1);
@@ -2048,7 +2071,7 @@ mod ownership_tests {
         let blobs_before = super::test_support::lock_blob_reads();
         let trees_before = super::test_support::lock_tree_reads();
         reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, _| Ok(()))
+            .visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |_| Ok(()))
             .unwrap();
 
         assert_eq!(

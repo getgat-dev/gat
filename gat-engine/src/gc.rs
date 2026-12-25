@@ -9,6 +9,7 @@ use std::num::NonZeroUsize;
 
 use gat_core::git_location::GitLocationSpec;
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
+use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::{
@@ -226,14 +227,22 @@ fn merge_keep_set(keep: &mut HashSet<Oid>, mut marked: HashSet<Oid>) {
     }
 }
 
+fn mark_file(keep: &mut HashSet<Oid>, file: &ValidatedLockFile<'_>) {
+    // Copies can dominate even a single revision. Extending from an
+    // exact-size iterator would reserve space for paths instead of objects.
+    for oid in file.oids() {
+        keep.insert(oid);
+    }
+}
+
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_entries::<GcError>(selection, |_, oid| {
-            keep.insert(oid);
+        repo.visit_history_lock_files::<GcError>(selection, |file| {
+            mark_file(&mut keep, file);
             Ok(())
         })?
         .shallow
@@ -276,15 +285,18 @@ fn inspect_additional_repository(
             error,
         )
     })?;
-    let prepared = gat_io::prepare_bare_repository(&parsed, cancellation.git_interrupt()).map_err(
-        |error| {
-            GcRepositoryIssue::new(
-                location.clone(),
-                GcRepositoryFailureKind::CloneFailed,
-                error,
-            )
-        },
-    )?;
+    let prepared = gat_io::prepare_bare_repository(
+        &parsed,
+        cancellation.git_interrupt(),
+        &ProgressHandle::default(),
+    )
+    .map_err(|error| {
+        GcRepositoryIssue::new(
+            location.clone(),
+            GcRepositoryFailureKind::CloneFailed,
+            error,
+        )
+    })?;
     complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
 }
 
@@ -323,12 +335,12 @@ fn inspect_concurrently<T, R>(
 }
 
 fn mark_bare_repository(
-    repo: &gat_io::PreparedBareGitRepository,
+    repo: &gat_io::PreparedGitRepository,
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
-    let stats = repo.visit_history_lock_entries::<PeerMarkError>(selection, |_, oid| {
-        keep.insert(oid);
+    let stats = repo.visit_history_lock_files::<PeerMarkError>(selection, |file| {
+        mark_file(&mut keep, file);
         Ok(())
     })?;
     Ok((keep, stats.shallow))
@@ -704,6 +716,26 @@ mod tests {
         }
         fn set_activity(&self, _: &ProgressActivity) {}
         fn finish(&self) {}
+    }
+
+    #[test]
+    fn historical_copies_do_not_reserve_space_per_path() {
+        let mut lock = gat_core::lock::Lock::default();
+        for i in 0..64 {
+            let path =
+                gat_core::lexical_path::GatPath::parse_canonical(&format!("copy-{i}")).unwrap();
+            lock.upsert(path, oid(1));
+        }
+        let text = lock.to_string();
+        let file = ValidatedLockFile::parse(&text).unwrap();
+        let mut keep = HashSet::new();
+        mark_file(&mut keep, &file);
+        assert_eq!(keep, HashSet::from([oid(1)]));
+        assert!(keep.capacity() < file.len());
+
+        let capacity = keep.capacity();
+        mark_file(&mut keep, &file);
+        assert_eq!(keep.capacity(), capacity);
     }
 
     #[test]
@@ -1212,9 +1244,9 @@ mod tests {
         assert_eq!(issue.kind(), GcRepositoryFailureKind::CloneFailed);
         let prepare = issue
             .source()
-            .and_then(|source| source.downcast_ref::<gat_io::PrepareBareGitRepositoryError>())
+            .and_then(|source| source.downcast_ref::<gat_io::PrepareGitRepositoryError>())
             .expect("prepared-clone error was dropped");
-        let gat_io::PrepareBareGitRepositoryError::Clone(clone) = prepare else {
+        let gat_io::PrepareGitRepositoryError::Clone(clone) = prepare else {
             panic!("expected physical clone failure, got {prepare:?}");
         };
         assert!(

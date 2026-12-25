@@ -8,13 +8,14 @@ use super::{
     Access, Ancestry, EntryKind, FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck,
     WorktreeClient, check_ancestors, entry_kind, resolve_worktree_path,
 };
+use crate::ValidatedLock;
 use crate::cache::object::LocalPublication;
 use crate::cache::{CacheClient, CachePublication, CacheWriter, ObjectVerification, VERIFY_WINDOW};
 use crate::file_state::CoherentObservation;
 use crate::state::ReplacementTargets;
 use crate::{CacheResult, DesiredWalk, MaterializedRow, StateStore, StateStoreError};
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::EntryRef;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use rayon::prelude::*;
@@ -113,16 +114,16 @@ enum Index<'a> {
     // Cache repair already grouped the lock by object. The ledger may
     // disprove a shortcut, but must never exclude a repair source.
     Repair {
-        groups: &'a [&'a [Entry]],
+        groups: &'a [&'a [EntryRef<'a>]],
         prior: Option<&'a StateStore>,
     },
     // A preview cannot refresh a stale mirror. Sort borrowed references
     // lazily, only when an object really needs another source.
     Lock {
-        lock: &'a Lock,
+        lock: &'a ValidatedLock,
         selection: &'a Selection,
         prior: Option<&'a StateStore>,
-        sorted: OnceCell<Vec<&'a Entry>>,
+        sorted: OnceCell<Vec<EntryRef<'a>>>,
     },
 }
 
@@ -715,7 +716,7 @@ impl<'a> RecoverySources<'a> {
     #[must_use]
     pub fn from_lock(
         source: WorktreeSource,
-        lock: &'a Lock,
+        lock: &'a ValidatedLock,
         selection: &'a Selection,
         prior: Option<&'a StateStore>,
     ) -> Self {
@@ -953,6 +954,18 @@ impl<'a> RecoverySources<'a> {
             }
             page.len() < limit && !self.source.is_cancelled()
         };
+        let mut visit_copies = |copies: &[EntryRef<'_>]| {
+            let start = copies.partition_point(|entry| {
+                entry.oid < oid
+                    || (entry.oid == oid
+                        && after.is_some_and(|p| entry.path.as_str() <= p.as_str()))
+            });
+            for entry in &copies[start..] {
+                if entry.oid != oid || !visit(entry.path.to_owned(), None) {
+                    break;
+                }
+            }
+        };
         match &mut self.index {
             Index::Store(query) => {
                 // The main cursor owns selection errors. An unavailable
@@ -964,41 +977,13 @@ impl<'a> RecoverySources<'a> {
                     page.clear();
                 }
             }
-            Index::Repair { groups, .. } => {
-                let copies = groups[search.slot];
-                let start = copies.partition_point(|entry| after.is_some_and(|p| &entry.path <= p));
-                for entry in &copies[start..] {
-                    if !visit(entry.path.clone(), None) {
-                        break;
-                    }
-                }
-            }
+            Index::Repair { groups, .. } => visit_copies(groups[search.slot]),
             Index::Lock {
                 lock,
                 selection,
                 sorted,
                 ..
-            } => {
-                let entries = sorted.get_or_init(|| {
-                    let mut entries: Vec<_> = lock
-                        .entries
-                        .iter()
-                        .filter(|entry| selection.matches(&entry.path))
-                        .collect();
-                    entries.sort_unstable_by(|a, b| {
-                        a.oid.cmp(&b.oid).then_with(|| a.path.cmp(&b.path))
-                    });
-                    entries
-                });
-                let start = entries.partition_point(|entry| {
-                    entry.oid < oid || (entry.oid == oid && after.is_some_and(|p| &entry.path <= p))
-                });
-                for entry in &entries[start..] {
-                    if entry.oid != oid || !visit(entry.path.clone(), None) {
-                        break;
-                    }
-                }
-            }
+            } => visit_copies(sorted.get_or_init(|| lock.copies_by_oid(Some(selection)))),
         }
         search.continuation = if page.len() == limit {
             Continuation::NextPage
@@ -1100,7 +1085,7 @@ impl CacheClient {
     pub fn repair_files(
         &self,
         source: WorktreeSource,
-        groups: &[&[Entry]],
+        groups: &[&[EntryRef<'_>]],
         prior: Option<&StateStore>,
         on_complete: impl Fn(usize) + Sync,
     ) -> CacheRepairBatch {
@@ -1139,10 +1124,22 @@ impl CacheClient {
         on_complete: impl Fn(usize) + Sync,
         mut report: impl FnMut(usize, CacheResult<bool>),
     ) {
-        let writer = mode.writer(self);
         if matches!(mode, RecoveryMode::Preview | RecoveryMode::PrepareCheckout) {
             sources.observations.get_or_insert_default();
         }
+        // Recheck the root for each window. An empty checkout needs neither
+        // the preview's copy index nor owned paths for recovery workers.
+        if sources.source.empty_checkout() {
+            for (slot, _) in requests {
+                if sources.source.is_cancelled() {
+                    break;
+                }
+                on_complete(slot);
+                report(slot, Ok(false));
+            }
+            return;
+        }
+        let writer = mode.writer(self);
         let scope = match sources.index {
             Index::Repair { .. } => RecoveryScope::Repair,
             _ if mode == RecoveryMode::Preview => RecoveryScope::Preview,
@@ -1188,7 +1185,60 @@ impl CacheClient {
 mod tests {
     use super::*;
     use crate::cache::object::{hash_file_call_count, with_exclusive_hash_file_call_count};
+    use crate::lock::test_support::validated_lock;
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
+    use gat_core::lock::{Entry, Lock};
+
+    #[test]
+    fn an_empty_preview_leaves_copy_lookup_lazy_until_a_later_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).deferred_client();
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let lock = validated_lock(&Lock {
+            entries: vec![Entry {
+                path: GatPath::parse_canonical("copy").unwrap(),
+                oid,
+            }],
+        });
+        let selection = Selection::root();
+        let mut sources =
+            RecoverySources::from_lock(repo.worktree_client().source(), &lock, &selection, None);
+        let missing = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| {
+            panic!("an empty checkout cannot offer a candidate")
+        });
+        assert!(matches!(missing.as_slice(), [Ok(false)]));
+        assert!(sources.preview_status(&oid).is_none());
+        assert!(matches!(&sources.index, Index::Lock { sorted, .. } if sorted.get().is_none()));
+
+        std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
+        let found = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| true);
+        assert!(matches!(found.as_slice(), [Ok(true)]));
+    }
+
+    #[test]
+    fn empty_repair_counts_each_copy_and_checks_cancellation_between_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).deferred_client();
+        let entries = [("a", 1), ("b", 1), ("c", 2)].map(|(name, byte)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes([byte; 32]),
+        });
+        let copies = entries.each_ref().map(Entry::as_borrowed);
+        let groups = [&copies[..2], &copies[2..]];
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = completed.clone();
+        let source = repo
+            .worktree_client()
+            .source()
+            .with_cancellation(move || progress.load(Ordering::Relaxed) != 0);
+        let batch = cache.repair_files(source, &groups, None, |count| {
+            completed.fetch_add(count, Ordering::Relaxed);
+        });
+        assert!(matches!(batch.results.as_slice(), [Ok(false)]));
+        assert_eq!(completed.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn an_empty_root_covers_more_leaf_names_than_the_seek_limit() {
@@ -1649,8 +1699,9 @@ mod tests {
                 for entry in &lock.entries {
                     if follow_up && entry.path.as_str() == "c" {
                         let selection = Selection::root();
+                        let snapshot = validated_lock(&lock);
                         let mut sources =
-                            RecoverySources::from_lock(source.clone(), &lock, &selection, None);
+                            RecoverySources::from_lock(source.clone(), &snapshot, &selection, None);
                         let results = cache.recover_files(
                             &mut sources,
                             &[oid],
@@ -1698,9 +1749,10 @@ mod tests {
         }
         let selection = Selection::root();
         let hashes = with_exclusive_hash_file_call_count(|| {
+            let snapshot = validated_lock(&lock);
             let mut sources = RecoverySources::from_lock(
                 repo.worktree_client().source(),
-                &lock,
+                &snapshot,
                 &selection,
                 None,
             );
@@ -1759,7 +1811,7 @@ mod tests {
         let repair = || {
             root.deferred_client().repair_files(
                 repo.worktree_client().source(),
-                &[std::slice::from_ref(&entry)],
+                &[&[entry.as_borrowed()]],
                 Some(&store),
                 |_| {},
             )
@@ -1811,7 +1863,8 @@ mod tests {
             MaterializedRow::from_entry(entry, proof)
         });
         store.upsert_rows(&prior).unwrap();
-        let groups: Vec<_> = entries.iter().map(std::slice::from_ref).collect();
+        let copies: Vec<_> = entries.iter().map(Entry::as_borrowed).collect();
+        let groups: Vec<_> = copies.iter().map(std::slice::from_ref).collect();
         let CacheRepairBatch {
             results,
             disproved,
@@ -1870,7 +1923,7 @@ mod tests {
         let (publication, hashes) = with_exclusive_hash_file_call_count(|| {
             let batch = root.deferred_client().repair_files(
                 repo.worktree_client().source(),
-                &[&copies],
+                &[&copies.each_ref().map(Entry::as_borrowed)],
                 None,
                 |_| {},
             );

@@ -2,7 +2,7 @@
 //! validated domain values, never from presentation text.
 
 use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::Entry;
+use gat_core::lock::{EntryBuffer, EntryRef, LockEntry};
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -20,10 +20,15 @@ pub enum RecordFormat {
 #[derive(Debug)]
 pub enum FileListing {
     Report(ReportPaths),
-    Records {
-        format: RecordFormat,
-        entries: Vec<Entry>,
-    },
+    Records(FileRecords),
+}
+
+/// A late read error must never expose a partial listing. Keep compact
+/// rows until the command succeeds, then encode directly into the output buffer.
+#[derive(Debug)]
+pub struct FileRecords {
+    format: RecordFormat,
+    batches: Vec<EntryBuffer>,
 }
 
 impl FileListing {
@@ -36,37 +41,46 @@ impl FileListing {
     /// An empty, unbounded record listing.
     #[must_use]
     pub const fn records(format: RecordFormat) -> Self {
-        Self::Records {
+        Self::Records(FileRecords {
             format,
-            entries: Vec::new(),
-        }
+            batches: Vec::new(),
+        })
     }
 
     /// Record the next entry in repository order.
-    pub fn push(&mut self, entry: Entry) {
+    pub fn push(&mut self, entry: LockEntry<'_>) {
         match self {
-            Self::Report(paths) => paths.push(entry.path),
-            Self::Records { entries, .. } => entries.push(entry),
+            Self::Report(paths) => paths.push(|| entry.into_owned().path),
+            Self::Records(records) => records.push(entry.as_borrowed()),
         }
     }
 }
 
-/// Write every entry to stdout in `format`, with no headings, limits, or color.
-pub(super) fn render_records(
-    output: &mut Output<'_>,
-    format: RecordFormat,
-    entries: &[Entry],
-) -> Result<(), WriteFailure> {
-    output.stdout_records(|out| {
-        entries
-            .iter()
-            .try_for_each(|entry| write_record(out, format, entry))
-    })
+impl FileRecords {
+    // Limit how much buffered data must move as a listing grows.
+    const BATCH_SIZE: usize = 1024;
+
+    fn push(&mut self, entry: EntryRef<'_>) {
+        let batch = match self.batches.last_mut() {
+            Some(batch) if batch.len() < Self::BATCH_SIZE => batch,
+            _ => self.batches.push_mut(EntryBuffer::new()),
+        };
+        batch.push(entry);
+    }
+
+    pub(super) fn render(&self, output: &mut Output<'_>) -> Result<(), WriteFailure> {
+        output.stdout_records(|out| {
+            self.batches
+                .iter()
+                .flat_map(EntryBuffer::entries)
+                .try_for_each(|entry| write_record(out, self.format, entry))
+        })
+    }
 }
 
-fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) -> io::Result<()> {
+fn write_record(out: &mut impl Write, format: RecordFormat, entry: EntryRef<'_>) -> io::Result<()> {
     match format {
-        RecordFormat::Raw => gat_core::lock::encoding::write_row(&mut out, entry),
+        RecordFormat::Raw => gat_core::lock::encoding::write_row(out, entry),
         RecordFormat::Jsonl => {
             out.write_all(br#"{"path":""#)?;
             write_json_string_body(out, entry.path.as_str())?;
@@ -79,7 +93,7 @@ fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) ->
 /// requires, every character that could alter a terminal's layout is written
 /// as `\uXXXX` escapes (UTF-16 units, as JSON specifies), so a record printed
 /// to a terminal is as inert as a report row.
-fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
+fn write_json_string_body(out: &mut impl Write, text: &str) -> io::Result<()> {
     // Most paths are printable ASCII and need no escaping.
     if text
         .bytes()
@@ -109,6 +123,7 @@ fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
+    use gat_core::lock::{Entry, test_probes};
     use gat_core::oid::Oid;
 
     fn entry(path: &str, byte: u8) -> Entry {
@@ -121,7 +136,18 @@ mod tests {
     fn rendered(format: RecordFormat, entries: &[Entry]) -> String {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        render_records(&mut Output::new(&mut stdout, &mut stderr), format, entries).unwrap();
+        let before = test_probes::owned_entries();
+        let mut listing = FileListing::records(format);
+        for entry in entries {
+            listing.push(entry.as_borrowed().into());
+        }
+        let FileListing::Records(records) = listing else {
+            unreachable!()
+        };
+        records
+            .render(&mut Output::new(&mut stdout, &mut stderr))
+            .unwrap();
+        assert_eq!(test_probes::owned_entries(), before);
         assert!(stderr.is_empty());
         String::from_utf8(stdout).unwrap()
     }
@@ -169,6 +195,20 @@ mod tests {
             lines[0],
             format!(r#"{{"path":"data/plain.bin","oid":"{}"}}"#, "0".repeat(64))
         );
+    }
+
+    #[test]
+    fn record_batches_preserve_order_in_both_formats() {
+        let entries: Vec<_> = (0..=FileRecords::BATCH_SIZE)
+            .map(|index| entry(&format!("dir/{index:05}"), 0xab))
+            .collect();
+        for format in [RecordFormat::Raw, RecordFormat::Jsonl] {
+            let mut expected = Vec::new();
+            for entry in &entries {
+                write_record(&mut expected, format, entry.as_borrowed()).unwrap();
+            }
+            assert_eq!(rendered(format, &entries).as_bytes(), expected);
+        }
     }
 
     #[test]

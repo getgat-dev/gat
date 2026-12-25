@@ -1,6 +1,6 @@
 //! Canonical lock serialization without per-row formatting or allocation.
 
-use super::{Entry, VERSION};
+use super::{Entry, EntryRef, VERSION};
 use std::io::{self, Write};
 
 /// Write the canonical version line, including its LF terminator.
@@ -22,7 +22,7 @@ pub fn write_header(out: &mut impl Write) -> io::Result<()> {
 /// # Errors
 /// Returns the destination's write error. Partial output is possible; callers
 /// publishing a file must discard their staging file on failure.
-pub fn write_row(out: &mut impl Write, entry: &Entry) -> io::Result<()> {
+pub fn write_row(out: &mut impl Write, entry: EntryRef<'_>) -> io::Result<()> {
     out.write_all(entry.oid.encode_hex(&mut [0; 64]).as_bytes())?;
     out.write_all(b"\t")?;
     let path = entry.path.as_str().as_bytes();
@@ -72,7 +72,7 @@ mod tests {
             };
             let mut bytes = Vec::new();
             write_header(&mut bytes).unwrap();
-            write_row(&mut bytes, &entry).unwrap();
+            write_row(&mut bytes, entry.as_borrowed()).unwrap();
             let mut resident = format!("{VERSION}\n");
             append_row(&mut resident, &entry);
             assert_eq!(resident.as_bytes(), bytes);
@@ -81,7 +81,7 @@ mod tests {
                 oid: entry.oid,
             };
             let mut plain_bytes = Vec::new();
-            write_row(&mut plain_bytes, &plain).unwrap();
+            write_row(&mut plain_bytes, plain.as_borrowed()).unwrap();
             let mut plain_text = String::new();
             append_row(&mut plain_text, &plain);
             assert_eq!(plain_text.as_bytes(), plain_bytes);

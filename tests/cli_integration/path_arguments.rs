@@ -56,6 +56,52 @@ fn add_resolves_literals_globs_and_dot_from_a_subdirectory() {
     );
 }
 
+#[test]
+fn local_mount_urls_are_saved_relative_to_the_destination_root() {
+    use crate::common::{assert_ok, commit_all, git};
+
+    let parent = tempfile::tempdir().unwrap();
+    let repository = |name: &str| {
+        let path = parent.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        assert_ok(&git(&path, &["init", "-q", "-b", "main"]), "git init");
+        path
+    };
+    for name in ["original", "replacement"] {
+        let source = repository(name);
+        let lock = format!(
+            "{}\n{}\t{name}.bin\n",
+            gat_core::lock::VERSION,
+            "a".repeat(64)
+        );
+        std::fs::write(source.join("gat.lock"), lock).unwrap();
+        commit_all(&source, name);
+    }
+
+    let root = repository("consumer");
+    let nested = root.join("nested");
+    let other = root.join("other");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let config = || std::fs::read_to_string(root.join("gat.yaml")).unwrap();
+
+    run(
+        &nested,
+        &["mount", "add", "models", "../../original", "../vendor"],
+    );
+    assert!(config().contains("url: ../original"));
+    run(&other, &["mount", "update", "models"]);
+    assert_eq!(tracked(&root), ["vendor/original.bin"]);
+
+    run(
+        &other,
+        &["mount", "update", "models", "--url", "../../replacement"],
+    );
+    assert!(config().contains("url: ../replacement"));
+    run(&root, &["mount", "update", "models"]);
+    assert_eq!(tracked(&root), ["vendor/replacement.bin"]);
+}
+
 /// `root` spelled as discovery sees it from inside: Unix reports the working
 /// directory with symlinks resolved (macOS temporary directories live
 /// behind `/var -> /private/var`), while Windows keeps the spelling the

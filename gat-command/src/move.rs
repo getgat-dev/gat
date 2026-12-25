@@ -1,4 +1,6 @@
-use crate::ownership::{OwnershipError, assert_no_owned_entry, assert_root_owned};
+use crate::ownership::{
+    OwnershipError, assert_no_owned_entry, assert_root_file, assert_root_owned,
+};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::lexical_path::GatPath;
 use gat_core::progress::{
@@ -118,6 +120,14 @@ pub fn move_path(
 
                 task.set_activity(ProgressActivity::CheckingDestination);
                 assert_no_owned_entry(&policy, prepared.collisions())?;
+                // Empty mounts have no tracked collisions. Check the names
+                // this move would place below the destination as well.
+                if policy.has_target_under(&dst) {
+                    let writes = policy.for_file_writes();
+                    for path in prepared.source_paths() {
+                        assert_root_file(&writes, &path.with_replaced_prefix(&src, &dst))?;
+                    }
+                }
                 if !prepared.collisions().is_empty() && !force {
                     return Err(MoveError::DestinationTracked {
                         src: src.clone(),
@@ -140,7 +150,7 @@ pub fn move_path(
         pending.commit();
         // One rule covers a moved file and a moved directory alike.
         desired
-            .reconcile_gitignore(published, &[GitIgnoreRule::path(&dst)])
+            .reconcile_gitignore(published, &[GitIgnoreRule::path(dst.as_borrowed())])
             .map_err(|source| MoveError::Published {
                 src: src.clone(),
                 dst: dst.clone(),

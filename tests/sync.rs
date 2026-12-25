@@ -399,6 +399,96 @@ fn hook_never_rematerializes_after_strategy_change() {
     );
 }
 
+#[test]
+fn cold_sync_preview_reads_the_lock_once_without_creating_state() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let path = tmp.path().join("gat.lock");
+    gat_io::LockStore::publish_file_atomic(&Lock::default(), &path).unwrap();
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = reads.clone();
+    let _hook = gat_io::lock_race_test_hooks::install(path, move |_| {
+        observed.fetch_add(1, Ordering::Relaxed);
+    });
+    let preview = gat_command::sync(
+        &repo,
+        SyncRequest {
+            dry_run: true,
+            ..request()
+        },
+        &NoopProgress,
+    )
+    .unwrap();
+
+    assert!(preview.outcome.dry_run);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    assert!(
+        gat_io::StateStore::open_if_exists(&layout(tmp.path()))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn sync_preview_keeps_the_captured_lock_and_ledger_after_releasing_the_lease() {
+    struct PublishAtPlanning {
+        root: PathBuf,
+        lock: Lock,
+    }
+    impl ProgressReporter for PublishAtPlanning {
+        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
+            if spec.operation() == ProgressOperation::Synchronizing {
+                let lease = std::fs::File::options()
+                    .write(true)
+                    .open(self.root.join(".gat/state/sync.lock"))
+                    .unwrap();
+                lease
+                    .try_lock()
+                    .expect("planning must release the repository lock");
+                gat_io::StateStore::open(&layout(&self.root))
+                    .unwrap()
+                    .remove_exact(std::slice::from_ref(&self.lock.entries[0].path))
+                    .unwrap();
+                gat_io::LockStore::publish_file_atomic(&self.lock, &self.root.join("gat.lock"))
+                    .unwrap();
+            }
+            NoopProgress.begin(spec)
+        }
+    }
+
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let root = tmp.path().to_owned();
+    std::fs::write(root.join("a.bin"), b"tracked").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let lock = gat_io::LockStore::load_repository(&layout(&root)).unwrap();
+    repo.publish_lock_fixture(&Lock::default()).unwrap();
+
+    // Only the original pair (empty lock, materialized file) plans a removal.
+    // Replacing either side before the first worktree probe changes that answer.
+    let preview = gat_command::sync(
+        &repo,
+        SyncRequest {
+            dry_run: true,
+            ..request()
+        },
+        &PublishAtPlanning { root, lock },
+    )
+    .unwrap();
+    assert_eq!(preview.outcome.removed, 1);
+    assert!(tmp.path().join("a.bin").exists());
+    assert_eq!(
+        gat_io::LockStore::load_repository(&layout(tmp.path()))
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+}
+
 /// The count follows every path sync finishes, including those that need no
 /// change, except under trust-state, which visits only changed paths.
 #[test]

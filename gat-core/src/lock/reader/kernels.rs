@@ -1,10 +1,9 @@
-//! Bounded lowercase-hex decoding and first-LF scanning.
-//!
-//! The flag reports controls/backslashes before LF, except a single framing CR
-//! immediately before LF. It does not certify UTF-8 or canonical path segments.
+//! Bounded lowercase-hex decoding and path scanning through the first LF.
 
 #[cfg(target_arch = "aarch64")]
 mod aarch64;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod simd;
 #[cfg(test)]
 mod tests;
 #[cfg(target_arch = "x86_64")]
@@ -13,15 +12,27 @@ mod x86;
 use super::ValidatedLockFile;
 use crate::lock::Result;
 use std::borrow::Cow;
+use std::ops::Range;
 
-type DecodedRow = Option<([u8; 32], usize, bool)>;
+pub(super) struct RowScan {
+    pub(super) oid: [u8; 32],
+    /// Byte range of the LF or CRLF immediately after the path field.
+    pub(super) terminator: Range<usize>,
+    /// Empty for a plain field. Otherwise starts at the first backslash or
+    /// raw control and includes all such bytes, excluding the framing CR.
+    pub(super) specials: Range<usize>,
+    /// If true, the field has no raw controls and no empty, `.` or `..`
+    /// components. Escape spelling still needs checking. A valid escape
+    /// decodes to one control byte and cannot change the component structure.
+    pub(super) components_valid: bool,
+}
 
 /// Feature-checked capability.
 ///
-/// Invariant: a SIMD backend exists only after runtime detection confirmed
+/// Invariant: a SIMD kernel exists only after runtime detection confirmed
 /// its target feature on the running CPU. `Backend` is private, so only this
-/// module and its children can construct one, and each does so solely behind
-/// the matching detection macro.
+/// module and its children can construct a kernel, and each does so only
+/// after the matching detection macro succeeds.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel(Backend);
 
@@ -79,7 +90,7 @@ impl Kernel {
 
     #[cfg(test)]
     #[allow(unsafe_code)]
-    pub(super) fn row(self, hash: &[u8; 64], path: &[u8]) -> DecodedRow {
+    pub(super) fn row(self, hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
         match self.0 {
             Backend::Scalar => scalar(hash, path),
             #[cfg(target_arch = "x86_64")]
@@ -95,48 +106,24 @@ impl Kernel {
     }
 }
 
-/// Independent scalar oracle: decode the digest, then inspect exactly the current row.
-fn scalar(hash: &[u8; 64], path: &[u8]) -> DecodedRow {
+fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     let oid = crate::hex::decode::<32>(hash)?;
-    let end = path.iter().position(|&b| b == b'\n')?;
-    let field = path[..end].strip_suffix(b"\r").unwrap_or(&path[..end]);
-    Some((oid, end, field.iter().any(|&b| b < 32 || b == b'\\')))
+    // LF is a control. On plain rows the first scan reaches the LF or
+    // framing CR, so the second search only inspects the line ending.
+    let first = path.iter().position(|&b| b < 32 || b == b'\\')?;
+    let end = first + path[first..].iter().position(|&b| b == b'\n')?;
+    Some(finish(oid, path, end, first))
 }
 
-/// Build the row result for the first LF at `end`, given the index of the
-/// first control or backslash before it. A lone CR at `end - 1` is the
-/// framing CR the scalar oracle strips, so it alone does not count.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+/// With only the first special byte known, the field end bounds the search.
+/// A framing CR or LF alone gives an empty range.
 #[inline]
-fn finish(
-    oid: [u8; 32],
-    path: &[u8],
-    end: usize,
-    first_special: Option<usize>,
-) -> ([u8; 32], usize, bool) {
-    let has_special = first_special.is_some_and(|i| i + 1 != end || path[i] != b'\r');
-    (oid, end, has_special)
-}
-
-/// Finish a vector scan bytewise from `pos`, where fewer than one vector of
-/// `path` remains.
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-#[inline]
-fn tail(
-    oid: [u8; 32],
-    path: &[u8],
-    mut pos: usize,
-    mut first_special: Option<usize>,
-) -> DecodedRow {
-    while pos < path.len() {
-        let byte = path[pos];
-        if byte == b'\n' {
-            return Some(finish(oid, path, pos, first_special));
-        }
-        if first_special.is_none() && (byte < 32 || byte == b'\\') {
-            first_special = Some(pos);
-        }
-        pos += 1;
+fn finish(oid: [u8; 32], path: &[u8], end: usize, first_special: usize) -> RowScan {
+    let len = end - usize::from(path[..end].ends_with(b"\r"));
+    RowScan {
+        oid,
+        terminator: len..end + 1,
+        specials: first_special..len,
+        components_valid: false,
     }
-    None
 }

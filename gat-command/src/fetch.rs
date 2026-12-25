@@ -15,7 +15,7 @@ use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
     ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
-    visit_current_state_objects, visit_history_objects,
+    visit_history_entries,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,27 +191,23 @@ pub(crate) fn fetch_selected(
         let mut demand = ObjectDemand::new(current.then_some(desired_view), selection);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
-                visit_current_state_objects(desired_view, selection, |object| {
-                    if demand.request(&object)? {
-                        downloads.admit(
-                            object.oid,
-                            object.representative_path,
-                            1,
-                            checkout.is_some(),
-                        )
+                desired_view.visit_entries(selection, |object| {
+                    let entry = object.as_borrowed();
+                    if demand.request(entry)? {
+                        downloads.admit(entry.oid, object.into_owned().path, 1, checkout.is_some())
                     } else {
-                        downloads.share(object.oid)
+                        downloads.share(entry.oid)
                     }
                 })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |object| {
+                visit_history_entries(repo, history, selection, |entry| {
                     // A pull counts current paths only. A history-only
                     // fetch has no checkout and counts distinct objects.
-                    if demand.request_historical(object.oid)? {
+                    if demand.request_historical(entry.oid)? {
                         downloads.admit(
-                            object.oid,
-                            object.representative_path,
+                            entry.oid,
+                            entry.path.to_owned(),
                             u64::from(!current),
                             false,
                         )?;
@@ -270,16 +266,14 @@ pub(crate) fn fetch_objects(
 struct Downloads<'op, 'a> {
     /// Taken while admitting; absent once a failed download ended the walk.
     downloader: Option<Downloader<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
 }
 
 impl<'op, 'a> Downloads<'op, 'a> {
     const fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
         Self {
-            routing: downloader.routing(),
+            routes: TransferRoutes::new(downloader.routing(), remote),
             downloader: Some(downloader),
-            routes: TransferRoutes::new(remote),
         }
     }
 
@@ -315,11 +309,7 @@ impl<'op, 'a> Downloads<'op, 'a> {
         entries: u64,
         recover: bool,
     ) -> Result<(), FetchError> {
-        let remote = self.routes.resolve::<FetchError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            &path,
-        )?;
+        let remote = self.routes.resolve::<FetchError>(path.as_borrowed())?;
         let downloader = self
             .downloader
             .take()

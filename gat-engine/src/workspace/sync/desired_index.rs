@@ -9,8 +9,7 @@
 //! [`gat_io::StateStore::refresh_desired_state`].
 
 use crate::repository::Repository as Repo;
-use gat_core::lock::CanonicalDesiredIdentity;
-use gat_io::StateStore;
+use gat_io::{DesiredRefresh, StateStore};
 
 use super::Result;
 
@@ -27,22 +26,8 @@ use super::Result;
 ///
 /// Fails when the lock cannot be acquired, `gat.lock` is unreadable or
 /// invalid (including a pending reshape), or the state database fails.
-pub(crate) fn refresh(repo: &Repo, store: &mut StateStore) -> Result<RefreshResult> {
-    let refreshed = store.refresh_desired_state(repo.layout())?;
-    Ok(RefreshResult {
-        desired_identity: refreshed.identity(),
-        shard_levels: refreshed.shard_levels(),
-    })
-}
-
-/// What one refresh mirrored. Callers that must prove they mutate exactly the
-/// revision they observed (see `crate::mutation::MutationGuard`) compare
-/// `desired_identity` with the identity captured when their operation started
-/// instead of deriving it a second way.
-#[derive(Debug)]
-pub struct RefreshResult {
-    pub desired_identity: CanonicalDesiredIdentity,
-    pub(crate) shard_levels: gat_core::lock::LockShardLevels,
+pub fn refresh(repo: &Repo, store: &mut StateStore) -> Result<DesiredRefresh> {
+    Ok(store.refresh_desired_state(repo.layout())?)
 }
 
 #[cfg(test)]
@@ -69,7 +54,7 @@ mod tests {
         repo: &Repo,
         store: &mut StateStore,
         threads: usize,
-    ) -> Result<RefreshResult> {
+    ) -> Result<DesiredRefresh> {
         rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
             .build()
@@ -152,7 +137,7 @@ mod tests {
         assert_eq!(lock.entries.len(), 1);
         assert_eq!(lock.entries[0].path, "a.bin");
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
     }
@@ -162,11 +147,11 @@ mod tests {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         track(&repo, "a.bin", b"hello");
-        let (_, reader, refreshed) =
+        let (_, pinned) =
             crate::repo_snapshot::recover_and_pin_state(&repo, &gat_core::progress::NoopProgress)
                 .unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            pinned.refresh().shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
 
@@ -181,7 +166,7 @@ mod tests {
             )
             .unwrap();
 
-        let lock = reader.load_desired_as_lock().unwrap();
+        let lock = pinned.store().load_desired_as_lock().unwrap();
         assert_eq!(lock.entries.len(), 1);
         assert_eq!(lock.entries[0].path, "a.bin");
     }
@@ -195,13 +180,13 @@ mod tests {
 
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
         let ids_before = store.all_shard_ids().unwrap();
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::FLAT
         );
         let ids_after = store.all_shard_ids().unwrap();
@@ -233,7 +218,7 @@ mod tests {
         let mut store = StateStore::open(repo.layout()).unwrap();
         let refreshed = refresh(&repo, &mut store).unwrap();
         assert_eq!(
-            refreshed.shard_levels,
+            refreshed.shard_levels(),
             gat_core::lock::LockShardLevels::new(2).unwrap()
         );
 
@@ -354,6 +339,43 @@ mod tests {
             0,
             "a stat-only proof hit must not read the shard"
         );
+    }
+
+    #[test]
+    fn refreshing_one_changed_shard_leaves_the_other_shard_unread() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let levels = gat_core::lock::LockShardLevels::new(1).unwrap();
+        let changed = GatPath::parse_canonical("a/file").unwrap();
+        let untouched = GatPath::parse_canonical("bb/é\tlonger").unwrap();
+        let shard = |path: &GatPath| {
+            tmp.path()
+                .join(LockShardId::for_path(path, levels).to_canonical_string())
+        };
+        assert_ne!(shard(&changed), shard(&untouched));
+        let mut lock = Lock::default();
+        lock.upsert(changed.clone(), content_oid(b"old"));
+        lock.upsert(untouched.clone(), content_oid(b"same"));
+        gat_io::lock_test_support::write_lock_externally(repo.layout(), &lock, levels).unwrap();
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        refresh(&repo, &mut store).unwrap();
+
+        // Change the byte length too, independent of timestamp granularity.
+        let replacement = content_oid(b"new");
+        std::fs::write(
+            shard(&changed),
+            format!(
+                "{}\r\n{}\t{changed}\r\n",
+                gat_core::lock::VERSION,
+                replacement.to_hex()
+            ),
+        )
+        .unwrap();
+        lock.upsert(changed, replacement);
+        let access = crate::test_harness::observe_lock_shard_content_access(&shard(&untouched));
+        refresh(&repo, &mut store).unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap(), lock);
+        assert_eq!(access.count(), 0);
     }
 
     #[test]
@@ -637,12 +659,8 @@ mod tests {
         assert_eq!(store.load_desired_as_lock().unwrap().entries.len(), 20);
     }
 
-    /// Every lock shape is 0..N *independently* parsed shards (module
-    /// docs); the incremental mirror must still fail closed on a path
-    /// tracked by two different shards, the same global invariant a
-    /// complete `gat_io::LockStore::load_repository()` enforces -- not silently let whichever
-    /// shard is applied last win (see
-    /// `check_sharded_lock_invariants`).
+    /// Discovery rejects overlapping shard depths before the mirror
+    /// can apply either copy of the path.
     #[test]
     fn refresh_fails_closed_when_two_shards_in_the_same_refresh_track_the_same_path() {
         // Models a reshape overlap: an old level-1 shard and a new
