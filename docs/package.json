@@ -1,7 +1,7 @@
 {
   "private": true,
   "devDependencies": {
-    "mint": "4.3.166"
+    "mint": "4.3.204"
   },
   "scripts": {
     "login": "mint login",
