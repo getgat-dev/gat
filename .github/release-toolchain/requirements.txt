@@ -1,2 +1,2 @@
-cargo-zigbuild==0.25.0
+cargo-zigbuild==0.25.1
 ziglang==0.17.1
