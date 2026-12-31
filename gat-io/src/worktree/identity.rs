@@ -123,10 +123,10 @@ impl<'root> WorktreeCheckout<'root> {
             {
                 continue;
             }
-            fs::rename(&from, &to).map_err(|source| super::WorktreeMutationError::Io {
+            fs::rename(&from, &to).map_err(|error| super::WorktreeMutationError::Io {
                 operation: "renaming",
-                path: source.to_string(),
-                source,
+                path: source,
+                source: error,
             })?;
         }
         Ok(())

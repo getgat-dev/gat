@@ -170,7 +170,7 @@ pub(super) fn unlink_with_receipt(
 ) -> Result<Option<RemovalReceipt>, WorktreeMutationError> {
     let removed = unlink(dest).map_err(|source| WorktreeMutationError::Io {
         operation: "removing",
-        path: path.to_string(),
+        path: path.clone(),
         source,
     })?;
     Ok(removed.then(|| RemovalReceipt { path: path.clone() }))

@@ -66,7 +66,8 @@ impl PendingMove {
     /// # Errors
     ///
     /// Leaves both the moved entry and any backup in place when something
-    /// else has appeared at the source.
+    /// else has appeared at the source. Like [`super::WorktreeClient::move_path`],
+    /// this cannot detect a file created during the rename itself.
     pub fn rollback(self) -> Result<(), RollbackMoveError> {
         let full_src = confine_mutation(&self.root, &self.src)?;
         let full_dst = confine_mutation(&self.root, &self.dst)?;
@@ -81,7 +82,7 @@ impl PendingMove {
         {
             return Err(failed(std::io::ErrorKind::AlreadyExists.into()));
         }
-        std::fs::rename(&full_dst, full_src).map_err(failed)?;
+        crate::atomic::rename(&full_dst, &full_src).map_err(failed)?;
         if let Some(backup) = self.backup {
             restore_move_destination(backup, &full_dst)?;
         }
@@ -101,7 +102,7 @@ fn restore_move_destination(
     backup: PathBuf,
     destination: &Path,
 ) -> Result<(), RestoreMoveDestinationError> {
-    std::fs::rename(&backup, destination).map_err(|source| RestoreMoveDestinationError {
+    crate::atomic::rename(&backup, destination).map_err(|source| RestoreMoveDestinationError {
         backup: backup.clone(),
         source,
     })?;
@@ -167,7 +168,7 @@ pub(super) fn move_path(
     };
     if let Some(directory) = backup {
         let backup = directory.path().join("destination");
-        std::fs::rename(&full_dst, &backup).map_err(|source| WorktreePathError::Io {
+        crate::atomic::rename(&full_dst, &backup).map_err(|source| WorktreePathError::Io {
             operation: "backing up move destination",
             path: dst.clone(),
             source,
@@ -177,7 +178,7 @@ pub(super) fn move_path(
         let _ = directory.keep();
         pending.backup = Some(backup);
     }
-    if let Err(source) = std::fs::rename(full_src, &full_dst) {
+    if let Err(source) = crate::atomic::rename(&full_src, &full_dst) {
         if let Some(backup) = pending.backup.take() {
             restore_move_destination(backup, &full_dst)?;
         }

@@ -280,7 +280,7 @@ fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
         }
         WorktreeMutationError::Io { path, source, .. } => SyncErrorKind::WorktreeMutation {
             kind: classify_io(source),
-            path: Some(path.clone()),
+            path: Some(path.to_string()),
         },
     }
 }

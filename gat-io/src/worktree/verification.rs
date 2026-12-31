@@ -909,7 +909,7 @@ impl<'a> WorktreeCheck<'a> {
                 let link =
                     std::fs::read_link(full).map_err(|source| WorktreeMutationError::Io {
                         operation: "reading symlink",
-                        path: path.to_string(),
+                        path: path.clone(),
                         source,
                     })?;
                 if managed_link_matches(&link, objects, &target) {
@@ -1200,7 +1200,7 @@ fn inspect_leaf(
         }
         Err(source) => Err(WorktreeMutationError::Io {
             operation: "reading",
-            path: path.to_string(),
+            path: path.clone(),
             source,
         }),
     }

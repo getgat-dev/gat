@@ -128,6 +128,9 @@ impl<'root> WorktreeClient<'root> {
     /// already at `dst`, which the receipt then retains. A destination that
     /// merely respells the source, on a volume where both spellings name one
     /// entry, displaces nothing.
+    ///
+    /// The destination is checked just before an ordinary rename, which can
+    /// replace a file another process creates in between.
     pub fn move_path(
         &self,
         src: &GatPath,
@@ -294,9 +297,9 @@ impl WorktreeCheckout<'_> {
         if old.file_name() != new.file_name() {
             #[cfg(unix)]
             self.before_mutation(old);
-            std::fs::rename(old, new).map_err(|source| WorktreeMutationError::Io {
+            crate::atomic::rename(old, new).map_err(|source| WorktreeMutationError::Io {
                 operation: "renaming",
-                path: prior.to_string(),
+                path: prior.clone(),
                 source,
             })?;
             #[cfg(unix)]
@@ -554,10 +557,10 @@ pub enum WorktreeMutationError {
     Cache(#[from] CacheError),
     #[error(transparent)]
     FileState(#[from] crate::file_state::FileStateError),
-    #[error("could not {operation} `{path}`")]
+    #[error("{operation} `{path}` failed")]
     Io {
         operation: &'static str,
-        path: String,
+        path: GatPath,
         #[source]
         source: std::io::Error,
     },
@@ -587,7 +590,7 @@ fn materialize(
     if matches!(ancestry, Ancestry::Missing(_)) {
         std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
             operation: "creating parent directory for",
-            path: path.to_string(),
+            path: path.clone(),
             source,
         })?;
     }
@@ -622,7 +625,7 @@ fn materialize(
         }
         Err(source) => Err(WorktreeMutationError::Io {
             operation: "publishing",
-            path: path.to_string(),
+            path: path.clone(),
             source,
         }),
     }
@@ -672,7 +675,7 @@ fn stage(
         (Err(_), Some(error)) => Err(error.into()),
         (Err(source), None) => Err(WorktreeMutationError::Io {
             operation: "preparing materialization for",
-            path: path.to_string(),
+            path: path.clone(),
             source,
         }),
     }
