@@ -37,7 +37,8 @@ pub use recovery::{CacheRepairBatch, RecoveryEvidence, RecoverySources, Worktree
 pub(crate) use recovery::{DisprovedStats, RecoveryBatch, ReplacementCheckpoint};
 pub use removal::{FileRemoval, RemovalReceipt, RemovePathError};
 use removal::{
-    prune_touched_ancestor_dirs, removal_destination, remove_and_prune, unlink_with_receipt,
+    keeps_directory, prune_touched_ancestor_dirs, removal_destination, remove_and_prune,
+    unlink_with_receipt,
 };
 use std::collections::HashSet;
 use std::path::Path;
@@ -168,16 +169,22 @@ impl<'root> WorktreeClient<'root> {
     /// Read-only preview of whether removing exactly `removed` and pruning
     /// what that empties would clear the directory at `path`. Like
     /// [`Self::prune`], only a directory that contained a removed file is
-    /// pruned, so an untouched empty directory stays in the way. With nothing
-    /// removed, nothing can clear it, and the directory is not read.
+    /// pruned, so an untouched empty directory stays in the way, as does the
+    /// directory the invocation runs in. With nothing removed, nothing can
+    /// clear it, and the directory is not read.
     pub fn directory_clears(&self, path: &GatPath, removed: &[GatPath]) -> PathResult<bool> {
-        if removed.is_empty() {
+        let kept = keeps_directory(self.working_directory);
+        if removed.is_empty() || kept(path.as_str()) {
             return Ok(false);
         }
         let removed: HashSet<_> = removed.iter().map(GatPath::as_str).collect();
         let dest = resolve_worktree_path(self.root, path)?;
         directory_matches(&dest, path, &mut |child, kind| {
-            Ok(kind.is_dir() || removed.contains(child))
+            Ok(if kind.is_dir() {
+                !kept(child)
+            } else {
+                removed.contains(child)
+            })
         })
     }
 

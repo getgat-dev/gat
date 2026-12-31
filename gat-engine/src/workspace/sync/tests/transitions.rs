@@ -810,3 +810,35 @@ fn a_desired_path_beneath_a_dropped_path_under_an_unmanaged_file_is_obstructed()
         }
     }
 }
+
+/// Pruning keeps the directory a command runs in, so a file cannot take the
+/// place of that directory or of one above it.
+#[test]
+fn a_file_cannot_replace_the_directory_the_command_runs_in() {
+    for (directory, clears) in [("a", false), ("a/b", false), ("other", true)] {
+        for limits in [crate::limits::ExecutionLimits::default(), one_row_windows()] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            set_strategy(&repo, "copy");
+            track(&repo, "a/b/file", b"nested");
+            track(&repo, "other/file", b"other");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            untrack(&repo, "a");
+            track(&repo, "a", b"file");
+            let repo = crate::Invocation::from_pairs([] as [(&str, &str); 0])
+                .unwrap()
+                .discover_from(tmp.path().join(directory))
+                .unwrap();
+
+            let outcome = previewed_sync(&repo, &SyncOptions::default(), limits, directory);
+
+            let expected: &[_] = if clears {
+                &[]
+            } else {
+                &[("a", Obstruction::Directory)]
+            };
+            assert_eq!(outcome.obstructed, obstructed(expected), "{directory}");
+            assert_eq!(tmp.path().join("a").is_file(), clears, "{directory}");
+        }
+    }
+}

@@ -84,10 +84,7 @@ pub(super) fn remove_and_prune(
 /// first, below `root`. A directory that cannot be removed, because it is
 /// not empty, in use, a mount point or write-protected, blocks its own
 /// ancestors and is no failure: leaving an empty directory is harmless.
-/// `working_directory` is never removed and blocks them as well. It is matched
-/// by [`spelling_key`]: the filesystem may accept a spelling that differs from
-/// the tracked path's in case or normalization. Where the two spellings name
-/// distinct directories, the worst outcome is an empty one left behind.
+/// `working_directory` is never removed and blocks them as well.
 pub(super) fn prune_touched_ancestor_dirs<'path>(
     root: &Path,
     working_directory: Option<&GatPath>,
@@ -106,10 +103,10 @@ pub(super) fn prune_touched_ancestor_dirs<'path>(
     let mut ordered: Vec<&str> = candidates.into_iter().collect();
     ordered.sort_by_cached_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
 
-    let kept = working_directory.map(|kept| spelling_key(kept.as_str()));
+    let kept = keeps_directory(working_directory);
     let mut blocked = HashSet::new();
     for dir in ordered {
-        if blocked.contains(dir) || kept.as_ref().is_some_and(|kept| *kept == spelling_key(dir)) {
+        if blocked.contains(dir) || kept(dir) {
             blocked.extend(canonical_parent(dir));
             continue;
         }
@@ -121,6 +118,16 @@ pub(super) fn prune_touched_ancestor_dirs<'path>(
             Err(_) => blocked.extend(canonical_parent(dir)),
         }
     }
+}
+
+/// Whether pruning keeps a directory because the invocation runs in it.
+/// Paths are matched by [`spelling_key`]: the filesystem may accept a spelling
+/// that differs from the tracked path's in case or normalization. Where the two
+/// spellings name distinct directories, the worst outcome is an empty one left
+/// behind.
+pub(super) fn keeps_directory(working_directory: Option<&GatPath>) -> impl Fn(&str) -> bool {
+    let kept = working_directory.map(|kept| spelling_key(kept.as_str()));
+    move |dir| kept.as_ref().is_some_and(|kept| *kept == spelling_key(dir))
 }
 
 /// The parent of a canonical repository-relative path, or `None` at the
