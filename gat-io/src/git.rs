@@ -43,7 +43,10 @@ pub use location::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
-pub use lock_snapshot::{LockSnapshot, LockSnapshotError, SnapshotComparisonError, SnapshotShard};
+pub use lock_snapshot::{
+    IndexLockError, IndexLockFiles, LockSnapshot, LockSnapshotError, SnapshotComparisonError,
+    SnapshotShard,
+};
 
 /// Git's own `core.deltaBaseCacheLimit` default.
 const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -130,6 +133,12 @@ impl GitReader {
     /// `gat.lock` entries do not form one valid lock shape.
     pub fn staged_lock_snapshot(&self) -> Result<LockSnapshot, LockSnapshotError> {
         LockSnapshot::staged_with(self)
+    }
+
+    /// The lock files recorded in the indexes of this repository's worktrees.
+    #[must_use]
+    pub fn index_lock_files(&self) -> IndexLockFiles<'_> {
+        IndexLockFiles::new(self)
     }
 
     /// Reads `gat.lock` at one revision through this opened repository.

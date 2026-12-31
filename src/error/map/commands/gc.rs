@@ -4,6 +4,7 @@ use super::super::super::{Diagnostic, Failure};
 use super::super::remote::{remote_open_diagnostic, with_remote_cause};
 use crate::presentation::UserLine;
 use gat_command::{GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue};
+use gat_engine::WorktreeLockFailure;
 
 /// Authors one safe, single-line CLI problem statement for a
 /// repository's failure reason -- explicitly matched so that adding a new
@@ -51,7 +52,11 @@ impl From<GcError> for Failure {
         match err {
             GcError::Config(source) => (*source).into(),
             GcError::Snapshot(source) => source.into(),
-            GcError::WorktreeLock(error) => Self::from(*error.source).map_diagnostic(|diagnostic| {
+            GcError::WorktreeLock(error) => match error.source {
+                WorktreeLockFailure::Working(source) => Self::from(*source),
+                WorktreeLockFailure::Index(source) => source.into(),
+            }
+            .map_diagnostic(|diagnostic| {
                 diagnostic.with_detail(UserLine::compose([
                     UserLine::authored("Found in the worktree "),
                     UserLine::path(&error.root),
@@ -181,21 +186,33 @@ mod tests {
         tmp.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
         std::fs::write(linked.join("gat.lock"), "invalid\n").unwrap();
         let repo = ::test_support::repository(tmp.path());
-        let error = repo
-            .garbage_collect(
-                &gat_engine::GcOptions {
-                    dry_run: true,
-                    unsafe_override: false,
-                    remote: None,
-                    repositories: &[],
-                    history: None,
-                },
-                &gat_core::progress::NoopProgress,
-            )
-            .unwrap_err();
-        let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().summary(), "gat.lock is corrupted");
-        assert!(failure.diagnostic().detail().unwrap().contains("linked"));
+        let failure = || {
+            let error = repo
+                .garbage_collect(
+                    &gat_engine::GcOptions {
+                        dry_run: true,
+                        unsafe_override: false,
+                        remote: None,
+                        repositories: &[],
+                        history: None,
+                    },
+                    &gat_core::progress::NoopProgress,
+                )
+                .unwrap_err();
+            Failure::from(error)
+        };
+        let working = failure();
+        assert_eq!(working.diagnostic().summary(), "gat.lock is corrupted");
+        assert!(working.diagnostic().detail().unwrap().contains("linked"));
+
+        test_support_git::run_git(&linked, &["add", "gat.lock"]);
+        std::fs::remove_file(linked.join("gat.lock")).unwrap();
+        let staged = failure();
+        assert_ne!(
+            staged.diagnostic().summary(),
+            working.diagnostic().summary()
+        );
+        assert!(staged.diagnostic().detail().unwrap().contains("linked"));
     }
 
     #[test]

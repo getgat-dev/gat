@@ -145,10 +145,10 @@ pub use git::{
     GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
     GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
     GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,
-    HistoryCoverage, LockSnapshot, LockSnapshotError, MergeAttributes, PrepareGitRepositoryError,
-    PreparedGitRepository, ResolveCommitError, ResolveCommitErrorKind, SnapshotComparisonError,
-    SnapshotShard, mutate_gitignore, parse_cli_date, parse_location, prepare_git_repository,
-    read_gitignore,
+    HistoryCoverage, IndexLockError, IndexLockFiles, LockSnapshot, LockSnapshotError,
+    MergeAttributes, PrepareGitRepositoryError, PreparedGitRepository, ResolveCommitError,
+    ResolveCommitErrorKind, SnapshotComparisonError, SnapshotShard, mutate_gitignore,
+    parse_cli_date, parse_location, prepare_git_repository, read_gitignore,
 };
 pub use journal::mount::{
     MountJournal, MountJournalError, MountJournalValidationError, MountTxnChange, MountTxnPhase,

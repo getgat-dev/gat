@@ -83,7 +83,7 @@ pub use desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
 pub use desired_view::DesiredView;
 pub use gc::{
     GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
-    GcRepositoryIssue, WorktreeLockError,
+    GcRepositoryIssue, WorktreeLockError, WorktreeLockFailure,
 };
 pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
 pub use history::{HistoryCoverage, HistoryError, HistoryErrorKind, parse_cli_date};

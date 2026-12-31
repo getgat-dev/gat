@@ -21,7 +21,7 @@ use gat_io::{CacheSweepDecision, RemoteErrorClass};
 use rayon::prelude::*;
 
 use crate::FilesystemFailureKind;
-use crate::history::HistoryError;
+use crate::history::{HistoryCoverage, HistoryError};
 use crate::remote_catalog::RemoteCatalog;
 use crate::repository::Repository;
 use crate::session::Session;
@@ -123,12 +123,31 @@ impl GcRepositoryIssue {
     }
 }
 
-/// The working lock of a worktree other than the current one could not be read.
+/// A lock of one worktree could not be read.
 #[derive(Debug, thiserror::Error)]
 #[error("could not read the lock of the worktree `{}`", root.display())]
 pub struct WorktreeLockError {
     pub root: PathBuf,
-    pub source: Box<crate::repo_snapshot::RepoSnapshotError>,
+    pub source: WorktreeLockFailure,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum WorktreeLockFailure {
+    /// The working lock.
+    #[error(transparent)]
+    Working(Box<crate::repo_snapshot::RepoSnapshotError>),
+    /// The lock recorded in the Git index.
+    #[error(transparent)]
+    Index(crate::CompareError),
+}
+
+impl From<gat_io::IndexLockError> for WorktreeLockError {
+    fn from(error: gat_io::IndexLockError) -> Self {
+        Self {
+            root: error.worktree,
+            source: WorktreeLockFailure::Index(error.source.into()),
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -321,10 +340,27 @@ fn mark_worktrees(
         })
         .map_err(|source| WorktreeLockError {
             root,
-            source: Box::new(source),
+            source: WorktreeLockFailure::Working(Box::new(source)),
         })?;
     }
     Ok(())
+}
+
+/// Keep what the locks outside the history track, before and after `history`
+/// is walked.
+///
+/// Git takes no lock that a collection could wait for. A commit or a stash
+/// can move a row into the history after its refs were read, and a popped
+/// stash can move one out of it before that. Each pass covers one direction.
+fn mark_around_history<E>(
+    keep: &mut HashSet<Oid>,
+    mut mark_locks: impl FnMut(&mut HashSet<Oid>) -> std::result::Result<(), E>,
+    history: impl FnOnce(&mut HashSet<Oid>) -> std::result::Result<HistoryCoverage, E>,
+) -> std::result::Result<HistoryCoverage, E> {
+    mark_locks(keep)?;
+    let coverage = history(keep)?;
+    mark_locks(keep)?;
+    Ok(coverage)
 }
 
 fn mark_repository(
@@ -332,20 +368,30 @@ fn mark_repository(
     selection: Option<&HistorySelection>,
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
-    let shallow = if let Some(selection) = selection {
-        repo.visit_history_lock_files::<GcError>(selection, |file| {
-            mark_file(&mut keep, file);
-            Ok(())
-        })?
-        .is_shallow()
-    } else {
-        false
+    let git = repo.git_reader()?;
+    let mut index_files = git.index_lock_files();
+    // `git add` copies the working lock to the index, so read the index last.
+    let mut mark_locks = |keep: &mut HashSet<Oid>| -> Result<()> {
+        crate::observation::visit_tracked_oids(repo, |oid| {
+            keep.insert(oid);
+        })?;
+        mark_worktrees(repo, repo.other_worktrees()?, keep)?;
+        index_files
+            .visit(|file| mark_file(keep, file))
+            .map_err(WorktreeLockError::from)?;
+        Ok(())
     };
-    crate::observation::visit_tracked_oids(repo, |oid| {
-        keep.insert(oid);
+    let Some(selection) = selection else {
+        mark_locks(&mut keep)?;
+        return Ok((keep, false));
+    };
+    let coverage = mark_around_history(&mut keep, mark_locks, |keep| {
+        repo.visit_history_lock_files::<GcError>(selection, |file| {
+            mark_file(keep, file);
+            Ok(())
+        })
     })?;
-    mark_worktrees(repo, repo.other_worktrees()?, &mut keep)?;
-    Ok((keep, shallow))
+    Ok((keep, coverage.is_shallow()))
 }
 
 fn complete_repository_inspection(
@@ -436,11 +482,23 @@ fn mark_prepared_repository(
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
-    let coverage = prepared.visit_history_lock_files::<PeerMarkError>(selection, |file| {
-        mark_file(&mut keep, file);
-        Ok(())
-    })?;
-    mark_worktrees(repo, prepared.worktrees()?, &mut keep)?;
+    let mut index_files = prepared.index_lock_files();
+    let coverage = mark_around_history(
+        &mut keep,
+        |keep| -> std::result::Result<(), PeerMarkError> {
+            mark_worktrees(repo, prepared.worktrees()?, keep)?;
+            index_files
+                .visit(|file| mark_file(keep, file))
+                .map_err(WorktreeLockError::from)?;
+            Ok(())
+        },
+        |keep| {
+            prepared.visit_history_lock_files::<PeerMarkError>(selection, |file| {
+                mark_file(keep, file);
+                Ok(())
+            })
+        },
+    )?;
     Ok((keep, coverage.is_shallow()))
 }
 
@@ -865,6 +923,52 @@ mod tests {
         let capacity = keep.capacity();
         mark_file(&mut keep, &file);
         assert_eq!(keep.capacity(), capacity);
+    }
+
+    /// Git takes no lock that would keep these rows in place.
+    #[test]
+    fn rows_that_git_moves_around_the_history_walk_are_kept() {
+        let tracked = crate::test_harness::entry("a.bin", 1);
+        for popped in [false, true] {
+            let tmp = crate::test_harness::test_repo();
+            let repo = crate::test_harness::repository(tmp.path());
+            repo.publish_lock_fixture(&gat_core::lock::Lock {
+                entries: vec![tracked.clone()],
+            })
+            .unwrap();
+            let git = |args: &[&str]| crate::test_harness::git(tmp.path(), args);
+            let stash = ["stash", "-q", "--include-untracked"];
+            if popped {
+                git(&stash);
+            }
+            let mut keep = HashSet::new();
+            mark_around_history(
+                &mut keep,
+                |keep| -> Result<()> {
+                    crate::observation::visit_tracked_oids(&repo, |oid| {
+                        keep.insert(oid);
+                    })?;
+                    Ok(())
+                },
+                |keep| {
+                    if popped {
+                        git(&["stash", "pop", "-q"]);
+                    }
+                    let selection = HistorySelection::conservative_default();
+                    let coverage =
+                        repo.visit_history_lock_files::<GcError>(&selection, |file| {
+                            mark_file(keep, file);
+                            Ok(())
+                        })?;
+                    if !popped {
+                        git(&stash);
+                    }
+                    Ok(coverage)
+                },
+            )
+            .unwrap();
+            assert_eq!(keep, HashSet::from([tracked.oid]), "popped={popped}");
+        }
     }
 
     #[test]

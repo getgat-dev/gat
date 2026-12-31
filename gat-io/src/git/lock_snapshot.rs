@@ -2,17 +2,18 @@ mod availability;
 mod checkout;
 mod comparison;
 mod current;
+mod index;
 mod objects;
 mod trees;
 mod validation;
 
 pub use self::current::SnapshotComparisonError;
+pub use self::index::{IndexLockError, IndexLockFiles};
 use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{LockShardId, LockShardLevels};
-use gix::bstr::ByteSlice;
 use gix::index::entry::Mode;
 use rayon::prelude::*;
 
@@ -28,6 +29,8 @@ const FILES_PER_WORKER: usize = 64;
 
 /// Use bounded reads when the sampled object leaves room for its header.
 const SMALL_OBJECT_BYTES: usize = 8 * 1024;
+
+const STAGED_LABEL: &str = "staged gat.lock";
 
 /// Failure to discover or read a staged or committed `gat.lock` snapshot.
 #[derive(Debug, thiserror::Error)]
@@ -117,26 +120,31 @@ impl SnapshotShard {
         mode: Mode,
         blob: gix::ObjectId,
     ) -> Result<Self, LockSnapshotError> {
-        // A symlink also points to a Git blob. Its target bytes are never
-        // lock data, even when they happen to match a validated shard.
-        if !matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
-            let kind = if mode == Mode::SYMLINK {
-                crate::OnDiskKind::Symlink
-            } else {
-                crate::OnDiskKind::NotRegularFile
-            };
-            return Err(LockSnapshotError::invalid(
-                label,
-                crate::LockError::UnsupportedOnDiskKind {
-                    path: path.into(),
-                    kind,
-                },
-            ));
-        }
+        require_file(label, path, mode)?;
         let id = LockShardId::parse_canonical(path)
             .map_err(|source| LockSnapshotError::invalid(label, source))?;
         Ok(Self { id, blob })
     }
+}
+
+/// A symlink also points to a Git blob. Its target bytes are never lock
+/// data, even when they happen to match a validated shard.
+fn require_file(label: &str, path: &str, mode: Mode) -> Result<(), LockSnapshotError> {
+    if matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) {
+        return Ok(());
+    }
+    let kind = if mode == Mode::SYMLINK {
+        crate::OnDiskKind::Symlink
+    } else {
+        crate::OnDiskKind::NotRegularFile
+    };
+    Err(LockSnapshotError::invalid(
+        label,
+        crate::LockError::UnsupportedOnDiskKind {
+            path: path.into(),
+            kind,
+        },
+    ))
 }
 
 /// Preferred source for a batch. All local reads can fall back to Git.
@@ -176,46 +184,36 @@ pub struct LockSnapshot {
 
 impl LockSnapshot {
     pub(super) fn staged_with(reader: &GitReader) -> Result<Self, LockSnapshotError> {
-        use gix::index::entry::{Flags, Stage};
+        use gix::index::entry::Stage;
 
-        let repo = &reader.repo;
-        let index = repo
+        let index = reader
+            .repo
             .index_or_empty()
             .map_err(|source| LockSnapshotError::Index(Box::new(source)))?;
-        let label = "staged gat.lock";
+        let label = STAGED_LABEL;
         let mut shards = Vec::new();
-        let candidates = index
-            .prefixed_entries(b"gat.lock".as_bstr())
-            .unwrap_or_default();
-        for entry in candidates {
-            let path = entry.path(&index);
-            if path == "gat.lock" || path.starts_with(b"gat.lock/") {
-                // A conflict can supply up to three versions of one shard.
-                // Only stage zero represents the lock Git would commit.
-                if entry.stage() != Stage::Unconflicted {
-                    return Err(LockSnapshotError::UnmergedIndex {
-                        path: path.to_owned(),
-                    });
-                }
-                // Git omits intent-to-add placeholders from the staged tree.
-                if entry.flags.contains(Flags::INTENT_TO_ADD) {
-                    continue;
-                }
-                let text = std::str::from_utf8(path).map_err(|source| {
-                    LockSnapshotError::invalid_with_detail(
-                        label,
-                        "staged gat.lock path is not valid UTF-8",
-                        source,
-                    )
-                })?;
-                if entry.mode.is_sparse() {
-                    // A sparse index can store a whole subtree in one entry.
-                    TreeReader::new(reader).collect_shards(label, text, entry.id, &mut shards)?;
-                } else {
-                    shards.push(SnapshotShard::from_entry(
-                        label, text, entry.mode, entry.id,
-                    )?);
-                }
+        for (entry, path) in index::lock_entries(&index) {
+            // A conflict can supply up to three versions of one shard.
+            // Only stage zero represents the lock Git would commit.
+            if entry.stage() != Stage::Unconflicted {
+                return Err(LockSnapshotError::UnmergedIndex {
+                    path: path.to_owned(),
+                });
+            }
+            let text = std::str::from_utf8(path).map_err(|source| {
+                LockSnapshotError::invalid_with_detail(
+                    label,
+                    "staged gat.lock path is not valid UTF-8",
+                    source,
+                )
+            })?;
+            if entry.mode.is_sparse() {
+                // A sparse index can store a whole subtree in one entry.
+                TreeReader::new(reader).collect_shards(label, text, entry.id, &mut shards)?;
+            } else {
+                shards.push(SnapshotShard::from_entry(
+                    label, text, entry.mode, entry.id,
+                )?);
             }
         }
         Self::new(reader, None, shards, label.to_owned())
@@ -252,11 +250,7 @@ impl LockSnapshot {
     }
 
     fn reader(&self) -> ShardReader<'_> {
-        ShardReader {
-            label: &self.label,
-            #[cfg(any(test, feature = "test-support"))]
-            reads: test_support::counter(),
-        }
+        ShardReader::new(&self.label)
     }
 
     /// Collect each batch in shard order. Readers can retain the decoded
@@ -395,6 +389,16 @@ struct ShardReader<'a> {
     label: &'a str,
     #[cfg(any(test, feature = "test-support"))]
     reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl<'a> ShardReader<'a> {
+    fn new(label: &'a str) -> Self {
+        Self {
+            label,
+            #[cfg(any(test, feature = "test-support"))]
+            reads: test_support::counter(),
+        }
+    }
 }
 
 impl ShardReader<'_> {

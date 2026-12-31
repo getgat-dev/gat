@@ -12,7 +12,8 @@ for storage used by multiple clones. To stop tracking a file, use {{command:rm}}
 
 Working locks are the `gat.lock` files in the main and linked worktrees of this
 repository and of each additional repository given by local path, committed or
-not. A version that is only staged is not protected.
+not. The versions recorded in the Git indexes of these worktrees are protected
+as well, including every side of an unresolved merge.
 
 Use repeatable `--repository <REPO>` to protect other Git repositories.
 

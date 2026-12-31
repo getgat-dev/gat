@@ -656,10 +656,102 @@ fn working_locks_of_every_local_worktree_are_kept_or_stop_the_collection() {
     let present = cache_root(&main).presence();
     assert!(kept.iter().all(|oid| present.contains(oid)));
 
-    // Without history, only the working locks count.
+    // Without history, only the working locks and the indexes count. Git keeps
+    // the index of a worktree whose directory is gone until it is pruned.
+    assert_eq!(gc(&linked_repo, &[], None).unwrap().deleted(), 0);
+    git(root, &["worktree", "prune"]);
     assert_eq!(gc(&linked_repo, &[], None).unwrap().deleted(), 1);
     let present = cache_root(&main).presence();
     assert_eq!(kept.map(|oid| present.contains(&oid)), [true, true, false]);
+}
+
+/// A commit would record the staged version, not the working one.
+#[test]
+fn versions_recorded_only_in_an_index_are_kept_or_stop_the_collection() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "configure");
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("linked");
+    let path = linked.to_str().unwrap();
+    git(root, &["worktree", "add", "-q", "--detach", path]);
+    let linked_repo = repository(&linked);
+
+    let mut kept = Vec::new();
+    for (name, bytes) in [("base", b"base"), ("ours", b"ours"), ("them", b"them")] {
+        kept.push(track(&main, root, "a.bin", bytes));
+        git(root, &["add", "gat.lock"]);
+        git(root, &["commit", "-q", "-m", name]);
+        git(root, &["tag", name]);
+    }
+    // Leave all three only in the index, as the stages of a conflict.
+    git(root, &["read-tree", "--empty"]);
+    git(root, &["read-tree", "-i", "-m", "base", "ours", "them"]);
+    kept.push(track(&main, root, "a.bin", b"working"));
+    kept.push(track(&linked_repo, &linked, "a.bin", b"staged"));
+    git(&linked, &["add", "gat.lock"]);
+    kept.push(track(&linked_repo, &linked, "a.bin", b"edited"));
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let gc = |repo: &Repository, repositories| {
+        repo.garbage_collect(
+            &GcOptions {
+                repositories,
+                dry_run: false,
+                unsafe_override: false,
+                remote: None,
+                history: None,
+            },
+            &NoopProgress,
+        )
+    };
+    let collections = [
+        (&main, &[][..]),
+        (&linked_repo, &[][..]),
+        (&collector_repo, &peers[..]),
+    ];
+    for (repo, repositories) in collections {
+        let orphan = cache_root(repo)
+            .writer()
+            .ingest(std::io::Cursor::new(b"orphan"))
+            .unwrap()
+            .0
+            .oid;
+        assert_eq!(gc(repo, repositories).unwrap().deleted(), 1);
+        let present = cache_root(repo).presence();
+        assert!(!present.contains(&orphan));
+        assert!(kept.iter().all(|oid| present.contains(oid)));
+    }
+
+    std::fs::write(root.join(".git/index"), "not an index").unwrap();
+    for (repo, repositories) in collections {
+        match gc(repo, repositories).unwrap_err() {
+            GcError::WorktreeLock(error) => {
+                assert!(repositories.is_empty());
+                assert!(matches!(
+                    error.source,
+                    gat_engine::WorktreeLockFailure::Index(_)
+                ));
+                assert_eq!(
+                    error.root.canonicalize().unwrap(),
+                    root.canonicalize().unwrap()
+                );
+            }
+            GcError::IncompleteKeepSet { issues, .. } => {
+                assert!(!repositories.is_empty());
+                assert_eq!(issues[0].kind(), GcRepositoryFailureKind::Inspection);
+            }
+            error => panic!("unexpected failure: {error:?}"),
+        }
+    }
+    let present = cache_root(&main).presence();
+    assert!(kept.iter().all(|oid| present.contains(oid)));
 }
 
 #[test]

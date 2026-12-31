@@ -75,15 +75,13 @@ impl<E: From<gat_core::lock::LockDomainError>> From<gat_core::lock::LockDomainEr
 }
 
 impl Repository {
-    fn history_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
+    pub(crate) fn git_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
         gat_io::GitReader::open(self.layout())
             .map_err(|error| HistoryError(gat_io::GitHistoryError::from(error)))
     }
 
     pub(crate) fn other_worktrees(&self) -> Result<Vec<PathBuf>, HistoryError> {
-        self.history_reader()?
-            .other_worktrees()
-            .map_err(HistoryError)
+        self.git_reader()?.other_worktrees().map_err(HistoryError)
     }
 
     /// Lend each distinct lock file or shard once, after complete validation.
@@ -96,7 +94,7 @@ impl Repository {
     where
         E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
     {
-        let reader = self.history_reader().map_err(E::from)?;
+        let reader = self.git_reader().map_err(E::from)?;
         reader
             .visit_history_lock_files::<HistoryCallbackError<E>>(selection, |file| {
                 visit(file).map_err(HistoryCallbackError)

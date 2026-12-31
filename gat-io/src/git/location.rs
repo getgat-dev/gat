@@ -378,6 +378,13 @@ impl PreparedGitRepository {
         Ok(directories)
     }
 
+    /// The lock files recorded in the index of every worktree. A private
+    /// clone has none.
+    #[must_use]
+    pub fn index_lock_files(&self) -> super::IndexLockFiles<'_> {
+        self.reader.index_lock_files()
+    }
+
     /// Lend each distinct validated lock file or shard in the selected history.
     pub fn visit_history_lock_files<E>(
         &self,

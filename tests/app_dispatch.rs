@@ -563,6 +563,7 @@ fn gc_no_history_overrides_conservative_default() {
     commit_all(tmp.path(), "old asset");
     std::fs::write(&path, b"current").unwrap();
     add(&repo, &["asset.bin".into()]);
+    commit_all(tmp.path(), "current asset");
     let context = Context::new(repo);
     for (args, expected) in [
         (vec!["gc", "--dry-run"], 0),
