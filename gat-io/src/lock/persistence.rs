@@ -156,7 +156,7 @@ fn clear_directory(dir: &Path) -> Result<()> {
 #[must_use = "a prepared lock reshape must be applied or dropped explicitly"]
 pub struct PendingLockReshape {
     root: PathBuf,
-    source: OnDiskShape,
+    source: LockShardLevels,
     target: LockShardLevels,
     lock: crate::atomic::RepoLock,
 }
@@ -197,13 +197,13 @@ pub(crate) fn begin_reshape(
 ) -> Result<Option<PendingLockReshape>> {
     let root = layout.root_path();
     match on_disk_shape(root)? {
-        Some(shape) if shape.shard_levels() != target => {}
+        Some(source) if source != target => {}
         Some(_) | None => return Ok(None),
     }
 
     let lock = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
-        Some(source) if source.shard_levels() != target => Ok(Some(PendingLockReshape {
+        Some(source) if source != target => Ok(Some(PendingLockReshape {
             root: root.to_path_buf(),
             source,
             target,
@@ -224,7 +224,7 @@ pub(crate) fn publish_complete_with_evidence<'lock>(
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
-        Some(source) if source.shard_levels() != target => {
+        Some(source) if source != target => {
             reshape_transactional(root, &lock, source, target)?;
             drop(lock);
             observe_full_lock_with_evidence(root)
@@ -345,80 +345,25 @@ pub enum ReshapeRecoveryChoice {
     PromoteStaged,
 }
 
-/// The physical shape a lock representation is written in, which may differ
-/// from the configured `lock.shard_levels` until a reshape runs. Also the
-/// shape encoding of durable reshape transaction records.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum OnDiskShape {
-    Flat,
-    Sharded(LockShardLevels),
-}
-
-impl OnDiskShape {
-    /// The `shard_levels` value that would leave this shape unchanged if
-    /// passed to [`publish_complete_with_evidence`].
-    pub const fn shard_levels(self) -> LockShardLevels {
-        match self {
-            Self::Flat => LockShardLevels::FLAT,
-            Self::Sharded(levels) => levels,
-        }
-    }
-
-    /// The shape a `lock.shard_levels` of `levels` calls for; the inverse
-    /// of [`Self::shard_levels`].
-    pub const fn for_levels(levels: LockShardLevels) -> Self {
-        if levels.is_flat() {
-            Self::Flat
-        } else {
-            Self::Sharded(levels)
-        }
-    }
-}
-
-/// The single semantic classifier for "what shape is this *complete*
-/// discovered set of [`LockShardId`]s written in" -- shared by every
-/// persisted-boundary reader (Git's `LockSnapshot`, live filesystem
-/// discovery's [`observe_full_lock_with_evidence`]) instead of each
-/// deriving its own notion of shape from a maximum depth or an arbitrary
-/// single id.
-///
-/// A completed `gat.lock` tree is always uniform: every
-/// tracked path lives at the flat sentinel, or every tracked path lives
-/// at the exact same sharded fan-out depth. This rejects both ways a
-/// discovered set can fail that invariant -- the flat sentinel alongside
-/// sharded leaves, and sharded leaves at more than one depth -- as
-/// [`LockError::MixedShardTopology`] rather than silently picking a
-/// shape from whichever id happened to be seen first or the maximum
-/// depth present. An empty set (nothing tracked yet) reports
-/// [`OnDiskShape::Flat`], the degenerate zero-shard case.
-fn shard_topology(ids: impl IntoIterator<Item = LockShardId>) -> Result<OnDiskShape> {
-    let mut seen: Option<LockShardLevels> = None;
-    for id in ids {
-        let levels = id.levels();
-        match seen {
-            None => seen = Some(levels),
-            Some(first) if first == levels => {}
-            Some(first) => {
-                return Err(LockError::MixedShardTopology {
-                    first_levels: first.get(),
-                    second_levels: levels.get(),
-                });
-            }
-        }
-    }
-    Ok(OnDiskShape::for_levels(
-        seen.unwrap_or(LockShardLevels::FLAT),
-    ))
-}
-
-/// The shard depth of a complete set of logical shard ids; an empty set is
-/// flat.
+/// The one shard depth of a complete set of shard ids. No ids are flat, the
+/// degenerate zero-shard case.
 ///
 /// # Errors
 ///
-/// [`LockError::MixedShardTopology`] when the ids span more than one depth.
+/// [`LockError::MixedShardTopology`] when the ids span more than one depth,
+/// which includes the flat lock alongside sharded leaves.
 pub fn shard_levels_for_ids(ids: impl IntoIterator<Item = LockShardId>) -> Result<LockShardLevels> {
-    shard_topology(ids).map(OnDiskShape::shard_levels)
+    let mut depths = ids.into_iter().map(|id| id.levels());
+    let Some(first) = depths.next() else {
+        return Ok(LockShardLevels::FLAT);
+    };
+    match depths.find(|&levels| levels != first) {
+        None => Ok(first),
+        Some(second) => Err(LockError::MixedShardTopology {
+            first_levels: first.get(),
+            second_levels: second.get(),
+        }),
+    }
 }
 
 /// One shard file backing the current `gat.lock`. Every lock shape,
@@ -518,7 +463,7 @@ fn discover_shard_files(dir: &Path) -> Result<Vec<ShardFile>> {
         })
         .collect::<Result<Vec<_>>>()?;
     files.sort_unstable_by_key(|file| file.shard_id);
-    shard_topology(files.iter().map(|file| file.shard_id))
+    shard_levels_for_ids(files.iter().map(|file| file.shard_id))
         .map_err(|err| corrupt_shard(dir, err))?;
     Ok(files)
 }
@@ -888,21 +833,21 @@ pub(crate) fn visit_lock_rows_validated(
     lock.ordered_entries(None).try_for_each(visit)
 }
 
-/// The shape (and, if sharded, the fan-out depth) `<root>/gat.lock` is
-/// actually written in, purely from disk and never from configuration.
+/// The shard depth `<root>/gat.lock` is actually written in, purely from disk
+/// and never from configuration.
 /// `None` means nothing is tracked yet. Like [`list_shard_files`], a missing
 /// live path fails closed on a pending reshape.
-pub(crate) fn on_disk_shape(root: &Path) -> Result<Option<OnDiskShape>> {
+pub(crate) fn on_disk_shape(root: &Path) -> Result<Option<LockShardLevels>> {
     observe_live(root, on_disk_shape_at)
 }
 
 /// [`on_disk_shape`] of an arbitrary lock path (the live path, a staged
 /// reshape destination, or a recovery candidate) without the pending-reshape
 /// check. An empty shard directory reports `None`, like a missing path.
-pub(crate) fn on_disk_shape_at(path: &Path) -> Result<Option<OnDiskShape>> {
+pub(crate) fn on_disk_shape_at(path: &Path) -> Result<Option<LockShardLevels>> {
     match no_follow_leaf_kind(path)? {
         None => return Ok(None),
-        Some(LeafKind::File) => return Ok(Some(OnDiskShape::Flat)),
+        Some(LeafKind::File) => return Ok(Some(LockShardLevels::FLAT)),
         Some(LeafKind::Directory) => {}
     }
     shard::first_file(path)?
@@ -913,9 +858,7 @@ pub(crate) fn on_disk_shape_at(path: &Path) -> Result<Option<OnDiskShape>> {
                 .components()
                 .count();
             let depth = u8::try_from(depth).unwrap_or(u8::MAX);
-            LockShardLevels::new(depth)
-                .map(OnDiskShape::Sharded)
-                .map_err(|err| corrupt_shard(path, err))
+            LockShardLevels::new(depth).map_err(|err| corrupt_shard(path, err))
         })
         .transpose()
 }
@@ -950,19 +893,20 @@ pub(crate) fn acquire_matching_shape(
     let shape = on_disk_shape(layout.root_path())?;
     Ok(LockWriteGuard {
         _guard: guard,
-        incremental: shape.is_none_or(|shape| shape.shard_levels() == target),
+        incremental: shape.is_none_or(|levels| levels == target),
     })
 }
 
 /// Load a lock-format file or shard tree from `path`, validating it against
-/// the concrete on-disk `shape` the caller already expects there. Shared by
+/// the on-disk depth the caller already expects there. Shared by
 /// transactional reshape recovery/inspection code that needs the same parse
 /// and cross-shard invariant checks [`load`] applies, but against a
 /// transaction-scoped path rather than the live `<root>/gat.lock` location.
-pub(super) fn read_shape_at(path: &Path, shape: OnDiskShape) -> Result<ValidatedLock> {
-    match shape {
-        OnDiskShape::Flat => read_files(&[ShardFile::flat(path)]),
-        OnDiskShape::Sharded(_) => read_files(&discover_shard_files(path)?),
+pub(super) fn read_shape_at(path: &Path, levels: LockShardLevels) -> Result<ValidatedLock> {
+    if levels.is_flat() {
+        read_files(&[ShardFile::flat(path)])
+    } else {
+        read_files(&discover_shard_files(path)?)
     }
 }
 

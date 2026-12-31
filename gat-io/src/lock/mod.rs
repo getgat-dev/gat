@@ -208,7 +208,6 @@ impl LockStore {
         layout: &crate::RepositoryLayout,
     ) -> Result<Option<LockShardLevels>> {
         persistence::on_disk_shape(layout.root_path())
-            .map(|shape| shape.map(persistence::OnDiskShape::shard_levels))
     }
 
     /// Inspect the live lock and interrupted reshapes. The validated desired

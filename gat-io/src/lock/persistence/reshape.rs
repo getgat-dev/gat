@@ -15,8 +15,8 @@
 use super::Lock;
 use super::publish::{save_file_atomic, save_shard_tree};
 use super::{
-    LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
-    is_present, on_disk_shape_at, read_shape_at, shard, sync_directory,
+    LockError, LockShardLevels, PersistenceError, ReshapeRecoveryChoice, Result, is_present,
+    on_disk_shape_at, read_shape_at, shard, sync_directory,
 };
 use crate::directory_sync::DirectorySync;
 use crate::lock::maintenance::inspect_live;
@@ -36,8 +36,8 @@ fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
 }
 
 /// Transactionally replace the live `<root>/gat.lock`, which the caller
-/// observed in `source_shape` under the repository lock, with `lock` in the
-/// shape `target` calls for. The live path changes only by atomic rename
+/// observed at the depth `source` under the repository lock, with `lock` at
+/// the depth `target`. The live path changes only by atomic rename
 /// after all replacement bytes have been written and verified.
 ///
 /// # Errors
@@ -49,12 +49,11 @@ fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
 pub(super) fn reshape_transactional(
     root: &Path,
     lock: &OrderedEntries<'_>,
-    source_shape: OnDiskShape,
+    source: LockShardLevels,
     target: LockShardLevels,
 ) -> Result<()> {
     cleanup_completed_reshape(root)?;
-    let target_shape = OnDiskShape::for_levels(target);
-    let (txn, staged) = prepare_and_commit_first_rename(root, lock, source_shape, target_shape)?;
+    let (txn, staged) = prepare_and_commit_first_rename(root, lock, source, target)?;
     if let Some(staged) = staged {
         promote_or_restore(root, &txn, &staged)?;
     }
@@ -72,26 +71,19 @@ pub(super) fn reshape_transactional(
 fn prepare_and_commit_first_rename(
     root: &Path,
     lock: &OrderedEntries<'_>,
-    source_shape: OnDiskShape,
-    target_shape: OnDiskShape,
+    source: LockShardLevels,
+    target: LockShardLevels,
 ) -> Result<(TransactionDir, Option<PathBuf>)> {
     let txn = TransactionDir::create(root)?;
     // Zero shards have no physical depth. Moving the old lock aside commits
     // the empty set atomically. No recovery record is needed on either side
     // of that rename, and the transaction directory is disposable throughout.
-    let removes_lock =
-        matches!(target_shape, OnDiskShape::Sharded(_)) && lock.rows().next().is_none();
+    let removes_lock = !target.is_flat() && lock.rows().next().is_none();
     let prepare = || {
         let staged = if removes_lock {
             None
         } else {
-            Some(stage_replacement(
-                root,
-                &txn,
-                lock,
-                source_shape,
-                target_shape,
-            )?)
+            Some(stage_replacement(root, &txn, lock, source, target)?)
         };
         let live = root.join("gat.lock");
         crate::atomic::rename(&live, &txn.backup_path()).map_err(|source| match source.kind() {
@@ -116,28 +108,27 @@ fn stage_replacement(
     root: &Path,
     txn: &TransactionDir,
     lock: &OrderedEntries<'_>,
-    source_shape: OnDiskShape,
-    target_shape: OnDiskShape,
+    source: LockShardLevels,
+    target: LockShardLevels,
 ) -> Result<PathBuf> {
     let staging_path = txn.staging_path();
-    match target_shape {
-        OnDiskShape::Flat => save_file_atomic(lock, &staging_path)?,
-        OnDiskShape::Sharded(levels) => {
-            save_shard_tree(lock, &staging_path, levels)?;
-            shard::sync_directories(&staging_path)?;
-        }
+    if target.is_flat() {
+        save_file_atomic(lock, &staging_path)?;
+    } else {
+        save_shard_tree(lock, &staging_path, target)?;
+        shard::sync_directories(&staging_path)?;
     }
 
     let staged_shape = on_disk_shape_at(&staging_path)?;
-    if staged_shape != Some(target_shape) {
+    if staged_shape != Some(target) {
         return Err(PersistenceError::StagedShapeMismatch {
             staging_path,
-            actual: staged_shape.map(OnDiskShape::shard_levels),
-            expected: target_shape.shard_levels(),
+            actual: staged_shape,
+            expected: target,
         }
         .into());
     }
-    let staged_lock = read_shape_at(&staging_path, target_shape).map_err(|err| {
+    let staged_lock = read_shape_at(&staging_path, target).map_err(|err| {
         PersistenceError::StagedLockInvalid {
             staging_path: staging_path.clone(),
             source: Box::new(err),
@@ -148,8 +139,8 @@ fn stage_replacement(
     }
 
     txn.write_record(&TxnRecord {
-        source_shape,
-        target_shape,
+        source_levels: source,
+        target_levels: target,
     })?;
     for directory in [txn.path(), &reshape_root(root), &root.join(".gat")] {
         sync_directory(directory)?;
@@ -184,11 +175,10 @@ fn promote_or_restore(root: &Path, txn: &TransactionDir, staged: &Path) -> Resul
 pub fn simulate_crash_after_first_rename(
     root: &Path,
     lock: &Lock,
-    target_levels: LockShardLevels,
+    target: LockShardLevels,
 ) -> Result<()> {
-    let source_shape = super::on_disk_shape(root)?.expect("a live lock to reshape");
-    let target_shape = OnDiskShape::for_levels(target_levels);
-    prepare_and_commit_first_rename(root, &lock.ordered_entries(), source_shape, target_shape)?;
+    let source = super::on_disk_shape(root)?.expect("a live lock to reshape");
+    prepare_and_commit_first_rename(root, &lock.ordered_entries(), source, target)?;
     Ok(())
 }
 
@@ -294,24 +284,22 @@ pub fn recover_prepared_reshape(
         return Err(PersistenceError::LiveAlreadyValid { live_path }.into());
     }
 
-    let (candidate_path, expected_shape) = match choice {
-        ReshapeRecoveryChoice::RestoreBackup => (txn.backup_path(), record.source_shape),
-        ReshapeRecoveryChoice::PromoteStaged => (txn.staging_path(), record.target_shape),
+    let (candidate_path, expected) = match choice {
+        ReshapeRecoveryChoice::RestoreBackup => (txn.backup_path(), record.source_levels),
+        ReshapeRecoveryChoice::PromoteStaged => (txn.staging_path(), record.target_levels),
     };
     let detected = on_disk_shape_at(&candidate_path)?;
-    if detected != Some(expected_shape) {
+    if detected != Some(expected) {
         return Err(PersistenceError::CandidateShapeMismatch {
             candidate_path,
-            actual: detected.map(OnDiskShape::shard_levels),
-            expected: expected_shape.shard_levels(),
+            actual: detected,
+            expected,
         }
         .into());
     }
-    read_shape_at(&candidate_path, expected_shape).map_err(|err| {
-        PersistenceError::CandidateInvalid {
-            candidate_path: candidate_path.clone(),
-            source: Box::new(err),
-        }
+    read_shape_at(&candidate_path, expected).map_err(|err| PersistenceError::CandidateInvalid {
+        candidate_path: candidate_path.clone(),
+        source: Box::new(err),
     })?;
     if is_present(&live_path)? {
         let displaced_live = txn.path().join("replaced-live");
@@ -399,14 +387,11 @@ mod tests {
             .entries
             .sort_unstable_by(|a, b| b.path.cmp(&a.path));
         let ordered = expected.ordered_entries();
-        for shape in [
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
-        ] {
+        for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
             let tmp = tempfile::tempdir().unwrap();
             let matches = |lock: &Lock| {
-                save(lock, tmp.path(), shape.shard_levels()).unwrap();
-                let staged = read_shape_at(&tmp.path().join("gat.lock"), shape).unwrap();
+                save(lock, tmp.path(), levels).unwrap();
+                let staged = read_shape_at(&tmp.path().join("gat.lock"), levels).unwrap();
                 same_entries(&staged, &ordered)
             };
             let mut staged = expected.clone();
@@ -440,9 +425,7 @@ mod tests {
 
         assert_eq!(
             on_disk_shape_at(&tmp.path().join("gat.lock")).unwrap(),
-            Some(OnDiskShape::Sharded(
-                crate::lock::LockShardLevels::new(2).unwrap()
-            ))
+            Some(crate::lock::LockShardLevels::new(2).unwrap())
         );
         assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
         assert!(
@@ -471,7 +454,7 @@ mod tests {
 
         assert_eq!(
             on_disk_shape_at(&tmp.path().join("gat.lock")).unwrap(),
-            Some(OnDiskShape::Flat)
+            Some(LockShardLevels::FLAT)
         );
         assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
     }
@@ -496,9 +479,7 @@ mod tests {
 
         assert_eq!(
             on_disk_shape_at(&tmp.path().join("gat.lock")).unwrap(),
-            Some(OnDiskShape::Sharded(
-                crate::lock::LockShardLevels::new(2).unwrap()
-            ))
+            Some(crate::lock::LockShardLevels::new(2).unwrap())
         );
         assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
     }
@@ -554,15 +535,15 @@ mod tests {
     /// disk state of a crash at one exact point.
     fn write_prepared_txn(
         root: &Path,
-        source_shape: OnDiskShape,
-        target_shape: OnDiskShape,
+        source_levels: LockShardLevels,
+        target_levels: LockShardLevels,
     ) -> (PathBuf, PathBuf, PathBuf) {
         let txn_dir = reshape_root(root).join("txn-under-test");
         std::fs::create_dir_all(&txn_dir).unwrap();
         let txn = TransactionDir::open(root, "txn-under-test").unwrap();
         txn.write_record(&TxnRecord {
-            source_shape,
-            target_shape,
+            source_levels,
+            target_levels,
         })
         .unwrap();
         (txn_dir, txn.staging_path(), txn.backup_path())
@@ -592,7 +573,7 @@ mod tests {
         for dangling in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let (txn, _, backup) =
-                write_prepared_txn(root.path(), OnDiskShape::Flat, OnDiskShape::Flat);
+                write_prepared_txn(root.path(), LockShardLevels::FLAT, LockShardLevels::FLAT);
             save_file_atomic(&sample_lock().ordered_entries(), &backup).unwrap();
             let record = txn.join("txn.json");
             let target = root.path().join("record-target");
@@ -609,7 +590,7 @@ mod tests {
         }
     }
 
-    const FLAT_RECORD: &str = r#"{"source_shape":"Flat","target_shape":"Flat"}"#;
+    const FLAT_RECORD: &str = r#"{"source_levels":0,"target_levels":0}"#;
 
     #[test]
     fn explicit_recovery_rejects_absolute_and_parent_traversing_transaction_ids() {
@@ -655,9 +636,10 @@ mod tests {
     fn cleanup_preserves_undecodable_records_beside_a_valid_lock() {
         let tmp = tempfile::tempdir().unwrap();
         save(&sample_lock(), tmp.path(), LockShardLevels::FLAT).unwrap();
-        let (txn_dir, _, _) = write_prepared_txn(tmp.path(), OnDiskShape::Flat, OnDiskShape::Flat);
+        let (txn_dir, _, _) =
+            write_prepared_txn(tmp.path(), LockShardLevels::FLAT, LockShardLevels::FLAT);
         let record_path = txn_dir.join("txn.json");
-        let malformed = br#"{"source_shape":"Flat"}"#;
+        let malformed = br#"{"source_levels":0}"#;
         std::fs::write(&record_path, malformed).unwrap();
         let scratch = txn_dir.parent().unwrap().join("disposable");
         std::fs::create_dir(&scratch).unwrap();
@@ -737,8 +719,8 @@ mod tests {
         let (txn, staged) = prepare_and_commit_first_rename(
             root,
             &lock.ordered_entries(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
+            LockShardLevels::FLAT,
+            LockShardLevels::new(1).unwrap(),
         )
         .unwrap();
         let staged = staged.unwrap();
@@ -761,8 +743,8 @@ mod tests {
         let result = prepare_and_commit_first_rename(
             root,
             &sample_lock().ordered_entries(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
+            LockShardLevels::FLAT,
+            LockShardLevels::new(1).unwrap(),
         );
         assert!(result.is_err());
         assert_eq!(std::fs::read_dir(reshape_root(root)).unwrap().count(), 0);
@@ -815,8 +797,8 @@ mod tests {
         // representation.
         let (txn_dir, staging_path, _backup_path) = write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
         save_shard_tree(
             &lock.ordered_entries(),
@@ -855,8 +837,8 @@ mod tests {
         // `cleanup_completed_reshape`).
         let (txn_dir, staging_path, backup_path) = write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
         save_shard_tree(
             &lock.ordered_entries(),
@@ -903,8 +885,8 @@ mod tests {
         // live path exist.
         let (txn_dir, staging_path, backup_path) = write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
         save_shard_tree(
             &lock.ordered_entries(),
@@ -919,9 +901,7 @@ mod tests {
 
         assert_eq!(
             on_disk_shape_at(&tmp.path().join("gat.lock")).unwrap(),
-            Some(OnDiskShape::Sharded(
-                crate::lock::LockShardLevels::new(2).unwrap()
-            )),
+            Some(crate::lock::LockShardLevels::new(2).unwrap()),
             "recovery must keep the already-promoted new representation"
         );
         assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
@@ -967,8 +947,8 @@ mod tests {
 
         let (_txn_dir, staging_path, backup_path) = write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
         save_shard_tree(
             &lock.ordered_entries(),
@@ -1021,8 +1001,8 @@ mod tests {
 
         let (_txn_dir, staging_path, backup_path) = write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
         save_shard_tree(
             &lock.ordered_entries(),
@@ -1087,8 +1067,7 @@ mod tests {
         let root = tmp.path();
         let lock = sample_lock();
         let levels = LockShardLevels::new(1).unwrap();
-        let (txn, staged, backup) =
-            write_prepared_txn(root, OnDiskShape::Flat, OnDiskShape::Sharded(levels));
+        let (txn, staged, backup) = write_prepared_txn(root, LockShardLevels::FLAT, levels);
         save_file_atomic(&lock.ordered_entries(), &backup).unwrap();
         save_shard_tree(&lock.ordered_entries(), &staged, levels).unwrap();
         std::fs::create_dir(root.join("gat.lock")).unwrap();
@@ -1132,8 +1111,8 @@ mod tests {
 
         write_prepared_txn(
             tmp.path(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
+            LockShardLevels::FLAT,
+            crate::lock::LockShardLevels::new(2).unwrap(),
         );
 
         let err = super::super::on_disk_shape(tmp.path()).unwrap_err();
@@ -1165,13 +1144,8 @@ mod tests {
         cleaned: bool,
     ) {
         save(lock, root, source).unwrap();
-        let (txn, staged) = prepare_and_commit_first_rename(
-            root,
-            &lock.ordered_entries(),
-            OnDiskShape::for_levels(source),
-            OnDiskShape::for_levels(target),
-        )
-        .unwrap();
+        let (txn, staged) =
+            prepare_and_commit_first_rename(root, &lock.ordered_entries(), source, target).unwrap();
         let live = root.join("gat.lock");
         assert!(!live.exists());
         super::super::set_load_missing_path_hook_for_test(move || {
@@ -1199,7 +1173,7 @@ mod tests {
                 finish_reshape_before_record_scan(tmp.path(), &lock, source, target, cleaned);
                 assert_eq!(
                     super::super::on_disk_shape(tmp.path()).unwrap(),
-                    Some(OnDiskShape::for_levels(target))
+                    Some(target)
                 );
             }
         }

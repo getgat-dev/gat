@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Replace the live lock files, in whatever shape they are, with `lock`.
 pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
-    if on_disk_shape(root)?.is_some_and(|shape| shape.shard_levels() != shard_levels) {
+    if on_disk_shape(root)?.is_some_and(|levels| levels != shard_levels) {
         let path = root.join("gat.lock");
         if path.is_dir() {
             std::fs::remove_dir_all(path).unwrap();
@@ -229,7 +229,7 @@ fn assert_publishes_beside_a_separate_private_directory(root: &Path) {
     let reshaped = reshape_transactional(
         root,
         &lock.ordered_entries(),
-        OnDiskShape::Flat,
+        LockShardLevels::FLAT,
         LockShardLevels::new(1).unwrap(),
     );
 
@@ -1669,7 +1669,10 @@ fn on_disk_shape_detects_flat_and_sharded_depth() {
         crate::lock::LockShardLevels::new(0).unwrap(),
     )
     .unwrap();
-    assert_eq!(on_disk_shape(tmp.path()).unwrap(), Some(OnDiskShape::Flat));
+    assert_eq!(
+        on_disk_shape(tmp.path()).unwrap(),
+        Some(LockShardLevels::FLAT)
+    );
 
     save(
         &lock,
@@ -1679,9 +1682,7 @@ fn on_disk_shape_detects_flat_and_sharded_depth() {
     .unwrap();
     assert_eq!(
         on_disk_shape(tmp.path()).unwrap(),
-        Some(OnDiskShape::Sharded(
-            crate::lock::LockShardLevels::new(2).unwrap()
-        ))
+        Some(crate::lock::LockShardLevels::new(2).unwrap())
     );
 }
 
@@ -1886,9 +1887,7 @@ fn on_disk_shape_detects_depth_via_early_exit_in_a_multi_shard_tree() {
 
     assert_eq!(
         on_disk_shape(tmp.path()).unwrap(),
-        Some(OnDiskShape::Sharded(
-            crate::lock::LockShardLevels::new(3).unwrap()
-        ))
+        Some(crate::lock::LockShardLevels::new(3).unwrap())
     );
 }
 

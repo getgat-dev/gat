@@ -1381,7 +1381,7 @@ fn rm_in_a_sharded_repo_only_rewrites_the_touched_shard_file() {
 /// touched-shard-scoped pipeline as a sharded one (flat is
 /// the degenerate one-shard case, not a separate full-lock rewrite).
 /// Asserts that removing one of several tracked files from a flat repo
-/// keeps the shape `Some(OnDiskShape::Flat)`, keeps `gat.lock` a plain
+/// keeps the shape `Some(LockShardLevels::FLAT)`, keeps `gat.lock` a plain
 /// file rather than a `gat.lock/` directory, and leaves the desired
 /// mirror with exactly one logical shard identity keyed by the
 /// `"gat.lock"` sentinel.

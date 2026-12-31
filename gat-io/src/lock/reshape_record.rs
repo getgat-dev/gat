@@ -1,7 +1,6 @@
 //! The on-disk layout of reshape transactions and their durable record.
 
-use super::persistence::OnDiskShape;
-use super::{LockError, PersistenceError, Result};
+use super::{LockError, LockShardLevels, PersistenceError, Result};
 use std::path::{Path, PathBuf};
 
 pub(super) fn reshape_root(root: &Path) -> PathBuf {
@@ -105,7 +104,7 @@ impl TransactionDir {
     }
 
     pub(super) fn write_record(&self, record: &TxnRecord) -> Result<()> {
-        let json = serde_json::to_string_pretty(record).expect("lock shapes encode as JSON");
+        let json = serde_json::to_string_pretty(record).expect("shard depths encode as JSON");
         crate::atomic::write_atomic(&self.record_path(), &json)?;
         Ok(())
     }
@@ -133,9 +132,9 @@ pub(super) fn transaction_directories(
 }
 
 /// Proof that a verified replacement was staged while a live lock existed,
-/// with the shape each recovery candidate must have.
+/// with the depth each recovery candidate must have.
 #[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct TxnRecord {
-    pub source_shape: OnDiskShape,
-    pub target_shape: OnDiskShape,
+    pub source_levels: LockShardLevels,
+    pub target_levels: LockShardLevels,
 }

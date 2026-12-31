@@ -1,7 +1,6 @@
 //! Read-only inspection of the live lock and interrupted reshape
 //! transactions, plus the explicit recovery and cleanup entry points.
 
-use super::persistence::OnDiskShape;
 use super::reshape_record::{TransactionDir, transaction_directories};
 use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result, ValidatedLock};
 use std::path::Path;
@@ -199,12 +198,12 @@ fn inspect_transaction(txn: &TransactionDir, live_intact: bool) -> Result<Reshap
 
     let backup = inspect_candidate(
         &txn.backup_path(),
-        record.source_shape,
+        record.source_levels,
         ReshapeRecoveryChoice::RestoreBackup,
     );
     let staged = inspect_candidate(
         &txn.staging_path(),
-        record.target_shape,
+        record.target_levels,
         ReshapeRecoveryChoice::PromoteStaged,
     );
     let status = classify_prepared(live_intact, &backup, &staged);
@@ -219,17 +218,17 @@ fn inspect_transaction(txn: &TransactionDir, live_intact: bool) -> Result<Reshap
 
 fn inspect_candidate(
     path: &Path,
-    expected_shape: OnDiskShape,
+    shard_levels: LockShardLevels,
     choice: ReshapeRecoveryChoice,
 ) -> RecoveryCandidateState {
     let outcome = match super::persistence::on_disk_shape_at(path) {
         Ok(None) => RecoveryCandidateOutcome::Invalid(CandidateInvalidReason::Missing),
-        Ok(Some(found)) if found != expected_shape => {
+        Ok(Some(found)) if found != shard_levels => {
             RecoveryCandidateOutcome::Invalid(CandidateInvalidReason::ShapeMismatch)
         }
-        Ok(Some(_)) => match super::persistence::read_shape_at(path, expected_shape) {
+        Ok(Some(_)) => match super::persistence::read_shape_at(path, shard_levels) {
             Ok(lock) => RecoveryCandidateOutcome::Valid {
-                shard_levels: expected_shape.shard_levels(),
+                shard_levels,
                 entries: lock.len(),
             },
             Err(err) => RecoveryCandidateOutcome::Invalid(CandidateInvalidReason::LoadFailed(err)),

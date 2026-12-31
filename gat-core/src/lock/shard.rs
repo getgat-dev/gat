@@ -74,7 +74,7 @@ impl LockShardLevels {
     }
 
     /// The validated depth as a plain `u8`, for callers that genuinely
-    /// need one (config/`OnDiskShape` serialization, diagnostics).
+    /// need one (serialization, diagnostics).
     #[must_use]
     pub const fn get(&self) -> u8 {
         self.0

@@ -3155,7 +3155,7 @@ fn add_directory_in_sharded_repo_covers_nested_descendants_via_store_backed_path
 /// touched-shard-scoped pipeline as a sharded one (flat is
 /// the degenerate one-shard case, not a separate full-lock rewrite).
 /// Asserts that after adding to a flat repo the on-disk shape is
-/// `Some(OnDiskShape::Flat)`, `gat.lock` stays a plain file rather than
+/// `Some(LockShardLevels::FLAT)`, `gat.lock` stays a plain file rather than
 /// becoming a `gat.lock/` directory, and the desired mirror holds exactly
 /// one logical shard identity keyed by the `"gat.lock"` sentinel.
 #[test]
