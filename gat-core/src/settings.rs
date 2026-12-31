@@ -291,10 +291,10 @@ settings! {
         "Total budget in seconds for establishing remote readiness.",
         [ConfigDocValue::Unsigned(5)];
     NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, required(const { TimeoutSeconds::checked_default(30) }),
-        "Timeout in seconds for one backend operation attempt, not an entire transfer.",
+        "Timeout in seconds for one attempt to look up a single remote object. `network.io_timeout_seconds` limits every other request.",
         [ConfigDocValue::Unsigned(60)];
     NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, required(const { TimeoutSeconds::checked_default(60) }),
-        "Timeout in seconds for one read, write, or body operation. A request that sends data gets one more second per 16 KiB.",
+        "Timeout in seconds for a remote to answer one request, and then for each read of the response body, not for an entire transfer. A request that sends data gets one more second per 16 KiB. Object lookups use `network.operation_timeout_seconds` instead.",
         [ConfigDocValue::Unsigned(60)];
     NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, required(const { ConcurrencyLimit::checked_default(256) }),
         "Maximum simultaneous physical network requests per operation. Memory limits can keep transfers below it: at most 63 downloads run at once per remote and 127 overall.",

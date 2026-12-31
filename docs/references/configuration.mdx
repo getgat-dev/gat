@@ -580,7 +580,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.operation_timeout_seconds" type="integer">
-  Timeout in seconds for one backend operation attempt, not an entire transfer.
+  Timeout in seconds for one attempt to look up a single remote object. `network.io_timeout_seconds` limits every other request.
 
   **Default:** `30`
 
@@ -595,7 +595,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.io_timeout_seconds" type="integer">
-  Timeout in seconds for one read, write, or body operation. A request that sends data gets one more second per 16 KiB.
+  Timeout in seconds for a remote to answer one request, and then for each read of the response body, not for an entire transfer. A request that sends data gets one more second per 16 KiB. Object lookups use `network.operation_timeout_seconds` instead.
 
   **Default:** `60`
 
