@@ -1,18 +1,21 @@
 //! The streaming download coordinator behind `fetch` and `pull`.
 //!
-//! Cached objects are verified in batches. For current paths in a pull, a
-//! miss first tries matching working files before it queues for download.
-//! A batch is verified when the coordinator would otherwise block on a full
-//! span, when it drains, after a failure, or, while other work runs or waits,
-//! once [`VERIFICATION_BATCH`] objects are pending, so later misses join
-//! running downloads soon.
+//! Cached objects are verified in batches on workers, so hashing never keeps
+//! the coordinator from collecting downloads and starting queued ones. An
+//! object leaves its batch as soon as its status is known: a hit completes, a
+//! miss queues for download. Two kinds wait for the end of their batch. Hits
+//! that a recorded proof confirms are too fast to report one by one. For
+//! current paths in a pull, misses first try matching working files together:
+//! a search blocks the coordinator until its first result, so a slow file
+//! searched alone would hold back the misses found after it.
 //!
-//! While downloads run or wait, batches are verified on workers, so hashing
-//! never keeps the coordinator from collecting downloads and starting queued
-//! ones. With nothing to coordinate it verifies here, a full window at a time
-//! to amortize the proof lookup. Count repeated paths toward that bound too,
-//! so a walk with few distinct objects cannot postpone all transfers until
-//! the end.
+//! While only verification runs, the next batch waits for the one before it
+//! and for a full span, to amortize the proof lookup. While downloads run or
+//! wait, batches overlap and start once [`VERIFICATION_BATCH`] objects are
+//! pending or the coordinator would otherwise block, so later misses join
+//! soon. A drain, a failure or a full window of repeated paths starts a batch
+//! at once: a walk with few distinct objects must not postpone all transfers
+//! until the end.
 
 use super::failure::{LowestFailure, Severity};
 use super::in_flight::InFlight;
@@ -106,8 +109,9 @@ struct Pipeline<'op> {
 /// What a pipeline's spawned work reports.
 enum Completion {
     Received(Received),
-    /// A running verification found the object at this index in the cache.
-    CacheHit(usize),
+    /// A running verification found this status for the object at this index.
+    Status(usize, ObjectVerification),
+    /// A verification batch ended, after every status it reported.
     Verified {
         indices: Vec<usize>,
         result: Result<FreshVerification, tokio::task::JoinError>,
@@ -143,7 +147,7 @@ impl<'op> Downloader<'op> {
     }
 
     /// Track which objects have already contributed their paths to a
-    /// shared counter. Hits can be reported by the verification workers.
+    /// shared counter.
     #[must_use]
     pub(crate) fn for_files(mut self, files: &'op TransferFiles<'op>) -> Self {
         self.0.files = Some(files);
@@ -262,9 +266,14 @@ impl<'op> Pipeline<'op> {
         }
     }
 
-    /// Finishes every started download, then persists collected proofs.
+    /// Finishes every started download and verification, then persists
+    /// collected proofs.
     fn drain(&mut self) {
         self.advance(0, true);
+        // A batch ends, with its proofs, only after its last object completed.
+        while !self.spawned.is_idle() {
+            self.wait();
+        }
         self.publish();
         self.services
             .cache_session
@@ -278,17 +287,13 @@ impl<'op> Pipeline<'op> {
     /// Collects completions, verifies and starts ready work until at most
     /// `keep` objects remain unfinished, or after a failure or cancellation
     /// until all started work finished. Blocks on the runtime only while it
-    /// must wait: a fully cached fetch never enters it, and admission below
-    /// the limit costs no runtime entry.
+    /// must wait, so admission below the limit costs no runtime entry.
     fn advance(&mut self, keep: usize, flush: bool) {
-        // A long run of references should start any pending downloads.
-        // Keep walking while those downloads run and object slots remain.
-        let verification_limit = if flush { 0 } else { keep };
         loop {
             self.collect_ready();
             self.recover();
             self.start_downloads();
-            if self.verification_due(verification_limit) {
+            if self.verification_due(keep, flush) {
                 self.verify();
                 continue;
             }
@@ -303,13 +308,18 @@ impl<'op> Pipeline<'op> {
             if !self.stopping() && self.in_flight.len() <= keep {
                 break;
             }
-            let next = tokio::runtime::Handle::current().block_on(self.spawned.next());
-            if let Some(completion) = next {
-                self.process(completion);
-            }
+            self.wait();
         }
         if self.publications.len() >= gat_io::VERIFY_WINDOW {
             self.publish();
+        }
+    }
+
+    /// Blocks until the next completion, if any task still runs.
+    fn wait(&mut self) {
+        let next = tokio::runtime::Handle::current().block_on(self.spawned.next());
+        if let Some(completion) = next {
+            self.process(completion);
         }
     }
 
@@ -322,25 +332,21 @@ impl<'op> Pipeline<'op> {
     fn process(&mut self, completion: Completion) {
         match completion {
             Completion::Received((index, result)) => self.received(index, result),
-            Completion::CacheHit(index) => {
-                self.available(index);
-            }
+            Completion::Status(index, status) => match status {
+                ObjectVerification::Valid => self.available(index),
+                ObjectVerification::Missing if self.may_recover(index) => {}
+                ObjectVerification::Missing | ObjectVerification::Corrupt => self.enqueue(index),
+            },
             Completion::Verified { indices, result } => {
                 self.active_verifications -= 1;
                 match result {
-                    Ok(completed) => {
-                        let statuses = self.commit_verification(&indices, completed);
-                        self.route_misses(&indices, &statuses);
-                    }
+                    Ok(completed) => self.commit_verification(&indices, completed),
+                    // Only a worker that never started is lost: a started
+                    // one runs to its end, and its panic resumes here.
                     Err(source) => {
-                        // Objects already reported as hits need nothing more.
-                        let unverified = indices
-                            .into_iter()
-                            .find(|index| self.in_flight.contains(*index));
-                        if let Some(index) = unverified {
-                            let path = self.in_flight.get(index).representative_path.clone();
-                            self.record_error(index, ReceiveError::TaskFailed { path, source });
-                        }
+                        let index = indices[0];
+                        let path = self.in_flight.get(index).representative_path.clone();
+                        self.record_error(index, ReceiveError::TaskFailed { path, source });
                     }
                 }
             }
@@ -366,7 +372,7 @@ impl<'op> Pipeline<'op> {
     /// Whether pending objects should be verified now; see the module
     /// documentation. After a failure only objects before it still matter:
     /// one of them may fail earlier.
-    fn verification_due(&mut self, keep: usize) -> bool {
+    fn verification_due(&mut self, keep: usize, flush: bool) -> bool {
         if self.services.remote_executor.is_cancelled()
             || self.active_verifications == MAX_ACTIVE_VERIFICATIONS
         {
@@ -378,21 +384,29 @@ impl<'op> Pipeline<'op> {
         if self.unverified.is_empty() {
             return false;
         }
-        self.error.is_set()
-            || self.in_flight.len() > keep
-            || (self.is_busy() && self.unverified.len() >= VERIFICATION_BATCH)
+        let blocks = self.in_flight.len() > keep;
+        flush
+            || self.error.is_set()
+            || if self.is_downloading() {
+                blocks || self.unverified.len() >= VERIFICATION_BATCH
+            } else {
+                blocks && self.active_verifications == 0
+            }
     }
 
-    /// Whether other work runs or waits that verifying here would hold up.
-    fn is_busy(&self) -> bool {
-        !self.spawned.is_idle() || !self.queue.is_empty()
+    /// Whether downloads run or wait, not only verification.
+    fn is_downloading(&self) -> bool {
+        !self.queue.is_empty() || self.spawned.running() > self.active_verifications
     }
 
-    /// Verifies every pending object here, or while other work runs or waits,
-    /// the next batch on a worker.
+    /// Starts verifying the pending objects, or while downloads run or wait,
+    /// the next batch of them.
     fn verify(&mut self) {
-        let busy = self.is_busy();
-        let limit = if busy { VERIFICATION_BATCH } else { usize::MAX };
+        let limit = if self.is_downloading() {
+            VERIFICATION_BATCH
+        } else {
+            usize::MAX
+        };
         let batch = self.unverified.len().min(limit);
         let indices: Vec<_> = self.unverified.drain(..batch).collect();
         let oids = indices
@@ -403,53 +417,32 @@ impl<'op> Pipeline<'op> {
             .services
             .cache_session
             .prepare_fresh_verification(self.services.cache_root, oids);
-        let cancellation = self.services.remote_executor.cancellation();
-        if busy {
-            self.active_verifications += 1;
-            let executor = self.services.remote_executor.clone();
-            self.spawned.spawn_reporting(|reporter| async move {
-                let slots = indices.clone();
-                let result = executor
-                    .local(move || {
-                        prepared.verify(
-                            |slot| reporter.report(Completion::CacheHit(slots[slot])),
-                            || cancellation.is_cancelled(),
-                        )
-                    })
-                    .await;
-                Completion::Verified { indices, result }
-            });
-            return;
-        }
-        let completed = prepared.verify(
-            |slot| {
-                self.in_flight
-                    .credit(indices[slot], &self.progress, self.files);
-            },
-            || cancellation.is_cancelled(),
-        );
-        let statuses = self.commit_verification(&indices, completed);
-        for (&index, &status) in indices.iter().zip(&statuses) {
-            if status == ObjectVerification::Valid {
-                self.in_flight.complete(index);
-            }
-        }
-        self.route_misses(&indices, &statuses);
+        self.active_verifications += 1;
+        let executor = self.services.remote_executor.clone();
+        self.spawned.spawn_reporting(|reporter| async move {
+            let cancellation = executor.cancellation();
+            let slots = indices.clone();
+            let result = executor
+                .local(move || {
+                    prepared.verify(
+                        |slot, status| reporter.report(Completion::Status(slots[slot], status)),
+                        || cancellation.is_cancelled(),
+                    )
+                })
+                .await;
+            Completion::Verified { indices, result }
+        });
     }
 
-    /// Persists a finished batch's proofs and records its failure. Returns
-    /// the statuses of the objects before it, or none after cancellation.
-    fn commit_verification(
-        &mut self,
-        indices: &[usize],
-        completed: FreshVerification,
-    ) -> Vec<ObjectVerification> {
+    /// Persists a finished batch's proofs, then records its failure and the
+    /// objects it left for its end, unless cancellation cut the batch short.
+    fn commit_verification(&mut self, indices: &[usize], completed: FreshVerification) {
         let (statuses, result) = self
             .services
             .cache_session
             .commit_fresh_verification(self.services.cache_root, completed);
         if self.services.remote_executor.is_cancelled() {
-            return Vec::new();
+            return;
         }
         if let Err(source) = result {
             let index = indices[statuses.len()];
@@ -457,23 +450,22 @@ impl<'op> Pipeline<'op> {
             let error = ReceiveError::cache(TransferCacheOperation::Verify, path, source);
             self.record_error(index, error);
         }
-        statuses
-    }
-
-    /// Queues each object the cache lacks for download, opening its remote on
-    /// first use, unless a working file may still supply it.
-    fn route_misses(&mut self, indices: &[usize], statuses: &[ObjectVerification]) {
-        for (&index, &status) in indices.iter().zip(statuses) {
+        for (&index, status) in indices.iter().zip(statuses) {
             match status {
-                ObjectVerification::Valid => {}
-                ObjectVerification::Missing
-                    if self.recovers && self.in_flight.get(index).allow_recovery =>
-                {
+                ObjectVerification::Valid if self.in_flight.contains(index) => {
+                    self.available(index);
+                }
+                ObjectVerification::Missing if self.may_recover(index) => {
                     self.recoverable.push(index);
                 }
-                ObjectVerification::Missing | ObjectVerification::Corrupt => self.enqueue(index),
+                _ => {}
             }
         }
+    }
+
+    /// Whether a working file may still supply the object at `index`.
+    fn may_recover(&self, index: usize) -> bool {
+        self.recovers && self.in_flight.contains(index) && self.in_flight.get(index).allow_recovery
     }
 
     /// Searches working files for recoverable misses. Downloads continue
@@ -584,8 +576,11 @@ impl<'op> Pipeline<'op> {
 
     /// Completes the object at `index`, which the cache now holds.
     fn available(&mut self, index: usize) {
-        self.in_flight.credit(index, &self.progress, self.files);
-        self.in_flight.complete(index);
+        let (object, entries) = self.in_flight.complete(index);
+        if let Some(files) = self.files {
+            files.credit(&object.oid);
+        }
+        self.progress.inc(entries);
     }
 
     fn record_error(&mut self, index: usize, error: ReceiveError) {
@@ -605,15 +600,6 @@ impl<'op> Pipeline<'op> {
         self.services
             .cache_session
             .record_publications(self.services.cache_root, &mut self.publications);
-    }
-}
-
-impl InFlight<ReceiveObject> {
-    fn credit(&self, index: usize, progress: &ProgressHandle, files: Option<&TransferFiles<'_>>) {
-        if let Some(files) = files {
-            files.credit(&self.get(index).oid);
-        }
-        progress.inc(self.entries(index));
     }
 }
 
@@ -670,6 +656,8 @@ mod tests {
 
     #[test]
     fn a_fully_cached_fetch_verifies_once_per_in_flight_span() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
         let remote = tempfile::tempdir().unwrap();
         let (_tmp, repo) =
             repository(&[("origin", test_support_git::file_remote_url(remote.path()))]);
@@ -722,13 +710,16 @@ mod tests {
                 .push(downloader.in_flight.admit(object));
         }
         let keep = downloader.services.limits.transfer.in_flight.get() - 1;
-        assert!(!downloader.verification_due(keep), "nothing downloads yet");
+        assert!(
+            !downloader.verification_due(keep, false),
+            "nothing downloads yet"
+        );
         let (_hold, held) = tokio::sync::oneshot::channel::<()>();
         downloader.spawned.spawn(async move {
             let _ = held.await;
             Completion::from((0, Err(WorkerError::Cancelled)))
         });
-        assert!(downloader.verification_due(keep));
+        assert!(downloader.verification_due(keep, false));
     }
 
     #[test]
@@ -1019,6 +1010,7 @@ mod tests {
                 .push(downloader.in_flight.admit(object));
         }
         downloader.verify();
+        finish_verifications(&mut downloader);
         assert!(!downloader.queue.is_empty());
         downloader.services.remote_executor.cancellation().cancel();
         assert!(matches!(
@@ -1050,6 +1042,7 @@ mod tests {
                 .push(downloader.in_flight.admit(object));
         }
         downloader.verify();
+        finish_verifications(&mut downloader);
         downloader.start_downloads();
         assert!(!downloader.spawned.is_idle());
         downloader.services.remote_executor.cancellation().cancel();
@@ -1096,6 +1089,16 @@ mod tests {
         );
     }
 
+    /// Collects completions until every started verification has ended.
+    fn finish_verifications(downloader: &mut Pipeline<'_>) {
+        while downloader.active_verifications != 0 {
+            let completion = tokio::runtime::Handle::current()
+                .block_on(downloader.spawned.next())
+                .unwrap();
+            downloader.process(completion);
+        }
+    }
+
     #[cfg(unix)]
     fn fs_verifications() -> usize {
         gat_io::cache_proof_test_support::snapshot().fs_verifications
@@ -1111,7 +1114,7 @@ mod tests {
     fn a_failed_batch_keeps_its_error_position_without_reverification() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
-        for (cancel, busy) in [(false, false), (true, false), (false, true), (true, true)] {
+        for cancel in [false, true] {
             let fixture = fixture(0);
             let cache_root = fixture.repo.resolved_cache_root().unwrap();
             let shard = |oid: &Oid| {
@@ -1143,7 +1146,6 @@ mod tests {
                     )
                 })
                 .collect();
-            let other = object(&operation, "origin", cached);
             let broken_path = objects[1].representative_path.clone();
             let mut downloader = operation.downloader(ProgressHandle::default()).unwrap().0;
             for object in objects {
@@ -1154,19 +1156,8 @@ mod tests {
             if cancel {
                 downloader.services.remote_executor.cancellation().cancel();
             }
-            let (release, released) = tokio::sync::oneshot::channel::<()>();
-            if busy {
-                // Running work sends the batch to a worker.
-                let index = downloader.in_flight.admit(other);
-                downloader.spawned.spawn(async move {
-                    let _ = released.await;
-                    Completion::CacheHit(index)
-                });
-            }
             let before = fs_verifications();
             downloader.verify();
-            assert_eq!(downloader.active_verifications, usize::from(busy));
-            drop(release);
             let verified = fs_verifications() - before;
             let result = downloader.finish();
             assert_eq!(verified, 3, "each object is checked once");
@@ -1278,15 +1269,12 @@ mod tests {
             }
             let keep = in_flight - 1;
             assert!(
-                downloader.verification_due(keep),
+                downloader.verification_due(keep, false),
                 "the coordinator is about to block with misses unverified (limit {in_flight})"
             );
             downloader.verify();
             assert!(downloader.unverified.is_empty());
-            while downloader.active_verifications != 0 {
-                let completion = runtime.block_on(downloader.spawned.next()).unwrap();
-                downloader.process(completion);
-            }
+            finish_verifications(&mut downloader);
             downloader.start_downloads();
             // Four transfers per remote may run; the slow one holds no lease.
             if in_flight - 1 <= 4 {
@@ -1348,6 +1336,79 @@ mod tests {
         assert_eq!(downloader.finish().unwrap().downloaded, count + 1);
     }
 
+    /// A batch ends after its last status, and still brings its proofs.
+    #[test]
+    fn finishing_waits_for_the_proofs_of_a_batch_without_unfinished_objects() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(0);
+        let cache_root = fixture.repo.resolved_cache_root().unwrap();
+        let (ingested, _) = cache_root.writer().ingest(&b"unproven"[..]).unwrap();
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let hit = object(&operation, "origin", ingested.oid);
+        let mut downloader = operation.downloader(ProgressHandle::default()).unwrap().0;
+        let index = downloader.in_flight.admit(hit);
+        let verified = downloader
+            .services
+            .cache_session
+            .prepare_fresh_verification(downloader.services.cache_root, vec![ingested.oid])
+            .verify(
+                |_, status| assert_eq!(status, ObjectVerification::Valid),
+                || false,
+            );
+        downloader.active_verifications = 1;
+        downloader.spawned.spawn_reporting(|reporter| async move {
+            reporter.report(Completion::Status(index, ObjectVerification::Valid));
+            // sleep-ok: only gives a drain that does not wait time to end first.
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            Completion::Verified {
+                indices: vec![index],
+                result: Ok(verified),
+            }
+        });
+        let rows = proof_rows();
+        downloader.finish().unwrap();
+        assert_eq!(proof_rows() - rows, 1);
+    }
+
+    /// A miss downloads while another object of its batch is still hashed.
+    #[test]
+    fn a_miss_downloads_while_its_batch_still_hashes_another_object() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(1);
+        let cache_root = fixture.repo.resolved_cache_root().unwrap();
+        // Without a proof, the cached object must be hashed.
+        let (ingested, _) = cache_root.writer().ingest(&b"unproven"[..]).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let _hashing = gat_io::cache_race_test_hooks::install(
+            cache_root.object_path_for_test(&ingested.oid),
+            move |_| {
+                // A stalled download fails the test instead of hanging it.
+                let _ = released.recv_timeout(std::time::Duration::from_secs(30));
+            },
+        );
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let objects = [fixture.oids[0], ingested.oid].map(|oid| object(&operation, "origin", oid));
+        let mut downloader = operation.downloader(ProgressHandle::default()).unwrap().0;
+        for object in objects {
+            downloader
+                .unverified
+                .push(downloader.in_flight.admit(object));
+        }
+        downloader.verify();
+        while downloader.completed.downloaded == 0 {
+            let completion = runtime.block_on(downloader.spawned.next()).unwrap();
+            downloader.process(completion);
+            downloader.start_downloads();
+        }
+        assert_eq!(downloader.active_verifications, 1, "the batch still runs");
+        release.send(()).unwrap();
+        assert_eq!(downloader.finish().unwrap().downloaded, 1);
+    }
+
     /// While a verification batch has yet to run, a queued download still
     /// starts, and the batch's hit counts once it is found.
     #[test]
@@ -1383,6 +1444,7 @@ mod tests {
         let lease = executor.try_transfer(remote, 1).unwrap();
         downloader.admit(missing).unwrap();
         downloader.verify();
+        finish_verifications(&mut downloader);
         downloader.start_downloads();
         assert!(!downloader.queue.is_empty(), "the download waits for room");
 
@@ -1438,7 +1500,10 @@ mod tests {
             .services
             .cache_session
             .prepare_fresh_verification(downloader.services.cache_root, vec![fixture.oids[1]])
-            .verify(|_| panic!("the cache is empty"), || false);
+            .verify(
+                |_, status| assert_eq!(status, ObjectVerification::Missing),
+                || false,
+            );
         downloader.active_verifications = 1;
         downloader.spawned.spawn_reporting(|reporter| {
             reporter.report(Completion::Verified {

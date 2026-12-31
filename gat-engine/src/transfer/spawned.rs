@@ -102,6 +102,11 @@ impl<C: Send + 'static> Spawned<C> {
         self.running == 0
     }
 
+    /// How many spawned tasks have an output left to collect.
+    pub(super) const fn running(&self) -> usize {
+        self.running
+    }
+
     /// A completion that is already available, without waiting.
     pub(super) fn try_next(&mut self) -> Option<C> {
         self.reap();

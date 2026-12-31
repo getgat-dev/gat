@@ -600,17 +600,19 @@ pub struct FreshVerification {
 }
 
 impl PreparedFreshVerification {
-    /// Verifies every object in parallel. `on_hit` receives the input index
-    /// of each valid object from its worker as soon as it is known. Once
-    /// `is_cancelled`, no further object is read, and the batch ends before
-    /// the first object left out.
+    /// Verifies every object in parallel. `on_status` receives the input index
+    /// and status of each object from its worker as soon as it is known, except
+    /// of one that failed or that its recorded proof confirms: a batch of
+    /// those ends sooner than it could report them one by one. Once
+    /// `is_cancelled`, no further object is read, and the batch ends before the
+    /// first object left out.
     #[must_use]
     pub fn verify(
         self,
-        on_hit: impl Fn(usize) + Sync,
+        on_status: impl Fn(usize, ObjectVerification) + Sync,
         is_cancelled: impl Fn() -> bool + Sync,
     ) -> FreshVerification {
-        self.verify_with_probes(|_| None, on_hit, is_cancelled)
+        self.verify_with_probes(|_| None, on_status, is_cancelled)
     }
 
     /// As [`Self::verify`], but an object whose `probe` still matches its proof
@@ -618,7 +620,7 @@ impl PreparedFreshVerification {
     fn verify_with_probes(
         self,
         probe: impl Fn(&Oid) -> Option<StatProof> + Sync,
-        on_hit: impl Fn(usize) + Sync,
+        on_status: impl Fn(usize, ObjectVerification) + Sync,
         is_cancelled: impl Fn() -> bool + Sync,
     ) -> FreshVerification {
         let results: Vec<Option<FreshResult>> = self
@@ -635,8 +637,10 @@ impl PreparedFreshVerification {
                     self.priors.get(oid),
                     probe(oid),
                 );
-                if matches!(result, Ok((ObjectVerification::Valid, _))) {
-                    on_hit(index);
+                if let Ok((status, publication)) = &result
+                    && (*status != ObjectVerification::Valid || publication.is_some())
+                {
+                    on_status(index, *status);
                 }
                 Some(result)
             })
@@ -1125,7 +1129,7 @@ impl CacheClient {
     ) -> Result<Vec<ObjectVerification>> {
         let completed = self
             .prepare_fresh_verification(oids.to_vec())
-            .verify_with_probes(probe, |_| {}, || false);
+            .verify_with_probes(probe, |_, _| {}, || false);
         let (statuses, result) = self.commit_fresh_verification(completed);
         result.map(|()| statuses)
     }
@@ -1400,20 +1404,18 @@ mod tests {
         }
 
         #[test]
-        fn fresh_batches_report_hits_from_workers_and_return_ordered_statuses() {
+        fn fresh_batches_report_statuses_from_workers_and_return_ordered_statuses() {
             use std::sync::Mutex;
 
             let tmp = tempfile::tempdir().unwrap();
             let cache = CacheClient::open(tmp.path().to_owned());
             let mut oids = write_objects(tmp.path(), 3);
             oids.insert(1, Oid::from_bytes([7; 32]));
-            let hits = Mutex::new(Vec::new());
-            let completed = cache
-                .prepare_fresh_verification(oids.clone())
-                .verify(|index| hits.lock().unwrap().push(index), || false);
-            let mut hits = hits.into_inner().unwrap();
-            hits.sort_unstable();
-            assert_eq!(hits, [0, 2, 3]);
+            let reported = Mutex::new(Vec::new());
+            let completed = cache.prepare_fresh_verification(oids.clone()).verify(
+                |index, status| reported.lock().unwrap().push((index, status)),
+                || false,
+            );
             let (statuses, result) = cache.commit_fresh_verification(completed);
             result.unwrap();
             assert_eq!(
@@ -1425,10 +1427,24 @@ mod tests {
                     ObjectVerification::Valid,
                 ]
             );
+            let mut reported = reported.into_inner().unwrap();
+            reported.sort_unstable_by_key(|(index, _)| *index);
+            assert_eq!(
+                reported,
+                statuses.into_iter().enumerate().collect::<Vec<_>>()
+            );
+
+            // The batch recorded proofs, which now confirm the valid objects.
+            let confirmed = cache.prepare_fresh_verification(oids.clone()).verify(
+                |index, status| assert_eq!((index, status), (1, ObjectVerification::Missing)),
+                || false,
+            );
+            let (statuses, _) = cache.commit_fresh_verification(confirmed);
+            assert_eq!(statuses.len(), oids.len());
 
             let cancelled = cache
                 .prepare_fresh_verification(oids)
-                .verify(|_| panic!("a cancelled batch reads nothing"), || true);
+                .verify(|_, _| panic!("a cancelled batch reads nothing"), || true);
             let (statuses, result) = cache.commit_fresh_verification(cancelled);
             result.unwrap();
             assert!(statuses.is_empty());
@@ -1649,7 +1665,7 @@ mod tests {
             let cache = CacheClient::open(objects_dir.clone());
             let completed = cache
                 .prepare_fresh_verification(oids.clone())
-                .verify(|_| {}, || false);
+                .verify(|_, _| {}, || false);
             let (statuses, result) = cache.commit_fresh_verification(completed);
             assert_eq!(statuses, [ObjectVerification::Valid]);
             assert!(result.is_err());

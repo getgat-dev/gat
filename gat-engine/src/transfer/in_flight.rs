@@ -85,10 +85,6 @@ impl<T: Transfer> InFlight<T> {
         &self.slot(index).item
     }
 
-    pub(super) fn entries(&self, index: usize) -> u64 {
-        self.slot(index).entries
-    }
-
     /// A later reference joins the same pending completion. Once complete, it
     /// can be credited immediately. Failed requests stop admission, so an
     /// absent request has already succeeded.
@@ -177,7 +173,6 @@ mod tests {
             active.shared_slot("a").unwrap().entries += 1;
             active.shared_slot("b").unwrap().entries += 1;
         }
-        assert_eq!(active.entries(0), 6);
         assert_eq!(active.positions.len(), active.len());
         assert_eq!(active.complete(0), ("a", 6));
         active.admit("d");

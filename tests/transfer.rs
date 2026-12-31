@@ -3950,6 +3950,7 @@ fn fetch_distant_dedup_uses_the_first_selected_paths_route_once() {
 /// `Valid` before any operator would be opened.
 #[test]
 fn warm_fetch_opens_zero_remote_operators() {
+    common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let _remote_dir = file_remote(&repo, "origin");
@@ -3957,7 +3958,6 @@ fn warm_fetch_opens_zero_remote_operators() {
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     // Objects are already cached locally and proof-verified from `add`.
-    // Fetching them requires neither remote initialization nor a Tokio runtime.
     let remote_opens_before = gat_engine::test_support::remote_opens();
     let outcome = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
 

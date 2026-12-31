@@ -11,9 +11,9 @@ use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{EntryRef, LockDomainError, LockEntry};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
+use std::cell::Cell;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One demand per destination and OID. Current selections arrive in
 /// strictly increasing path order, so the pinned ledger can answer
@@ -236,9 +236,9 @@ pub struct TransferFiles<'a> {
 
 struct FileGroup {
     first: usize,
-    /// Cache hits can finish on a verification worker. A group can finish
-    /// only after its first path was admitted, exactly once.
-    pending: AtomicUsize,
+    /// A group can finish only after its first path was admitted, exactly
+    /// once.
+    pending: Cell<usize>,
 }
 
 impl<'a> TransferFiles<'a> {
@@ -257,7 +257,7 @@ impl<'a> TransferFiles<'a> {
             for (first, (_, oid)) in files.iter().enumerate() {
                 let group = groups.entry(oid).or_insert_with(|| FileGroup {
                     first,
-                    pending: AtomicUsize::new(0),
+                    pending: Cell::new(0),
                 });
                 if !credited(first) {
                     *group.pending.get_mut() += 1;
@@ -279,7 +279,7 @@ impl<'a> TransferFiles<'a> {
                 let count = match &self.groups {
                     Some(groups) => {
                         let group = &groups[oid];
-                        (i == group.first).then(|| group.pending.load(Ordering::Relaxed) as u64)
+                        (i == group.first).then(|| group.pending.get() as u64)
                     }
                     None => seen.insert(oid).then_some(1),
                 }?;
@@ -289,7 +289,7 @@ impl<'a> TransferFiles<'a> {
 
     pub(super) fn credit(&self, oid: &Oid) {
         if let Some(groups) = &self.groups {
-            groups[oid].pending.store(0, Ordering::Relaxed);
+            groups[oid].pending.set(0);
         }
     }
 
@@ -298,7 +298,7 @@ impl<'a> TransferFiles<'a> {
         self.groups.iter().flat_map(|groups| {
             self.files
                 .iter()
-                .map(|(_, oid)| groups[oid].pending.load(Ordering::Relaxed) == 0)
+                .map(|(_, oid)| groups[oid].pending.get() == 0)
         })
     }
 }
