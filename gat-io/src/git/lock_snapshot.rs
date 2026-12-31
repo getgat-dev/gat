@@ -1099,6 +1099,42 @@ mod ownership_tests {
         assert_eq!(reads() - before, lock.shards.len());
     }
 
+    /// Files are read ahead in bounded windows. Every one of them must reach
+    /// the comparison with its own current shard.
+    #[test]
+    fn comparing_many_changed_shards_reports_every_row_once() {
+        use gat_core::lock::{RowChange, Unchanged};
+
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::new(2).unwrap());
+        // One worker makes the window as small as it can be.
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build();
+        pool.unwrap().install(|| {
+            let snapshot = at_rev(&root, &"HEAD".into()).unwrap();
+            assert!(snapshot.shards.len() > 2 * FILES_PER_WORKER);
+            for shard in &snapshot.shards {
+                let file = root.join(shard.id.to_string());
+                let text = std::fs::read_to_string(&file).unwrap();
+                let (header, rows) = text.split_once('\n').unwrap();
+                let edited: String = rows
+                    .lines()
+                    .map(|row| ["f".repeat(64).as_str(), &row[64..], "\n"].concat())
+                    .collect();
+                std::fs::write(file, format!("{header}\n{edited}")).unwrap();
+            }
+            let current = crate::ObservedDesired::read(&layout(&root)).unwrap();
+            let changes = snapshot
+                .compare_with_current(&current, &Selection::root(), Unchanged::Drop)
+                .unwrap();
+            let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();
+            assert!(changes.iter().map(|row| row.path.as_str()).eq(&names));
+            assert!(
+                changes
+                    .iter()
+                    .all(|row| matches!(row.change, RowChange::Modified { .. }))
+            );
+        });
+    }
+
     #[test]
     fn local_projects_fall_back_per_shard_and_never_adopt_untracked_rows() {
         let names: Vec<_> = (0..300).map(|i| format!("p{i:03}")).collect();

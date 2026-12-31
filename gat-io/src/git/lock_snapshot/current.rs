@@ -11,7 +11,7 @@ use gat_core::lock::{
 use gat_core::selection::Selection;
 
 use super::validation::{Validation, ValidationCache};
-use super::{LockSnapshot, LockSnapshotError, ShardReader};
+use super::{FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader};
 use crate::lock::{DecodedShard, merged_entries, retain_shard};
 use crate::{DesiredRefresh, ObservedDesired, StateStoreError};
 
@@ -113,35 +113,38 @@ impl<'a> CurrentShards<'a> {
         }
     }
 
-    /// Compare against a single pinned shard cursor before opening the
-    /// next file, even when every Git shard changed.
+    /// Compare one shard at a time with a pinned cursor. Workers read and
+    /// decode a window of files ahead, so even when every Git shard changed
+    /// only one window is in memory.
     fn compare_by_shard(
         &mut self,
         snapshot: &LockSnapshot,
         known: bool,
         diff: &mut LockDiff,
     ) -> Result<()> {
-        let reader = snapshot.reader();
+        let catalog = self.current.catalog();
         let source = snapshot.comparison_source(&snapshot.shards);
-        let mut blobs = source.objects(&snapshot.repo);
-        let mut batch = source.checkout();
-        for shard in &snapshot.shards {
-            let blob = reader.read_blob(&mut blobs, shard, batch.as_mut())?;
-            let (file, check) =
-                reader.changed_file(shard.id, blob, self.current.catalog(), known)?;
-            self.validation.include(check);
-            let indexed = self.unmatched.remove(&shard.id);
-            if let Some((id, file)) = file {
-                diff.try_merge(
-                    file.entries(),
-                    |visit| {
-                        if indexed {
-                            self.current.visit_shard(id, visit)?;
-                        }
-                        Ok::<_, StateStoreError>(())
-                    },
-                    |_| false,
-                )?;
+        let window = FILES_PER_WORKER * rayon::current_num_threads();
+        for shards in snapshot.shards.chunks(window) {
+            let batches: Vec<Vec<_>> =
+                snapshot.read_shard_batches(shards, &source, |reader, id, blob| {
+                    reader.changed_file(id, blob, catalog, known)
+                })?;
+            for (shard, (file, check)) in shards.iter().zip(batches.into_iter().flatten()) {
+                self.validation.include(check);
+                let indexed = self.unmatched.remove(&shard.id);
+                if let Some((id, file)) = file {
+                    diff.try_merge(
+                        file.entries(),
+                        |visit| {
+                            if indexed {
+                                self.current.visit_shard(id, visit)?;
+                            }
+                            Ok::<_, StateStoreError>(())
+                        },
+                        |_| false,
+                    )?;
+                }
             }
         }
         for &id in &self.unmatched {
