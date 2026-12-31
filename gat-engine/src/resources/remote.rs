@@ -151,7 +151,7 @@ impl NamedResource for RemoteConfig {
 
 impl EditableResource for RemoteConfig {
     const KIND: ResourceKind = ResourceKind::Remote;
-    const RESERVED_NAME: &'static str = "default";
+    const RESERVED_NAME: &'static str = gat_core::config::DEFAULT_KEY;
     type Error = RemoteError;
 
     fn entries_mut(config: &mut Config) -> &mut BTreeMap<Self::Name, Self> {

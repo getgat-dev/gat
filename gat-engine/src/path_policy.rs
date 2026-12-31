@@ -381,7 +381,7 @@ impl EffectivePathPolicy {
 
     /// The mount that owns `path` (equal to, or nested beneath, its target),
     /// if any. `None` means `path` is root-owned. Mount targets never overlap
-    /// (enforced by `MountsConfig::check_target`), so the most-specific match
+    /// (enforced by [`MountOwnership::new`]), so the most-specific match
     /// is the only match.
     #[must_use]
     pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {

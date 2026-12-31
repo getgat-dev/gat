@@ -13,7 +13,7 @@
 
 mod named_section;
 
-pub use named_section::NamedSection;
+pub use named_section::{DEFAULT_KEY, NamedSection};
 
 use crate::settings::SettingValueError;
 use serde::{Deserialize, Serialize};
@@ -102,18 +102,6 @@ impl ConfigKeyPath {
     #[must_use]
     pub fn resource(resource: crate::config_keys::ConfigResource, name: &str) -> Self {
         Self::from_keys([resource.namespace(), name])
-    }
-
-    /// `<namespace>.<name>.<field>`: one field of a named entry.
-    #[must_use]
-    pub fn resource_field(field: crate::config_keys::ResourceField, name: &str) -> Self {
-        Self::from_keys([field.resource().namespace(), name, field.name()])
-    }
-
-    /// The document key of a setting.
-    #[must_use]
-    pub fn setting(key: crate::settings::SettingKey) -> Self {
-        Self::from_keys(key.as_str().split('.'))
     }
 
     /// A path of plain keys, outermost first.
@@ -367,22 +355,15 @@ pub struct RemoteConfig {
     pub url: crate::endpoint::RemoteUrlTemplate,
 }
 
-impl RemoteConfig {
-    #[must_use]
-    pub const fn new(url: crate::endpoint::RemoteUrlTemplate) -> Self {
-        Self { url }
-    }
-}
-
 impl From<crate::endpoint::RemoteUrlTemplate> for RemoteConfig {
     fn from(url: crate::endpoint::RemoteUrlTemplate) -> Self {
-        Self::new(url)
+        Self { url }
     }
 }
 
 impl From<String> for RemoteConfig {
     fn from(url: String) -> Self {
-        Self::new(crate::endpoint::RemoteUrlTemplate::from_string(url))
+        crate::endpoint::RemoteUrlTemplate::from_string(url).into()
     }
 }
 
@@ -404,7 +385,7 @@ pub struct CacheConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub materialization_strategy: Option<MaterializationStrategy>,
     /// Which large-file ingestion implementation `gat add`/`gat fetch` use.
-    /// See [`IngestStrategy`]. Unset means [`DEFAULT_INGEST_STRATEGY`]. Set
+    /// See [`IngestStrategy`]. Unset means [`IngestStrategy::Safe`]. Set
     /// with `gat config cache.ingest_strategy <mode>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ingest_strategy: Option<IngestStrategy>,
@@ -548,7 +529,6 @@ impl Default for MaterializationStrategy {
 /// Which large-file `ingest_file` implementation to use. The `Safe`
 /// strategy is the default because it guarantees that published bytes match
 /// their content identifier; the other strategies are explicit opt-ins.
-/// Unset `cache.ingest_strategy` means [`DEFAULT_INGEST_STRATEGY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum IngestStrategy {
@@ -583,11 +563,6 @@ pub enum IngestStrategy {
 /// Valid `cache.ingest_strategy` values, in the order `gat config` should
 /// list them.
 pub(crate) const INGEST_STRATEGIES: &[&str] = spellings!(IngestStrategy);
-
-/// `cache.ingest_strategy`'s default when unset: the only strategy whose
-/// published bytes always match their oid, even if the source changes
-/// during ingestion.
-pub const DEFAULT_INGEST_STRATEGY: IngestStrategy = IngestStrategy::Safe;
 
 impl IngestStrategy {
     /// Every variant, in the order configuration and documentation list them.
@@ -839,10 +814,9 @@ pub fn validate_ignore_patterns(
 /// Named mounts (`mounts:` in `gat.yaml`), keyed by a stable mount
 /// `NAME`. Each mount imports `gat.lock` rows from another Git repository
 /// (`url`/`rev`/`rev_lock`) under an owned destination `target` in this
-/// repository, optionally through a destination-local git `remote` and
-/// filtered by `include`/`exclude` globs (matched relative to `path`). The
-/// `target` a mount declares is what it owns in the working tree; mount
-/// targets must not overlap.
+/// repository, filtered by `include`/`exclude` globs (matched relative to
+/// `path`). The `target` a mount declares is what it owns in the working
+/// tree; mount targets must not overlap.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(transparent)]
 pub struct MountsConfig {
@@ -1129,9 +1103,7 @@ mod tests {
 
     #[test]
     fn config_key_paths_render_dotted_and_resolve_documented_fields() {
-        use crate::config_keys::{
-            ConfigPath, ConfigResource, ResourceDefault, ResourceField, SettingKey,
-        };
+        use crate::config_keys::{ConfigPath, ConfigResource, ResourceDefault, SettingKey};
         let indexed = ConfigKeyPath::from_segments(vec![
             ConfigKeySegment::Key("git".to_owned()),
             ConfigKeySegment::Key("ignore_patterns".to_owned()),
@@ -1143,14 +1115,6 @@ mod tests {
         assert_eq!(
             ConfigKeyPath::resource(ConfigResource::Route, "*"),
             ConfigKeyPath::from_keys(["routes", "*"])
-        );
-        assert_eq!(
-            ConfigKeyPath::resource_field(ResourceField::MountTarget, "models"),
-            ConfigKeyPath::from_keys(["mounts", "models", "target"])
-        );
-        assert_eq!(
-            ConfigKeyPath::setting(SettingKey::LockShardLevels),
-            ConfigKeyPath::from_keys(["lock", "shard_levels"])
         );
         for (path, expected) in [
             (
@@ -1216,11 +1180,12 @@ mod tests {
         use crate::config_keys::{ConfigPath, config_fields};
         for spec in config_fields() {
             let path = match spec.path {
-                ConfigPath::ResourceField(field) => {
-                    ConfigKeyPath::resource_field(field, "any-name")
-                }
-                ConfigPath::Setting(key) => ConfigKeyPath::setting(key),
-                ConfigPath::ResourceDefault(_) => {
+                ConfigPath::ResourceField(field) => ConfigKeyPath::from_keys([
+                    field.resource().namespace(),
+                    "any-name",
+                    field.name(),
+                ]),
+                ConfigPath::Setting(_) | ConfigPath::ResourceDefault(_) => {
                     ConfigKeyPath::from_keys(spec.path.canonical().split('.'))
                 }
             };

@@ -7,7 +7,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::marker::PhantomData;
 
-const DEFAULT_KEY: &str = "default";
+/// The key of the default pointer, which no entry may be named.
+pub const DEFAULT_KEY: &str = "default";
 
 /// Named entries (`remotes:`, `selections:`) and the name of the default one.
 ///

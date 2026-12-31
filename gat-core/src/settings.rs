@@ -254,7 +254,7 @@ settings! {
     CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, required(MaterializationStrategy::default()),
         "Ordered fallback modes used to materialize cached objects into the working tree.",
         [ConfigDocValue::List(&["reflink", "copy"])];
-    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, required(crate::config::DEFAULT_INGEST_STRATEGY),
+    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, required(IngestStrategy::Safe),
         "Copy-and-hash strategy used when publishing local files into the content-addressed cache.",
         [ConfigDocValue::String("safe")];
     SyncTrustState, trust_state: bool => sync.trust_state, required(false),
@@ -370,8 +370,8 @@ impl GitConfig {
             .unwrap_or_else(defaults::manage_gitignore)
     }
 
-    #[must_use]
     /// The configured patterns, or the catalog default (no patterns) when unset.
+    #[must_use]
     pub fn effective_ignore_patterns(&self) -> &[GitIgnorePattern] {
         self.ignore_patterns.as_deref().unwrap_or_default()
     }

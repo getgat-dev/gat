@@ -50,9 +50,7 @@ pub struct GitRevisionSpec(String);
 
 impl GitRevisionSpec {
     /// Wraps an owned revision-expression `String`, moving its existing
-    /// allocation rather than copying it -- e.g. a CLI `--rev`/
-    /// `--exclude-rev` argument, or a `MountConfigInput.rev` value
-    /// straight off deserialization.
+    /// allocation rather than copying it.
     #[must_use]
     pub const fn from_string(value: String) -> Self {
         Self(value)

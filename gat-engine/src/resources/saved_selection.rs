@@ -117,7 +117,7 @@ impl NamedResource for SelectionConfig {
 
 impl EditableResource for SelectionConfig {
     const KIND: ResourceKind = ResourceKind::Selection;
-    const RESERVED_NAME: &'static str = "default";
+    const RESERVED_NAME: &'static str = gat_core::config::DEFAULT_KEY;
     type Error = SavedSelectionError;
 
     fn entries_mut(config: &mut Config) -> &mut BTreeMap<Self::Name, Self> {
