@@ -465,6 +465,7 @@ fn mutate_config(
     let existing = lock.resource_path();
     lock.with_mut(|lock| crate::atomic::inherit_mode(lock, &existing))
         .and_then(|()| file.write_to(&mut lock))
+        .and_then(|()| lock.with_mut(|lock| lock.sync_all()))
         .map_err(|source| {
             GitIntegrationError::io(
                 GitIntegrationErrorKind::Config,
