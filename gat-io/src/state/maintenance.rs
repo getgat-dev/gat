@@ -182,23 +182,28 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
     }
 }
 
+/// Count the sidecars of a missing database and the files of replacements
+/// whose rebuild was interrupted.
 pub fn count_stale_sidecars(repository: &RepositoryLayout) -> Result<usize, StateMaintenanceError> {
-    Ok(stale_sidecars(&repository.materialized_db_path())?.len())
+    Ok(stale_files(&repository.materialized_db_path())?.len())
 }
 
+/// Remove what [`count_stale_sidecars`] counts. The caller holds the
+/// repository lock, so no rebuild is using these files.
 pub fn remove_stale_sidecars(
     repository: &RepositoryLayout,
 ) -> Result<usize, StateMaintenanceError> {
-    let sidecars = stale_sidecars(&repository.materialized_db_path())?;
-    for path in &sidecars {
+    let stale = stale_files(&repository.materialized_db_path())?;
+    for path in &stale {
         remove_file_if_exists(path)?;
     }
-    Ok(sidecars.len())
+    Ok(stale.len())
 }
 
 /// Rebuild the database without touching the live path until a complete,
 /// checkpointed replacement is staged. A failure or crash after that point
 /// can leave the state absent, which costs only the time to derive it again.
+/// The caller holds the repository lock.
 #[allow(
     clippy::missing_panics_doc,
     reason = "Repository database paths are constructed with a parent directory"
@@ -213,8 +218,11 @@ pub fn rebuild_atomically(repository: &RepositoryLayout) -> Result<(), StateMain
         .parent()
         .expect("materialized database path has a parent");
     std::fs::create_dir_all(dir).map_err(|source| StateMaintenanceError::io(dir, source))?;
+    for path in abandoned_replacements(dir)? {
+        remove_file_if_exists(&path)?;
+    }
     let tmp = tempfile::Builder::new()
-        .prefix("state-repair-")
+        .prefix(REPLACEMENT_PREFIX)
         .suffix(".sqlite3")
         .tempfile_in(dir)
         .map_err(|source| StateMaintenanceError::io(dir, source))?;
@@ -252,11 +260,38 @@ fn publish_replacement(
         })
 }
 
-fn stale_sidecars(db_path: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
-    if entry_exists(db_path)? {
-        return Ok(Vec::new());
-    }
+/// Begins the name of a replacement database and of its sidecars.
+const REPLACEMENT_PREFIX: &str = "state-repair-";
+
+/// The files of every replacement database in `dir`. Under the repository
+/// lock no rebuild is running, so a killed one left them.
+fn abandoned_replacements(dir: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
+    let failed = |source| StateMaintenanceError::io(dir, source);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
     let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(REPLACEMENT_PREFIX.as_bytes())
+        {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+fn stale_files(db_path: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
+    let dir = db_path.parent().expect("a database path has a parent");
+    let mut found = abandoned_replacements(dir)?;
+    if entry_exists(db_path)? {
+        return Ok(found);
+    }
     for path in sidecar_paths(db_path) {
         if entry_exists(&path)? {
             found.push(path);
@@ -333,34 +368,6 @@ pub fn create_stale_sidecar_for_test(
     }
     let path = sidecar_path(&db_path, "-wal");
     std::fs::write(&path, []).map_err(|source| StateMaintenanceError::io(path, source))
-}
-
-#[cfg(any(test, feature = "test-support"))]
-#[allow(
-    clippy::missing_panics_doc,
-    reason = "Repository database paths are constructed with a parent directory"
-)]
-pub fn repair_temp_count_for_test(
-    layout: &RepositoryLayout,
-) -> Result<usize, StateMaintenanceError> {
-    let db_path = layout.materialized_db_path();
-    let dir = db_path
-        .parent()
-        .expect("materialized database path has a parent");
-    let entries =
-        std::fs::read_dir(dir).map_err(|source| StateMaintenanceError::io(dir, source))?;
-    let mut count = 0;
-    for entry in entries {
-        let entry = entry.map_err(|source| StateMaintenanceError::io(dir, source))?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("state-repair-")
-        {
-            count += 1;
-        }
-    }
-    Ok(count)
 }
 
 #[cfg(test)]

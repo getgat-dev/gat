@@ -5,8 +5,8 @@ use std::collections::HashMap;
 
 use super::{
     Connection, Entry, GatPath, MaterializedRow, Result, StatProof, StateMutation,
-    StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
-    encode_stat_proof, for_sql_chunks, params_from_iter, sql_chunk_size, sql_placeholders,
+    StateMutationKind, StateResultExt, StateStore, StateStoreError, encode_stat_proof,
+    execute_in_subtree, for_sql_chunks, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 #[cfg(any(test, feature = "test-support"))]
 use super::{Lock, load_materialized_rows};
@@ -172,24 +172,20 @@ fn clear_materialized_exact_tx<'path>(
 /// Mount recovery repeats this even when an earlier attempt already removed
 /// the desired rows, making derived-state cleanup independently idempotent.
 fn clear_materialized_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Result<()> {
-    let path = path.as_str();
-    let (lower, upper) = descendant_range(path);
-    tx.execute(
-        "DELETE FROM state WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
-         AND desired_oid IS NULL",
-        (path, &lower, &upper),
+    execute_in_subtree(
+        tx,
+        "DELETE FROM state WHERE desired_oid IS NULL AND",
+        path,
+        "pruning emptied state rows",
+    )?;
+    execute_in_subtree(
+        tx,
+        "UPDATE state SET stored_oid = NULL, materialized_proof = NULL
+         WHERE materialized_oid IS NOT NULL AND",
+        path,
+        "clearing materialized-state rows",
     )
-    .state_context("pruning emptied state rows")?;
-    tx.execute(
-        "UPDATE state
-         SET stored_oid = NULL,
-             materialized_proof = NULL
-         WHERE materialized_oid IS NOT NULL
-           AND (path = ?1 OR (path >= ?2 AND path < ?3))",
-        (path, &lower, &upper),
-    )
-    .state_context("clearing materialized-state rows")?;
-    Ok(())
+    .map(drop)
 }
 
 impl StateStore {
@@ -362,13 +358,7 @@ impl StateStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning materialized-state transaction")?;
-        bulk_upsert_materialized(&tx, rows.iter().map(MaterializedRow::values))?;
-        tx.commit()
-            .state_context("committing materialized-state upsert")
+        self.write(|tx| bulk_upsert_materialized(tx, rows.iter().map(MaterializedRow::values)))
     }
 
     /// Discard metadata disproved by a coherent read. Keep both identities
@@ -377,11 +367,7 @@ impl StateStore {
         if rows.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning materialized-state transaction")?;
-        {
+        self.write(|tx| {
             // The observing reader can still be pinned to an earlier
             // snapshot. A concurrent checkout may have replaced its proof.
             let mut invalidate = tx
@@ -401,9 +387,8 @@ impl StateStore {
                         .state_context("invalidating materialized stat proofs")?;
                 }
             }
-        }
-        tx.commit()
-            .state_context("committing materialized stat invalidations")
+            Ok(())
+        })
     }
 
     /// Clear the materialized half of exactly the rows for `paths` (no
@@ -416,25 +401,13 @@ impl StateStore {
         if paths.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning materialized-state transaction")?;
-        clear_materialized_exact_tx(&tx, paths)?;
-        tx.commit()
-            .state_context("committing materialized-state removal")
+        self.write(|tx| clear_materialized_exact_tx(tx, paths))
     }
 
     /// Clear materialized state for one lexical subtree without collecting
     /// the matching paths.
     pub(crate) fn clear_materialized_prefix(&mut self, path: &GatPath) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning materialized-state transaction")?;
-        clear_materialized_prefix_tx(&tx, path)?;
-        tx.commit()
-            .state_context("committing materialized-state removal")
+        self.write(|tx| clear_materialized_prefix_tx(tx, path))
     }
 
     /// Persist a bounded batch of materialized-state mutations, in one
@@ -456,10 +429,7 @@ impl StateStore {
         if ops.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning batched materialized-state transaction")?;
+        let tx = self.begin_write()?;
         let runs = ops.chunk_by(|left, right| {
             std::mem::discriminant(&left.0) == std::mem::discriminant(&right.0)
         });
@@ -512,8 +482,7 @@ impl StateStore {
                 }
             }
         }
-        tx.commit()
-            .state_context("committing batched materialized-state mutation")
+        super::commit(tx)
     }
 }
 

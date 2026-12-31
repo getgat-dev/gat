@@ -70,14 +70,10 @@ impl Schema {
 /// Per-connection pragmas, applied on every open since (aside from
 /// `journal_mode`) none of these persist in the database file itself.
 ///
-/// - `synchronous = FULL` alongside `journal_mode = WAL`: fsyncs at every
-///   commit, not just at WAL checkpoints, preserving the required
-///   durability contract:
-///   the most recent commit always survives an OS crash or power loss,
-///   not only an application crash. `WAL + synchronous = NORMAL` trades
-///   that guarantee away for extra throughput and is deliberately *not*
-///   used here without a separate, explicit decision to
-///   accept weaker power-loss durability.
+/// - `synchronous = FULL` alongside `journal_mode = WAL`: every commit
+///   survives a power loss, not just a crash of the process. The rows could
+///   be derived again, but the pending-recovery checkpoint must be durable
+///   before a command replaces the cache objects it describes.
 /// - `busy_timeout`: bounded wait for another process's write lock,
 ///   matching [`BUSY_TIMEOUT_MS`].
 /// - `temp_store = FILE` lets large index builds spill sorted runs instead

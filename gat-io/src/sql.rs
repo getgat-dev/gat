@@ -67,28 +67,39 @@ pub(crate) fn inspect_without_writing<T>(
     mut inspect: impl FnMut(rusqlite::Result<Connection>) -> T,
     settled: impl Fn(&T) -> bool,
 ) -> rusqlite::Result<T> {
-    const RETRIES: usize = 2;
-    const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-    let mut retries = RETRIES;
-    loop {
-        let (conn, opened) = match open_without_writing(path) {
-            Ok((conn, opened)) => (Ok(conn), opened),
-            Err(error) => (Err(error), None),
-        };
-        let found = inspect(conn);
-        let unchanged = opened.is_none_or(|opened| is_unchanged(path, &opened));
-        if unchanged && (retries == 0 || settled(&found)) {
-            return Ok(found);
+    let (found, unchanged) = retry_disturbed(
+        || {
+            let (conn, opened) = match open_without_writing(path) {
+                Ok((conn, opened)) => (Ok(conn), opened),
+                Err(error) => (Err(error), None),
+            };
+            let found = inspect(conn);
+            let unchanged = opened.is_none_or(|opened| is_unchanged(path, &opened));
+            (found, unchanged)
+        },
+        |(found, unchanged)| *unchanged && settled(found),
+    );
+    if unchanged { Ok(found) } else { Err(busy()) }
+}
+
+/// Repeat a read that another process can disturb for a moment until it is
+/// `settled`, and accept the last of a few attempts either way.
+pub(crate) fn retry_disturbed<T>(
+    mut attempt: impl FnMut() -> T,
+    settled: impl Fn(&T) -> bool,
+) -> T {
+    for _ in 0..2 {
+        let found = attempt();
+        if settled(&found) {
+            return found;
         }
-        if retries == 0 {
-            return Err(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                None,
-            ));
-        }
-        retries -= 1;
-        std::thread::sleep(PAUSE);
+        std::thread::sleep(std::time::Duration::from_millis(10));
     }
+    attempt()
+}
+
+pub(crate) fn busy() -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
 }
 
 /// Private to one operation. SQLite can spill beyond the page cache and

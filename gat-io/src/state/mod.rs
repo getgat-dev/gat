@@ -128,8 +128,8 @@ pub use self::maintenance::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::maintenance::{
-    create_stale_sidecar_for_test, current_schema_version_for_test, repair_temp_count_for_test,
-    reset_database_for_test, set_schema_version_for_test,
+    create_stale_sidecar_for_test, current_schema_version_for_test, reset_database_for_test,
+    set_schema_version_for_test,
 };
 use self::schema::{Schema, configure};
 
@@ -581,6 +581,16 @@ pub(crate) struct DesiredStateWrite<'a> {
     tx: rusqlite::Transaction<'a>,
 }
 
+impl DesiredStateWrite<'_> {
+    fn commit(self) -> Result<()> {
+        commit(self.tx)
+    }
+}
+
+fn commit(tx: rusqlite::Transaction<'_>) -> Result<()> {
+    tx.commit().state_context("committing a state change")
+}
+
 /// The half-open byte range `[path/, path0)` that contains exactly
 /// every row nested under `path` (`path/...`), excluding `path` itself,
 /// expressed as a lexical range instead of a wildcard pattern so `%`,
@@ -590,6 +600,28 @@ pub(crate) struct DesiredStateWrite<'a> {
 /// bound of everything starting with `path + "/"`.
 fn descendant_range(path: &str) -> (String, String) {
     (format!("{path}/"), format!("{path}0"))
+}
+
+/// Run `statement`, which ends where a condition on `path` belongs, for the
+/// row of `path` and then for every row nested under it. Returns the number
+/// of changed rows. Two single-range statements let SQLite change rows as it
+/// scans; an `OR` of both makes an `UPDATE` collect every key first.
+fn execute_in_subtree(
+    tx: &rusqlite::Transaction<'_>,
+    statement: &str,
+    path: &GatPath,
+    operation: &'static str,
+) -> Result<usize> {
+    let exact = tx
+        .execute(&format!("{statement} path = ?1"), [path.as_str()])
+        .state_context(operation)?;
+    let nested = tx
+        .execute(
+            &format!("{statement} path >= ?1 AND path < ?2"),
+            descendant_range(path.as_str()),
+        )
+        .state_context(operation)?;
+    Ok(exact + nested)
 }
 
 impl StateStore {
@@ -648,6 +680,23 @@ impl StateStore {
         let mut conn = Self::connect(db_path, OpenFlags::default())?;
         schema::ensure_current(&mut conn, db_path)?;
         Self::from_connection(conn, Schema::Current, None)
+    }
+
+    /// Begin a transaction that writes. Take the writer now: a transaction
+    /// that has read before it first writes cannot wait for another writer
+    /// and fails at once instead.
+    fn begin_write(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        self.conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .state_context("beginning a state change")
+    }
+
+    /// Run `f` in one transaction and commit it only if `f` succeeds.
+    fn write<T>(&mut self, f: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<T>) -> Result<T> {
+        let tx = self.begin_write()?;
+        let out = f(&tx)?;
+        commit(tx)?;
+        Ok(out)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -735,24 +784,25 @@ impl StateStore {
     ///
     /// Without that lock, a writer that closes the database deletes the files
     /// this open relies on or rewrites pages under it. That passes at once, so
-    /// a failure counts only if it persists.
+    /// a failure to read counts only if it persists.
     pub fn open_pinned_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
-        const RETRIES: usize = 2;
-        const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
-        let open = || {
-            let store = Self::open_if_exists(repo)?;
-            if let Some(store) = &store {
-                store.pin_snapshot()?;
-            }
-            Ok(store)
-        };
-        for _ in 0..RETRIES {
-            match open() {
-                Err(_) => std::thread::sleep(PAUSE),
-                opened => return opened,
-            }
-        }
-        open()
+        crate::sql::retry_disturbed(
+            || {
+                let store = Self::open_if_exists(repo)?;
+                if let Some(store) = &store {
+                    store.pin_snapshot()?;
+                }
+                Ok(store)
+            },
+            |opened| {
+                !matches!(
+                    opened,
+                    Err(StateStoreError::OpenFailed { .. }
+                        | StateStoreError::QueryFailed { .. }
+                        | StateStoreError::InvalidRow { .. })
+                )
+            },
+        )
     }
 
     /// Cache repair can work without a ledger, including a database that
@@ -875,8 +925,18 @@ impl StateStore {
     /// the live path must never end up paired with a stale/foreign `-wal`
     /// sidecar left over from the replacement's construction.
     pub fn checkpoint_and_truncate_wal(&self) -> Result<()> {
+        // SQLite reports a blocked checkpoint in the result row.
         self.conn
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                row.get::<_, bool>(0)
+            })
+            .and_then(|blocked| {
+                if blocked {
+                    Err(crate::sql::busy())
+                } else {
+                    Ok(())
+                }
+            })
             .state_context("checkpointing rebuilt materialized-state database")
     }
 
@@ -2597,6 +2657,27 @@ mod tests {
         );
     }
 
+    /// Another commit after its first read would make a transaction's own
+    /// writes fail, however long the connection may wait for a writer.
+    #[test]
+    fn no_other_writer_intervenes_in_a_state_change_that_reads_first() {
+        let tmp = git_repo();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let mut other = StateStore::open(&repo).unwrap();
+        other.set_busy_timeout_ms_for_test(0).unwrap();
+        let touch = "UPDATE reconciliation_meta SET id = id";
+        store
+            .write(|tx| {
+                tx.query_row("SELECT id FROM reconciliation_meta", [], |_| Ok(()))?;
+                assert!(other.write(|tx| Ok(tx.execute(touch, [])?)).is_err());
+                tx.execute(touch, [])?;
+                Ok(())
+            })
+            .unwrap();
+        other.write(|tx| Ok(tx.execute(touch, [])?)).unwrap();
+    }
+
     #[test]
     fn pinned_desired_snapshot_blocks_wal_checkpoint_until_dropped() {
         let tmp = git_repo();
@@ -2665,7 +2746,7 @@ mod tests {
         // giving up, since it can't get the exclusive access TRUNCATE mode
         // needs while the reader's snapshot is pinned.
         writer.conn.pragma_update(None, "busy_timeout", 0).unwrap();
-        writer.checkpoint_and_truncate_wal().unwrap();
+        writer.checkpoint_and_truncate_wal().unwrap_err();
         let wal_size_still_pinned = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
         assert!(
             wal_size_still_pinned > 0,

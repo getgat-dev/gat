@@ -590,7 +590,7 @@ mod contract_tests {
                 .upsert_desired_for_test(&[added], LockShardLevels::FLAT)
                 .unwrap();
             writer.set_busy_timeout_ms_for_test(0).unwrap();
-            writer.checkpoint_and_truncate_wal().unwrap();
+            writer.checkpoint_and_truncate_wal().unwrap_err();
             assert!(
                 std::fs::metadata(&wal_path).map_or(0, |meta| meta.len()) > 0,
                 "round {index}: the live desired operation must retain its WAL pin"

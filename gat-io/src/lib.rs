@@ -216,7 +216,6 @@ pub use state::{
     materialized_row_has_proof_for_test as state_materialized_row_has_proof_for_test,
     materialized_row_proof_matches_path_for_test as state_materialized_row_proof_matches_path_for_test,
     record_materialized_for_test as state_record_materialized_for_test,
-    repair_temp_count_for_test as state_repair_temp_count_for_test,
     reset_database_for_test as state_reset_database_for_test,
     set_schema_version_for_test as state_set_schema_version_for_test,
     shard_ids_for_test as state_shard_ids_for_test,

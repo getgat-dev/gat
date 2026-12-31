@@ -1399,10 +1399,7 @@ mod tests {
 
         assert!(repo.maintenance().repair_state().is_err());
         assert_eq!(fs::read(&db_path).unwrap(), before);
-        assert_eq!(
-            gat_io::state_repair_temp_count_for_test(repo.layout()).unwrap(),
-            0
-        );
+        assert_eq!(count_stale_sidecars(repo.layout()).unwrap(), 0);
     }
 
     #[test]

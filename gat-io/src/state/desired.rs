@@ -6,8 +6,9 @@ use super::repository::{DesiredPublicationError, PreparedMaterialization};
 use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result, StateResultExt,
-    StateStore, StateStoreError, StoredShard, decode_shard_id, descendant_range, for_sql_chunks,
-    params_from_iter, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
+    StateStore, StateStoreError, StoredShard, decode_shard_id, descendant_range,
+    execute_in_subtree, for_sql_chunks, params_from_iter, sql_chunk_size,
+    sql_chunk_size_with_shared_binds, sql_placeholders,
 };
 use crate::lock::{
     LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
@@ -534,21 +535,18 @@ fn clear_desired_exact_tx(tx: &rusqlite::Transaction<'_>, paths: &[GatPath]) -> 
 /// one. Every row keeps at least one half, so a row without a materialized
 /// half counts exactly once.
 fn clear_desired_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Result<usize> {
-    let path = path.as_str();
-    let (lower, upper) = descendant_range(path);
-    let pruned = tx
-        .execute(
-            "DELETE FROM state WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
-             AND materialized_oid IS NULL",
-            (path, &lower, &upper),
-        )
-        .state_context("pruning emptied state rows")?;
-    let retired = tx
-        .execute(
-            &format!("{RETIRE_DESIRED} AND (path = ?1 OR (path >= ?2 AND path < ?3))"),
-            (path, &lower, &upper),
-        )
-        .state_context("clearing desired-state rows")?;
+    let pruned = execute_in_subtree(
+        tx,
+        "DELETE FROM state WHERE materialized_oid IS NULL AND",
+        path,
+        "pruning emptied state rows",
+    )?;
+    let retired = execute_in_subtree(
+        tx,
+        &format!("{RETIRE_DESIRED} AND"),
+        path,
+        "clearing desired-state rows",
+    )?;
     Ok(pruned + retired)
 }
 
@@ -673,17 +671,14 @@ impl StateStore {
     where
         E: From<StateStoreError>,
     {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning desired-state transaction")?;
-        let desired = DesiredStateWrite { tx };
-        let out = f(&desired)?;
-        desired
-            .tx
-            .commit()
-            .state_context("committing desired-state mutation")?;
+        let write = self.begin_desired_write()?;
+        let out = f(&write)?;
+        write.commit()?;
         Ok(out)
+    }
+
+    pub(super) fn begin_desired_write(&mut self) -> Result<DesiredStateWrite<'_>> {
+        self.begin_write().map(|tx| DesiredStateWrite { tx })
     }
 
     /// The complete desired mirror as a [`Lock`], sorted by path.

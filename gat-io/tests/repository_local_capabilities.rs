@@ -110,6 +110,32 @@ fn state_maintenance_derives_database_and_sidecar_paths_from_the_layout() {
     ));
 }
 
+/// A rebuild that is killed leaves its replacement database behind, next to a
+/// live database whose own sidecars are in use.
+#[test]
+fn files_of_an_interrupted_rebuild_are_stale_beside_a_live_database() {
+    let repository = tempfile::tempdir().unwrap();
+    let layout = layout(repository.path());
+    common::publish(&layout, &Lock::default(), LockShardLevels::FLAT).unwrap();
+    let state = repository.path().join(".gat/state");
+    let abandon = || {
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(state.join(format!("state-repair-abc{suffix}")), b"left").unwrap();
+        }
+    };
+    let live_sidecar = state.join("state.sqlite3-wal");
+    abandon();
+    std::fs::write(&live_sidecar, []).unwrap();
+    assert_eq!(count_stale_sidecars(&layout).unwrap(), 3);
+    assert_eq!(remove_stale_sidecars(&layout).unwrap(), 3);
+    assert_eq!(count_stale_sidecars(&layout).unwrap(), 0);
+    assert!(live_sidecar.exists());
+
+    abandon();
+    rebuild_atomically(&layout).unwrap();
+    assert_eq!(count_stale_sidecars(&layout).unwrap(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn dangling_database_link_prevents_stale_sidecar_cleanup() {
