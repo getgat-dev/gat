@@ -27,7 +27,8 @@ fn add_remote(repo: &Repository, name: &str) {
         repo,
         RemoteRequest::Add {
             name: remote_name(name),
-            url: RemoteUrlTemplate::from_string(format!("file:///tmp/{name}")),
+            // Windows needs the drive, and elsewhere this is only a directory.
+            url: RemoteUrlTemplate::from_string(format!("file:///C:/remotes/{name}")),
             scope: ConfigScope::Project,
         },
     )

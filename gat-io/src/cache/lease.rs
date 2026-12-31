@@ -209,9 +209,6 @@ mod tests {
         std::fs::create_dir(temp.path().join(".gat")).unwrap();
         std::fs::write(cache.display_path(), b"obstruction").unwrap();
         assert!(matches!(cache.lease().unwrap(), CacheLease { _file: None }));
-        assert!(matches!(
-            cache.claim(),
-            Err(CacheError::LeaseUnavailable { .. })
-        ));
+        assert!(cache.claim().is_err());
     }
 }

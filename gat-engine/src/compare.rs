@@ -645,10 +645,13 @@ mod tests {
         };
         let expected = compare(&observe()).unwrap();
 
-        let current = observe();
-        // Same lock, but every row of the mirror is gone.
-        crate::test_support::reset_state_database(&repo);
-        assert_eq!(compare(&current).unwrap(), expected);
+        // Same lock, but every row of the mirror is gone. Windows does not
+        // delete a database that is open.
+        if cfg!(unix) {
+            let current = observe();
+            crate::test_support::reset_state_database(&repo);
+            assert_eq!(compare(&current).unwrap(), expected);
+        }
 
         drop(gat_io::PinnedDesired::open(repo.layout()).unwrap());
         let current = observe();
