@@ -1,12 +1,13 @@
 //! Local status and tracked-file listing orchestration.
 
+use super::ComparisonError;
 use super::selection::{self, RequestedSelection, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
-use gat_engine::{ChangedRow, CompareError, CompareErrorKind, Repository, RowChange, Unchanged};
+use gat_engine::{ChangedRow, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
 /// Probe each distinct object once and report all paths sharing it together.
@@ -108,27 +109,15 @@ pub enum StatusOutcome {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum StatusError {
-    #[error(transparent)]
-    Policy(#[from] gat_engine::PathPolicyError),
-    #[error(transparent)]
-    Snapshot(#[from] gat_engine::RepoSnapshotError),
-    #[error(transparent)]
-    Repository(#[from] gat_engine::RepositoryError),
-    #[error(transparent)]
-    Compare(#[from] CompareError),
-}
-
 /// Compare the working lock with the Git index.
 pub fn status(
     repo: &Repository,
     selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
-) -> Result<StatusOutcome, StatusError> {
+) -> Result<StatusOutcome, ComparisonError> {
     super::retry_changed(
         || status_once(repo, selection, progress),
-        |error| matches!(error, StatusError::Compare(error) if *error.kind() == CompareErrorKind::Changed),
+        ComparisonError::is_changed,
     )
 }
 
@@ -136,7 +125,7 @@ fn status_once(
     repo: &Repository,
     selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
-) -> Result<StatusOutcome, StatusError> {
+) -> Result<StatusOutcome, ComparisonError> {
     let current = repo.compare_current(progress)?;
     let config = current.config();
     let ResolvedSelection { selection, scope } = selection::resolve(selection, config)?;
@@ -145,7 +134,7 @@ fn status_once(
     let changes = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-        |_| -> Result<_, StatusError> {
+        |_| -> Result<_, ComparisonError> {
             repo.check_cancelled()?;
             Ok(current.staged_with_current(&selection, Unchanged::Keep)?)
         },
@@ -169,7 +158,7 @@ fn status_once(
             ProgressUnit::Entries,
             Some(changes.len() as u64),
         ),
-        |inspect| -> Result<Vec<StatusRow>, StatusError> {
+        |inspect| -> Result<Vec<StatusRow>, ComparisonError> {
             let inspect = inspect.handle();
             let probes = probe_cache(
                 &changes,

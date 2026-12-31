@@ -1,15 +1,15 @@
-//! Root-owned failure mapping for local status and tracked-file listing.
+//! Root-owned failure mapping for lock comparisons and tracked-file listing.
 
 use super::super::super::Failure;
-use gat_command::{LsFilesError, StatusError};
+use gat_command::{ComparisonError, LsFilesError};
 
-impl From<StatusError> for Failure {
-    fn from(err: StatusError) -> Self {
+impl From<ComparisonError> for Failure {
+    fn from(err: ComparisonError) -> Self {
         match err {
-            StatusError::Policy(source) => source.into(),
-            StatusError::Snapshot(source) => source.into(),
-            StatusError::Repository(source) => source.into(),
-            StatusError::Compare(source) => source.into(),
+            ComparisonError::Policy(source) => source.into(),
+            ComparisonError::Snapshot(source) => source.into(),
+            ComparisonError::Repository(source) => source.into(),
+            ComparisonError::Compare(source) => source.into(),
         }
     }
 }
@@ -42,14 +42,14 @@ mod tests {
 
     #[test]
     fn wrapped_sources_hide_their_technical_text() {
-        use gat_command::StatusError;
+        use gat_command::ComparisonError;
         let cases = [
             (
-                StatusError::Snapshot(state().into()),
+                ComparisonError::Snapshot(state().into()),
                 "Gat's local state is corrupted",
             ),
             (
-                StatusError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
+                ComparisonError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
                 "Gat could not determine the current directory",
             ),
         ];

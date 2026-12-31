@@ -6,6 +6,7 @@
 //! presentation remain outside this crate.
 
 mod add;
+mod comparison;
 mod config;
 mod diff;
 mod fetch;
@@ -26,10 +27,11 @@ mod transfer;
 mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
+pub use comparison::ComparisonError;
 pub use config::{
     ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigSource, ResourceAction, config,
 };
-pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
+pub use diff::{DiffChange, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
 pub use fetch::{FetchError, FetchOutcome, fetch};
 // Configuration-resource workflows and the Git merge driver are owned by
 // the engine.
@@ -61,8 +63,7 @@ pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, RemovedFiles, remove
 pub use repair::{RepairError, RepairFailure};
 pub use selection::{RequestedSelection, SelectionScope};
 pub use status::{
-    CachePresence, LsFilesError, StatusChange, StatusError, StatusOutcome, StatusRow, status,
-    visit_ls_files,
+    CachePresence, LsFilesError, StatusChange, StatusOutcome, StatusRow, status, visit_ls_files,
 };
 pub use sync::{SyncChanges, SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{

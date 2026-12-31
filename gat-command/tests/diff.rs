@@ -3,7 +3,7 @@ mod common;
 use common::{
     RecordingProgress, add_paths, commit_all, git, remove_paths, repository, set_lock_shard_levels,
 };
-use gat_command::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffTarget, diff};
+use gat_command::{ComparisonError, DiffChange, DiffOutcome, DiffRequest, DiffTarget, diff};
 use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatSubpath;
 use gat_core::progress::{NoopProgress, ProgressOperation, ProgressReporter};
@@ -25,7 +25,7 @@ fn run_diff(
     to: DiffTarget,
     selection: Selection,
     progress: &dyn ProgressReporter,
-) -> Result<DiffOutcome, DiffError> {
+) -> Result<DiffOutcome, ComparisonError> {
     diff(
         repo,
         DiffRequest {
@@ -41,7 +41,7 @@ fn working_diff(
     repo: &Repository,
     from: &str,
     selection: Selection,
-) -> Result<DiffOutcome, DiffError> {
+) -> Result<DiffOutcome, ComparisonError> {
     run_diff(
         repo,
         revision(from),
@@ -86,7 +86,7 @@ fn diff_reports_an_unresolvable_revision_as_a_revision_error() {
     assert_eq!(progress.max_active_tasks(), 1);
     assert!(matches!(
         error,
-        DiffError::Compare(source)
+        ComparisonError::Compare(source)
             if matches!(
                 source.kind(),
                 gat_engine::CompareErrorKind::Revision(revision)
@@ -112,7 +112,7 @@ fn diff_against_the_working_tree_reports_a_symlinked_gat_lock_as_a_local_state_e
     let error = working_diff(&repo, "HEAD", Selection::root()).unwrap_err();
     assert!(matches!(
         error,
-        DiffError::Snapshot(source)
+        ComparisonError::Snapshot(source)
             if matches!(source.kind(), gat_engine::RepoSnapshotErrorKind::Lock(gat_engine::LockFailureKind::UnsupportedFileType))
     ));
 }

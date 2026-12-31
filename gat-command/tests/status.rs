@@ -4,7 +4,7 @@ mod common;
 use common::commit_all;
 use common::{RecordingProgress, add_paths, git, repository};
 use gat_command::{
-    LsFilesError, RequestedSelection, StatusError, StatusOutcome, status, visit_ls_files,
+    ComparisonError, LsFilesError, RequestedSelection, StatusOutcome, status, visit_ls_files,
 };
 use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::progress::{
@@ -24,7 +24,7 @@ fn run_status(
     repo: &Repository,
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
-) -> Result<StatusOutcome, StatusError> {
+) -> Result<StatusOutcome, ComparisonError> {
     status(repo, &selection.into(), progress)
 }
 
@@ -88,7 +88,7 @@ fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
     let (repo, progress) = cancellable();
     assert!(matches!(
         status(&repo, &RequestedSelection::Configured, &progress).unwrap_err(),
-        StatusError::Repository(gat_engine::RepositoryError::Cancelled)
+        ComparisonError::Repository(gat_engine::RepositoryError::Cancelled)
     ));
 }
 
@@ -139,7 +139,7 @@ fn status_reports_a_symlinked_gat_lock_as_a_local_state_error() {
     let error = run_status(&repo, Selection::root(), &NoopProgress).unwrap_err();
     assert!(matches!(
         error,
-        StatusError::Snapshot(source)
+        ComparisonError::Snapshot(source)
             if matches!(source.kind(), gat_engine::RepoSnapshotErrorKind::Lock(gat_engine::LockFailureKind::UnsupportedFileType))
     ));
 }
@@ -287,7 +287,7 @@ fn status_finishes_comparison_progress_when_staged_lock_validation_fails() {
 
     let error = run_status(&repo, Selection::root(), &progress).unwrap_err();
 
-    assert!(matches!(error, StatusError::Compare(_)));
+    assert!(matches!(error, ComparisonError::Compare(_)));
     assert!(progress.only(ProgressOperation::ComparingState).finished);
     assert!(
         !progress

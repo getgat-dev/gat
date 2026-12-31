@@ -4,7 +4,6 @@
 mod add;
 mod compare;
 mod config;
-mod diff;
 mod gc;
 mod init;
 mod merge_driver;

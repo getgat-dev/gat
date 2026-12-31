@@ -1,9 +1,10 @@
 //! `gat diff` orchestration over semantic engine comparisons.
 
+use super::ComparisonError;
 use super::selection::{self, ResolvedSelection};
 use gat_core::git::GitRevisionSpec;
 use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
-use gat_engine::{CompareError, CompareErrorKind, Repository, Unchanged};
+use gat_engine::{Repository, Unchanged};
 
 #[derive(Clone, Debug)]
 pub struct DiffRequest {
@@ -64,26 +65,14 @@ pub enum DiffOutcome {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum DiffError {
-    #[error(transparent)]
-    Policy(#[from] gat_engine::PathPolicyError),
-    #[error(transparent)]
-    Snapshot(#[from] gat_engine::RepoSnapshotError),
-    #[error(transparent)]
-    Repository(#[from] gat_engine::RepositoryError),
-    #[error(transparent)]
-    Compare(#[from] CompareError),
-}
-
 pub fn diff(
     repo: &Repository,
     request: DiffRequest,
     progress: &dyn ProgressReporter,
-) -> Result<DiffOutcome, DiffError> {
+) -> Result<DiffOutcome, ComparisonError> {
     super::retry_changed(
         || diff_once(repo, request.clone(), progress),
-        |error| matches!(error, DiffError::Compare(error) if *error.kind() == CompareErrorKind::Changed),
+        ComparisonError::is_changed,
     )
 }
 
@@ -91,7 +80,7 @@ fn diff_once(
     repo: &Repository,
     request: DiffRequest,
     progress: &dyn ProgressReporter,
-) -> Result<DiffOutcome, DiffError> {
+) -> Result<DiffOutcome, ComparisonError> {
     let DiffRequest {
         from,
         to,
@@ -106,7 +95,7 @@ fn diff_once(
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-                |_| -> Result<_, DiffError> {
+                |_| -> Result<_, ComparisonError> {
                     let rows = current.revision_with_current(&from, &selection, Unchanged::Drop)?;
                     annotate_rows(rows, &current.config().mounts)
                 },
@@ -120,7 +109,7 @@ fn diff_once(
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-                |_| -> Result<_, DiffError> {
+                |_| -> Result<_, ComparisonError> {
                     let rows =
                         repo.compare_revisions(&from, revision, &selection, Unchanged::Drop)?;
                     annotate_rows(rows, &config.mounts)
@@ -145,7 +134,7 @@ fn diff_once(
 fn annotate_rows(
     rows: Vec<gat_engine::ChangedRow>,
     mounts: &gat_core::config::MountsConfig,
-) -> Result<Vec<DiffRow>, DiffError> {
+) -> Result<Vec<DiffRow>, ComparisonError> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }
