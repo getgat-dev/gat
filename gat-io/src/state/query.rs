@@ -96,10 +96,6 @@ impl<'a> UnionPlan<'a> {
             exact: paths.into_iter().map(Cow::Borrowed).collect(),
         }
     }
-
-    const fn is_empty(&self) -> bool {
-        self.ranges.is_empty() && self.exact.is_empty()
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -236,7 +232,9 @@ impl<'a> DesiredQuery<'a> {
     }
 }
 
-pub(super) fn include_bounds(selection: &Selection) -> impl Iterator<Item = CandidateBound<'_>> {
+/// What can hold a selected path: its include patterns, or the whole scope
+/// if there are none or one can match anywhere in it.
+pub(super) fn include_bounds(selection: &Selection) -> Vec<CandidateBound<'_>> {
     let scope = selection.scope_path();
     let qualify = move |path| match scope {
         Some(scope) => Cow::Owned(join_scope(scope.as_str(), path)),
@@ -245,19 +243,23 @@ pub(super) fn include_bounds(selection: &Selection) -> impl Iterator<Item = Cand
     selection
         .include_globs()
         .iter()
-        .map(move |include| match include.bound() {
-            GlobBound::Any => CandidateBound::Any,
-            GlobBound::Exact(path) => CandidateBound::Exact(qualify(path)),
-            GlobBound::Prefix(prefix) => CandidateBound::Prefix(qualify(prefix)),
+        .map(|include| match include.bound() {
+            GlobBound::Any => None,
+            GlobBound::Exact(path) => Some(CandidateBound::Exact(qualify(path))),
+            GlobBound::Prefix(prefix) => Some(CandidateBound::Prefix(qualify(prefix))),
         })
+        .collect::<Option<Vec<_>>>()
+        .filter(|bounds| !bounds.is_empty())
+        .unwrap_or_else(|| vec![scope.map_or(CandidateBound::Any, CandidateBound::Scope)])
 }
 
 fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
-    let query = DesiredQuery::from_candidate_bounds(include_bounds(selection));
-    match &query.span {
-        DesiredSpan::Union(plan) if !plan.is_empty() => query,
-        _ => DesiredQuery::in_scope(selection.scope_path()),
+    let bounds = include_bounds(selection);
+    // One statement reads a whole scope. Only patterns need a union.
+    if let [CandidateBound::Any | CandidateBound::Scope(_)] = bounds.as_slice() {
+        return DesiredQuery::in_scope(selection.scope_path());
     }
+    DesiredQuery::from_candidate_bounds(bounds)
 }
 
 fn join_scope(scope: &str, rel: &str) -> String {

@@ -48,11 +48,8 @@ impl SpellingBounds {
         use super::query::CandidateBound;
         let mut keys = Vec::new();
         for bound in super::query::include_bounds(selection) {
-            let key = match bound {
-                CandidateBound::Any => {
-                    keys.clear();
-                    break;
-                }
+            keys.push(match bound {
+                CandidateBound::Any => return Self::default(),
                 CandidateBound::Scope(path) => spelling_literal(path.as_str()),
                 CandidateBound::Exact(path) => {
                     // Unlike a scope's slash, NUL matches only the end of
@@ -63,13 +60,7 @@ impl SpellingBounds {
                     key
                 }
                 CandidateBound::Prefix(prefix) => spelling_prefix(&prefix),
-            };
-            keys.push(key);
-        }
-        if keys.is_empty()
-            && let Some(scope) = selection.scope_path()
-        {
-            keys.push(spelling_literal(scope.as_str()));
+            });
         }
         Self::from_keys(keys)
     }
