@@ -17,9 +17,9 @@ body:
       description: The exact `gat` commands (and any relevant `git` commands) that trigger the issue.
       placeholder: |
         gat init
-        gat remote file:///tmp/remote
+        gat remote add origin file:///tmp/remote
         gat add big.bin
-        gat push
+        gat push --remote origin
       render: shell
     validations:
       required: true
@@ -48,7 +48,7 @@ body:
     id: remote
     attributes:
       label: Remote type
-      description: s3://, azblob://, file://, or none.
+      description: s3://, azblob://, gcs://, oss://, file://, or none.
 
   - type: textarea
     id: logs
