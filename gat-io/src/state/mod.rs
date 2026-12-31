@@ -1234,7 +1234,7 @@ mod tests {
             store.upsert_many(&materialized_entries).unwrap();
             seed_desired_shard(
                 &mut store,
-                sid("gat.lock"),
+                sid("gat.lock/aa.tsv"),
                 9,
                 vec![entry("desired-only.bin", 3, 3)],
             );
@@ -2015,7 +2015,7 @@ mod tests {
                 RefreshScope::Incremental,
                 vec![ChangedShard {
                     meta: ChangedShardMeta {
-                        shard_id: sid("gat.lock"),
+                        shard_id: sid("gat.lock/aa.tsv"),
                         prior_identity: None,
                         identity: ShardContentIdentity::from_bytes([0u8; 32]),
                         proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
@@ -2124,7 +2124,7 @@ mod tests {
                 RefreshScope::Incremental,
                 vec![ChangedShard {
                     meta: ChangedShardMeta {
-                        shard_id: sid("gat.lock"),
+                        shard_id: sid("gat.lock/aa.tsv"),
                         prior_identity: None,
                         identity: ShardContentIdentity::from_bytes([0u8; 32]),
                         proof: stat,

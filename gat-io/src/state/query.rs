@@ -586,10 +586,21 @@ pub(super) fn at_most_desired(conn: &Connection, limit: usize) -> Result<bool> {
     Ok(!probe.exists([i64::try_from(limit).unwrap_or(i64::MAX)])?)
 }
 
-// The explicit non-flat predicate lets SQLite use the partial shard index
-// even though the shard ID is a parameter.
-const NONFLAT_SHARD_SQL: &str = "SELECT path, desired_oid FROM state
-    WHERE desired_shard_id = ?1 AND desired_shard_id <> 'gat.lock' ORDER BY path";
+// The partial shard index leaves out the flat shard. The shard ID is a
+// parameter, so only this explicit term lets SQLite use that index.
+macro_rules! in_nested_shard {
+    () => {
+        "desired_shard_id = ?1 AND desired_shard_id <> 'gat.lock'"
+    };
+}
+/// Matches the rows of the nested shard bound to `?1`, and never a row of
+/// the flat shard.
+pub(super) const IN_NESTED_SHARD: &str = in_nested_shard!();
+const NESTED_SHARD_SQL: &str = concat!(
+    "SELECT path, desired_oid FROM state WHERE ",
+    in_nested_shard!(),
+    " ORDER BY path"
+);
 const DESIRED_ALL_SQL: &str =
     "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
 const PRIMARY_ALL_SQL: &str =
@@ -948,14 +959,23 @@ pub(super) fn desired_rows_on(conn: &Connection, query: DesiredQuery<'_>) -> Res
     })
 }
 
-/// Lend the rows of one nonflat shard in path order.
+/// Lend the rows of one shard in path order. The flat shard covers the
+/// entire desired state.
 pub(super) fn visit_shard_rows(
     conn: &Connection,
     id: LockShardId,
     visit: impl FnMut(LockEntry<'_>),
 ) -> Result<()> {
+    if id.is_flat() {
+        return with_desired_rows_on(conn, DesiredQuery::all(), |rows| rows.for_each(visit));
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    {
+        test_support::record_desired_shard_call();
+        test_support::record_sql_statement_prepared();
+    }
     let mut stmt = conn
-        .prepare_cached(NONFLAT_SHARD_SQL)
+        .prepare_cached(NESTED_SHARD_SQL)
         .state_context("preparing desired shard query")?;
     let id = id.canonical();
     DesiredRows {
@@ -1031,14 +1051,6 @@ impl StateStore {
         id: LockShardId,
         visit: impl FnMut(LockEntry<'_>),
     ) -> Result<()> {
-        if id.is_flat() {
-            return self.with_desired_rows(DesiredQuery::all(), |rows| rows.for_each(visit));
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        {
-            test_support::record_desired_shard_call();
-            test_support::record_sql_statement_prepared();
-        }
         visit_shard_rows(&self.conn, id, visit)
     }
 
@@ -2587,7 +2599,7 @@ mod tests {
             )
             .unwrap();
         let id = LockShardId::for_path(&gp("live"), levels);
-        let mut stmt = store.conn.prepare(NONFLAT_SHARD_SQL).unwrap();
+        let mut stmt = store.conn.prepare(NESTED_SHARD_SQL).unwrap();
         let first: String = stmt.query_row([id.to_string()], |row| row.get(0)).unwrap();
         assert_eq!(first, "live");
         assert_eq!(stmt.get_status(Sort), 0);

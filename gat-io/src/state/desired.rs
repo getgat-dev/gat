@@ -1,4 +1,4 @@
-use super::query::DesiredQuery;
+use super::query::{DesiredQuery, IN_NESTED_SHARD};
 use super::reconciliation::{
     ChangedShard, ChangedShardMeta, apply_shard_catalog_tx, shard_identities_for_tx,
 };
@@ -376,20 +376,11 @@ fn upsert_desired_chunk<'a>(
     Ok(())
 }
 
-// Only non-flat shards can use the partial shard index. Keep this term
-// explicit even for equality seeks since the shard ID is a parameter.
-const fn shard_predicate(shard: LockShardId) -> &'static str {
-    if shard.is_flat() {
-        "desired_shard_id = ?1"
-    } else {
-        "desired_shard_id <> 'gat.lock' AND desired_shard_id = ?1"
-    }
-}
-
 type ShardRow<'a> = (LockShardId, &'a str, super::Oid);
 
 /// A complete lock can be compared and written in primary-key order.
-/// An incremental refresh must never retire another shard's rows.
+/// An incremental refresh must never retire another shard's rows. The flat
+/// shard is the whole lock, so its refresh is always complete.
 pub(super) enum RefreshRows<'a> {
     Complete(Vec<ChangedShard<'a>>),
     Shard(ChangedShard<'a>),
@@ -475,10 +466,11 @@ impl RefreshRows<'_> {
                 DesiredDelta::compare(stmt.query([])?, incoming)
             }
             Self::Shard(shard) => {
+                debug_assert!(!shard.meta.shard_id.is_flat());
                 let id = shard.meta.shard_id.canonical();
-                let predicate = shard_predicate(shard.meta.shard_id);
                 let mut stmt = tx.prepare_cached(&format!(
-                    "SELECT path, desired_oid, desired_shard_id FROM state WHERE {predicate} ORDER BY path"
+                    "SELECT path, desired_oid, desired_shard_id FROM state
+                     WHERE {IN_NESTED_SHARD} ORDER BY path"
                 ))?;
                 DesiredDelta::compare(stmt.query([id.as_str()])?, incoming)
             }
@@ -617,22 +609,22 @@ fn query_shard_ids(
     Ok(())
 }
 
-/// Clear the desired half of every row currently attributed to
+/// Clear the desired half of every row currently attributed to the nested
 /// `shard_id` -- used when a shard file disappears entirely. Rows without a
 /// materialized half are deleted directly.
 pub(super) fn clear_shard_desired_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
 ) -> Result<()> {
-    let predicate = shard_predicate(shard_id);
+    debug_assert!(!shard_id.is_flat());
     let shard_id = shard_id.canonical();
     tx.prepare_cached(&format!(
-        "DELETE FROM state WHERE {predicate} AND materialized_oid IS NULL"
+        "DELETE FROM state WHERE {IN_NESTED_SHARD} AND materialized_oid IS NULL"
     ))
     .state_context("preparing desired-shard row pruning")?
     .execute([shard_id.as_str()])
     .state_context("pruning desired-shard rows")?;
-    tx.prepare_cached(&format!("{RETIRE_DESIRED} AND {predicate}"))
+    tx.prepare_cached(&format!("{RETIRE_DESIRED} AND {IN_NESTED_SHARD}"))
         .state_context("preparing desired-shard row cleanup")?
         .execute([shard_id.as_str()])
         .state_context("clearing desired-shard rows")?;
@@ -716,12 +708,21 @@ mod tests {
         }
     }
 
+    fn refresh_rows(shard_id: LockShardId, entries: &[Entry]) -> RefreshRows<'_> {
+        let shard = changed_shard(shard_id, entries);
+        if shard_id.is_flat() {
+            RefreshRows::Complete(vec![shard])
+        } else {
+            RefreshRows::Shard(shard)
+        }
+    }
+
     fn apply_shard_entries_tx(
         tx: &rusqlite::Transaction<'_>,
         shard_id: LockShardId,
         entries: &[Entry],
     ) -> Result<()> {
-        RefreshRows::Shard(changed_shard(shard_id, entries)).apply(tx)
+        refresh_rows(shard_id, entries).apply(tx)
     }
 
     fn schema_revision(conn: &Connection) -> i64 {
@@ -985,7 +986,7 @@ mod tests {
                     panic!("read past the comparison range")
                 }))
                 .peekable();
-            let source = RefreshRows::Shard(changed_shard(shard, &rows));
+            let source = refresh_rows(shard, &rows);
             let delta = source.compare(&tx, &mut incoming).unwrap();
             assert_eq!(delta.stale, ["a", "c"]);
             assert_eq!(delta.edits, [(shard, "0", oid), (shard, "a-", oid)]);
@@ -998,21 +999,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
-        let shard = LockShardId::flat();
         let entries = (0..sql_chunk_size_with_shared_binds(2, 1) + 3)
             .map(|index| Entry {
                 path: GatPath::parse_canonical(&format!("file-{index:06}")).unwrap(),
                 oid: gat_core::oid::Oid::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes()),
             })
             .collect::<Vec<_>>();
-        for expected in [entries.as_slice(), &entries[..3], &entries[..0]] {
-            let tx = store.conn.transaction().unwrap();
-            apply_shard_entries_tx(&tx, shard, expected).unwrap();
-            let changes = tx.total_changes();
-            apply_shard_entries_tx(&tx, shard, expected).unwrap();
-            assert_eq!(tx.total_changes(), changes);
-            tx.commit().unwrap();
-            assert_eq!(store.load_desired_as_lock().unwrap().entries, expected);
+        for shard in [
+            LockShardId::flat(),
+            LockShardId::parse_canonical("gat.lock/01.tsv").unwrap(),
+        ] {
+            for expected in [entries.as_slice(), &entries[..3], &entries[..0]] {
+                let tx = store.conn.transaction().unwrap();
+                apply_shard_entries_tx(&tx, shard, expected).unwrap();
+                let changes = tx.total_changes();
+                apply_shard_entries_tx(&tx, shard, expected).unwrap();
+                assert_eq!(tx.total_changes(), changes);
+                tx.commit().unwrap();
+                assert_eq!(store.load_desired_as_lock().unwrap().entries, expected);
+            }
         }
     }
 }
