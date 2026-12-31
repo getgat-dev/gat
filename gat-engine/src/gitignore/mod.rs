@@ -118,18 +118,15 @@ impl<'cfg> BlockConfig<'cfg> {
     }
 
     /// Everything besides the block itself that decides what reconciliation
-    /// writes: this configuration and the desired set's content identity
-    /// (see [`gat_io::StateStore::desired_identity`]).
+    /// writes: the desired set's content identity (see
+    /// [`gat_io::StateStore::desired_identity`]), the lines around the derived
+    /// rules, which include the pinned patterns, and the mounts' rules.
     fn fingerprint(&self, desired: &CanonicalDesiredIdentity) -> [u8; 32] {
+        let (opening, closing) = (self.opening(), Self::closing());
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"gat-gitignore-v2\0");
         hasher.update(desired.as_bytes());
-        // Frame each entry and distinguish the pinned list from mounts.
-        hasher.update(&(self.pinned.len() as u64).to_le_bytes());
-        let texts = self
-            .pinned
-            .iter()
-            .map(GitIgnorePattern::as_str)
+        let texts = [opening.as_str(), closing.as_str()]
+            .into_iter()
             .chain(self.mounts.iter().map(GitIgnoreRule::as_str));
         for text in texts {
             hasher.update(&(text.len() as u64).to_le_bytes());
@@ -1424,6 +1421,28 @@ mod tests {
         }
         assert!(reconcile_lock(&repo, &Lock::default()).unwrap().changed);
         assert_eq!(std::fs::read(gitignore(tmp.path())).unwrap(), user);
+    }
+
+    #[test]
+    fn the_fingerprint_covers_every_input_of_the_block() {
+        let desired = CanonicalDesiredIdentity::empty();
+        let pattern = |text: &str| GitIgnorePattern::parse(text).unwrap();
+        let mount = |path: &str| GitIgnoreRule::path(GatPathRef::parse_canonical(path).unwrap());
+        let (one, two) = ([pattern("a")], [pattern("a"), pattern("b")]);
+        let prints: HashSet<_> = [
+            (&[][..], vec![]),
+            (&one[..], vec![]),
+            (&two[..], vec![]),
+            (&[][..], vec!["a"]),
+            (&one[..], vec!["b"]),
+        ]
+        .into_iter()
+        .map(|(pinned, mounts)| {
+            let mounts = mounts.into_iter().map(mount).collect();
+            BlockConfig { pinned, mounts }.fingerprint(&desired)
+        })
+        .collect();
+        assert_eq!(prints.len(), 5);
     }
 
     #[test]
