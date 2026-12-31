@@ -1,6 +1,9 @@
 //! Pure editing of marked blocks inside user-owned text files.
+//!
+//! Gat's own lines are text. The user's may use any encoding, as Git allows,
+//! so whole files are bytes and everything outside a block is kept as is.
 
-use crate::newline::Eol;
+use crate::newline::{Eol, lines};
 use std::ops::Range;
 
 /// The line opening every block Gat manages in a file it shares with the
@@ -9,17 +12,17 @@ pub const BEGIN: &str = "# >>> gat >>>";
 /// The line closing the block [`BEGIN`] opens.
 pub const END: &str = "# <<< gat <<<";
 
-fn push_body_with_eol(out: &mut String, body: &str, eol: Eol) {
+fn push_body_with_eol(out: &mut Vec<u8>, body: &str, eol: Eol) {
     match eol {
-        Eol::Lf => out.push_str(body),
+        Eol::Lf => out.extend_from_slice(body.as_bytes()),
         Eol::Crlf => {
             let mut rest = body;
             while let Some(idx) = rest.find('\n') {
-                out.push_str(&rest[..idx]);
-                out.push_str("\r\n");
+                out.extend_from_slice(&rest.as_bytes()[..idx]);
+                out.extend_from_slice(b"\r\n");
                 rest = &rest[idx + 1..];
             }
-            out.push_str(rest);
+            out.extend_from_slice(rest.as_bytes());
         }
     }
 }
@@ -62,14 +65,14 @@ impl Markers {
 
 /// A text file around its first complete marked block.
 struct Marked<'a> {
-    before: &'a str,
-    body: &'a str,
-    after: &'a str,
+    before: &'a [u8],
+    body: &'a [u8],
+    after: &'a [u8],
 }
 
 impl<'a> Marked<'a> {
-    fn find(existing: &'a str) -> Option<Self> {
-        let Markers { block, body } = Markers::find(existing.as_bytes())?;
+    fn find(existing: &'a [u8]) -> Option<Self> {
+        let Markers { block, body } = Markers::find(existing)?;
         Some(Self {
             before: &existing[..block.start],
             body: &existing[body],
@@ -77,27 +80,27 @@ impl<'a> Marked<'a> {
         })
     }
 
-    fn without_block(&self) -> String {
+    fn without_block(&self) -> Vec<u8> {
         [self.before, self.after].concat()
     }
 }
 
 /// `before` and `after` with `body` in a marked block between them.
-fn with_body(before: &str, body: &str, after: &str, eol: Eol) -> String {
-    let nl = eol.as_str();
-    let mut out = String::with_capacity(
+fn with_body(before: &[u8], body: &str, after: &[u8], eol: Eol) -> Vec<u8> {
+    let nl = eol.as_str().as_bytes();
+    let mut out = Vec::with_capacity(
         before.len() + body.len() + after.len() + BEGIN.len() + END.len() + 3 * nl.len(),
     );
-    out.push_str(before);
-    if !before.is_empty() && !before.ends_with('\n') {
-        out.push_str(nl);
+    out.extend_from_slice(before);
+    if !before.is_empty() && !before.ends_with(b"\n") {
+        out.extend_from_slice(nl);
     }
-    out.push_str(BEGIN);
-    out.push_str(nl);
+    out.extend_from_slice(BEGIN.as_bytes());
+    out.extend_from_slice(nl);
     push_body_with_eol(&mut out, body, eol);
-    out.push_str(END);
-    out.push_str(nl);
-    out.push_str(after);
+    out.extend_from_slice(END.as_bytes());
+    out.extend_from_slice(nl);
+    out.extend_from_slice(after);
     out
 }
 
@@ -109,10 +112,9 @@ fn with_body(before: &str, body: &str, after: &str, eol: Eol) -> String {
 ///
 /// # Panics
 ///
-/// Panics if a block is inserted and `new_at` is not on a character boundary
-/// of `existing`.
+/// Panics if a block is inserted and `new_at` is past the end of `existing`.
 #[must_use]
-pub fn upsert(existing: &str, body: &str, new_at: usize) -> String {
+pub fn upsert(existing: &[u8], body: &str, new_at: usize) -> Vec<u8> {
     let (before, after) = Marked::find(existing).map_or_else(
         || existing.split_at(new_at),
         |marked| (marked.before, marked.after),
@@ -121,18 +123,17 @@ pub fn upsert(existing: &str, body: &str, new_at: usize) -> String {
 }
 
 /// Removes a marked block and its following line terminator, preserving
-/// all other bytes, which need not be text. `None` means no complete pair of marker lines was present;
+/// all other bytes. `None` means no complete pair of marker lines was present;
 /// that case allocates nothing and requires no filesystem update.
 #[must_use]
 pub fn remove(existing: &[u8]) -> Option<Vec<u8>> {
-    let Markers { block, .. } = Markers::find(existing)?;
-    Some([&existing[..block.start], &existing[block.end..]].concat())
+    Some(Marked::find(existing)?.without_block())
 }
 
 /// Returns the body between a complete pair of marker lines, excluding one line
 /// terminator immediately after the opening marker.
 #[must_use]
-pub fn extract_body(existing: &str) -> Option<&str> {
+pub fn extract_body(existing: &[u8]) -> Option<&[u8]> {
     split(existing).1
 }
 
@@ -140,7 +141,7 @@ pub fn extract_body(existing: &str) -> Option<&str> {
 /// reads in one scan. When no complete block exists, return the whole file
 /// and `None`.
 #[must_use]
-pub fn split(existing: &str) -> (&str, Option<&str>) {
+pub fn split(existing: &[u8]) -> (&[u8], Option<&[u8]>) {
     Marked::find(existing).map_or((existing, None), |marked| {
         (marked.before, Some(marked.body))
     })
@@ -152,7 +153,7 @@ pub enum Edit {
     /// It already does.
     Unchanged,
     /// Write these contents.
-    Replace(String),
+    Replace(Vec<u8>),
     /// Nothing would be left in it: remove it.
     Remove,
 }
@@ -162,7 +163,7 @@ pub enum Edit {
 /// that already holds the same lines is left as it stands, unread beyond
 /// that comparison and never copied.
 #[must_use]
-pub fn converge(existing: &str, body: &str) -> Edit {
+pub fn converge(existing: &[u8], body: &str) -> Edit {
     let marked = Marked::find(existing);
     let updated = if body.is_empty() {
         let Some(marked) = marked else {
@@ -171,11 +172,12 @@ pub fn converge(existing: &str, body: &str) -> Edit {
         marked.without_block()
     } else if marked
         .as_ref()
-        .is_some_and(|marked| marked.body.lines().eq(body.lines()))
+        .is_some_and(|marked| lines(marked.body).eq(lines(body.as_bytes())))
     {
         return Edit::Unchanged;
     } else {
-        let (before, after) = marked.map_or((existing, ""), |marked| (marked.before, marked.after));
+        let (before, after) =
+            marked.map_or((existing, &[][..]), |marked| (marked.before, marked.after));
         with_body(before, body, after, Eol::detect(existing))
     };
     if updated.is_empty() {
@@ -193,8 +195,39 @@ mod tests {
         super::remove(existing.as_bytes()).map(|rest| String::from_utf8(rest).unwrap())
     }
 
+    fn upsert(existing: &str, body: &str, new_at: usize) -> String {
+        String::from_utf8(super::upsert(existing.as_bytes(), body, new_at)).unwrap()
+    }
+
     fn append(existing: &str, body: &str) -> String {
         upsert(existing, body, existing.len())
+    }
+
+    fn extract_body(existing: &str) -> Option<&str> {
+        split(existing).1
+    }
+
+    fn split(existing: &str) -> (&str, Option<&str>) {
+        let text = |part| std::str::from_utf8(part).unwrap();
+        let (before, body) = super::split(existing.as_bytes());
+        (text(before), body.map(text))
+    }
+
+    fn converge(existing: &str, body: &str) -> Edit {
+        super::converge(existing.as_bytes(), body)
+    }
+
+    #[test]
+    fn text_in_another_encoding_stays_as_it_is_around_the_block() {
+        let user = b"caf\xe9\n";
+        let installed = super::upsert(user, "/a\n", user.len());
+        assert_eq!(super::converge(&installed, "/a\n"), Edit::Unchanged);
+        assert_eq!(
+            super::converge(&installed, ""),
+            Edit::Replace(user.to_vec())
+        );
+        let garbled = [user, BEGIN.as_bytes(), b"\n\xff\n", END.as_bytes(), b"\n"].concat();
+        assert_eq!(super::converge(&garbled, "/a\n"), Edit::Replace(installed));
     }
 
     #[test]
@@ -224,17 +257,17 @@ mod tests {
         );
         assert_eq!(
             converge(&held, "/b\n"),
-            Edit::Replace(format!("user\n{BEGIN}\n/b\n{END}\n"))
+            Edit::Replace(format!("user\n{BEGIN}\n/b\n{END}\n").into_bytes())
         );
-        assert_eq!(converge(&held, ""), Edit::Replace("user\n".to_owned()));
+        assert_eq!(converge(&held, ""), Edit::Replace(b"user\n".to_vec()));
         assert_eq!(converge("user\n", ""), Edit::Unchanged);
         let only = format!("{BEGIN}\n/a\n{END}\n");
         assert_eq!(converge(&only, ""), Edit::Remove);
         assert_eq!(
             converge(&format!("\r\n{only} "), ""),
-            Edit::Replace("\r\n ".to_owned())
+            Edit::Replace(b"\r\n ".to_vec())
         );
-        assert_eq!(converge("", "/a\n"), Edit::Replace(only));
+        assert_eq!(converge("", "/a\n"), Edit::Replace(only.into_bytes()));
     }
 
     #[test]

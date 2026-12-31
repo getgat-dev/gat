@@ -332,9 +332,9 @@ fn fill(
 }
 
 /// Atomically write `contents` to `path`, replacing any file there.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     publish(
-        stage_open(staging_beside(path)?, path, contents.as_bytes())?,
+        stage_open(staging_beside(path)?, path, contents.as_ref())?,
         path,
     )
     .map(drop)
@@ -405,13 +405,20 @@ pub(crate) fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool
 }
 
 /// As [`write_atomic`], but also returns the proof of the bytes just written.
-pub(crate) fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<StatProof> {
+pub(crate) fn write_atomic_with_proof(
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+) -> Result<StatProof> {
     stage_atomic(staging_beside(path)?, path, contents)?.publish(path)
 }
 
 /// Write and sync `contents` in `staging` for later publication at `path`.
-pub(crate) fn stage_atomic(staging: &Path, path: &Path, contents: &str) -> Result<FinalizedFile> {
-    FinalizedFile::new(stage_open(staging, path, contents.as_bytes())?, path)
+pub(crate) fn stage_atomic(
+    staging: &Path,
+    path: &Path,
+    contents: impl AsRef<[u8]>,
+) -> Result<FinalizedFile> {
+    FinalizedFile::new(stage_open(staging, path, contents.as_ref())?, path)
 }
 
 /// A closed, fully written temporary file. The temporary path still owns
@@ -857,7 +864,11 @@ mod tests {
             std::fs::write(&path, "before").unwrap();
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
             for (write, contents) in [
-                (write_atomic as fn(&Path, &str) -> Result<()>, "after"),
+                (
+                    (|path, contents| write_atomic(path, contents))
+                        as fn(&Path, &str) -> Result<()>,
+                    "after",
+                ),
                 (write_atomic_private, "private"),
             ] {
                 write(&path, contents).unwrap();

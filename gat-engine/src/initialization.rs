@@ -200,24 +200,21 @@ impl InitializationService<'_> {
         for hook in ManagedHook::ALL {
             let existing = self.git.read_hook(hook)?.unwrap_or_default();
             // A compiled hook, for example, is not text.
-            let Some((existing, new_at)) = String::from_utf8(existing)
-                .ok()
-                .and_then(|hook| shell_body_start(&hook).map(|at| (hook, at)))
-            else {
+            let Some(new_at) = str::from_utf8(&existing).ok().and_then(shell_body_start) else {
                 return Ok(HookInstallation::Foreign {
                     path: self.git.hook_path(hook),
                 });
             };
             let mut updated = managed_block::upsert(&existing, &hook_body(hook), new_at);
             if existing.is_empty() {
-                updated.insert_str(0, "#!/bin/sh\n");
+                updated.splice(0..0, *b"#!/bin/sh\n");
             }
             if updated != existing {
                 updates.push((hook, updated));
             }
         }
         for (hook, updated) in &updates {
-            self.git.write_hook(*hook, updated.as_bytes())?;
+            self.git.write_hook(*hook, updated)?;
         }
         Ok(HookInstallation::Installed(
             updates.into_iter().map(|(hook, _)| hook).collect(),

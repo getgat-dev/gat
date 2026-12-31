@@ -407,6 +407,29 @@ fn an_empty_hooks_path_keeps_git_from_running_the_repositorys_hooks() {
 }
 
 #[test]
+fn attributes_in_another_encoding_keep_their_bytes() {
+    let tmp = git_repo_with_unmanaged_gitignore();
+    let repo = gat_engine::test_support::repository(tmp.path());
+    let attributes = tmp.path().join(".git/info/attributes");
+    std::fs::create_dir_all(attributes.parent().unwrap()).unwrap();
+    let user = b"caf\xe9.txt -text\n";
+    std::fs::write(&attributes, user).unwrap();
+
+    converge(&repo, InitRequest::default());
+    let installed = std::fs::read(&attributes).unwrap();
+    assert!(installed.starts_with(user) && installed.len() > user.len());
+
+    converge(
+        &repo,
+        InitRequest {
+            no_merge_driver: true,
+            ..InitRequest::default()
+        },
+    );
+    assert_eq!(std::fs::read(&attributes).unwrap(), user);
+}
+
+#[test]
 fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
     for user in [
         "#!/bin/sh\necho '# >>> gat >>>'\necho custom\necho '# <<< gat <<<'\n",

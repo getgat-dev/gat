@@ -338,7 +338,7 @@ impl GitIntegration {
         wanted: MergeAttributes,
     ) -> Result<GitIntegrationStatus, GitIntegrationError> {
         let path = self.common_dir.join("info").join("attributes");
-        let existing = if_present(&path, std::fs::read_to_string(&path))?.unwrap_or_default();
+        let existing = if_present(&path, std::fs::read(&path))?.unwrap_or_default();
         match managed_block::converge(&existing, &wanted.body()) {
             Edit::Unchanged => return Ok(GitIntegrationStatus::Unchanged),
             Edit::Replace(updated) => crate::atomic::write_atomic(&path, &updated)
@@ -510,7 +510,8 @@ mod error_tests {
             let text = std::fs::read_to_string(&path).ok();
             let body = text
                 .as_deref()
-                .and_then(|text| managed_block::extract_body(text).map(str::to_owned));
+                .and_then(|text| managed_block::extract_body(text.as_bytes()))
+                .map(|body| String::from_utf8(body.to_vec()).unwrap());
             (status, body)
         };
         let both = MergeAttributes {

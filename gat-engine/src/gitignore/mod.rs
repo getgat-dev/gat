@@ -45,23 +45,25 @@ const KEEP_HEADER: &str = "# Keep Gat's own files in Git.\n";
 
 /// Read each complete configured section as a single comment, preserving
 /// its byte range for fragment cleanup. Never scan past another opening
-/// marker when looking for a missing end marker.
-fn block_lines(text: &str) -> impl Iterator<Item = (Range<usize>, &str)> {
-    let mut lines = text.split_inclusive('\n');
+/// marker when looking for a missing end marker. Gat writes only UTF-8, so a
+/// line in another encoding reads as an empty one, which holds no rule.
+fn block_lines(text: &[u8]) -> impl Iterator<Item = (Range<usize>, &str)> {
+    let decode = |line| str::from_utf8(strip_terminator(line)).unwrap_or_default();
+    let mut lines = text.split_inclusive(|byte| *byte == b'\n');
     let mut offset = 0;
     std::iter::from_fn(move || {
         let line = lines.next()?;
         let start = offset;
         offset += line.len();
-        let text = strip_terminator(line);
+        let text = decode(line);
         if text == PATTERNS_BEGIN
             && let Some(end) = lines
                 .clone()
-                .map(strip_terminator)
+                .map(decode)
                 .take_while(|line| !matches!(*line, BEGIN | PATTERNS_BEGIN))
                 .position(|line| line == PATTERNS_END)
         {
-            offset += lines.by_ref().take(end + 1).map(str::len).sum::<usize>();
+            offset += lines.by_ref().take(end + 1).map(<[u8]>::len).sum::<usize>();
         }
         Some((start..offset, text))
     })
@@ -203,7 +205,7 @@ impl<'cfg> BlockConfig<'cfg> {
     /// one also added a line above it: the closing lines the sides share are
     /// merged into one. A fragment starts with the marker and [`HEADER`], and
     /// ends at the first line that could not be in a block.
-    fn fragments(before: &str) -> Vec<FragmentLine<'_>> {
+    fn fragments(before: &[u8]) -> Vec<FragmentLine<'_>> {
         let mut found = Vec::new();
         let mut lines = block_lines(before).peekable();
         while let Some((range, text)) = lines.next() {
@@ -321,7 +323,7 @@ impl<'cfg> BlockConfig<'cfg> {
 
     /// As [`Self::exact_rules`], also writing a missing block directly.
     /// Any mismatch leaves the existing rules to full reconciliation.
-    fn exact_block(existing: &str, body: Option<&str>, lock: &ValidatedLock) -> Option<Edit> {
+    fn exact_block(existing: &[u8], body: Option<&str>, lock: &ValidatedLock) -> Option<Edit> {
         if lock.is_empty() {
             return None;
         }
@@ -361,8 +363,10 @@ impl<'cfg> BlockConfig<'cfg> {
 
     /// The edit that reconciles the block `existing` holds with the tracked
     /// paths and how many rules the block then has.
-    fn reconcile(&self, existing: &str, tracked: Tracked<'_>) -> Result<(Edit, usize)> {
+    fn reconcile(&self, existing: &[u8], tracked: Tracked<'_>) -> Result<(Edit, usize)> {
         let (before, body) = managed_block::split(existing);
+        // A body that is not text is not Gat's work: rebuild it from nothing.
+        let body = body.map(|body| str::from_utf8(body).unwrap_or_default());
         let fragments = Self::fragments(before);
         let only_paths = self.pinned.is_empty() && self.mounts.is_empty() && fragments.is_empty();
         let proposed: &[GitIgnoreRule<'_>] = match tracked {
@@ -383,7 +387,7 @@ impl<'cfg> BlockConfig<'cfg> {
                 proposed
             }
         };
-        let candidates: Vec<_> = block_lines(body.unwrap_or_default())
+        let candidates: Vec<_> = block_lines(body.unwrap_or_default().as_bytes())
             .filter_map(|(_, text)| GitIgnoreRule::parse(text))
             .chain(
                 fragments
@@ -401,7 +405,7 @@ impl<'cfg> BlockConfig<'cfg> {
             Tracked::Mutation { state, .. } => state.walk_desired_paths(visit),
         })?;
         let replacement = self.replacement(body, &rules);
-        let apply = |text: &str| {
+        let apply = |text: &[u8]| {
             replacement
                 .as_deref()
                 .map_or(Edit::Unchanged, |body| managed_block::converge(text, body))
@@ -411,7 +415,7 @@ impl<'cfg> BlockConfig<'cfg> {
         } else {
             // A rule the block does not take over may be the user's own line
             // directly below the fragment, so it stays where it is.
-            let mut text = String::with_capacity(existing.len());
+            let mut text = Vec::with_capacity(existing.len());
             let mut copied = 0;
             for line in &fragments {
                 if line
@@ -419,11 +423,11 @@ impl<'cfg> BlockConfig<'cfg> {
                     .as_ref()
                     .is_none_or(|rule| rules.binary_search(rule).is_ok())
                 {
-                    text.push_str(&existing[copied..line.range.start]);
+                    text.extend_from_slice(&existing[copied..line.range.start]);
                     copied = line.range.end;
                 }
             }
-            text.push_str(&existing[copied..]);
+            text.extend_from_slice(&existing[copied..]);
             match apply(&text) {
                 Edit::Unchanged if text.is_empty() => Edit::Remove,
                 Edit::Unchanged => Edit::Replace(text),
@@ -434,7 +438,7 @@ impl<'cfg> BlockConfig<'cfg> {
     }
 
     /// What reconciling `existing` with `lock` would do, without doing it.
-    fn preview(&self, existing: &str, lock: &ValidatedLock) -> Result<GitIgnoreStatus> {
+    fn preview(&self, existing: &[u8], lock: &ValidatedLock) -> Result<GitIgnoreStatus> {
         let (edit, count) = self.reconcile(existing, Tracked::Lock(lock))?;
         Ok(GitIgnoreStatus {
             changed: edit != Edit::Unchanged,
@@ -606,7 +610,7 @@ fn unmanaged(cfg: Option<&Config>) -> bool {
 fn inspect_existing(
     repo: &Repo,
     cfg: Option<&Config>,
-    existing: &str,
+    existing: &[u8],
     lock: &OnceCell<Option<ValidatedLock>>,
 ) -> Option<GitIgnoreStatus> {
     let block = BlockConfig::of(cfg?)?;
@@ -712,7 +716,7 @@ mod tests {
     /// [`HEADER`] and the closing [`KEPT`] lines. `None` when `.gitignore` holds no block.
     fn block(root: &Path) -> Option<String> {
         let text = std::fs::read_to_string(gitignore(root)).ok()?;
-        let body = managed_block::extract_body(&text)?;
+        let body = str::from_utf8(managed_block::extract_body(text.as_bytes())?).unwrap();
         let body = body.strip_prefix(HEADER).expect("header");
         Some(body.strip_suffix(KEPT).expect("kept lines").to_owned())
     }
@@ -735,13 +739,14 @@ mod tests {
         .unwrap();
         let lock = LockStore::read_repository(repo.layout()).unwrap();
         assert_eq!(lock.entries().next().unwrap().path, "file-0000344.bin");
-        let block = merged_block("/a\n/file-0000344.bin\n");
+        let block = merged_block("/a\n/file-0000344.bin\n").into_bytes();
         assert_eq!(
-            BlockConfig::exact_block("", None, &lock),
+            BlockConfig::exact_block(b"", None, &lock),
             Some(Edit::Replace(block.clone()))
         );
+        let body = managed_block::extract_body(&block).map(|body| str::from_utf8(body).unwrap());
         assert_eq!(
-            BlockConfig::exact_block(&block, managed_block::extract_body(&block), &lock),
+            BlockConfig::exact_block(&block, body, &lock),
             Some(Edit::Unchanged)
         );
     }
@@ -1399,6 +1404,26 @@ mod tests {
             reads_after,
             "the refreshed proof must make the next verification read-free"
         );
+    }
+
+    #[test]
+    fn rules_in_another_encoding_keep_their_bytes() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let user = b"caf\xe9/\n";
+        // Gat's own block is always text, so one that is not gets rebuilt.
+        let damaged = [user, BEGIN.as_bytes(), b"\n/\xe9\n", END.as_bytes(), b"\n"].concat();
+        for held in [user.as_slice(), &damaged] {
+            std::fs::write(gitignore(tmp.path()), held).unwrap();
+            assert!(reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap().changed);
+            assert_eq!(
+                std::fs::read(gitignore(tmp.path())).unwrap(),
+                [user, merged_block("/a.bin\n").as_bytes()].concat()
+            );
+            assert!(!preview_lock(&repo, &lock_of(&["a.bin"])).changed);
+        }
+        assert!(reconcile_lock(&repo, &Lock::default()).unwrap().changed);
+        assert_eq!(std::fs::read(gitignore(tmp.path())).unwrap(), user);
     }
 
     #[test]

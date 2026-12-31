@@ -626,13 +626,13 @@ fn layout_binds_discovery_ignore_integration_and_gitignore_access() {
     );
 
     let (update, ()) = gat_io::mutate_gitignore(&layout, None, |_| {
-        Derived::Ok((Edit::Replace("user-rule\n".to_string()), ()))
+        Derived::Ok((Edit::Replace(b"user-rule\n".to_vec()), ()))
     })
     .unwrap();
     assert!(update.changed());
     assert_eq!(
         gat_io::read_gitignore(&layout).unwrap().as_deref(),
-        Some("user-rule\n")
+        Some(b"user-rule\n".as_slice())
     );
 }
 
@@ -694,7 +694,7 @@ fn gitignore_mutation_retries_when_a_regular_file_appears_after_observation() {
             // Simulate another writer between observation and revalidation.
             std::fs::write(&gitignore, "user-rule\n").unwrap();
         }
-        Derived::Ok((Edit::Replace(format!("{contents}managed-rule\n")), ()))
+        Derived::Ok((Edit::Replace([contents, b"managed-rule\n"].concat()), ()))
     })
     .unwrap();
     assert!(update.changed());

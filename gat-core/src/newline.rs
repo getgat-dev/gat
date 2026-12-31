@@ -15,17 +15,24 @@
 //!    existing newline convention rather than normalizing it.
 //!
 //! These helpers are intentionally allocation-free and streaming-friendly
-//! (they operate on borrowed `&str`/byte slices) so adopting them doesn't
+//! (they operate on borrowed byte slices) so adopting them doesn't
 //! reintroduce whole-document buffering on bounded-memory paths.
 
 /// Strips exactly one trailing `"\r\n"` or `"\n"` terminator from `line`, if
 /// present. A bare trailing `"\r"` is not a terminator and stays as data.
 #[must_use]
-pub fn strip_terminator(line: &str) -> &str {
-    match line.strip_suffix('\n') {
-        Some(rest) => rest.strip_suffix('\r').unwrap_or(rest),
+pub fn strip_terminator(line: &[u8]) -> &[u8] {
+    match line.strip_suffix(b"\n") {
+        Some(rest) => rest.strip_suffix(b"\r").unwrap_or(rest),
         None => line,
     }
+}
+
+/// The lines of `text` without their terminators, as [`str::lines`] would
+/// split them, for a file that need not be UTF-8.
+pub fn lines(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    text.split_inclusive(|byte| *byte == b'\n')
+        .map(strip_terminator)
 }
 
 /// The line-ending convention already used by a shared/user-owned file, so
@@ -54,10 +61,12 @@ impl Eol {
     /// otherwise (including when `existing` has no newline at all -- a
     /// new/empty file defaults to gat's own canonical `Lf` style).
     #[must_use]
-    pub fn detect(existing: &str) -> Self {
-        match existing.find('\n') {
-            Some(idx) if existing.as_bytes()[..idx].last() == Some(&b'\r') => Self::Crlf,
-            _ => Self::Lf,
+    pub fn detect(existing: &[u8]) -> Self {
+        let first = existing.split_inclusive(|byte| *byte == b'\n').next();
+        if first.is_some_and(|line| line.ends_with(b"\r\n")) {
+            Self::Crlf
+        } else {
+            Self::Lf
         }
     }
 }
@@ -68,42 +77,42 @@ mod tests {
 
     #[test]
     fn strip_terminator_removes_lf() {
-        assert_eq!(strip_terminator("foo\n"), "foo");
+        assert_eq!(strip_terminator(b"foo\n"), b"foo");
     }
 
     #[test]
     fn strip_terminator_removes_crlf() {
-        assert_eq!(strip_terminator("foo\r\n"), "foo");
+        assert_eq!(strip_terminator(b"foo\r\n"), b"foo");
     }
 
     #[test]
     fn strip_terminator_leaves_bare_cr_untouched() {
-        assert_eq!(strip_terminator("foo\r"), "foo\r");
+        assert_eq!(strip_terminator(b"foo\r"), b"foo\r");
     }
 
     #[test]
     fn strip_terminator_leaves_unterminated_line_untouched() {
-        assert_eq!(strip_terminator("foo"), "foo");
+        assert_eq!(strip_terminator(b"foo"), b"foo");
     }
 
     #[test]
     fn strip_terminator_leaves_embedded_cr_untouched() {
-        assert_eq!(strip_terminator("fo\ro\n"), "fo\ro");
+        assert_eq!(strip_terminator(b"fo\ro\n"), b"fo\ro");
     }
 
     #[test]
     fn eol_detect_lf() {
-        assert_eq!(Eol::detect("a\nb\n"), Eol::Lf);
+        assert_eq!(Eol::detect(b"a\nb\n"), Eol::Lf);
     }
 
     #[test]
     fn eol_detect_crlf() {
-        assert_eq!(Eol::detect("a\r\nb\r\n"), Eol::Crlf);
+        assert_eq!(Eol::detect(b"a\r\nb\r\n"), Eol::Crlf);
     }
 
     #[test]
     fn eol_detect_defaults_to_lf_without_newline() {
-        assert_eq!(Eol::detect("no newline here"), Eol::Lf);
-        assert_eq!(Eol::detect(""), Eol::Lf);
+        assert_eq!(Eol::detect(b"no newline here"), Eol::Lf);
+        assert_eq!(Eol::detect(b""), Eol::Lf);
     }
 }
