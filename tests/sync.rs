@@ -1545,7 +1545,9 @@ fn hook_auto_fetch_ignores_a_remote_failure_beside_a_successful_download() {
 }
 
 /// An object the remote lacks does not keep a hook from fetching the objects
-/// after it. A required fetch stops. Downloads run one at a time in path order.
+/// after it. A required fetch fails. It starts no download once it has seen the
+/// failure, but the next one may have started by then, and what arrives is
+/// written. Downloads run one at a time in path order.
 #[test]
 fn hook_auto_fetch_continues_past_an_object_the_remote_lacks() {
     common::enter_remote_runtime!();
@@ -1568,19 +1570,29 @@ fn hook_auto_fetch_continues_past_an_object_the_remote_lacks() {
             gat_command::sync(&repo, fetching, &NoopProgress)
         };
 
-        let expected: &[u8] = if hook { b"old" } else { b"new" };
-        assert_eq!(
-            std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
-            expected
-        );
-        if hook {
+        let outcome = if hook {
             let hooked = result.unwrap();
             assert_eq!(hooked.fetched, 1);
-            let path = gat_core::lexical_path::GatPath::parse_canonical("a-unpushed.bin").unwrap();
-            assert_eq!(hooked.outcome.missing, [(path, unpushed)]);
+            hooked
         } else {
-            assert!(matches!(result, Err(SyncError::FetchDuringSync { .. })));
-        }
+            let Err(SyncError::FetchDuringSync { outcome, .. }) = result else {
+                panic!("expected a partial sync, got {result:?}");
+            };
+            *outcome
+        };
+        let written: &[u8] = match outcome.fetched {
+            0 => b"new",
+            1 => b"old",
+            fetched => panic!("only one object can be fetched, got {fetched}"),
+        };
+        assert_eq!(
+            std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+            written
+        );
+        assert_eq!(outcome.outcome.replaced, outcome.fetched);
+        let path = gat_core::lexical_path::GatPath::parse_canonical("a-unpushed.bin").unwrap();
+        assert!(outcome.outcome.missing.contains(&(path, unpushed)));
+        assert_eq!(outcome.outcome.missing.len(), 2 - outcome.fetched);
     }
 }
 

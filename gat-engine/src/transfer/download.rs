@@ -973,6 +973,32 @@ mod tests {
         }
     }
 
+    /// Once a failure is collected, a download queued behind it never starts,
+    /// although its slot is free.
+    #[test]
+    fn a_collected_failure_drops_the_downloads_queued_behind_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let fixture = fixture(1);
+        let later = fixture.oids[0];
+        let mut operation =
+            crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
+        let [failing, queued] =
+            [Oid::from_bytes([1; 32]), later].map(|oid| object(&operation, "origin", oid));
+        let mut downloader = operation.downloader(ProgressHandle::default()).unwrap().0;
+        let failing = downloader.in_flight.admit(failing);
+        let queued = downloader.in_flight.admit(queued);
+        downloader.enqueue(queued);
+        assert!(!downloader.queue.is_empty());
+
+        downloader.process(Completion::from((failing, Err(remote_failure()))));
+
+        let error = downloader.finish().unwrap_err();
+        assert!(matches!(error.source, ReceiveError::HashMismatch { .. }));
+        assert_eq!(error.completed, DownloadOutcome::default());
+        assert!(!cached(&fixture.repo, &later));
+    }
+
     /// Cancellation with downloads still queued starts none of them.
     #[test]
     fn cancellation_while_queued_starts_no_download() {
