@@ -32,22 +32,16 @@ impl HistoryError {
         self.0.kind()
     }
 
-    /// Returns the repository root for open failures.
+    /// Returns the repository or worktree directory involved, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         self.0.root()
     }
 
-    /// Returns the revision, date, operation, or snapshot label.
+    /// Returns the revision, date, ref, object, operation, or snapshot label.
     #[must_use]
     pub fn subject(&self) -> &str {
         self.0.subject()
-    }
-
-    /// Returns safe structural detail for invalid lock snapshots.
-    #[must_use]
-    pub fn detail(&self) -> Option<&str> {
-        self.0.detail()
     }
 }
 

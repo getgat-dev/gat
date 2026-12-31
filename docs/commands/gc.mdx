@@ -23,7 +23,9 @@ for storage used by multiple clones. To stop tracking a file, use [gat rm](/comm
 Working locks are the `gat.lock` files in the main and linked worktrees of this
 repository and of each additional repository given by local path, committed or
 not. The versions recorded in the Git indexes of these worktrees are protected
-as well, including every side of an unresolved merge.
+as well, including every side of an unresolved merge. If the directory of a
+worktree locked with `git worktree lock` is missing, for example because its
+drive is not mounted, Gat cannot inspect that repository.
 
 Use repeatable `--repository <REPO>` to protect other Git repositories.
 

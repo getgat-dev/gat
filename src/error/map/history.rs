@@ -53,6 +53,37 @@ impl From<HistoryError> for Failure {
                 let diagnostic = unresolved_revision_diagnostic(err.subject());
                 Self::new(diagnostic)
             }
+            HistoryErrorKind::UnreadableRef => Self::new(
+                Diagnostic::new("Could not read a Git reference")
+                    .with_subject(UserLine::identifier(err.subject()))
+                    .with_hint(UserLine::run_hint(
+                        "git fsck",
+                        " to check the repository. Delete the reference if you do not need it.",
+                    )),
+            ),
+            HistoryErrorKind::UnavailableWorktree => {
+                let mut diagnostic =
+                    Diagnostic::new("The directory of a locked worktree is unavailable");
+                if let Some(path) = err.root() {
+                    diagnostic = diagnostic.with_subject(UserLine::path(path));
+                }
+                Self::new(diagnostic.with_hint(UserLine::compose([
+                    UserLine::authored(
+                        "Reconnect its drive and try again. If the worktree is gone for good, run ",
+                    ),
+                    UserLine::command("git worktree unlock"),
+                    UserLine::authored(" on it."),
+                ])))
+            }
+            HistoryErrorKind::MissingObject => Self::new(
+                Diagnostic::new("The selected history needs a Git object that is not available")
+                    .with_subject(UserLine::oid(err.subject().to_owned()))
+                    .with_hint(UserLine::compose([
+                        UserLine::authored("In a partial clone, run "),
+                        UserLine::command("git fetch --refetch --no-filter"),
+                        UserLine::authored(" to download the complete history."),
+                    ])),
+            ),
             HistoryErrorKind::Traversal => Self::new(Diagnostic::new(
                 "Could not read the repository's commit history",
             )),
@@ -108,27 +139,91 @@ mod tests {
         );
     }
 
-    /// A ref whose target object is missing fails history traversal; the
-    /// ref name the reader quotes in its technical text is not rendered.
     #[test]
-    fn traversal_failure_hides_the_dangling_ref() {
-        const SENTINEL: &str = "SENTINEL-history-dangling-ref";
+    fn a_ref_to_a_missing_object_is_named_without_the_technical_cause() {
+        const NAME: &str = "history-dangling-ref";
         let tmp = ::test_support::git_repo_with_initial_commit();
         std::fs::write(
-            tmp.path().join(".git/refs/heads").join(SENTINEL),
+            tmp.path().join(".git/refs/heads").join(NAME),
             format!("{}\n", "0123456789".repeat(4)),
         )
         .unwrap();
         let repo = ::test_support::repository(tmp.path());
         let error = history_error(&repo);
-        assert_eq!(error.kind(), HistoryErrorKind::Traversal);
+        assert_eq!(error.kind(), HistoryErrorKind::UnreadableRef);
         let failure = Failure::from(error);
 
         assert_eq!(
             failure.diagnostic().summary(),
-            "Could not read the repository's commit history"
+            "Could not read a Git reference"
         );
-        crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
+        assert_eq!(
+            failure.diagnostic().subject(),
+            Some(format!("refs/heads/{NAME}").as_str())
+        );
+        crate::error::map::assert_sentinel_hidden(&failure, &"0123456789".repeat(4));
+    }
+
+    #[test]
+    fn a_history_object_missing_from_a_partial_clone_names_the_command_that_gets_it() {
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        tmp.write("gat.lock", format!("{}\n", gat_core::lock::VERSION));
+        tmp.commit_all("lock");
+        let blob = test_support_git::GitCommand::new(tmp.path(), &["rev-parse", "HEAD:gat.lock"])
+            .run()
+            .stdout;
+        let blob = String::from_utf8(blob).unwrap().trim().to_owned();
+        std::fs::remove_file(
+            tmp.path()
+                .join(".git/objects")
+                .join(&blob[..2])
+                .join(&blob[2..]),
+        )
+        .unwrap();
+        let error = history_error(&::test_support::repository(tmp.path()));
+        assert_eq!(error.kind(), HistoryErrorKind::MissingObject);
+        let failure = Failure::from(error);
+
+        assert_eq!(failure.diagnostic().subject(), Some(blob.as_str()));
+        assert!(failure.diagnostic().hints()[0].contains("git fetch --refetch --no-filter"));
+    }
+
+    #[test]
+    fn an_unavailable_locked_worktree_is_named_by_its_directory() {
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let parent = tempfile::tempdir().unwrap();
+        let linked = std::fs::canonicalize(parent.path()).unwrap().join("linked");
+        for args in [&["worktree", "add", "-q"][..], &["worktree", "lock"]] {
+            test_support_git::GitCommand::new(tmp.path(), args)
+                .arg(&linked)
+                .run();
+        }
+        std::fs::remove_dir_all(&linked).unwrap();
+        let error = ::test_support::repository(tmp.path())
+            .garbage_collect(
+                &gat_engine::GcOptions {
+                    dry_run: true,
+                    unsafe_override: false,
+                    remote: None,
+                    repositories: &[],
+                    history: None,
+                },
+                &gat_core::progress::NoopProgress,
+            )
+            .unwrap_err();
+        let failure = Failure::from(error);
+
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "The directory of a locked worktree is unavailable"
+        );
+        assert!(
+            failure
+                .diagnostic()
+                .subject()
+                .is_some_and(|path| path.contains("linked"))
+        );
+        assert!(failure.diagnostic().hints()[0].contains("git worktree unlock"));
     }
 
     /// A historical `gat.lock` blob that is not UTF-8 names the snapshot,

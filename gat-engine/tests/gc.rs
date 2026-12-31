@@ -780,7 +780,7 @@ fn dangling_ref_aborts_before_any_object_is_deleted() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, GcError::History(failure) if failure.kind() == gat_engine::HistoryErrorKind::Traversal),
+        matches!(&error, GcError::History(failure) if failure.kind() == gat_engine::HistoryErrorKind::UnreadableRef),
         "an unresolvable ref must fail keep-set marking, not a later phase: {error:?}"
     );
     assert!(cache_root(&repo).presence().contains(&kept));

@@ -169,11 +169,13 @@ impl GitReader {
     }
 
     /// The directories of the repository's other worktrees, main and linked.
-    /// A registered worktree whose directory is gone is left out.
+    /// A registered worktree whose directory is gone is left out, unless it is
+    /// locked: then only its directory is away.
     ///
     /// # Errors
     ///
-    /// Returns [`GitHistoryError`] when a worktree registration cannot be read.
+    /// Returns [`GitHistoryError`] when a worktree registration cannot be read
+    /// or the directory of a locked worktree is unavailable.
     pub fn other_worktrees(&self) -> Result<Vec<PathBuf>, GitHistoryError> {
         history::other_worktrees(&self.repo, &self.root)
     }

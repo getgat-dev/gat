@@ -20,6 +20,13 @@ pub enum GitHistoryErrorKind {
     OpenRepository,
     InvalidDate,
     RevisionResolution,
+    /// A ref exists, but not what it names.
+    UnreadableRef,
+    /// A locked worktree's directory is not there.
+    UnavailableWorktree,
+    /// The history needs an object that is not in the repository, as in a
+    /// partial clone.
+    MissingObject,
     Traversal,
     InvalidLockSnapshot,
 }
@@ -39,13 +46,22 @@ enum HistoryFailure {
         revision: String,
         source: BoxedSource,
     },
+    UnreadableRef {
+        name: String,
+        source: BoxedSource,
+    },
+    UnavailableWorktree {
+        path: PathBuf,
+    },
+    MissingObject {
+        id: String,
+    },
     Traversal {
-        operation: String,
+        operation: &'static str,
         source: BoxedSource,
     },
     InvalidLockSnapshot {
         label: String,
-        detail: String,
         source: BoxedSource,
     },
 }
@@ -58,38 +74,37 @@ impl GitHistoryError {
             HistoryFailure::OpenRepository(_) => GitHistoryErrorKind::OpenRepository,
             HistoryFailure::InvalidDate { .. } => GitHistoryErrorKind::InvalidDate,
             HistoryFailure::RevisionResolution { .. } => GitHistoryErrorKind::RevisionResolution,
+            HistoryFailure::UnreadableRef { .. } => GitHistoryErrorKind::UnreadableRef,
+            HistoryFailure::UnavailableWorktree { .. } => GitHistoryErrorKind::UnavailableWorktree,
+            HistoryFailure::MissingObject { .. } => GitHistoryErrorKind::MissingObject,
             HistoryFailure::Traversal { .. } => GitHistoryErrorKind::Traversal,
             HistoryFailure::InvalidLockSnapshot { .. } => GitHistoryErrorKind::InvalidLockSnapshot,
         }
     }
 
-    /// Repository root involved in the failure, when applicable.
+    /// The repository or worktree directory involved, when applicable.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         match &self.0 {
             HistoryFailure::OpenRepository(source) => Some(source.path()),
+            HistoryFailure::UnavailableWorktree { path } => Some(path),
             _ => None,
         }
     }
 
-    /// Revision, date input, operation, or snapshot label involved.
+    /// Revision, date input, ref, object, operation, or snapshot label
+    /// involved.
     #[must_use]
     pub fn subject(&self) -> &str {
         match &self.0 {
             HistoryFailure::OpenRepository(_) => "opening repository",
             HistoryFailure::InvalidDate { input, .. } => input,
             HistoryFailure::RevisionResolution { revision, .. } => revision,
+            HistoryFailure::UnreadableRef { name, .. } => name,
+            HistoryFailure::UnavailableWorktree { .. } => "listing worktrees",
+            HistoryFailure::MissingObject { id } => id,
             HistoryFailure::Traversal { operation, .. } => operation,
             HistoryFailure::InvalidLockSnapshot { label, .. } => label,
-        }
-    }
-
-    /// Safe structural detail for an invalid historical lock snapshot.
-    #[must_use]
-    pub fn detail(&self) -> Option<&str> {
-        match &self.0 {
-            HistoryFailure::InvalidLockSnapshot { detail, .. } => Some(detail),
-            _ => None,
         }
     }
 }
@@ -102,9 +117,16 @@ impl std::fmt::Display for GitHistoryError {
             HistoryFailure::RevisionResolution { revision, .. } => {
                 write!(f, "could not resolve revision `{revision}`")
             }
+            HistoryFailure::UnreadableRef { name, .. } => write!(f, "could not read ref `{name}`"),
+            HistoryFailure::UnavailableWorktree { path } => {
+                write!(f, "the locked worktree `{}` is unavailable", path.display())
+            }
+            HistoryFailure::MissingObject { id } => {
+                write!(f, "object {id} is not in the repository")
+            }
             HistoryFailure::Traversal { operation, .. } => write!(f, "{operation} failed"),
-            HistoryFailure::InvalidLockSnapshot { label, detail, .. } => {
-                write!(f, "{label} is not a valid gat lock file: {detail}")
+            HistoryFailure::InvalidLockSnapshot { label, .. } => {
+                write!(f, "{label} is not a valid gat lock file")
             }
         }
     }
@@ -116,8 +138,12 @@ impl std::error::Error for GitHistoryError {
             HistoryFailure::OpenRepository(source) => Some(source),
             HistoryFailure::InvalidDate { source, .. }
             | HistoryFailure::RevisionResolution { source, .. }
+            | HistoryFailure::UnreadableRef { source, .. }
             | HistoryFailure::Traversal { source, .. }
             | HistoryFailure::InvalidLockSnapshot { source, .. } => Some(source.as_ref()),
+            HistoryFailure::UnavailableWorktree { .. } | HistoryFailure::MissingObject { .. } => {
+                None
+            }
         }
     }
 }
@@ -129,25 +155,42 @@ impl From<super::GitOpenError> for GitHistoryError {
 }
 
 fn traversal(
-    operation: impl Into<String>,
+    operation: &'static str,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> GitHistoryError {
     GitHistoryError(HistoryFailure::Traversal {
-        operation: operation.into(),
+        operation,
+        source: Box::new(source),
+    })
+}
+
+fn unreadable_ref(reference: &gix::Reference<'_>, source: gix::Error) -> GitHistoryError {
+    GitHistoryError(HistoryFailure::UnreadableRef {
+        name: reference.name().as_bstr().to_string(),
         source: Box::new(source),
     })
 }
 
 fn invalid_snapshot(
-    label: impl Into<String>,
-    detail: impl Into<String>,
+    label: String,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> GitHistoryError {
     GitHistoryError(HistoryFailure::InvalidLockSnapshot {
-        label: label.into(),
-        detail: detail.into(),
+        label,
         source: Box::new(source),
     })
+}
+
+/// Reads an object the history refers to. A partial clone lacks some, and Gat
+/// does not fetch them the way Git would.
+fn history_object<'repo>(
+    repo: &'repo gix::Repository,
+    id: gix::ObjectId,
+    operation: &'static str,
+) -> Result<gix::Object<'repo>, GitHistoryError> {
+    repo.try_find_object(id)
+        .map_err(|source| traversal(operation, source))?
+        .ok_or_else(|| GitHistoryError(HistoryFailure::MissingObject { id: id.to_string() }))
 }
 
 /// How much of a selected history the repository could supply.
@@ -321,24 +364,20 @@ fn resolve_root(
         )?]),
         HistoryRoot::Revision(revision) => Ok(vec![resolve_commit_strict(repo, revision)?]),
         HistoryRoot::Branches => {
-            let refs = references(repo, "--branches")?;
+            let refs = references(repo)?;
             let mut out = Vec::new();
-            push_peeled_refs(refs.local_branches(), "local branches", &mut out)?;
-            push_peeled_refs(refs.remote_branches(), "remote-tracking branches", &mut out)?;
+            push_peeled_refs(refs.local_branches(), &mut out)?;
+            push_peeled_refs(refs.remote_branches(), &mut out)?;
             Ok(out)
         }
         HistoryRoot::Tags => {
             let mut out = Vec::new();
-            push_peeled_refs(references(repo, "--tags")?.tags(), "tags", &mut out)?;
+            push_peeled_refs(references(repo)?.tags(), &mut out)?;
             Ok(out)
         }
         HistoryRoot::AllRefs => {
             let mut out = Vec::new();
-            push_peeled_refs(
-                references(repo, "--all-history")?.all(),
-                "all refs",
-                &mut out,
-            )?;
+            push_peeled_refs(references(repo)?.all(), &mut out)?;
             push_worktree_heads(repo, &mut out)?;
             push_stashes(repo, &mut out)?;
             Ok(out)
@@ -346,26 +385,24 @@ fn resolve_root(
     }
 }
 
-fn references<'repo>(
-    repo: &'repo gix::Repository,
-    root_flag: &str,
-) -> Result<gix::reference::iter::Platform<'repo>, GitHistoryError> {
+fn references(
+    repo: &gix::Repository,
+) -> Result<gix::reference::iter::Platform<'_>, GitHistoryError> {
     repo.references()
-        .map_err(|source| traversal(format!("listing refs for {root_flag}"), source))
+        .map_err(|source| traversal("opening the ref store", source))
 }
 
 /// Collects the commit targets of one ref listing, skipping refs that peel to
-/// another object kind. A ref that cannot be read or peeled fails the walk so
-/// history-protecting callers never act on an incomplete root set.
+/// another object kind or name a ref that does not exist. Any other ref that
+/// cannot be read or peeled fails the walk so history-protecting callers never
+/// act on an incomplete root set.
 fn push_peeled_refs(
     refs: gix::Result<gix::reference::iter::Iter<'_, '_>>,
-    listing: &str,
     out: &mut Vec<gix::ObjectId>,
 ) -> Result<(), GitHistoryError> {
-    let refs = refs.map_err(|source| traversal(format!("listing {listing}"), source))?;
+    let refs = refs.map_err(|source| traversal("listing refs", source))?;
     for reference in refs {
-        let reference = reference
-            .map_err(|source| traversal(format!("reading a ref from {listing}"), source))?;
+        let reference = reference.map_err(|source| traversal("reading a listed ref", source))?;
         push_peeled_ref(reference, out)?;
     }
     Ok(())
@@ -375,18 +412,23 @@ fn push_peeled_ref(
     mut reference: gix::Reference<'_>,
     out: &mut Vec<gix::ObjectId>,
 ) -> Result<(), GitHistoryError> {
-    let id = reference.peel_to_id().map_err(|source| {
-        traversal(
-            format!("peeling ref `{}`", reference.name().as_bstr()),
-            source,
-        )
-    })?;
-    let header = id.header().map_err(|source| {
-        traversal(
-            format!("reading ref `{}` target", reference.name().as_bstr()),
-            source,
-        )
-    })?;
+    // Pruning a renamed default branch leaves `refs/remotes/origin/HEAD`
+    // naming the old one. No commit is reachable through it.
+    if let gix::refs::TargetRef::Symbolic(target) = reference.target()
+        && reference
+            .repo()
+            .try_find_reference(target)
+            .map_err(|source| unreadable_ref(&reference, source))?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let id = reference
+        .peel_to_id()
+        .map_err(|source| unreadable_ref(&reference, source))?;
+    let header = id
+        .header()
+        .map_err(|source| unreadable_ref(&reference, source))?;
     if header.kind() == gix::object::Kind::Commit {
         out.push(id.detach());
     }
@@ -412,6 +454,8 @@ fn push_worktree_heads(
 
 /// The existing directories of all worktrees but `current`, main and linked.
 /// One that cannot be inspected is listed, so that reading from it fails.
+/// Git keeps a locked worktree for as long as its directory is away, on a
+/// drive that is not mounted for example, so a missing one is an error.
 pub(super) fn other_worktrees(
     repo: &gix::Repository,
     current: &Path,
@@ -420,9 +464,21 @@ pub(super) fn other_worktrees(
     let mut directories = Vec::new();
     for worktree in repo.worktrees_including_main().map_err(failed)? {
         let worktree = worktree.map_err(failed)?;
-        directories.extend(worktree.workdir().map(Path::to_path_buf));
+        let Some(checkout) = worktree.worktree() else {
+            continue;
+        };
+        let path = checkout.base();
+        if path == current {
+            continue;
+        }
+        if !matches!(path.try_exists(), Ok(false)) {
+            directories.push(path.to_path_buf());
+        } else if checkout.is_locked() {
+            return Err(GitHistoryError(HistoryFailure::UnavailableWorktree {
+                path: path.to_path_buf(),
+            }));
+        }
     }
-    directories.retain(|path| path != current && !matches!(path.try_exists(), Ok(false)));
     Ok(directories)
 }
 
@@ -470,8 +526,11 @@ where
         let commit = repo
             .find_commit(commit_id)
             .map_err(|source| traversal("reading commit during history walk", source))?;
-        let tree = commit
-            .tree()
+        let tree_id = commit
+            .tree_id()
+            .map_err(|source| traversal("reading commit tree", source))?;
+        let tree = history_object(repo, tree_id.detach(), "reading commit tree")?
+            .try_into_tree()
             .map_err(|source| traversal("reading commit tree", source))?;
         let Some(entry) = super::find_unique_entry(&tree, "gat.lock")
             .map_err(|source| traversal("reading commit tree", source))?
@@ -512,7 +571,6 @@ impl SeenLockContent {
         if !entry.mode().is_blob() {
             return Err(invalid_snapshot(
                 format!("gat.lock object {}", entry.oid()),
-                "expected a regular file",
                 UnsupportedMode(entry.mode()),
             ));
         }
@@ -536,8 +594,8 @@ impl SeenLockContent {
         while let Some(oid) = pending.pop_front() {
             #[cfg(test)]
             test_support::record_lock_tree_read();
-            let tree = repo
-                .find_tree(oid)
+            let tree = history_object(repo, oid, operation)?
+                .try_into_tree()
                 .map_err(|source| traversal(operation, source))?;
             operation = "traversing sharded gat.lock tree";
             for entry in tree.iter() {
@@ -566,16 +624,9 @@ where
 {
     #[cfg(test)]
     test_support::record_lock_blob_read();
-    let blob = repo
-        .find_blob(blob_oid)
-        .map_err(|source| E::from(traversal("reading gat.lock blob", source)))?;
-    let text = std::str::from_utf8(&blob.data).map_err(|source| {
-        E::from(invalid_snapshot(
-            format!("gat.lock blob {blob_oid}"),
-            format!("blob is not valid UTF-8: {source}"),
-            source,
-        ))
-    })?;
+    let blob = history_object(repo, blob_oid, "reading gat.lock blob")?;
+    let text = std::str::from_utf8(&blob.data)
+        .map_err(|source| invalid_snapshot(format!("gat.lock blob {blob_oid}"), source))?;
     visit(&ValidatedLockFile::parse(text)?)
 }
 
@@ -1349,75 +1400,129 @@ mod ownership_tests {
         assert!(resolved.commits().unwrap().is_empty());
     }
 
-    /// A dangling ref (syntactically valid target OID, but the object
-    /// was never written to the database -- e.g. from a corrupted repo,
-    /// a partial clone, or an interrupted transfer) is fundamentally
-    /// different from a ref that *validly* resolves to a non-commit
-    /// object: `gix` cannot even peel it to find out what kind of
-    /// object it points at. `--branches` must fail closed on this
-    /// rather than silently proceeding as if the ref didn't exist,
-    /// because doing so could make `gc` sweep away content that ref
-    /// was meant to protect.
+    /// A ref to an object that is not in the database may be the only name of
+    /// history `gc` has to keep, so every listing fails closed on it. A ref
+    /// that peels to another kind of object is only skipped.
     #[test]
-    fn branches_root_errors_on_a_dangling_ref() {
-        let tmp = test_repo();
-        let dir = tmp.path();
-        write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
+    fn a_ref_to_a_missing_object_fails_every_listing_that_reads_it() {
+        for (root, name) in [
+            (HistoryRoot::Branches, "heads/dangling"),
+            (HistoryRoot::Branches, "remotes/origin/dangling"),
+            (HistoryRoot::Tags, "tags/dangling"),
+            (HistoryRoot::AllRefs, "custom/dangling"),
+        ] {
+            let tmp = test_repo();
+            let dir = tmp.path();
+            write_commit(dir, "a.txt", "a", "A");
+            write_dangling_ref(dir, name);
+            // A symref to it does exist, so it is no way around the failure.
+            git(
+                dir,
+                &["symbolic-ref", "refs/heads/alias", &format!("refs/{name}")],
+            );
 
-        write_dangling_ref(dir, "heads/dangling");
-
-        let selection = HistorySelection::new(vec![HistoryRoot::Branches], HistoryTraversal::Tips);
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling branch ref name in the error, got: {err:#}"
-        );
+            let selection = HistorySelection::new(vec![root], HistoryTraversal::Tips);
+            let Err(error) = resolve_selection(&open_repo(dir), &selection) else {
+                panic!("{name} must fail the listing")
+            };
+            assert_eq!(error.kind(), GitHistoryErrorKind::UnreadableRef);
+            assert!(
+                [format!("refs/{name}").as_str(), "refs/heads/alias"].contains(&error.subject()),
+                "{}",
+                error.subject()
+            );
+        }
     }
 
-    /// Same fail-closed contract as
-    /// `branches_root_errors_on_a_dangling_ref`, but for `--tags`.
+    /// `git remote prune` leaves `refs/remotes/origin/HEAD` behind when the
+    /// default branch it names is renamed.
     #[test]
-    fn tags_root_errors_on_a_dangling_ref() {
+    fn a_symbolic_ref_to_a_ref_that_is_gone_is_skipped() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
-
-        write_dangling_ref(dir, "tags/dangling");
-
-        let selection = HistorySelection::new(vec![HistoryRoot::Tags], HistoryTraversal::Tips);
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling tag ref name in the error, got: {err:#}"
+        let head = git_stdout(dir, &["rev-parse", "HEAD"]);
+        git(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
         );
+        for root in [HistoryRoot::Branches, HistoryRoot::AllRefs] {
+            let selection = HistorySelection::new(vec![root], HistoryTraversal::Tips);
+            let repo = open_repo(dir);
+            let commits = resolve_selection(&repo, &selection)
+                .unwrap()
+                .commits()
+                .unwrap();
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].to_string(), head);
+        }
     }
 
-    /// Same fail-closed contract as
-    /// `branches_root_errors_on_a_dangling_ref`, but for `--all-history`,
-    /// exercised via a custom ref outside `refs/heads`/`refs/tags`.
     #[test]
-    fn all_refs_root_errors_on_a_dangling_ref() {
+    fn a_missing_worktree_directory_is_an_error_only_while_it_is_locked() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
+        let parent = tempfile::tempdir().unwrap();
+        let linked = std::fs::canonicalize(parent.path()).unwrap().join("linked");
+        let path = linked.to_str().unwrap();
+        git(dir, &["worktree", "add", "-q", "--detach", path]);
+        git(dir, &["worktree", "lock", path]);
+        assert_eq!(reader(dir).other_worktrees().unwrap().len(), 1);
 
-        write_dangling_ref(dir, "custom/dangling");
+        std::fs::remove_dir_all(&linked).unwrap();
+        let error = reader(dir).other_worktrees().unwrap_err();
+        assert_eq!(error.kind(), GitHistoryErrorKind::UnavailableWorktree);
+        assert!(error.root().unwrap().ends_with("linked"));
 
-        let selection = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling custom ref name in the error, got: {err:#}"
-        );
+        git(dir, &["worktree", "unlock", path]);
+        assert!(reader(dir).other_worktrees().unwrap().is_empty());
+    }
+
+    /// A partial clone names commits, trees and blobs it does not hold.
+    #[test]
+    fn a_lock_missing_from_a_partial_clone_is_a_missing_object() {
+        let origin = test_repo();
+        let lock = format!("{}\n", gat_core::lock::VERSION);
+        write_commit(origin.path(), "gat.lock", &lock, "A");
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        for (filter, object) in [
+            ("--filter=blob:none", "HEAD:gat.lock"),
+            ("--filter=tree:0", "HEAD^{tree}"),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let clone = parent.path().join("clone");
+            git(
+                parent.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-checkout",
+                    filter,
+                    &test_support_git::file_remote_url(origin.path()),
+                    clone.to_str().unwrap(),
+                ],
+            );
+
+            let error = reader(&clone)
+                .visit_history_lock_files::<Box<dyn std::error::Error + Send + Sync>>(
+                    &HistorySelection::conservative_default(),
+                    |_| Ok(()),
+                )
+                .unwrap_err()
+                .downcast::<GitHistoryError>()
+                .unwrap();
+
+            assert_eq!(error.kind(), GitHistoryErrorKind::MissingObject, "{filter}");
+            assert_eq!(
+                error.subject(),
+                git_stdout(origin.path(), &["rev-parse", object])
+            );
+        }
     }
 
     #[test]
@@ -1915,13 +2020,10 @@ mod ownership_tests {
             .visit_history_lock_files::<Box<dyn std::error::Error>>(&head_only(), |_| Ok(()))
             .unwrap_err();
 
-        assert_eq!(
-            error
-                .downcast_ref::<GitHistoryError>()
-                .map(GitHistoryError::kind),
-            Some(GitHistoryErrorKind::InvalidLockSnapshot)
-        );
-        assert!(format!("{error:#}").contains("not valid UTF-8"));
+        let error = error.downcast::<GitHistoryError>().unwrap();
+        assert_eq!(error.kind(), GitHistoryErrorKind::InvalidLockSnapshot);
+        let source = std::error::Error::source(&*error).unwrap();
+        assert!(source.is::<std::str::Utf8Error>());
     }
 
     #[test]
