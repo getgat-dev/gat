@@ -201,7 +201,7 @@ impl Repository {
                 .flatten();
             let lock = match found {
                 Some(_) => ValidatedLock::default(),
-                None => LockStore::read_unlocked(self.layout()).map_err(lock_error)?,
+                None => LockStore::read_repository(self.layout()).map_err(lock_error)?,
             };
             Ok((found, lock))
         };
@@ -299,7 +299,7 @@ mod tests {
         let reads = Cell::new(0);
         let (_, seen) = observe(&repo, |_| {
             reads.set(reads.get() + 1);
-            let seen = LockStore::read_unlocked(repo.layout()).map_err(lock_error)?;
+            let seen = LockStore::read_repository(repo.layout()).map_err(lock_error)?;
             if reads.get() == 1 {
                 finish_update(&['a', 'b']);
             }

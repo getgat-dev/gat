@@ -73,19 +73,14 @@ impl LockStore {
     }
 
     /// Validate the complete repository lock before exposing borrowed rows.
-    /// A repository without a lock yields an empty view.
+    /// A repository without a lock yields an empty view. Files that change
+    /// around the read never combine two generations, so the caller need not
+    /// hold the repository lock.
     pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
         persistence::read(layout.root_path())
     }
 
-    /// As [`Self::read_repository`], for a caller without the repository
-    /// lock: files that change around the read never combine two generations.
-    pub fn read_unlocked(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
-        let root = layout.root_path();
-        persistence::settled(root, || persistence::read(root))
-    }
-
-    /// As [`Self::read_unlocked`], with the evidence of every file.
+    /// As [`Self::read_repository`], with the evidence of every file.
     pub(crate) fn observe_unlocked(
         root: &std::path::Path,
     ) -> Result<(Vec<ShardEvidence>, ValidatedLock)> {
@@ -159,6 +154,10 @@ impl LockStore {
 
     /// Visit every tracked object ID after whole-lock validation. Order is
     /// unspecified and paths sharing content yield the same ID repeatedly.
+    ///
+    /// # Errors
+    /// Fails before the first visit if the lock is invalid or changes while it
+    /// is read.
     pub fn visit_repository_oids(
         layout: &crate::RepositoryLayout,
         visit: impl FnMut(gat_core::oid::Oid),

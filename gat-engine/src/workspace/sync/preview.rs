@@ -38,7 +38,7 @@ impl<'repo> PreviewState<'repo> {
         set_phase(progress, ProgressActivity::LoadingMaterializedState);
         let store = StateStore::open_pinned_if_exists(repo.layout())?;
         set_phase(progress, ProgressActivity::LoadingTrackedState);
-        let desired_lock = LockStore::read_unlocked(repo.layout())?;
+        let desired_lock = LockStore::read_repository(repo.layout())?;
         Ok(Self {
             repo,
             store,

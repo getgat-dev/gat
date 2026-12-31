@@ -806,9 +806,9 @@ impl<T> Ord for MergeHead<'_, T> {
 
 /// No path lookup or ordered traversal is needed after certification.
 pub(super) fn visit_oids(root: &Path, visit: impl FnMut(Oid)) -> Result<()> {
-    // GC must fail if a discovered shard disappears. Retrying discovery
-    // could turn a transient absence into a smaller keep set.
-    let lock = read_files(&list_shard_files(root)?)?;
+    // GC must fail if a file changes. Retrying could settle on a transient
+    // absence and so on a smaller keep set.
+    let lock = read_if_unchanged(root, || read_live_files(root))?.ok_or_else(|| changed(root))?;
     lock.into_oids().for_each(visit);
     Ok(())
 }
@@ -933,13 +933,15 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
     read(root).map(ValidatedLock::into_lock)
 }
 
+/// Validate one generation of the complete live lock.
 pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
-    let read_once = || read_files(&list_shard_files(root)?);
-    // A reshape can move a file after discovery. Retry the whole observation.
-    match read_once() {
-        Err(error) if discovered_file_moved(&error) => read_once(),
-        result => result,
-    }
+    settled(root, || read_live_files(root))
+}
+
+/// The files can belong to different generations. Only call this through
+/// [`read_if_unchanged`].
+fn read_live_files(root: &Path) -> Result<ValidatedLock> {
+    read_files(&list_shard_files(root)?)
 }
 
 /// The stat of every live shard file, in shard order.
@@ -959,24 +961,39 @@ pub(super) fn shard_stats(
     })
 }
 
-/// Read without the repository lock. Each file is read coherently on its
-/// own, so compare the complete set of files around the read. A writer or a
-/// checkout still in progress costs a retry, then an error.
+/// Read several live lock files as one generation. Each is read coherently on
+/// its own, but a writer or a checkout can replace others meanwhile, so compare
+/// the complete set of files around the read. `None` if it changed.
+fn read_if_unchanged<T>(root: &Path, read: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
+    let before = shard_stats(root)?;
+    let result = read();
+    if shard_stats(root)? == before {
+        result.map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+/// Repeat a read of the live lock that a concurrent change made void. A change
+/// still in progress after a few attempts is an error.
 pub(super) fn settled<T>(root: &Path, read: impl Fn() -> Result<T>) -> Result<T> {
     const ATTEMPTS: usize = 3;
-    let mut before = shard_stats(root)?;
     for _ in 0..ATTEMPTS {
-        let result = read();
-        let after = shard_stats(root)?;
-        if before == after {
-            return result;
+        match read_if_unchanged(root, &read) {
+            Ok(Some(value)) => return Ok(value),
+            Ok(None) => {}
+            Err(error) if discovered_file_moved(&error) => {}
+            Err(error) => return Err(error),
         }
-        before = after;
     }
-    Err(crate::file_state::FileStateError::Observed {
+    Err(changed(root))
+}
+
+fn changed(root: &Path) -> LockError {
+    crate::file_state::FileStateError::Observed {
         path: root.join("gat.lock"),
     }
-    .into())
+    .into()
 }
 
 /// Whether `error` came from a discovered lock file that a concurrent reshape

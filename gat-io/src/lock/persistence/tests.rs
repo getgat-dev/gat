@@ -609,8 +609,10 @@ fn oid_visit_rejects_a_shard_that_vanishes_after_discovery() {
         });
 
         let error = visit_oids(tmp.path(), |_| panic!("incomplete keep set")).unwrap_err();
-        assert!(matches!(error, LockError::Io { path, source, .. }
-            if &path == last && source.kind() == std::io::ErrorKind::NotFound));
+        assert!(
+            matches!(error, LockError::FileState(FileStateError::Observed { path })
+            if path == tmp.path().join("gat.lock"))
+        );
 
         // A disappearance before the initial stat retains its coherence error.
         assert!(matches!(read_files(&files),
@@ -831,7 +833,7 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
 }
 
 #[test]
-fn flat_read_rejects_a_valid_replacement_between_the_stat_and_the_read() {
+fn a_file_that_keeps_changing_is_never_read() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("gat.lock");
     let original = Lock {
@@ -839,12 +841,79 @@ fn flat_read_rejects_a_valid_replacement_between_the_stat_and_the_read() {
     };
     std::fs::write(&path, original.to_string()).unwrap();
 
-    // Both documents are valid, but the observation straddles the change.
-    let _guard = crate::file_state::read_test_hooks::install(path, |path| {
-        std::fs::write(path, Lock::default().to_string()).unwrap();
+    // Both documents are valid, but every observation straddles a change.
+    let mut next = [Lock::default(), original].into_iter().cycle();
+    let _guard = read_test_hooks::install(path, move |path| {
+        std::fs::write(path, next.next().unwrap().to_string()).unwrap();
     });
     assert!(matches!(
         read(tmp.path()),
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
+    ));
+}
+
+/// Another process moves a row between two shards after the destination was
+/// read and before the source is, so the files read hold the row nowhere.
+#[test]
+fn a_row_moved_between_shards_during_a_read_is_never_lost() {
+    let levels = LockShardLevels::new(1).unwrap();
+    let shard = |row: &Entry| LockShardId::for_path(&row.path, levels);
+    let mut rows: Vec<_> = (0..64)
+        .map(|i| entry(&format!("row-{i}.bin"), &"cd".repeat(32)))
+        .collect();
+    rows.sort_by_key(shard);
+    rows.dedup_by_key(|row| shard(row));
+    // Every shard keeps a row, so the move only rewrites files.
+    let [first, between, .., last] = rows.as_slice() else {
+        panic!("fixture needs three shards");
+    };
+    let moved_into = |id: LockShardId| {
+        (0..4096)
+            .map(|i| entry(&format!("moved-{i}.bin"), &"ab".repeat(32)))
+            .find(|row| shard(row) == id)
+            .unwrap()
+    };
+    let (source, destination) = (moved_into(shard(last)), moved_into(shard(first)));
+    let with = |row: &Entry| Lock {
+        entries: vec![first.clone(), between.clone(), last.clone(), row.clone()],
+    };
+    let interrupted = || {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let staged = root.join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        save(&with(&source), &root, levels).unwrap();
+        save(&with(&destination), &staged, levels).unwrap();
+        let mut rewritten = vec![shard(first).to_string(), shard(last).to_string()];
+        let hook = read_test_hooks::install(root.join(shard(between).to_string()), move |_| {
+            for file in std::mem::take(&mut rewritten) {
+                std::fs::rename(staged.join(&file), root.join(&file)).unwrap();
+            }
+        });
+        (tmp, hook)
+    };
+    // One worker reads the shards in order.
+    let one_worker = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+
+    let (tmp, _hook) = interrupted();
+    let lock = one_worker.install(|| load_sorted(tmp.path()));
+    let mut expected = with(&destination);
+    expected
+        .entries
+        .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(lock, expected);
+
+    // Garbage collection fails instead of trying again.
+    let (tmp, _hook) = interrupted();
+    let result = one_worker
+        .install(|| visit_oids(tmp.path(), |_| panic!("visited an object of a torn read")));
+    assert!(matches!(
+        result,
         Err(LockError::FileState(
             crate::file_state::FileStateError::Observed { .. }
         ))
