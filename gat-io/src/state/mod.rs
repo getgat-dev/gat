@@ -733,7 +733,7 @@ impl StateStore {
             .is_autocommit()
             .then(|| self.conn.unchecked_transaction())
             .transpose()
-            .state_context("beginning a checkout snapshot")
+            .state_context("beginning a state snapshot")
     }
 
     /// Open the materialized-state database for `repo` if it already
