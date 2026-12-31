@@ -88,6 +88,7 @@ fn add_validates_typed_inputs_and_most_specific_route_wins() {
             .routes
             .route_for(&path("vendor/models/public/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "bulk"
@@ -97,6 +98,7 @@ fn add_validates_typed_inputs_and_most_specific_route_wins() {
             .routes
             .route_for(&path("vendor/models/private/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "secure"
@@ -381,6 +383,7 @@ fn remove_validates_the_effective_routes_before_publishing_scope_changes() {
             .routes
             .route_for(&path("vendor/models/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "bulk"

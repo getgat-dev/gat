@@ -1004,27 +1004,22 @@ impl RoutesConfig {
     /// i.e. among every configured route whose path is `path` itself, or
     /// an ancestor of it, the one with the most path segments wins. Route
     /// names never participate in this precedence; only `path`
-    /// specificity does. Returns the matched route's name, its own path,
-    /// and the remote name it selects. `None` means no configured route
-    /// matches; callers fall back to `remotes.default`.
+    /// specificity does. `None` means no configured route matches; callers
+    /// fall back to `remotes.default`.
     ///
-    /// This is a low-frequency configuration-inspection API used by
-    /// configuration and presentation workflows. Runtime routing compiles
-    /// routes into `gat-engine`'s indexed path policy and retains compact
-    /// route/remote IDs through transfer and reconciliation hot paths.
+    /// This scans every route, for inspecting one path. Transfers and
+    /// reconciliation use `gat-engine`'s indexed path policy.
     #[must_use]
-    pub fn route_for<'a>(&'a self, path: &crate::lexical_path::GatPath) -> Option<RouteMatch<'a>> {
+    pub fn route_for(
+        &self,
+        path: &crate::lexical_path::GatPath,
+    ) -> Option<(&crate::name::RouteName, &RouteConfig)> {
         self.by_name
             .iter()
             .filter(|(_, route)| path.is_or_under(&route.path))
             // Matching canonical prefixes form an ancestor chain, so byte
             // length gives the same specificity without rescanning components.
             .max_by_key(|(_, route)| route.path.as_str().len())
-            .map(|(name, route)| RouteMatch {
-                name,
-                route: &route.path,
-                remote: &route.remote,
-            })
     }
 
     /// Validates the *whole* effective route set (however it got here --
@@ -1053,16 +1048,6 @@ impl RoutesConfig {
         }
         Ok(())
     }
-}
-
-/// A route lookup match: the configured route's name, the path that
-/// matched, and the remote name it selects. Returned by
-/// [`RoutesConfig::route_for`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RouteMatch<'a> {
-    pub name: &'a crate::name::RouteName,
-    pub route: &'a crate::lexical_path::GatPath,
-    pub remote: &'a crate::name::RemoteName,
 }
 
 /// A single named mount: `mounts.<NAME>` in `gat.yaml`. Owns every
@@ -2067,19 +2052,19 @@ mod tests {
         assert_eq!(
             routes
                 .route_for(&gp("vendor/local/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("bulk")
         );
         assert_eq!(
             routes
                 .route_for(&gp("vendor/models/public/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("models-store")
         );
         assert_eq!(
             routes
                 .route_for(&gp("vendor/models/private/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("secure")
         );
         assert_eq!(routes.route_for(&gp("datasets/a.bin")), None);
@@ -2097,11 +2082,13 @@ mod tests {
         assert_eq!(
             routes
                 .route_for(&gp("data/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("bulk")
         );
         assert_eq!(
-            routes.route_for(&gp("data")).map(|m| m.remote.as_str()),
+            routes
+                .route_for(&gp("data"))
+                .map(|(_, route)| route.remote.as_str()),
             Some("bulk")
         );
     }
@@ -2126,13 +2113,13 @@ mod tests {
         assert_eq!(
             routes
                 .route_for(&gp("vendor/models/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("specific")
         );
         assert_eq!(
             routes
                 .route_for(&gp("vendor/models/a.bin"))
-                .map(|m| m.name.as_str()),
+                .map(|(name, _)| name.as_str()),
             Some("zzz")
         );
     }
@@ -2155,7 +2142,7 @@ mod tests {
         assert_eq!(
             merged
                 .route_for(&gp("vendor/a.bin"))
-                .map(|m| m.remote.as_str()),
+                .map(|(_, route)| route.remote.as_str()),
             Some("secure")
         );
         assert_eq!(merged.by_name.len(), 1);

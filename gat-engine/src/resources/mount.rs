@@ -284,7 +284,7 @@ fn show_mount(repo: &Repository, name: MountName) -> Result<MountOutcome> {
     let route = config
         .routes
         .route_for(target)
-        .and_then(|route| super::RouteRecord::find(&layers, route.name));
+        .and_then(|(name, _)| super::RouteRecord::find(&layers, name));
     Ok(MountOutcome::Show(Box::new(MountDetails {
         name,
         location: source.url.clone(),

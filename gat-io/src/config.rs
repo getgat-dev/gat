@@ -803,12 +803,12 @@ mod tests {
         .unwrap();
         let cfg = ConfigStore::load_file(&path).unwrap();
         assert!(cfg.routes.validate_effective().is_ok());
-        let matched = cfg
+        let (name, route) = cfg
             .routes
             .route_for(&gp("vendor/models/weights.bin"))
             .unwrap();
-        assert_eq!(matched.name, "vendor-models");
-        assert_eq!(matched.remote, "secure");
+        assert_eq!(name, "vendor-models");
+        assert_eq!(route.remote, "secure");
     }
 
     #[test]
