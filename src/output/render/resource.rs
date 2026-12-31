@@ -1,7 +1,8 @@
 //! Named configuration resources (selections, remotes, mounts, routes): lists,
 //! detail blocks, and change confirmations sharing one report shape.
 
-use super::count_line;
+use super::{resource_heading, scope_line};
+use crate::output::layout::DetailMode;
 use crate::output::list::{render_full_rows, render_selected_rows};
 use crate::output::rows;
 use crate::output::rows::RowDetail;
@@ -11,14 +12,6 @@ use crate::presentation::UserLine;
 use gat_core::config::ConfigScope;
 use gat_engine::DefaultAction;
 use unicode_width::UnicodeWidthStr;
-
-pub(super) fn resource_heading(
-    output: &mut Output<'_>,
-    label: &'static str,
-    value: UserLine,
-) -> Result<(), WriteFailure> {
-    ui::success_heading(output, Stream::Stdout, &UserLine::authored(label), &value)
-}
 
 fn resource_details(
     output: &mut Output<'_>,
@@ -138,7 +131,7 @@ fn resource_list<T>(
     let summary = if configured == 0 {
         UserLine::authored("none configured")
     } else {
-        count_line(configured, " configured").secondary()
+        UserLine::counted_state(configured, "configured").secondary()
     };
     match &advice {
         ListAdvice::WhenEmpty(_) => resource_heading(output, label, summary)?,
@@ -155,7 +148,7 @@ fn resource_list<T>(
         output.section(Stream::Stdout);
         let layout = output.layout(Stream::Stdout);
         let project = |record: &T| identify(record).row(detail(record), layout.columns());
-        if layout.columns().is_none() {
+        if layout.detail_mode() == DetailMode::Full {
             let widths = fallback
                 .as_ref()
                 .map(|row| ui::label_width(row.path()))
@@ -275,10 +268,6 @@ fn confirm_default<Name: AsRef<str>>(
         )?;
     }
     Ok(())
-}
-
-pub(super) fn scope_line(scope: ConfigScope) -> UserLine {
-    UserLine::authored(scope.as_str())
 }
 
 /// Every confirmation names the scope it wrote, as in `Saved project
@@ -415,7 +404,7 @@ pub(super) fn render_selection(
             records,
             undefined_default,
         } => {
-            let full = output.layout(Stream::Stdout).columns().is_none();
+            let full = output.layout(Stream::Stdout).detail_mode() == DetailMode::Full;
             resource_list(
                 output,
                 "Selections",

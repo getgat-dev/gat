@@ -1,6 +1,6 @@
 //! `gat config` reads and writes: values with their source, and confirmations.
 
-use super::resource::{resource_heading, scope_line};
+use super::{resource_heading, scope_line};
 use crate::output::list::render_omission;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};

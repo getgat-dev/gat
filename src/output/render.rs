@@ -85,10 +85,17 @@ fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), Write
     }
 }
 
-/// Composes `<count><suffix>` for a suffix that does not inflect with the
-/// count (e.g. `24 fetched`); nouns go through [`UserLine::counted`].
-fn count_line(count: usize, suffix: &'static str) -> UserLine {
-    UserLine::compose([UserLine::count(count), UserLine::authored(suffix)])
+/// The heading of a listing or detail report on stdout.
+fn resource_heading(
+    output: &mut Output<'_>,
+    label: &'static str,
+    value: UserLine,
+) -> Result<(), WriteFailure> {
+    ui::success_heading(output, Stream::Stdout, &UserLine::authored(label), &value)
+}
+
+fn scope_line(scope: gat_core::config::ConfigScope) -> UserLine {
+    UserLine::authored(scope.as_str())
 }
 
 /// Prints the shared caution for a history-aware command (`status

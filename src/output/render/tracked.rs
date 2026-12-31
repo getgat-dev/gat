@@ -1,7 +1,6 @@
 //! Tracked-file reports: `add`, `rm`, `status`, `diff` and `ls-files`.
 
-use super::resource::resource_heading;
-use super::{render_scope_note, selection_scope_note};
+use super::{render_scope_note, resource_heading, selection_scope_note};
 use crate::output::layout::DetailMode;
 use crate::output::list::{render_paths, render_projected_rows, render_selected_rows};
 use crate::output::rows;
@@ -218,8 +217,7 @@ pub(super) fn render_status(
     if missing > 0 {
         summary.extend([
             UserLine::authored(", "),
-            UserLine::count(missing),
-            UserLine::authored(" uncached"),
+            UserLine::counted_state(missing, "uncached"),
         ]);
     }
     ui::status_heading(
@@ -368,7 +366,7 @@ fn render_tracked_rows<'a>(
     output: &mut Output<'_>,
     rows: impl Iterator<Item = TrackedRow<'a>> + Clone,
 ) -> Result<(), WriteFailure> {
-    if output.layout(Stream::Stdout).columns().is_some() {
+    if output.layout(Stream::Stdout).detail_mode() == DetailMode::Compact {
         // Compact rows have no shared column to align.
         return render_projected_rows(output, rows, Stream::Stdout, |_| None, TrackedRow::project);
     }
@@ -376,15 +374,17 @@ fn render_tracked_rows<'a>(
     // Adjacent paths often share the same mount and change. Keep one
     // formatted detail, even for reports spanning many different mounts.
     let mut previous = None;
-    for row in rows {
-        let key = (row.detail, row.mount);
-        let detail = match &previous {
-            Some((prior, detail)) if *prior == key => detail,
-            _ => &previous.insert((key, row.metadata())).1,
-        };
-        columns.path(output, Stream::Stdout, row.status, row.path, Some(detail))?;
-    }
-    Ok(())
+    output.lines(Stream::Stdout, |lines| {
+        for row in rows {
+            let key = (row.detail, row.mount);
+            let detail = match &previous {
+                Some((prior, detail)) if *prior == key => detail,
+                _ => &previous.insert((key, row.metadata())).1,
+            };
+            columns.path(lines, row.status, row.path, Some(detail))?;
+        }
+        Ok(())
+    })
 }
 
 const fn status_row(row: &gat_command::StatusRow) -> TrackedRow<'_> {

@@ -30,15 +30,7 @@ impl OutputLayout {
         }
     }
 
-    /// Complete list output with the default prose width.
-    #[must_use]
-    pub const fn full() -> Self {
-        Self {
-            columns: FALLBACK_COLUMNS,
-            mode: DetailMode::Full,
-        }
-    }
-
+    /// Columns that bound each row. Complete output is never shortened to fit.
     pub(crate) const fn columns(self) -> Option<usize> {
         match self.mode {
             DetailMode::Compact => Some(self.columns),
@@ -213,7 +205,8 @@ mod tests {
     fn group_boundaries_preserve_totals_and_emit_one_omission_marker() {
         for total in [0, 1, 19, 20, 21, 50, 1000] {
             for first_group in 0..=total {
-                for layout in [OutputLayout::default(), OutputLayout::full()] {
+                for full in [false, true] {
+                    let layout = OutputLayout::default().with_full_output(full);
                     let mut budget = layout.budget(total);
                     let groups = [0, first_group, 0, total - first_group, 0];
                     let selections: Vec<_> =
@@ -225,7 +218,7 @@ mod tests {
                         .filter(|selection| selection.omitted > 0)
                         .count();
                     assert_eq!(visible + omitted, total);
-                    if layout.detail_mode() == DetailMode::Full || total <= 20 {
+                    if full || total <= 20 {
                         assert_eq!(visible, total);
                         assert_eq!(markers, 0);
                     } else {

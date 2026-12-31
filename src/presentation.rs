@@ -369,6 +369,12 @@ impl UserLine {
         ])
     }
 
+    /// A count followed by a state that does not inflect with it, e.g.
+    /// `24 fetched`.
+    pub(crate) fn counted_state(value: impl Count, state: &'static str) -> Self {
+        Self::counted(value, state, state)
+    }
+
     /// A configured remote URL without its credentials. Template references
     /// stay visible.
     pub(crate) fn remote_template(url: &gat_core::endpoint::RemoteUrlTemplate) -> Self {

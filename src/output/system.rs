@@ -161,14 +161,6 @@ impl SystemRow {
     }
 }
 
-fn count_annotation(count: usize, state: &'static str) -> UserLine {
-    UserLine::compose([
-        UserLine::count(count),
-        UserLine::authored(" "),
-        UserLine::authored(state),
-    ])
-}
-
 struct SystemGroup {
     /// Shown directly below this group.
     hints: Vec<UserLine>,
@@ -631,7 +623,7 @@ fn render_lock_repair(repair: LockRepair) -> SystemGroup {
                 vec![SystemRow::new(
                     SystemStatus::Success,
                     UserLine::authored("transactions"),
-                    count_annotation(count, "disposable"),
+                    UserLine::counted_state(count, "disposable"),
                     RowDetail::message(UserLine::compose([
                         cleanup::transaction_directories(count),
                         UserLine::authored(" ready to clean"),
@@ -702,7 +694,7 @@ fn render_lock_clean(clean: &LockClean) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Success,
             UserLine::authored("transactions"),
-            count_annotation(clean.removed, "removed"),
+            UserLine::counted_state(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
                 cleanup::transaction_directories(clean.removed),
@@ -836,7 +828,7 @@ fn render_state_inspect(inspect: StateInspect) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
             UserLine::authored("sidecars"),
-            count_annotation(stale_sidecars, "stale"),
+            UserLine::counted_state(stale_sidecars, "stale"),
             RowDetail::message(UserLine::counted(
                 stale_sidecars,
                 "stale sidecar file",
@@ -893,7 +885,7 @@ fn render_state_clean(clean: &StateClean) -> SystemGroup {
         vec![SystemRow::new(
             SystemStatus::Success,
             UserLine::authored("artifacts"),
-            count_annotation(clean.removed, "removed"),
+            UserLine::counted_state(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
                 cleanup::state_sidecars(clean.removed),
@@ -996,7 +988,7 @@ fn render_cache_inspect(inspect: CacheInspect) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
             UserLine::authored("temporary objects"),
-            count_annotation(temporary, "unverified"),
+            UserLine::counted_state(temporary, "unverified"),
             RowDetail::message(UserLine::counted(
                 temporary,
                 "unverified temp file",
@@ -1035,7 +1027,7 @@ fn render_cache_repair(repair: &CacheRepair) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Success,
             UserLine::authored("cached objects"),
-            count_annotation(recovered, "recovered"),
+            UserLine::counted_state(recovered, "recovered"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("recovered "),
                 UserLine::counted(recovered, "object", "objects"),
@@ -1048,7 +1040,7 @@ fn render_cache_repair(repair: &CacheRepair) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Warning,
             UserLine::authored("uncached objects"),
-            count_annotation(missing, "missing"),
+            UserLine::counted_state(missing, "missing"),
             RowDetail::authored("No matching working file was available for this content."),
         ));
         footer.push(UserLine::use_hint(
@@ -1080,7 +1072,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
             rows.push(SystemRow::new(
                 SystemStatus::Warning,
                 UserLine::authored("temporary objects"),
-                count_annotation(*count, "preserved"),
+                UserLine::counted_state(*count, "preserved"),
                 RowDetail::message(UserLine::compose([
                     cleanup::temporary_objects(*count),
                     UserLine::authored(" preserved"),
@@ -1095,7 +1087,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
         TemporaryCleanOutcome::Purged { count } => rows.push(SystemRow::new(
             SystemStatus::Success,
             UserLine::authored("temporary objects"),
-            count_annotation(*count, "purged"),
+            UserLine::counted_state(*count, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
                 cleanup::temporary_objects(*count),
@@ -1106,7 +1098,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
         rows.push(SystemRow::new(
             SystemStatus::Success,
             UserLine::authored("cached objects"),
-            count_annotation(*purged, "purged"),
+            UserLine::counted_state(*purged, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
                 cleanup::cached_objects(*purged),
