@@ -27,16 +27,18 @@ impl Interrupt {
 
 pub(super) struct ProcessInterrupts {
     first_interrupt: Arc<OnceLock<Interrupt>>,
-    listener: tokio::task::JoinHandle<()>,
 }
 
 impl ProcessInterrupts {
+    /// Listen until the runtime shuts down. Tokio replaces the default signal
+    /// action for good, so a listener that stopped earlier would leave the
+    /// final report without any way to be interrupted.
     pub(super) fn install(cancellation: TransferCancellation) -> std::io::Result<Self> {
         // Register before returning, so command startup cannot race registration.
         let mut signals = Signals::new()?;
         let first_interrupt = Arc::new(OnceLock::new());
         let recorded = first_interrupt.clone();
-        let listener = tokio::spawn(async move {
+        tokio::spawn(async move {
             while let Some(interrupt) = signals.recv().await {
                 if recorded.set(interrupt).is_err() {
                     // A second interrupt explicitly abandons cooperative cleanup.
@@ -45,10 +47,7 @@ impl ProcessInterrupts {
                 cancellation.cancel();
             }
         });
-        Ok(Self {
-            first_interrupt,
-            listener,
-        })
+        Ok(Self { first_interrupt })
     }
 
     pub(super) fn exit_code(&self) -> Option<u8> {
@@ -56,12 +55,6 @@ impl ProcessInterrupts {
             .get()
             .copied()
             .map(Interrupt::exit_code)
-    }
-}
-
-impl Drop for ProcessInterrupts {
-    fn drop(&mut self) {
-        self.listener.abort();
     }
 }
 
@@ -140,6 +133,9 @@ mod tests {
         std::fs::write(&stage, b"owned work awaiting cleanup").unwrap();
         println!("READY");
         runtime.block_on(cancellation.cancelled());
+        // The report outlives this handle and must stay interruptible.
+        let exit_code = signals.exit_code().unwrap();
+        drop(signals);
         println!("CANCELLED");
         // A deterministic cleanup gate, not a timing delay. The parent either
         // releases this work or asks a second signal to terminate immediately.
@@ -147,7 +143,7 @@ mod tests {
         std::io::stdin().read_line(&mut release).unwrap();
         assert_eq!(release, "finish\n");
         std::fs::remove_file(stage).unwrap();
-        std::process::exit(i32::from(signals.exit_code().unwrap()));
+        std::process::exit(i32::from(exit_code));
     }
 
     #[test]
@@ -205,6 +201,17 @@ mod tests {
             } else {
                 input.write_all(b"finish\n").unwrap();
             }
+            // Exiting closes the child's stdout, which bounds the wait below.
+            let end = loop {
+                if let Err(end) = receiver.recv_timeout(Duration::from_secs(10)) {
+                    break end;
+                }
+            };
+            assert_eq!(
+                end,
+                std::sync::mpsc::RecvTimeoutError::Disconnected,
+                "the child must exit after {signal}"
+            );
             assert_eq!(child.wait().unwrap().code(), Some(expected));
             assert_eq!(stage.exists(), force);
             reader.join().unwrap();
