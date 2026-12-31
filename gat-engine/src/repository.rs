@@ -18,7 +18,8 @@ pub enum RepositoryError {
     Cancelled,
     #[error("could not recover pending mount changes before editing configuration")]
     PendingMountRecovery(#[source] Box<crate::MountWorkflowError>),
-    /// Only a command that changes nothing reports this. Others recover.
+    /// Reported by commands that must not wait for the repository lock, so
+    /// cannot recover: read-only ones and garbage collection. Others recover.
     #[error("a mount change is unfinished")]
     PendingMount,
     #[error("configuration changed since it was read")]
@@ -245,7 +246,7 @@ impl ConfigurationEdit<'_> {
 /// while holding repository mutation authority. Keeping the three decoded
 /// layers together avoids re-reading the same files for each check.
 #[derive(Clone, Debug)]
-pub struct ConfigLayers {
+pub(crate) struct ConfigLayers {
     layers: [CapturedConfig; 3],
     overrides: gat_core::settings::SettingsLayer,
 }
@@ -325,7 +326,7 @@ impl ConfigLayers {
     }
 
     #[must_use]
-    pub const fn scoped(&self, scope: ConfigScope) -> &Config {
+    pub(crate) const fn scoped(&self, scope: ConfigScope) -> &Config {
         &self.layers[Self::index(scope)].config
     }
 
@@ -355,7 +356,7 @@ impl ConfigLayers {
         })
     }
 
-    pub fn candidate_effective(
+    pub(crate) fn candidate_effective(
         &self,
         scope: ConfigScope,
         scoped: &Config,
@@ -575,7 +576,7 @@ impl Repository {
     }
 
     /// Reads every configuration layer once for operation-scoped policy.
-    pub fn load_config_layers(&self) -> std::result::Result<ConfigLayers, RepositoryError> {
+    pub(crate) fn load_config_layers(&self) -> std::result::Result<ConfigLayers, RepositoryError> {
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::record_config_load();
         self.load_config_layers_with_global_dir(self.global_config_dir())
@@ -730,7 +731,7 @@ impl Repository {
 
 impl ConfigLayers {
     #[must_use]
-    pub fn setting(
+    pub(crate) fn setting(
         &self,
         key: gat_core::settings::SettingKey,
     ) -> (

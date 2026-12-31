@@ -126,9 +126,10 @@ pub use repo_snapshot::acquire_operation_without_desired_state;
 pub use repo_snapshot::{
     MountRecoveryFailureKind, RepoSnapshotError, RepoSnapshotErrorKind, SnapshotFailureKind,
 };
+pub(crate) use repository::ConfigLayers;
 pub use repository::{
-    ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure, Confirmed,
-    PinnedConfig, Repository, RepositoryError,
+    ConfigAccessFailureKind, ConfigLoadCause, ConfigLoadFailure, Confirmed, PinnedConfig,
+    Repository, RepositoryError,
 };
 pub use repository_access::{
     FilesystemFailureKind, LockFailureKind, RepositoryAccessError, RepositoryAccessFailureKind,
