@@ -199,11 +199,8 @@ fn run_command(
 
     let offers_integration_hint = app::offers_integration_hint(&cli.command);
     let result = app::run(cli, &context, progress.as_ref());
-    // Clear any transient progress UI before emitting notices/rendering the
-    // durable outcome or error, so final output never interleaves with (or
-    // gets clobbered by) a spinner still mid-redraw.
-    progress.finish_all();
-    // A long operation may outlive a resize. Refresh after clearing progress so
+    // Every progress task ended with the dispatch that owned it, so the screen
+    // is clear for durable output. A long operation may outlive a resize:
     // notices, results, and command failures use the current per-stream widths.
     refresh_output_layouts(output, full_output);
     if interrupts.exit_code().is_some() {
@@ -211,9 +208,9 @@ fn run_command(
     }
     // Notices recorded into `context.lifecycle` (by CLI dispatch, `gat
     // config` read/write, or actual consumption of a persisted config
-    // value) are emitted unconditionally, before the command's durable
-    // result/error is handled: a failing experimental command must still
-    // tell the user it's experimental, not just a successful one.
+    // value) are emitted before the command's durable result or error, so a
+    // failing experimental command still says that it is experimental. An
+    // interrupted command returned above without them.
     output_result(output::notices::emit(output, &context.lifecycle))?;
     let outcome = result?;
     let code = app::exit_code(&outcome);

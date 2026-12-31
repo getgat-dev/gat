@@ -462,12 +462,6 @@ impl Drop for ProgressTask {
 /// calls `begin` again for the same logical task.
 pub trait ProgressReporter: Send + Sync {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask;
-
-    /// Clear every currently-active progress UI immediately, ahead of
-    /// rendering the final outcome -- so, even if a caller held
-    /// onto a task longer than necessary, transient output is guaranteed
-    /// gone before durable output is written.
-    fn finish_all(&self) {}
 }
 
 /// Runs `f` inside one progress task for `spec`, finishing the task when `f`
@@ -616,7 +610,6 @@ mod tests {
         handle.inc(1);
         handle.set_activity(ProgressActivity::WalkingDirectory);
         task.finish();
-        NoopProgress.finish_all();
     }
 
     #[test]
