@@ -4,14 +4,19 @@
 //! Everything one publication changes is staged and synced outside the live
 //! lock first, so readers, which take no lock, never see scratch files there
 //! and a failed write leaves the lock as it was. The staged files are then
-//! renamed into place, and only afterwards are emptied shards removed. An
-//! interruption can therefore leave extra rows but never loses a shard whose
-//! replacement did not land.
+//! renamed into place, and only afterwards are emptied shards removed.
+//!
+//! A flat lock changes in one rename. The renames of several shards are not
+//! atomic together: the state store puts the previous files back if one of
+//! them fails, but a process killed between them leaves some shards new and
+//! others old. A row moving between two rewritten shards can then be in
+//! both of them or in neither.
 
 use super::reshape::cleanup_completed_reshape;
 use super::{
     EvidenceRows, FullLockEvidence, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish,
-    clear_directory, corrupt_shard, create_private, no_follow_leaf_kind, shard,
+    clear_directory, corrupt_shard, create_private, no_follow_leaf_kind, read_shard_bytes, shard,
+    sync_directory,
 };
 use crate::atomic::{AtomicError, FinalizedFile, RepoLock};
 use crate::file_state::StatProof;
@@ -21,7 +26,7 @@ use crate::lock::{
 };
 use gat_core::lock::validated::OrderedEntries;
 use rayon::prelude::*;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The directory staging files for the live lock, outside `gat.lock/` but where
@@ -82,11 +87,20 @@ impl StagedShard {
     }
 
     pub(super) fn publish(self, path: &Path) -> Result<ShardEvidence> {
+        #[cfg(any(test, feature = "test-support"))]
+        publish_fault("publishing", &self.evidence.shard_id.to_string(), path)?;
         if let Some(file) = self.file {
             file.publish(path)?;
         }
         Ok(self.evidence)
     }
+}
+
+/// Fails once at the point [`gat_core::fault::armed`] names on this thread.
+#[cfg(any(test, feature = "test-support"))]
+fn publish_fault(operation: &'static str, name: &str, path: &Path) -> Result<()> {
+    gat_core::fault::hit(&format!("{operation} {name}"))
+        .map_err(|fault| LockError::io(operation, path, std::io::Error::other(fault)))
 }
 
 /// Render canonical digest-first rows. Reuse ordinary worker buffers, but
@@ -207,12 +221,8 @@ fn existing_content_proof(path: &Path, rendered: &str) -> Result<Option<StatProo
     if meta.len() != rendered.len() as u64 {
         return Ok(None);
     }
-    let observation = crate::file_state::coherent_observation(path, |_| {
-        #[cfg(any(test, feature = "test-support"))]
-        identity::race_test_hooks::fire_before_read(path);
-        std::fs::read_to_string(path).map_err(|source| LockError::io("reading", path, source))
-    })?;
-    Ok((observation.value == rendered).then_some(observation.proof))
+    let observation = crate::file_state::coherent_observation(path, |_| read_shard_bytes(path))?;
+    Ok((observation.value == rendered.as_bytes()).then_some(observation.proof))
 }
 
 /// Bytes buffered between a streamed lock document and its temp file.
@@ -515,20 +525,29 @@ impl SparsePublication {
     }
 
     /// Move every staged shard into place, then remove the emptied ones and
-    /// prune their directories.
+    /// prune their directories. On failure any of the shards can be changed.
     pub(crate) fn publish(mut self) -> Result<SparseShardPublish> {
-        // Removing the last shard would make a completed reshape record look
-        // interrupted. Retire such records while the live lock proves
-        // completion.
-        if !self.doomed.is_empty() {
+        let renamed_into = if self.doomed.is_empty() {
+            BTreeSet::new()
+        } else {
+            // Removing the last shard would make a completed reshape record
+            // look interrupted. Retire such records while the live lock
+            // proves completion.
             cleanup_completed_reshape(&self.root)?;
-        }
+            self.renamed_directories()
+        };
         let published = self
             .staged
             .into_par_iter()
             .map(|(file, staged)| staged.publish(&file))
             .collect::<Result<Vec<_>>>()?;
-        // A moved row must exist at its destination before its source goes.
+        // A moved row must be durable at its destination before its source
+        // goes, or a power loss could keep only the removal.
+        #[cfg(any(test, feature = "test-support"))]
+        publish_fault("syncing", "gat.lock", &self.root)?;
+        renamed_into
+            .par_iter()
+            .try_for_each(|directory| sync_directory(directory))?;
         for file in &self.doomed {
             shard::remove_file(file)?;
         }
@@ -539,6 +558,21 @@ impl SparsePublication {
             published,
             removed: self.removed,
         })
+    }
+
+    /// The directories whose entries lead to the files about to be renamed.
+    fn renamed_directories(&self) -> BTreeSet<PathBuf> {
+        let lock = self.root.join("gat.lock");
+        self.staged
+            .iter()
+            .filter(|(_, staged)| staged.file.is_some())
+            .flat_map(|(file, _)| {
+                file.ancestors()
+                    .skip(1)
+                    .take_while(|directory| directory.starts_with(&lock))
+            })
+            .map(Path::to_path_buf)
+            .collect()
     }
 }
 

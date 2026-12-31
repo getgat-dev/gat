@@ -135,6 +135,40 @@ fn a_failed_group_leaves_the_whole_lock_unchanged() {
     assert!(!tmp.path().join(".gat/lock-staging").exists());
 }
 
+#[test]
+fn an_emptied_shard_outlives_a_failure_to_sync_the_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = layout(tmp.path());
+    let levels = LockShardLevels::new(1).unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "source.bin", "a".repeat(64));
+    publish_complete_with_evidence(&repo, lock.ordered_entries(), levels).unwrap();
+    let source = LockShardId::for_path(&gp("source.bin"), levels);
+    let moved = entry("moved.bin", &"a".repeat(64));
+    let destination = LockShardId::for_path(&moved.path, levels);
+    assert_ne!(source, destination);
+    let rows = BTreeMap::from([(destination, vec![moved])]);
+
+    let _fault = gat_core::fault::armed("syncing gat.lock");
+    let touched = BTreeSet::from([source, destination]);
+    assert!(save_sparse_shards(&repo, &touched, &rows, &BTreeMap::new()).is_err());
+    let exists = |shard: LockShardId| tmp.path().join(shard.canonical().as_str()).exists();
+    assert!(exists(source) && exists(destination));
+
+    save_sparse_shards(&repo, &touched, &rows, &BTreeMap::new()).unwrap();
+    assert!(!exists(source) && exists(destination));
+}
+
+#[test]
+fn a_damaged_shard_of_the_same_length_is_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    let rendered = render_entries(&[entry("a.bin", &"a".repeat(64))]);
+    std::fs::write(&path, vec![0xff; rendered.len()]).unwrap();
+    publish_unless_unchanged(&path, &rendered, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rendered);
+}
+
 /// `.gat` can be a volume of its own, for example in a container.
 #[cfg(target_os = "linux")]
 #[test]
