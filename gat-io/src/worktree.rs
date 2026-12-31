@@ -574,6 +574,13 @@ pub enum WorktreeMutationError {
 /// A non-directory ancestor is reported as an obstruction before anything is
 /// staged; a directory at the destination is detected only when publishing
 /// fails, keeping the common case free of an extra `lstat`.
+#[cfg_attr(
+    windows,
+    expect(
+        clippy::needless_pass_by_ref_mut,
+        reason = "only Unix records link changes in the checkout"
+    )
+)]
 fn materialize(
     checkout: &mut WorktreeCheckout<'_>,
     objects_dir: &Path,

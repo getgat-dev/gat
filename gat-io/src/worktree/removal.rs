@@ -196,7 +196,7 @@ fn unlink(dest: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_fixture::{names, path};
+    use super::super::test_fixture::path;
     use super::super::{EntryKind, Retirement, WorktreeCheckout, WorktreeClient};
     use super::*;
     use gat_core::lexical_path::GatSubpath;
@@ -280,6 +280,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_directory_that_cannot_be_pruned_stays_behind_without_failing() {
+        use super::super::test_fixture::names;
         use std::os::unix::fs::PermissionsExt;
 
         if !test_support_git::permission_denial_is_enforced() {

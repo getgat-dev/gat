@@ -2,12 +2,13 @@
 
 use crate::test_harness::git_repo;
 use crate::test_harness::repository;
+#[cfg(unix)]
+use crate::workspace::sync::test_fixtures::preview;
 use crate::workspace::sync::test_fixtures::{
     both_policies, edit_preserving_stat, evict, ingest, materialized_paths, obstructed,
-    one_row_windows, preview, previewed_sync, set_strategy, sync, track, untrack,
+    one_row_windows, previewed_sync, scoped_to, set_strategy, sync, sync_or_preview_with_limits,
+    track, untrack,
 };
-#[cfg(unix)]
-use crate::workspace::sync::test_fixtures::{scoped_to, sync_or_preview_with_limits};
 use crate::workspace::sync::{Obstruction, SyncOptions};
 #[cfg(unix)]
 use crate::workspace::sync::{SyncErrorKind, WorktreePathFailureKind};

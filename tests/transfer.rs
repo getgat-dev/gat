@@ -846,9 +846,7 @@ fn pull_starts_an_earlier_download_while_later_local_reads_are_pending() {
 
     let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"remote").as_bytes());
     let (start, started) = std::sync::mpsc::channel();
-    // The file remote opens a canonical path, including the verbatim
-    // path prefix on Windows.
-    let object = std::fs::canonicalize(remote.path().join(storage::object_key_oid(&oid))).unwrap();
+    let object = remote.path().join(storage::object_key_oid(&oid));
     let _remote = gat_io::cache_race_test_hooks::install(object, move |_| start.send(()).unwrap());
     let _local = gat_io::cache_race_test_hooks::install(tmp.path().join("z.bin"), move |_| {
         started

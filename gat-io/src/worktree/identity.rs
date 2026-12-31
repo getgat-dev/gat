@@ -142,6 +142,14 @@ impl<'root> WorktreeCheckout<'root> {
     /// `selected` is already confined. Descend into `candidate` only for as
     /// long as its parents are the very same directories. An unrelated subtree
     /// may be inaccessible, unselected, or contain a symlink.
+    #[cfg_attr(
+        windows,
+        expect(
+            clippy::unused_self,
+            clippy::needless_pass_by_ref_mut,
+            reason = "only Unix has to look up and remember link names"
+        )
+    )]
     pub(super) fn same_physical_entry(
         &mut self,
         selected: &Path,
