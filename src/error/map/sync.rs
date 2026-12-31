@@ -1,16 +1,15 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    FilesystemFailureKind, GitIgnoreFailureKind, LockFailureKind,
-    SyncCacheFailureKind as CacheFailureKind, SyncError, SyncErrorKind,
-    SyncFileStateFailureKind as FileStateFailureKind,
+    FilesystemFailureKind, GitIgnoreFailureKind, SyncCacheFailureKind as CacheFailureKind,
+    SyncError, SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
 
 use super::super::{Diagnostic, Failure};
 use super::config::configuration_diagnostic;
-use super::repository::lock_diagnostic;
+use super::repository::{lock_diagnostic, repository_access_diagnostic};
 use super::{
     CACHE_UNAVAILABLE_SUMMARY, cache_in_use_diagnostic, cancelled, config_load_summary,
     filesystem_diagnostic, state_diagnostic,
@@ -153,14 +152,7 @@ pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
 fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnostic {
     match kind {
         MutationAuthorityFailureKind::Cancelled => cancelled("Operation cancelled"),
-        MutationAuthorityFailureKind::Lock(kind) => lock_diagnostic(kind),
-        MutationAuthorityFailureKind::RepositoryLocked => {
-            lock_diagnostic(&LockFailureKind::RepositoryLocked)
-        }
-        MutationAuthorityFailureKind::Filesystem(kind) => filesystem_diagnostic(
-            *kind,
-            "Could not confirm exclusive access to gat.lock for this sync",
-        ),
+        MutationAuthorityFailureKind::Access(kind) => repository_access_diagnostic(kind),
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
             configuration_diagnostic(kind, config_load_summary(*scope))
         }
@@ -217,6 +209,26 @@ mod tests {
                 format!("{:?}", direct.diagnostic())
             );
             assert!(!format!("{diagnostic:?}").contains("marker"));
+        }
+    }
+
+    #[test]
+    fn a_repository_lock_failure_reads_the_same_as_outside_reconciliation() {
+        for io_kind in [
+            std::io::ErrorKind::PermissionDenied,
+            std::io::ErrorKind::StorageFull,
+            std::io::ErrorKind::Other,
+        ] {
+            let failure: Failure = SyncError::from(AtomicError::DirectoryUnavailable {
+                path: PathBuf::from("private-lock-path-marker"),
+                source: std::io::Error::from(io_kind),
+            })
+            .into();
+            let direct =
+                repository_access_diagnostic(&gat_engine::RepositoryAccessFailureKind::Filesystem(
+                    FilesystemFailureKind::from(&std::io::Error::from(io_kind)),
+                ));
+            assert_eq!(format!("{:?}", failure.diagnostic()), format!("{direct:?}"));
         }
     }
 

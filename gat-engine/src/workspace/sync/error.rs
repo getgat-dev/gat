@@ -14,8 +14,12 @@ use gat_io::{WorktreeMutationError, WorktreePathError};
 pub type Result<T> = std::result::Result<T, SyncError>;
 
 use crate::gitignore::{GitIgnoreError, GitIgnoreFailureKind};
-use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
-use crate::repository_access::{classify_cache_filesystem, classify_io, classify_state};
+use crate::repository_access::{
+    FilesystemFailureKind, LockFailureKind, RepositoryAccessFailureKind, StateFailureKind,
+};
+use crate::repository_access::{
+    classify_atomic, classify_cache_filesystem, classify_io, classify_lock_kind, classify_state,
+};
 
 /// Semantic local-cache failure classes needed by root diagnostics.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +56,7 @@ pub enum FileStateFailureKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MutationAuthorityFailureKind {
     Cancelled,
-    Lock(LockFailureKind),
-    RepositoryLocked,
-    Filesystem(FilesystemFailureKind),
+    Access(RepositoryAccessFailureKind),
     Configuration(Option<ConfigScope>, crate::ConfigAccessFailureKind),
     /// The configuration was edited after the operation read it.
     ConfigurationChanged(ConfigScope),
@@ -179,31 +181,6 @@ pub struct FlushFailureComposite {
     pub flush_error: Box<SyncError>,
 }
 
-fn classify_atomic(source: &AtomicError) -> MutationAuthorityFailureKind {
-    use crate::repository_access::AtomicFailureKind;
-    match crate::repository_access::classify_atomic(source) {
-        AtomicFailureKind::Filesystem(kind) => MutationAuthorityFailureKind::Filesystem(kind),
-        AtomicFailureKind::RepositoryLocked => MutationAuthorityFailureKind::RepositoryLocked,
-    }
-}
-
-fn classify_access(
-    kind: &crate::repository_access::RepositoryAccessFailureKind,
-) -> MutationAuthorityFailureKind {
-    use crate::repository_access::RepositoryAccessFailureKind;
-    match kind {
-        RepositoryAccessFailureKind::Lock(kind) => MutationAuthorityFailureKind::Lock(kind.clone()),
-        RepositoryAccessFailureKind::Filesystem(kind) => {
-            MutationAuthorityFailureKind::Filesystem(*kind)
-        }
-        RepositoryAccessFailureKind::RepositoryLocked => {
-            MutationAuthorityFailureKind::RepositoryLocked
-        }
-    }
-}
-
-use crate::repository_access::classify_lock_kind as classify_lock;
-
 fn classify_cache_operation(source: &CacheError) -> SyncErrorKind {
     match source {
         CacheError::FileState(source) => classify_file_state(source, None),
@@ -315,10 +292,12 @@ fn classify_repository(
             MutationAuthorityFailureKind::ConfigurationChanged(*scope)
         }
         RepositoryError::PendingMount => MutationAuthorityFailureKind::MountPending,
-        RepositoryError::SettingLock { source } => classify_atomic(source),
-        RepositoryError::CurrentDirectory(source) => {
-            MutationAuthorityFailureKind::Filesystem(classify_io(source))
+        RepositoryError::SettingLock { source } => {
+            MutationAuthorityFailureKind::Access(classify_atomic(source).into())
         }
+        RepositoryError::CurrentDirectory(source) => MutationAuthorityFailureKind::Access(
+            RepositoryAccessFailureKind::Filesystem(classify_io(source)),
+        ),
         _ => MutationAuthorityFailureKind::Configuration(
             source.config_scope(),
             source.config_failure_kind(),
@@ -332,7 +311,9 @@ fn classify_mutation_authority(
     use crate::desired_revision::DesiredRevisionError;
 
     match source {
-        DesiredRevisionError::Access(source) => classify_access(source.kind()),
+        DesiredRevisionError::Access(source) => {
+            MutationAuthorityFailureKind::Access(source.kind().clone())
+        }
         DesiredRevisionError::Configuration(source) => classify_repository(source),
         DesiredRevisionError::Stale(_) => MutationAuthorityFailureKind::Conflict,
     }
@@ -346,7 +327,7 @@ impl From<LockError> for SyncError {
                 kind: WorktreePathFailureKind::InfrastructurePath,
                 path: path.clone(),
             },
-            source => SyncErrorKind::Lock(classify_lock(source)),
+            source => SyncErrorKind::Lock(classify_lock_kind(source)),
         };
         Self::new(kind, source)
     }
@@ -370,7 +351,9 @@ impl From<StateStoreError> for SyncError {
 
 impl From<AtomicError> for SyncError {
     fn from(source: AtomicError) -> Self {
-        let kind = SyncErrorKind::MutationAuthority(classify_atomic(&source));
+        let kind = SyncErrorKind::MutationAuthority(MutationAuthorityFailureKind::Access(
+            classify_atomic(&source).into(),
+        ));
         Self::new(kind, source)
     }
 }

@@ -261,7 +261,7 @@ mod tests {
             },
         ))
         .into();
-        assert_partial(&failure, "Could not confirm exclusive access to gat.lock");
+        assert_partial(&failure, "Could not acquire the repository lock");
         assert!(
             failure
                 .diagnostic()

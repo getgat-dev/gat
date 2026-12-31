@@ -482,7 +482,9 @@ fn concurrent_sync_attempts_do_not_corrupt_state() {
                 matches!(
                     error.kind(),
                     error::SyncErrorKind::MutationAuthority(
-                        error::MutationAuthorityFailureKind::RepositoryLocked
+                        error::MutationAuthorityFailureKind::Access(
+                            crate::RepositoryAccessFailureKind::RepositoryLocked
+                        )
                     )
                 ),
                 "unexpected sync failure: {error:?}"
