@@ -162,9 +162,10 @@ fn example_config_creation_is_inert() {
         .map(|line| line.strip_prefix("# ").expect("commented example line"))
         .collect::<Vec<_>>()
         .join("\n");
-    let example_path = tmp.path().join("example.yaml");
-    std::fs::write(&example_path, example).expect("write uncommented example");
-    let config = gat_engine::load_config_file(&example_path).expect("valid example config");
+    std::fs::write(tmp.path().join("gat.yaml"), example).expect("write uncommented example");
+    let config = repo
+        .load_config_scoped(gat_core::config::ConfigScope::Project)
+        .expect("valid example config");
     assert!(config.remotes.default.is_none());
     assert_eq!(
         config.remotes.by_name["origin"].url.as_template_str(),

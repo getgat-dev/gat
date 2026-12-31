@@ -972,6 +972,7 @@ dependencies = [
  "gat",
  "gat-core",
  "gat-engine",
+ "gat-io",
  "serde_json",
  "tempfile",
 ]

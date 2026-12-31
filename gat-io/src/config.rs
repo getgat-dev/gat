@@ -7,10 +7,6 @@
 //! value-level parsing -- lives in [`gat_core::config`]; see its module
 //! docs for the layering rules (global/project/local,
 //! [`Config::merge_layers`]).
-//!
-//! Higher layers delegate through [`ConfigStore`] and reuse
-//! [`crate::atomic::write_atomic`]
-//! without duplicating decode/encode logic.
 
 mod decode;
 
@@ -179,12 +175,10 @@ const fn default_version() -> u32 {
 }
 
 /// The I/O-owned `gat.yaml` persistence façade: owns scoped config-file
-/// decoding/encoding, directory creation (via
-/// [`crate::atomic::write_atomic`]), and atomic publication. Holds no
-/// state of its own. Repository-owned operations accept a
-/// [`RepositoryLayout`] and semantic scope, while explicit paths remain
-/// available for standalone config-document protocols. Config-layer merging
-/// remains the engine's responsibility.
+/// decoding/encoding, directory creation and atomic publication. Holds no
+/// state of its own. Every document is addressed by a [`RepositoryLayout`]
+/// and semantic scope. Config-layer merging remains the engine's
+/// responsibility.
 #[derive(Debug, Clone, Copy)]
 pub struct ConfigStore;
 
@@ -285,8 +279,7 @@ impl ConfigStore {
         scope: ConfigScope,
         global_config_dir: Option<&Path>,
     ) -> std::result::Result<Config, ScopedConfigError> {
-        let path = layout.scoped_config_path(scope, global_config_dir)?;
-        Ok(Self::load_file(&path)?)
+        Self::capture_scope(layout, scope, global_config_dir).map(|(config, _)| config)
     }
 
     /// Writes one repository-owned `gat.yaml` scope without exposing its path.
@@ -364,18 +357,6 @@ impl ConfigStore {
         Ok(crate::atomic::write_atomic_if_absent(&path, &contents)?)
     }
 
-    /// Reads a `gat.yaml` from an arbitrary path (defaults if missing).
-    /// Used for explicit standalone documents and source-repository
-    /// inspection where no current-repository layout exists. Repository-owned
-    /// scoped access goes through [`Self::capture_scope`].
-    pub fn load_file(path: &Path) -> std::result::Result<Config, ConfigError> {
-        read_optional(path)?
-            .as_deref()
-            .map(|bytes| Self::decode(path, bytes))
-            .transpose()
-            .map(Option::unwrap_or_default)
-    }
-
     pub(crate) fn decode(path: &Path, bytes: &[u8]) -> std::result::Result<Config, ConfigError> {
         let invalid = |problem, location, source| ConfigError::Invalid {
             path: path.to_path_buf(),
@@ -433,15 +414,7 @@ impl ConfigStore {
         Ok(config)
     }
 
-    /// Encodes `cfg` as YAML and publishes it atomically at `path`,
-    /// always writing the current [`CONFIG_VERSION`]. Parent-directory
-    /// creation is handled by [`crate::atomic::write_atomic`] itself.
-    pub fn save_file(path: &Path, cfg: &Config) -> std::result::Result<(), ConfigWriteError> {
-        let serialized = Self::serialize(path, cfg)?;
-        crate::atomic::write_atomic(path, &serialized)?;
-        Ok(())
-    }
-
+    /// Encodes `cfg` as YAML in the current [`CONFIG_VERSION`].
     fn serialize(path: &Path, cfg: &Config) -> Result<String, ConfigWriteError> {
         let document = ConfigDocument {
             version: CONFIG_VERSION,
@@ -484,6 +457,25 @@ fn link_target(path: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// The layout whose project configuration is the `gat.yaml` at `path`.
+    fn layout_of(path: &Path) -> RepositoryLayout {
+        let layout = RepositoryLayout::at(path.parent().unwrap().to_path_buf());
+        assert_eq!(layout.config_path(), path);
+        layout
+    }
+
+    fn load(path: &Path) -> Result<Config, ConfigError> {
+        let layout = layout_of(path);
+        ConfigStore::load_scope(&layout, ConfigScope::Project, None).map_err(|error| match error {
+            ScopedConfigError::Read(error) => error,
+            ScopedConfigError::Layout(error) => panic!("{error}"),
+        })
+    }
+
+    fn save(path: &Path, config: &Config) {
+        ConfigStore::save_scope(&layout_of(path), ConfigScope::Project, None, config).unwrap();
+    }
+
     fn gp(path: &str) -> gat_core::lexical_path::GatPath {
         gat_core::lexical_path::GatPath::parse_canonical(path).unwrap()
     }
@@ -496,9 +488,9 @@ mod tests {
     }
 
     #[test]
-    fn load_file_of_a_nonexistent_path_returns_the_default_config() {
+    fn loading_a_nonexistent_path_returns_the_default_config() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = ConfigStore::load_file(&dir.path().join("gat.yaml")).unwrap();
+        let cfg = load(&dir.path().join("gat.yaml")).unwrap();
         assert_eq!(cfg, Config::default());
     }
 
@@ -523,7 +515,7 @@ mod tests {
             ),
         ] {
             std::fs::write(&path, format!("remotes:\n  origin: {remote}\n")).unwrap();
-            assert_eq!(problem(ConfigStore::load_file(&path)), expected);
+            assert_eq!(problem(load(&path)), expected);
         }
     }
 
@@ -533,7 +525,7 @@ mod tests {
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, "gc:\n  repository_concurrency: 4\n").unwrap();
         assert_eq!(
-            problem(ConfigStore::load_file(&path)),
+            problem(load(&path)),
             ConfigDocumentProblem::UnknownKey(ConfigKeyPath::from_keys(["gc"]))
         );
     }
@@ -547,31 +539,31 @@ mod tests {
             "remotes:\n  default: origin\n  origin:\n    url: file:///storage\n",
         )
         .unwrap();
-        let config = ConfigStore::load_file(&path).unwrap();
+        let config = load(&path).unwrap();
         assert_eq!(config.remotes.default.as_ref().unwrap().as_str(), "origin");
         assert_eq!(
             config.remotes.by_name["origin"].url.as_template_str(),
             "file:///storage"
         );
-        ConfigStore::save_file(&path, &config).unwrap();
-        assert_eq!(ConfigStore::load_file(&path).unwrap(), config);
+        save(&path, &config);
+        assert_eq!(load(&path).unwrap(), config);
     }
 
     #[test]
-    fn load_file_reports_unreadable_when_the_path_is_a_directory_not_a_file() {
+    fn loading_reports_unreadable_when_the_path_is_a_directory_not_a_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::create_dir(&path).unwrap();
-        let err = ConfigStore::load_file(&path).unwrap_err();
+        let err = load(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Unreadable { .. }));
     }
 
     #[test]
-    fn load_file_reports_invalid_syntax_on_malformed_yaml() {
+    fn loading_reports_invalid_syntax_on_malformed_yaml() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"not: [valid").unwrap();
-        let err = ConfigStore::load_file(&path).unwrap_err();
+        let err = load(&path).unwrap_err();
         let ConfigError::Invalid {
             problem: ConfigDocumentProblem::InvalidYaml,
             location: Some(location),
@@ -589,12 +581,12 @@ mod tests {
     }
 
     #[test]
-    fn load_file_reports_invalid_utf8_without_attempting_yaml_parsing() {
+    fn loading_reports_invalid_utf8_without_attempting_yaml_parsing() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"version: 1\n\xff").unwrap();
 
-        let err = ConfigStore::load_file(&path).unwrap_err();
+        let err = load(&path).unwrap_err();
 
         assert!(matches!(
             err,
@@ -607,12 +599,12 @@ mod tests {
     }
 
     #[test]
-    fn load_file_reports_unsupported_version_with_the_found_and_expected_numbers() {
+    fn loading_reports_unsupported_version_with_the_found_and_expected_numbers() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"version: 999\n").unwrap();
         assert_eq!(
-            problem(ConfigStore::load_file(&path)),
+            problem(load(&path)),
             ConfigDocumentProblem::UnsupportedVersion {
                 found: 999,
                 expected: CONFIG_VERSION
@@ -651,16 +643,16 @@ mod tests {
     }
 
     #[test]
-    fn load_file_accepts_a_missing_version_and_returns_only_semantic_config() {
+    fn loading_accepts_a_missing_version_and_returns_only_semantic_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(&path, b"sync:\n  auto_fetch: true\n").unwrap();
-        let cfg = ConfigStore::load_file(&path).unwrap();
+        let cfg = load(&path).unwrap();
         assert!(cfg.sync.auto_fetch());
     }
 
     #[test]
-    fn load_file_rejects_a_mount_target_of_the_repository_root() {
+    fn loading_rejects_a_mount_target_of_the_repository_root() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(
@@ -674,7 +666,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = ConfigStore::load_file(&path).unwrap_err();
+        let err = load(&path).unwrap_err();
         let ConfigError::Invalid {
             path: error_path,
             problem,
@@ -695,7 +687,7 @@ mod tests {
     }
 
     #[test]
-    fn load_file_canonicalizes_redundant_route_path_spellings() {
+    fn loading_canonicalizes_redundant_route_path_spellings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(
@@ -707,7 +699,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cfg = ConfigStore::load_file(&path).unwrap();
+        let cfg = load(&path).unwrap();
         assert_eq!(
             cfg.routes.by_name.get("vendor").unwrap().path,
             gp("vendor/models")
@@ -728,7 +720,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cfg = ConfigStore::load_file(&path).unwrap();
+        let cfg = load(&path).unwrap();
         assert!(matches!(
             cfg.routes.validate_effective(),
             Err(gat_core::config::RouteConflict { .. })
@@ -736,7 +728,7 @@ mod tests {
     }
 
     #[test]
-    fn load_file_rejects_invalid_hand_authored_route_paths() {
+    fn loading_rejects_invalid_hand_authored_route_paths() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(
@@ -748,7 +740,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            problem(ConfigStore::load_file(&path)),
+            problem(load(&path)),
             ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys([
                 "routes", "models", "path"
             ]))
@@ -756,7 +748,7 @@ mod tests {
     }
 
     #[test]
-    fn load_file_rejects_a_hand_authored_reserved_star_route_name() {
+    fn loading_rejects_a_hand_authored_reserved_star_route_name() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(
@@ -768,7 +760,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let err = ConfigStore::load_file(&path).unwrap_err();
+        let err = load(&path).unwrap_err();
         let ConfigError::Invalid {
             problem,
             source: Some(ConfigDecodeError::ReservedRouteName),
@@ -784,7 +776,7 @@ mod tests {
     }
 
     #[test]
-    fn load_file_accepts_ordinary_route_names_and_preserves_segment_precedence() {
+    fn loading_accepts_ordinary_route_names_and_preserves_segment_precedence() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         std::fs::write(
@@ -797,7 +789,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let cfg = ConfigStore::load_file(&path).unwrap();
+        let cfg = load(&path).unwrap();
         assert!(cfg.routes.validate_effective().is_ok());
         let (name, route) = cfg
             .routes
@@ -808,16 +800,16 @@ mod tests {
     }
 
     #[test]
-    fn save_file_then_load_file_round_trips_and_writes_the_current_version() {
+    fn saving_then_loading_round_trips_and_writes_the_current_version() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
         let cfg = Config::default();
-        ConfigStore::save_file(&path, &cfg).unwrap();
+        save(&path, &cfg);
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
             format!("version: {CONFIG_VERSION}\n")
         );
-        let loaded = ConfigStore::load_file(&path).unwrap();
+        let loaded = load(&path).unwrap();
         assert_eq!(loaded, cfg);
     }
 
@@ -840,14 +832,14 @@ mod tests {
             ),
         ] {
             std::fs::write(&path, input).unwrap();
-            let config = ConfigStore::load_file(&path).unwrap();
-            ConfigStore::save_file(&path, &config).unwrap();
+            let config = load(&path).unwrap();
+            save(&path, &config);
             let saved: yaml_serde::Value =
                 yaml_serde::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             let expected: yaml_serde::Value =
                 yaml_serde::from_str(&format!("version: {CONFIG_VERSION}\n{expected}")).unwrap();
             assert_eq!(saved, expected);
-            assert_eq!(ConfigStore::load_file(&path).unwrap(), config);
+            assert_eq!(load(&path).unwrap(), config);
         }
     }
 
@@ -859,8 +851,8 @@ mod tests {
         let path = dir.path().join("gat.yaml");
         let document = format!("version: {CONFIG_VERSION}\n{CANONICAL_BODY}");
         std::fs::write(&path, &document).unwrap();
-        let config = ConfigStore::load_file(&path).unwrap();
-        ConfigStore::save_file(&path, &config).unwrap();
+        let config = load(&path).unwrap();
+        save(&path, &config);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), document);
     }
 
@@ -918,10 +910,10 @@ git:
 ";
 
     #[test]
-    fn save_file_creates_missing_parent_directories() {
+    fn saving_creates_missing_parent_directories() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("dir").join("gat.yaml");
-        ConfigStore::save_file(&path, &Config::default()).unwrap();
+        save(&path, &Config::default());
         assert!(path.is_file());
     }
 
@@ -942,14 +934,14 @@ git:
             symlink("gat.yaml", dotfiles.join("alias.yaml")).unwrap();
             let link = home.join("gat.yaml");
             symlink("../dotfiles/alias.yaml", &link).unwrap();
-            let mut config = ConfigStore::load_file(&link).unwrap();
+            let mut config = load(&link).unwrap();
             config.sync.auto_fetch = Some(true);
             let layout = RepositoryLayout::at(dir.path().join("repository"));
             ConfigStore::save_scope(&layout, ConfigScope::Global, Some(&home), &config).unwrap();
             assert!(link.is_symlink());
             assert!(dotfiles.join("alias.yaml").is_symlink());
             assert!(!target.is_symlink());
-            assert_eq!(ConfigStore::load_file(&target).unwrap(), config);
+            assert_eq!(load(&target).unwrap(), config);
         }
     }
 
@@ -970,7 +962,7 @@ git:
             ConfigStore::save_scope(&layout, scope, None, &config).unwrap();
 
             assert!(!path.is_symlink());
-            assert_eq!(ConfigStore::load_file(&path).unwrap(), config);
+            assert_eq!(load(&path).unwrap(), config);
             assert_eq!(std::fs::read(&outside).unwrap(), b"version: 1\n");
         }
     }

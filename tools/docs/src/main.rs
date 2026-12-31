@@ -16,8 +16,8 @@ use command_docs::{COMMAND_DOCS, CommandDoc, CommandExample};
 use gat::cli;
 use gat::lifecycle;
 use gat_core::config::{
-    self, CacheConfig, Config, GitConfig, LockConfig, MountConfig, MountsConfig, RemotesConfig,
-    SyncConfig,
+    self, CacheConfig, Config, ConfigScope, GitConfig, LockConfig, MountConfig, MountsConfig,
+    RemotesConfig, SyncConfig,
 };
 use gat_core::config_keys::{
     ConfigDefault, ConfigDocValue, ConfigElementSpec, ConfigFieldSpec, ConfigPath, ConfigSection,
@@ -27,6 +27,7 @@ use gat_core::config_keys::{
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git_location::GitLocationSpec;
 use gat_core::name::{MountName, RemoteName, RouteName};
+use gat_io::{ConfigStore, RepositoryLayout};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -705,10 +706,13 @@ fn typical_config() -> Config {
 
 fn validated_yaml(config: &Config) -> Result<String> {
     let temp = tempfile::tempdir().context("create temporary config directory")?;
-    let path = temp.path().join("gat.yaml");
-    gat_engine::save_config_file(&path, config).context("serialize example config")?;
-    let yaml = fs::read_to_string(&path).context("read serialized example config")?;
-    let parsed = gat_engine::load_config_file(&path).context("parse serialized example config")?;
+    let layout = RepositoryLayout::at(temp.path().to_path_buf());
+    let scope = ConfigScope::Project;
+    ConfigStore::save_scope(&layout, scope, None, config).context("serialize example config")?;
+    let yaml = fs::read_to_string(temp.path().join("gat.yaml"))
+        .context("read serialized example config")?;
+    let (parsed, _) = ConfigStore::capture_scope(&layout, scope, None)
+        .context("parse serialized example config")?;
     if parsed != *config {
         bail!("configuration example did not round-trip");
     }

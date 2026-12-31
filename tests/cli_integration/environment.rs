@@ -341,7 +341,9 @@ fn list_overrides_and_masked_writes_report_the_effective_environment_source() {
     let output = common::stderr(&write);
     assert!(output.contains("GAT_SYNC_AUTO_FETCH"), "{output}");
     assert!(output.contains("overridden"), "{output}");
-    let stored = gat_engine::load_config_file(&repo.path().join("gat.yaml")).unwrap();
+    let stored = test_support::repository(repo.path())
+        .load_config_scoped(gat_core::config::ConfigScope::Project)
+        .unwrap();
     assert_eq!(stored.sync.auto_fetch, Some(false));
     assert!(stored.git.ignore_patterns.is_none());
 }

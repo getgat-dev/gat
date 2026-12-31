@@ -12,6 +12,7 @@ path = "src/main.rs"
 gat.workspace = true
 gat-core.workspace = true
 gat-engine.workspace = true
+gat-io.workspace = true
 anyhow.workspace = true
 clap = { workspace = true, features = ["derive", "wrap_help"] }
 serde_json.workspace = true

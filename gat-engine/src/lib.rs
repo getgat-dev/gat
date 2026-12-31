@@ -36,7 +36,6 @@
 
 mod cache_session;
 mod compare;
-mod config_file;
 mod desired_operation;
 mod desired_revision;
 mod desired_view;
@@ -74,9 +73,6 @@ pub use gat_io::{
 
 pub use compare::{
     ChangedRow, CompareError, CompareErrorKind, CurrentComparison, RowChange, Unchanged,
-};
-pub use config_file::{
-    ConfigFileLoadError, ConfigFileSaveError, load as load_config_file, save as save_config_file,
 };
 pub use desired_operation::{DesiredOperation, SelectionOperation};
 pub use desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
