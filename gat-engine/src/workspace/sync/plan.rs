@@ -814,9 +814,9 @@ pub(super) fn plan_paths_into_sink(
 
 /// The streaming desired/materialized merge. Both cursors yield rows in
 /// strictly increasing path order; `next_prior` yields `None` once exhausted
-/// or when no materialized state exists. Only selected entries entering
-/// the bounded planning windows need owned paths. `dirty_only` leaves out
-/// rows whose recorded content is already the desired one.
+/// or when no materialized state exists. Both yield owned rows, but only one
+/// planning window of them is retained. `dirty_only` leaves out rows whose
+/// recorded content is already the desired one.
 fn merge_desired_with_prior(
     repo: &Repo,
     dirty_only: bool,
