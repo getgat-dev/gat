@@ -4,7 +4,7 @@ use super::super::super::{Diagnostic, Failure};
 use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_core::lexical_path::GatPath;
-use gat_engine::{RemoteSessionError, TransferRoute};
+use gat_engine::{RemoteOpenError, TransferRoute};
 
 /// The selected remote could not be opened, including its readiness check: the
 /// classified open failure becomes a detail of the transfer's own summary. The
@@ -13,20 +13,17 @@ use gat_engine::{RemoteSessionError, TransferRoute};
 fn remote_open(
     remote_name: &str,
     route: Option<&TransferRoute>,
-    source: &RemoteSessionError,
+    source: &RemoteOpenError,
 ) -> Failure {
-    match source {
-        RemoteSessionError::Identity(identity) => (*identity).into(),
-        // The open failure's subject (the redacted endpoint or the offending
-        // variable) and hints stay.
-        RemoteSessionError::Open { source } => Failure::new(
-            remote_open_diagnostic(source.kind(), source.template()).reframe(remote_action(
-                "Could not open ",
-                remote_name,
-                route,
-            )),
-        ),
-    }
+    // The open failure's subject (the redacted endpoint or the offending
+    // variable) and hints stay.
+    Failure::new(
+        remote_open_diagnostic(source.kind(), source.template()).reframe(remote_action(
+            "Could not open ",
+            remote_name,
+            route,
+        )),
+    )
 }
 
 /// A failure about the object that `path` selected.
@@ -85,7 +82,7 @@ impl From<gat_command::TransferSetupError> for Failure {
             TransferSetupError::History(source) => source.into(),
             TransferSetupError::Lock(source) => source.into(),
             TransferSetupError::RemoteCatalog(source) => source.into(),
-            TransferSetupError::RemoteSession(source) => source.into(),
+            TransferSetupError::RemoteOpen(source) => source.into(),
             TransferSetupError::MissingRemoteConfig(source) => source.into(),
         }
     }
@@ -183,7 +180,6 @@ fn cache_failure(error: &gat_engine::TransferCacheError) -> Failure {
 pub(in crate::error::map) fn receive_failure(err: &gat_engine::ReceiveError) -> Failure {
     use gat_engine::{ReceiveError, RemoteErrorClass};
     match err {
-        ReceiveError::Identity(source) => (*source).into(),
         ReceiveError::Cancelled => cancelled(),
         ReceiveError::RemoteOpen {
             remote_name,
@@ -310,7 +306,6 @@ impl From<gat_engine::RemotePresenceError> for Failure {
     fn from(err: gat_engine::RemotePresenceError) -> Self {
         use gat_engine::RemotePresenceError;
         match &err {
-            RemotePresenceError::Identity(source) => (*source).into(),
             RemotePresenceError::Cancelled => cancelled(),
             RemotePresenceError::RemoteOpen {
                 remote_name,
@@ -454,14 +449,14 @@ mod tests {
 
     #[test]
     fn remote_open_uses_the_engine_classification_and_retains_transfer_context() {
-        let source = gat_engine::test_support::remote_session_error_for_test(
+        let source = gat_engine::test_support::remote_open_error_for_test(
             "unsupported://host/path?token=SYNTHETIC-SECRET",
         );
         let err = gat_engine::ReceiveError::RemoteOpen {
             remote_name: "origin".into(),
             route: None,
             path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source,
+            source: Box::new(source),
         };
 
         let failure: Failure = err.into();
@@ -485,22 +480,6 @@ mod tests {
         for text in [diagnostic.summary(), &detail, &diagnostic.hints().join(" ")] {
             assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");
         }
-    }
-
-    #[test]
-    fn remote_open_identity_failure_uses_the_identity_mapping() {
-        let identity = gat_engine::RemoteIdentityError::ForeignOwner;
-        let failure: Failure = gat_engine::RemotePresenceError::RemoteOpen {
-            remote_name: "origin".into(),
-            route: None,
-            path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source: Box::new(gat_engine::RemoteSessionError::Identity(identity)),
-        }
-        .into();
-        assert_eq!(
-            failure.diagnostic().summary(),
-            Failure::from(identity).diagnostic().summary()
-        );
     }
 
     #[test]

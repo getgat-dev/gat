@@ -1,17 +1,13 @@
 //! `Failure` mapping for `gat_command::RemoteError`.
 
 use super::super::super::{Diagnostic, Failure};
-use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::RemoteError;
 
 impl From<RemoteError> for Failure {
     fn from(err: RemoteError) -> Self {
         match err {
-            RemoteError::ValidateUrl(ref source) => {
-                let diagnostic = remote_open_diagnostic(source.kind(), source.template());
-                Self::new(diagnostic)
-            }
+            RemoteError::ValidateUrl(source) => source.into(),
             RemoteError::DefaultWouldDangle { name, chosen_in } => Self::new(
                 Diagnostic::new("Removal would leave the default remote undefined")
                     .with_subject(UserLine::identifier(name.as_str()))

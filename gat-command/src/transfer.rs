@@ -4,10 +4,7 @@
 use gat_core::history::HistorySelection;
 use gat_core::name::RemoteName;
 use gat_core::progress::ProgressUnit;
-use gat_engine::{
-    Operation, RemoteCatalogError, RemoteIdentityError, RemoteSessionError,
-    UnknownRemoteOverrideError,
-};
+use gat_engine::{Operation, RemoteCatalogError, RemoteOpenError, UnknownRemoteOverrideError};
 
 /// Which objects `push`, `fetch`, `pull`, and remote status select, and
 /// which remote serves them.
@@ -50,7 +47,7 @@ pub enum TransferSetupError {
     #[error(transparent)]
     RemoteCatalog(#[from] RemoteCatalogError),
     #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
+    RemoteOpen(#[from] RemoteOpenError),
     #[error(transparent)]
     MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
 }
@@ -61,17 +58,7 @@ impl TransferSetupError {
     #[must_use]
     pub const fn is_remote_failure(&self) -> bool {
         match self {
-            Self::RemoteCatalog(error) => match error {
-                RemoteCatalogError::UnknownDefault { .. }
-                | RemoteCatalogError::NoRemoteConfigured
-                | RemoteCatalogError::UnknownOverride(_) => true,
-                RemoteCatalogError::Identity(_) => false,
-            },
-            Self::RemoteSession(error) => match error {
-                RemoteSessionError::Open { .. } => true,
-                RemoteSessionError::Identity(_) => false,
-            },
-            Self::MissingRemoteConfig(_) => true,
+            Self::RemoteCatalog(_) | Self::RemoteOpen(_) | Self::MissingRemoteConfig(_) => true,
             Self::Repository(_)
             | Self::Acquisition(_)
             | Self::DesiredState(_)
@@ -95,12 +82,6 @@ impl From<gat_engine::RepoSnapshotError> for TransferSetupError {
 
 impl From<UnknownRemoteOverrideError> for TransferSetupError {
     fn from(error: UnknownRemoteOverrideError) -> Self {
-        Self::RemoteCatalog(error.into())
-    }
-}
-
-impl From<RemoteIdentityError> for TransferSetupError {
-    fn from(error: RemoteIdentityError) -> Self {
         Self::RemoteCatalog(error.into())
     }
 }

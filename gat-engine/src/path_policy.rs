@@ -52,8 +52,6 @@ pub enum PathPolicyError {
     Mounts(#[from] gat_core::config::MountTargetOverlap),
     #[error(transparent)]
     Routes(#[from] gat_core::config::RouteConflict),
-    #[error(transparent)]
-    Identity(#[from] super::remote_catalog::RemoteIdentityError),
     /// A configured route names a remote that isn't in `remotes.by_name`.
     #[error(
         "route `{route_name}` (`{route_path}`) names remote `{remote}`, which is not configured"
@@ -326,7 +324,7 @@ impl EffectivePathPolicy {
         test_support::record_policy_compilation();
         config.routes.validate_effective()?;
         let route_identities =
-            super::remote_catalog::IdentityRange::allocate(config.routes.by_name.len())?;
+            super::remote_catalog::IdentityRange::allocate(config.routes.by_name.len());
         let mounts = MountOwnership::new(&config.mounts)?;
         let mut routes = HashMap::with_capacity(config.routes.by_name.len());
         let mut route_descriptors = Vec::with_capacity(config.routes.by_name.len());
@@ -356,29 +354,14 @@ impl EffectivePathPolicy {
 
     /// The route that selected `remote`, if any.
     ///
-    /// # Errors
-    ///
-    /// Fails if another policy resolved `remote`, even where both name the
-    /// route alike.
-    pub fn route(
-        &self,
-        remote: &ResolvedRemote,
-    ) -> std::result::Result<Option<&TransferRoute>, super::remote_catalog::RemoteIdentityError>
-    {
+    /// # Panics
+    /// If a route of another policy selected `remote`, even where both name
+    /// the route alike.
+    #[must_use]
+    pub fn route(&self, remote: &ResolvedRemote) -> Option<&TransferRoute> {
         remote
             .route
-            .map(|id| {
-                let index = self.route_identities.index(id.0)?;
-                Ok(&self.route_descriptors[index])
-            })
-            .transpose()
-    }
-
-    pub(crate) fn validate_remote(
-        &self,
-        remote: &ResolvedRemote,
-    ) -> std::result::Result<(), super::remote_catalog::RemoteIdentityError> {
-        self.route(remote).map(drop)
+            .map(|id| &self.route_descriptors[self.route_identities.index(id.0)])
     }
 
     /// The mount that owns `path` (equal to, or nested beneath, its target),
@@ -490,7 +473,8 @@ mod tests {
     }
 
     #[test]
-    fn route_names_reject_another_policy_even_with_the_same_catalog() {
+    #[should_panic(expected = "belongs to another catalog or policy")]
+    fn a_route_never_resolves_in_another_policy_of_the_same_catalog() {
         let (first, catalog) = policy_with_routes(&[("data", "bulk")], None);
         let remote = first.resolved_remote_for_path(&gp("data/file")).unwrap();
         let mut config = Config::default();
@@ -502,11 +486,8 @@ mod tests {
             },
         );
         let second = EffectivePathPolicy::from_config(&config, &catalog).unwrap();
-        assert_eq!(
-            second.route(&remote),
-            Err(super::super::remote_catalog::RemoteIdentityError::ForeignOwner)
-        );
-        assert_eq!(first.route(&remote).unwrap().unwrap().name.as_str(), "data");
+        assert_eq!(first.route(&remote).unwrap().name.as_str(), "data");
+        let _ = second.route(&remote);
     }
 
     #[test]
@@ -558,7 +539,7 @@ mod tests {
             .unwrap();
         assert_eq!(routed.id, catalog.id_of(&rn("bulk")).unwrap());
         assert_eq!(&*catalog.name(routed.id), "bulk");
-        let route = policy.route(&routed).unwrap().unwrap();
+        let route = policy.route(&routed).unwrap();
         assert_eq!(
             (&route.name, &route.path),
             (&"vendor".into(), &gp("vendor"))
@@ -566,11 +547,11 @@ mod tests {
 
         let defaulted = policy.resolved_remote_for_path(&gp("other/a.bin")).unwrap();
         assert_eq!(defaulted.id, catalog.id_of(&rn("origin")).unwrap());
-        assert_eq!(policy.route(&defaulted).unwrap(), None);
+        assert_eq!(policy.route(&defaulted), None);
 
         let overridden = ResolvedRemote::for_override(&catalog, &rn("origin")).unwrap();
         assert_eq!(overridden.id, defaulted.id);
-        assert_eq!(policy.route(&overridden).unwrap(), None);
+        assert_eq!(policy.route(&overridden), None);
     }
 
     /// An explicit `--remote` override naming a

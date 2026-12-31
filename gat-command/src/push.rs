@@ -226,8 +226,7 @@ pub fn push_with_desired_operation(
     let skipped = first_skips(published.skipped);
     let mut destinations = BTreeMap::new();
     for (id, counts) in published.destinations {
-        let name = catalog.remote_name(id)?;
-        destinations.insert(name, counts);
+        destinations.insert(catalog.remote_name(id), counts);
     }
     Ok(PushOutcome {
         scope,

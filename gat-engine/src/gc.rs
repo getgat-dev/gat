@@ -174,7 +174,7 @@ pub enum GcError {
     #[error(transparent)]
     Lock(#[from] gat_core::lock::LockDomainError),
     #[error("could not initialize remote for garbage collection")]
-    RemoteOpen(#[source] crate::remote_session::RemoteSessionError),
+    RemoteOpen(#[source] crate::RemoteOpenError),
     #[error("remote deletion requires explicit unsafe acknowledgement")]
     RemoteDeletionRequiresUnsafe { name: RemoteName },
     #[error(transparent)]

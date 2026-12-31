@@ -206,9 +206,9 @@ mod tests {
                 remote_name: "origin".into(),
                 route: None,
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
-                source: gat_engine::test_support::remote_session_error_for_test(
+                source: Box::new(gat_engine::test_support::remote_open_error_for_test(
                     "unsupported://host/path?token=SECRET",
-                ),
+                )),
             },
         ));
         assert_eq!(

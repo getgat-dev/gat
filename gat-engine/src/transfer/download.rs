@@ -224,13 +224,7 @@ impl<'op> Pipeline<'op> {
         }
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_admission(self.in_flight.len());
-        match self
-            .services
-            .validate_remote(&self.in_flight.get(index).remote)
-        {
-            Ok(()) => self.unverified.push(index),
-            Err(error) => self.record_error(index, ReceiveError::Identity(error)),
-        }
+        self.unverified.push(index);
         let flush = self
             .in_flight
             .take_shared_window(self.services.limits.transfer.in_flight);

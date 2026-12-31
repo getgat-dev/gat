@@ -9,65 +9,21 @@
 
 use super::remote_catalog::{RemoteCatalog, RemoteId};
 use super::remote_executor::RemoteExecutor;
+use super::remote_open::RemoteOpenError;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use std::collections::HashMap;
-use std::sync::Arc;
-
-/// Everything opening or reusing a remote operator can fail with, without
-/// exposing the physical remote implementation above the engine boundary.
-#[derive(Clone, Debug)]
-pub enum RemoteSessionError {
-    Identity(crate::RemoteIdentityError),
-    Open {
-        source: Arc<crate::remote_open::RemoteOpenError>,
-    },
-}
-
-impl RemoteSessionError {
-    /// Original endpoint template, retained without environment expansion.
-    #[must_use]
-    pub fn template(&self) -> Option<&gat_core::endpoint::RemoteUrlTemplate> {
-        match self {
-            Self::Open { source } => Some(source.template()),
-            Self::Identity(_) => None,
-        }
-    }
-
-    #[must_use]
-    pub fn kind(&self) -> Option<&crate::remote_open::RemoteOpenFailureKind> {
-        match self {
-            Self::Open { source } => Some(source.kind()),
-            Self::Identity(_) => None,
-        }
-    }
-}
-
-impl std::fmt::Display for RemoteSessionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("could not open the operation's remote")
-    }
-}
-
-impl std::error::Error for RemoteSessionError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Open { source } => Some(source.as_ref()),
-            Self::Identity(source) => Some(source),
-        }
-    }
-}
 
 /// Cancellation belongs to the operation, so callers propagate it separately
 /// from remote failures that a best-effort transfer may ignore.
 #[derive(Clone, Debug)]
 pub(crate) enum OpenError {
     Cancelled,
-    Failed(RemoteSessionError),
+    Failed(RemoteOpenError),
 }
 
 #[cfg(any(test, feature = "test-support"))]
 impl OpenError {
-    pub(crate) fn expect_failure(self) -> RemoteSessionError {
+    pub(crate) fn expect_failure(self) -> RemoteOpenError {
         match self {
             Self::Failed(error) => error,
             Self::Cancelled => panic!("remote setup unexpectedly cancelled"),
@@ -150,8 +106,11 @@ impl RemoteSession {
     ///
     /// # Errors
     /// Returns [`OpenError::Cancelled`] if interrupted before or during setup.
-    /// Other failures identify a foreign catalog or a remembered open or
-    /// readiness failure.
+    /// Other failures are the open or readiness failure, a remembered one
+    /// included.
+    ///
+    /// # Panics
+    /// On the first open of `id`, if `catalog` did not assign it.
     pub(crate) fn open(
         &mut self,
         catalog: &RemoteCatalog,
@@ -159,9 +118,6 @@ impl RemoteSession {
         progress: &ProgressHandle,
         activity: &ProgressActivity,
     ) -> OpenResult<gat_io::RemoteClient> {
-        catalog
-            .validate_id(id)
-            .map_err(|error| OpenError::Failed(RemoteSessionError::Identity(error)))?;
         if self.executor.is_cancelled() {
             return Err(OpenError::Cancelled);
         }
@@ -216,13 +172,7 @@ impl RemoteSession {
         activity: &ProgressActivity,
     ) -> OpenResult<gat_io::RemoteClient> {
         let template = catalog.url(id);
-        let failed = |source| {
-            OpenError::Failed(RemoteSessionError::Open {
-                source: Arc::new(crate::remote_open::RemoteOpenError::from_io(
-                    template, source,
-                )),
-            })
-        };
+        let failed = |source| OpenError::Failed(RemoteOpenError::from_io(template, source));
         let client = gat_io::RemoteClient::open(
             template.as_template_str(),
             &self.executor.request_budget(),
@@ -252,21 +202,6 @@ impl RemoteSession {
         let result = tokio::runtime::Handle::current().block_on(self.executor.cancellable(check));
         progress.set_activity(activity.clone());
         result.map_err(|()| OpenError::Cancelled)
-    }
-
-    pub(crate) fn validate(
-        catalog: &RemoteCatalog,
-        id: RemoteId,
-        resolver: &gat_io::TemplateResolver,
-    ) -> Result<(), RemoteSessionError> {
-        catalog
-            .validate_id(id)
-            .map_err(RemoteSessionError::Identity)?;
-        super::remote_catalog::validate_remote_url(catalog.url(id), resolver).map_err(|source| {
-            RemoteSessionError::Open {
-                source: Arc::new(source),
-            }
-        })
     }
 }
 
@@ -370,6 +305,7 @@ mod tests {
     use gat_core::config::RemotesConfig;
     use gat_core::name::RemoteName;
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     fn rn(name: &str) -> RemoteName {
         RemoteName::from_string(name.to_string())
@@ -393,50 +329,6 @@ mod tests {
             RemoteCatalog::from_config(&remotes).unwrap(),
             RemoteSession::new(),
         )
-    }
-
-    #[test]
-    fn foreign_id_is_rejected_before_opening_or_reusing_a_client() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let dir = tempfile::tempdir().unwrap();
-        let url = test_support_git::file_remote_url(dir.path());
-        let (owner, mut pool) = catalog_and_pool(&url);
-        let (foreign, _) = catalog_and_pool("unsupported://SYNTHETIC-SECRET");
-        let id = owner.id_of(&rn("a")).unwrap();
-        let before = test_support::remote_opens();
-        assert!(matches!(
-            pool.open(
-                &foreign,
-                id,
-                &ProgressHandle::default(),
-                &ProgressActivity::Working
-            ),
-            Err(OpenError::Failed(RemoteSessionError::Identity(
-                crate::RemoteIdentityError::ForeignOwner
-            )))
-        ));
-        assert_eq!(test_support::remote_opens(), before);
-        pool.open(
-            &owner,
-            id,
-            &ProgressHandle::default(),
-            &ProgressActivity::Working,
-        )
-        .unwrap();
-        let after = test_support::remote_opens();
-        assert!(matches!(
-            pool.open(
-                &foreign,
-                id,
-                &ProgressHandle::default(),
-                &ProgressActivity::Working
-            ),
-            Err(OpenError::Failed(RemoteSessionError::Identity(
-                crate::RemoteIdentityError::ForeignOwner
-            )))
-        ));
-        assert_eq!(test_support::remote_opens(), after);
     }
 
     /// The whole point of `RemoteSession`: reusing operators by
@@ -549,17 +441,13 @@ mod tests {
         let a = catalog.id_of(&rn("a")).unwrap();
         let b = catalog.id_of(&rn("b")).unwrap();
         let budget = std::time::Duration::from_millis(5);
-        let first = pool
-            .open_with(a, |_| {
-                Err(OpenError::Failed(RemoteSessionError::Open {
-                    source: Arc::new(crate::remote_open::RemoteOpenError::from_io(
-                        catalog.url(a),
-                        gat_io::RemoteError::ReadinessTimedOut { budget }.into(),
-                    )),
-                }))
-            })
-            .unwrap_err()
-            .expect_failure();
+        pool.open_with(a, |_| {
+            Err(OpenError::Failed(RemoteOpenError::from_io(
+                catalog.url(a),
+                gat_io::RemoteError::ReadinessTimedOut { budget }.into(),
+            )))
+        })
+        .unwrap_err();
         for _ in 0..50 {
             let error = pool
                 .open_with(a, |_| {
@@ -567,20 +455,8 @@ mod tests {
                 })
                 .unwrap_err()
                 .expect_failure();
-            let (
-                RemoteSessionError::Open {
-                    source: first_source,
-                },
-                RemoteSessionError::Open {
-                    source: error_source,
-                },
-            ) = (&first, &error)
-            else {
-                panic!("expected opening errors")
-            };
-            assert!(Arc::ptr_eq(first_source, error_source));
             assert_eq!(
-                error.kind().unwrap(),
+                error.kind(),
                 &crate::remote_open::RemoteOpenFailureKind::ReadinessTimedOut { budget }
             );
         }
@@ -623,10 +499,10 @@ mod tests {
             .expect_failure();
 
         assert!(matches!(
-            error.kind().unwrap(),
+            error.kind(),
             crate::remote_open::RemoteOpenFailureKind::DisallowedScheme
         ));
-        assert_eq!(error.template().unwrap(), catalog.url(id));
+        assert_eq!(error.template(), catalog.url(id));
         assert!(!format!("{error:?}").contains("SYNTHETIC-SECRET"));
         let chain =
             std::iter::successors(std::error::Error::source(&error), |source| source.source())
@@ -635,12 +511,6 @@ mod tests {
         assert!(!chain.contains("SYNTHETIC-SECRET"), "{chain}");
         assert!(
             std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<crate::remote_open::RemoteOpenError>())
-                .is_some()
-        );
-        assert!(
-            std::error::Error::source(&error)
-                .and_then(std::error::Error::source)
                 .and_then(|source| source.downcast_ref::<gat_io::OpenRemoteError>())
                 .is_some()
         );

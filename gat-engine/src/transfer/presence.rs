@@ -3,7 +3,8 @@
 use super::{RemoteCopy, diagnostic_remote, remote_io_class};
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::{OpenError, RemoteSessionError};
+use crate::remote_open::RemoteOpenError;
+use crate::remote_session::OpenError;
 use gat_core::lexical_path::GatPath;
 use gat_io::RemoteErrorClass;
 use std::error::Error;
@@ -29,8 +30,6 @@ pub(crate) enum PresenceProbeError {
 /// Everything a remote-presence probe can fail with.
 #[derive(Debug, thiserror::Error)]
 pub enum RemotePresenceError {
-    #[error(transparent)]
-    Identity(#[from] crate::RemoteIdentityError),
     #[error("presence check cancelled")]
     Cancelled,
     #[error("could not open remote `{remote_name}` for `{path}`")]
@@ -39,7 +38,7 @@ pub enum RemotePresenceError {
         route: Option<super::TransferRoute>,
         path: GatPath,
         #[source]
-        source: Box<RemoteSessionError>,
+        source: Box<RemoteOpenError>,
     },
     #[error("could not check remote `{remote_name}` for `{path}`")]
     PresenceCheck {

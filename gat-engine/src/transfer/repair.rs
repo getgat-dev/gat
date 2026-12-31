@@ -48,19 +48,9 @@ pub fn repair(
     let mut results = Vec::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
         let opened = services
-            .validate_remote(&object.remote)
-            .map_err(ReceiveError::Identity)
-            .and_then(|()| {
-                services
-                    .open_remote(object.remote.id(), progress, &ProgressActivity::Working)
-                    .map_err(|source| {
-                        ReceiveError::remote_open(
-                            services.remotes_catalog,
-                            services.policy,
-                            object,
-                            source,
-                        )
-                    })
+            .open_remote(object.remote.id(), progress, &ProgressActivity::Working)
+            .map_err(|source| {
+                ReceiveError::remote_open(services.remotes_catalog, services.policy, object, source)
             });
         let result = opened.map(|client| queue.push(object.remote.id(), index, client));
         if result.is_err() {

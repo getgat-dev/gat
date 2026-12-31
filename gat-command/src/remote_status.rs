@@ -183,10 +183,10 @@ pub fn remote_status_with_operation(
             requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
             oid: copy.oid,
             representative_path: copy.representative_path,
-            remote_name: routing.remotes_catalog.remote_name(copy.remote.id())?,
+            remote_name: routing.remotes_catalog.remote_name(copy.remote.id()),
             route: routing
                 .policy
-                .route(&copy.remote)?
+                .route(&copy.remote)
                 .map(|route| route.name.clone()),
         });
     }

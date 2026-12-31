@@ -7,7 +7,8 @@ use super::{
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::{OpenError, RemoteSessionError};
+use crate::remote_open::RemoteOpenError;
+use crate::remote_session::OpenError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{CacheError, RemoteErrorClass};
@@ -17,13 +18,12 @@ use std::sync::Arc;
 /// Everything receiving one route-resolved object can fail with.
 #[derive(Debug)]
 pub enum ReceiveError {
-    Identity(crate::RemoteIdentityError),
     Cancelled,
     RemoteOpen {
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
-        source: RemoteSessionError,
+        source: Box<RemoteOpenError>,
     },
     RemoteRead {
         kind: RemoteErrorClass,
@@ -53,7 +53,7 @@ impl ReceiveError {
     pub const fn is_remote(&self) -> bool {
         match self {
             Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
-            Self::Identity(_) | Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
+            Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
         }
     }
 
@@ -83,7 +83,7 @@ impl ReceiveError {
             remote_name,
             route,
             path: object.representative_path.clone(),
-            source,
+            source: Box::new(source),
         }
     }
 
@@ -140,7 +140,6 @@ impl ReceiveError {
 impl std::fmt::Display for ReceiveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
             Self::Cancelled => f.write_str("receive cancelled"),
             Self::RemoteOpen {
                 remote_name,
@@ -181,9 +180,8 @@ impl std::fmt::Display for ReceiveError {
 impl Error for ReceiveError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::Identity(source) => Some(source),
             Self::Cancelled | Self::HashMismatch { .. } => None,
-            Self::RemoteOpen { source, .. } => Some(source),
+            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
             Self::RemoteRead { source, .. } => Some(source.as_ref()),
             Self::Cache(error) => Some(error),
             Self::TaskFailed { source, .. } => Some(source),

@@ -96,15 +96,15 @@ mod tests {
         let mut routes = TransferRoutes::new(routing, Some(&origin));
         for path in paths {
             let resolved = routes.resolve::<RepairError>(path).unwrap();
-            assert_eq!(catalog.remote_name(resolved.id()).unwrap(), origin);
-            assert_eq!(policy.route(&resolved).unwrap(), None);
+            assert_eq!(catalog.remote_name(resolved.id()), origin);
+            assert_eq!(policy.route(&resolved), None);
         }
         assert_eq!(gat_engine::test_support::remote_route_resolutions(), before);
 
         let mut routes = TransferRoutes::new(routing, None);
         for (path, expected) in paths.into_iter().zip([alternate, origin]) {
             let resolved = routes.resolve::<RepairError>(path).unwrap();
-            assert_eq!(catalog.remote_name(resolved.id()).unwrap(), expected);
+            assert_eq!(catalog.remote_name(resolved.id()), expected);
         }
     }
 

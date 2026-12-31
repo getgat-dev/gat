@@ -1,6 +1,6 @@
-//! `Failure` mapping helpers for engine-owned remote-open errors.
+//! `Failure` mapping for engine-owned remote-open errors.
 
-use super::super::Diagnostic;
+use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::endpoint::{RemoteScheme, RemoteUrlTemplate, TemplateScheme};
 use gat_engine::{InvalidFileRemoteReason, RemoteErrorClass, RemoteOpenFailureKind};
@@ -81,6 +81,12 @@ fn supported_schemes_hint() -> UserLine {
         UserLine::join(schemes, ", "),
         UserLine::authored("."),
     ])
+}
+
+impl From<gat_engine::RemoteOpenError> for Failure {
+    fn from(err: gat_engine::RemoteOpenError) -> Self {
+        Self::new(remote_open_diagnostic(err.kind(), err.template()))
+    }
 }
 
 /// The diagnostic for a remote that could not be opened. The endpoint is
@@ -319,6 +325,22 @@ mod tests {
             assert!(diagnostic.hints().join(" ").contains(hint), "{reason:?}");
             assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
         }
+    }
+
+    #[test]
+    fn open_failure_hides_the_secret() {
+        const SECRET: &str = "SENTINEL-remote-open-secret";
+        let failure = Failure::from(gat_engine::test_support::remote_open_error_for_test(
+            &format!("unsupported://host/path?token={SECRET}"),
+        ));
+        assert_eq!(failure.diagnostic().summary(), "Unsupported remote scheme");
+        assert!(
+            failure
+                .diagnostic()
+                .subject()
+                .is_some_and(|subject| subject.contains("token="))
+        );
+        crate::error::map::assert_sentinel_hidden(&failure, SECRET);
     }
 
     /// Every remote-level cause has its own summary and at least one hint,

@@ -24,7 +24,6 @@ mod path_policy;
 pub mod problem;
 mod remote;
 mod remote_catalog;
-mod remote_session;
 mod repository;
 mod repository_mutation;
 pub mod runtime_bootstrap;

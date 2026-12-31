@@ -60,17 +60,6 @@ impl<'op> TransferServices<'op> {
         }
     }
 
-    /// Checks a resolved remote against this operation's catalog and path
-    /// policy without network I/O.
-    pub(crate) fn validate_remote(
-        &self,
-        remote: &super::path_policy::ResolvedRemote,
-    ) -> Result<(), crate::RemoteIdentityError> {
-        self.remotes_catalog
-            .validate_id(remote.id())
-            .and_then(|()| self.policy.validate_remote(remote))
-    }
-
     /// Opens remote `id` through the operation's remote session, which
     /// remembers every outcome, a failure included, for later objects.
     /// `progress` returns to `activity` once a connection was checked.
@@ -204,20 +193,17 @@ impl<'repo> Operation<'repo> {
     /// Validation only borrows the captured configuration.
     ///
     /// ```
-    /// use gat_engine::{Operation, RemoteId, RemoteSessionError};
-    /// fn validate(operation: &Operation<'_>, id: RemoteId) -> Result<(), RemoteSessionError> {
+    /// use gat_engine::{Operation, RemoteId, RemoteOpenError};
+    /// fn validate(operation: &Operation<'_>, id: RemoteId) -> Result<(), RemoteOpenError> {
     ///     operation.validate_remote(id)
     /// }
     /// ```
     pub fn validate_remote(
         &self,
         id: crate::remote_catalog::RemoteId,
-    ) -> Result<(), crate::remote_session::RemoteSessionError> {
-        crate::remote_session::RemoteSession::validate(
-            self.config.remotes_catalog(),
-            id,
-            &self.repo.inputs.templates(),
-        )
+    ) -> Result<(), crate::RemoteOpenError> {
+        self.repo
+            .validate_remote_url(self.config.remotes_catalog().url(id))
     }
 
     /// The captured effective configuration.

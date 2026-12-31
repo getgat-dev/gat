@@ -82,11 +82,7 @@ fn diagnostic_remote(
     policy: &crate::path_policy::EffectivePathPolicy,
     remote: &crate::path_policy::ResolvedRemote,
 ) -> (std::sync::Arc<str>, Option<TransferRoute>) {
-    let route = policy
-        .route(remote)
-        .expect("route identity checked before use")
-        .cloned();
-    (catalog.name(remote.id()), route)
+    (catalog.name(remote.id()), policy.route(remote).cloned())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -178,8 +174,8 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RemoteCatalog, RemoteIdentityError, ResolvedRemote};
-    use gat_core::config::{RemoteConfig, RemotesConfig};
+    use crate::ResolvedRemote;
+    use gat_core::config::RemoteConfig;
     use gat_core::lexical_path::GatPath;
     use gat_core::name::RemoteName;
     use gat_core::oid::Oid;
@@ -232,78 +228,5 @@ mod tests {
                 )),
             }
         }
-    }
-
-    #[test]
-    fn foreign_obligations_fail_every_coordinator_before_io() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let tmp = crate::test_harness::test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut operation =
-            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
-        let mut config = RemotesConfig::default();
-        let name = RemoteName::from("foreign");
-        config.by_name.insert(
-            name.clone(),
-            RemoteConfig::from("unsupported://SYNTHETIC-SECRET".to_owned()),
-        );
-        let catalog = RemoteCatalog::from_config(&config).unwrap();
-        let remote = ResolvedRemote::for_test(catalog.id_of(&name).unwrap());
-        let oid = Oid::from_bytes([1; 32]);
-        let path = GatPath::parse_canonical("data").unwrap();
-        let opens = crate::remote_session::test_support::remote_opens();
-
-        assert!(matches!(
-            operation
-                .downloader(ProgressHandle::default())
-                .unwrap()
-                .download(ReceiveObject::new(oid, path.clone(), remote))
-                .map_err(|error| *error),
-            Err(DownloadFailure {
-                completed: super::DownloadOutcome {
-                    recovered: 0,
-                    downloaded: 0
-                },
-                source: ReceiveError::Identity(RemoteIdentityError::ForeignOwner),
-            })
-        ));
-
-        let object = RemoteCopy::new(oid, path.clone(), remote);
-        assert!(matches!(
-            PresenceCheck::new(operation.transfer_services(), ProgressHandle::default())
-                .check(CopyRequest::First(object.clone()), &mut |_, _, _| panic!(
-                    "foreign object reported"
-                )),
-            Err(RemotePresenceError::Identity(
-                RemoteIdentityError::ForeignOwner
-            ))
-        ));
-
-        assert!(matches!(
-            Publisher::new(operation.transfer_services(), ProgressHandle::default())
-                .publish(CopyRequest::First(object), &mut |_, _, _| panic!(
-                    "foreign object published"
-                )),
-            Err(PublishError::Presence(RemotePresenceError::Identity(
-                RemoteIdentityError::ForeignOwner
-            )))
-        ));
-
-        let second_oid = Oid::from_bytes([17; 32]);
-        let repairs = vec![
-            ReceiveObject::new(oid, path.clone(), remote),
-            ReceiveObject::new(second_oid, path, remote),
-        ];
-        let outcome = repair(&mut operation, &repairs, &ProgressHandle::default()).unwrap();
-        assert_eq!(
-            outcome.iter().map(|result| result.oid).collect::<Vec<_>>(),
-            [oid, second_oid]
-        );
-        assert!(outcome.iter().all(|result| matches!(
-            result.result,
-            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
-        )));
-        assert_eq!(crate::remote_session::test_support::remote_opens(), opens);
     }
 }

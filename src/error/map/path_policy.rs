@@ -43,7 +43,6 @@ impl From<PathPolicyError> for Failure {
                     conflict.second.as_str(),
                 ))
             }
-            PathPolicyError::Identity(source) => source.into(),
             PathPolicyError::UnknownRouteRemote {
                 route_name, remote, ..
             } => Self::new(unknown_route_remote_diagnostic(&route_name, &remote)),

@@ -635,13 +635,12 @@ impl<'op, M: Mode> Pipeline<'op, M> {
         Ok(())
     }
 
-    /// Validates the obligation's remote and connects to it on first use,
-    /// attributing a failure to the obligation that needed it. Opening runs
-    /// on the coordinator: a readiness check blocks on the runtime.
+    /// Connects to the obligation's remote on first use, attributing a
+    /// failure to the obligation that needed it. Opening runs on the
+    /// coordinator: a readiness check blocks on the runtime.
     fn open_remote(&mut self, index: usize) -> Result<(), RemotePresenceError> {
         let obligation = self.state.in_flight.get(index);
         let remote = &obligation.remote;
-        self.services.validate_remote(remote)?;
         self.services
             .open_remote(remote.id(), &self.progress, &M::ACTIVITY)
             .map_err(|source| {

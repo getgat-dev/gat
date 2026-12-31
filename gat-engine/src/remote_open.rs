@@ -44,11 +44,14 @@ pub enum RemoteOpenFailureKind {
 
 /// An opaque remote-opening failure that preserves the complete physical
 /// source while exposing semantic classification and original typed context.
-#[derive(Debug)]
+///
+/// Cloneable, since one failed open is reported for every object that needs
+/// the remote.
+#[derive(Clone, Debug)]
 pub struct RemoteOpenError {
     kind: RemoteOpenFailureKind,
     template: gat_core::endpoint::RemoteUrlTemplate,
-    source: Box<gat_io::OpenRemoteError>,
+    source: std::sync::Arc<gat_io::OpenRemoteError>,
 }
 
 impl RemoteOpenError {
@@ -110,7 +113,7 @@ impl RemoteOpenError {
         Self {
             kind,
             template: template.clone(),
-            source: Box::new(source),
+            source: std::sync::Arc::new(source),
         }
     }
 

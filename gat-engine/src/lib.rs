@@ -113,10 +113,9 @@ pub use path_policy::{
     EffectivePathPolicy, MountFileOwnership, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
-pub use remote_catalog::{RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError};
+pub use remote_catalog::{RemoteCatalog, RemoteCatalogError, RemoteId};
 pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
-pub use remote_session::RemoteSessionError;
 #[cfg(any(test, feature = "test-support"))]
 pub use repo_snapshot::acquire_operation_without_desired_state;
 pub use repo_snapshot::{
@@ -347,9 +346,7 @@ pub mod test_support {
     /// # Panics
     /// Panics if the test catalog cannot be built or the remote unexpectedly opens successfully.
     #[must_use]
-    pub fn remote_session_error_for_test(
-        template: &str,
-    ) -> crate::remote_session::RemoteSessionError {
+    pub fn remote_open_error_for_test(template: &str) -> crate::RemoteOpenError {
         let name = RemoteName::from_string("origin".to_string());
         let remotes = RemotesConfig {
             by_name: BTreeMap::from([(
