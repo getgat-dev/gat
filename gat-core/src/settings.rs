@@ -75,8 +75,8 @@ macro_rules! bounded {
         }
         impl SettingDomain for $name {
             const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
-                min: Some(1),
-                max: Some(Self::MAX as u64),
+                min: 1,
+                max: Self::MAX as u64,
             };
             fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
                 whole_number(scalar(key, values)?)
@@ -442,8 +442,8 @@ impl SettingDomain for MaterializationStrategy {
 }
 impl SettingDomain for LockShardLevels {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
-        min: Some(0),
-        max: Some(crate::config::MAX_SHARD_LEVELS as u64),
+        min: 0,
+        max: crate::config::MAX_SHARD_LEVELS as u64,
     };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
         whole_number(scalar(key, values)?)

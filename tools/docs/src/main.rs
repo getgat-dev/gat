@@ -187,7 +187,7 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
             ConfigDocValue::String(_),
         ) => Ok(()),
         (ConfigValueSpec::Unsigned { min, max }, ConfigDocValue::Unsigned(value))
-            if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) =>
+            if (min..=max).contains(&value) =>
         {
             Ok(())
         }
@@ -217,7 +217,6 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
                 bail!("{} example contains duplicates", spec.path.canonical());
             }
             match element {
-                ConfigElementSpec::String => {}
                 ConfigElementSpec::Glob => {
                     for value in values {
                         gat_core::globs::GatGlobPattern::parse(value)
@@ -747,16 +746,7 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
         ConfigValueSpec::GitLocation => ("Git location", Vec::new()),
         ConfigValueSpec::RemoteUrl => ("remote URL", Vec::new()),
         ConfigValueSpec::Unsigned { min, max } => {
-            let range = match (min, max) {
-                (Some(min), Some(max)) => format!("Range: `{min}`-`{max}`"),
-                (Some(min), None) => format!("Minimum: `{min}`"),
-                (None, Some(max)) => format!("Maximum: `{max}`"),
-                (None, None) => String::new(),
-            };
-            (
-                "integer",
-                (!range.is_empty()).then_some(range).into_iter().collect(),
-            )
+            ("integer", vec![format!("Range: `{min}`-`{max}`")])
         }
         ConfigValueSpec::Enum { values } => ("enum", vec![values_constraint(values)]),
         ConfigValueSpec::List {
@@ -766,7 +756,6 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
             unique,
         } => {
             let element_name = match element {
-                ConfigElementSpec::String => "string",
                 ConfigElementSpec::Glob => "glob",
                 ConfigElementSpec::GitIgnorePattern => "Git-ignore pattern",
                 ConfigElementSpec::MaterializationMode => "materialization mode",

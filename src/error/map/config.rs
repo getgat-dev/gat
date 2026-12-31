@@ -194,23 +194,12 @@ fn expected_value(spec: ConfigFieldSpec) -> UserLine {
         ConfigValueSpec::Path => UserLine::authored("a relative path"),
         ConfigValueSpec::GitLocation => UserLine::authored("a Git repository URL or path"),
         ConfigValueSpec::RemoteUrl => UserLine::authored("a remote URL"),
-        ConfigValueSpec::Unsigned { min, max } => match (min, max) {
-            (Some(min), Some(max)) => UserLine::compose([
-                UserLine::authored("a whole number from "),
-                UserLine::count(min),
-                UserLine::authored(" to "),
-                UserLine::count(max),
-            ]),
-            (Some(min), None) => UserLine::compose([
-                UserLine::authored("a whole number of at least "),
-                UserLine::count(min),
-            ]),
-            (None, Some(max)) => UserLine::compose([
-                UserLine::authored("a whole number of at most "),
-                UserLine::count(max),
-            ]),
-            (None, None) => UserLine::authored("a whole number"),
-        },
+        ConfigValueSpec::Unsigned { min, max } => UserLine::compose([
+            UserLine::authored("a whole number from "),
+            UserLine::count(min),
+            UserLine::authored(" to "),
+            UserLine::count(max),
+        ]),
         ConfigValueSpec::Enum { values } => one_of(values),
         ConfigValueSpec::List {
             element,
@@ -255,7 +244,6 @@ const fn element_nouns(
 ) -> (&'static str, &'static str) {
     use gat_core::config_keys::ConfigElementSpec;
     match spec {
-        ConfigElementSpec::String => ("a text value", "text values"),
         ConfigElementSpec::Glob => ("a glob pattern", "glob patterns"),
         ConfigElementSpec::GitIgnorePattern => ("a Git ignore pattern", "Git ignore patterns"),
         ConfigElementSpec::MaterializationMode => {

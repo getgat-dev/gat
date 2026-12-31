@@ -187,7 +187,6 @@ pub enum EmptyListPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigElementSpec {
-    String,
     Glob,
     GitIgnorePattern,
     MaterializationMode,
@@ -200,7 +199,7 @@ impl ConfigElementSpec {
     pub const fn values(self) -> Option<&'static [&'static str]> {
         match self {
             Self::MaterializationMode => Some(crate::config::MATERIALIZATION_MODES),
-            Self::String | Self::Glob | Self::GitIgnorePattern => None,
+            Self::Glob | Self::GitIgnorePattern => None,
         }
     }
 }
@@ -213,8 +212,8 @@ pub enum ConfigValueSpec {
     GitLocation,
     RemoteUrl,
     Unsigned {
-        min: Option<u64>,
-        max: Option<u64>,
+        min: u64,
+        max: u64,
     },
     Enum {
         values: &'static [&'static str],
@@ -567,8 +566,8 @@ mod tests {
         assert!(matches!(
             shards.value,
             ConfigValueSpec::Unsigned {
-                min: Some(0),
-                max: Some(max)
+                min: 0,
+                max
             } if max == u64::from(crate::config::MAX_SHARD_LEVELS)
         ));
         let ingest = config_fields()
