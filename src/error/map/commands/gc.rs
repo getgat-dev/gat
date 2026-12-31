@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
 use super::super::super::{Diagnostic, Failure};
-use super::super::remote::{remote_open_diagnostic, with_remote_cause};
+use super::super::remote::with_remote_cause;
 use crate::presentation::UserLine;
 use gat_command::{GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue};
 use gat_engine::WorktreeLockFailure;
@@ -73,13 +73,7 @@ impl From<GcError> for Failure {
                     .with_detail(LOCAL_SWEEP_WARNING)),
             GcError::RemoteSweepCancelled { confirmed } => Self::new(super::super::cancelled("Remote garbage collection cancelled")
                     .with_detail(confirmed_deletions(confirmed))),
-            GcError::RemoteOpen(ref source) => match source {
-                gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
-                gat_engine::RemoteSessionError::Open { source } => {
-                    let diagnostic = remote_open_diagnostic(source.kind(), source.template());
-                    Self::new(diagnostic)
-                }
-            },
+            GcError::RemoteOpen(source) => source.into(),
             GcError::RemoteDeletionRequiresUnsafe { name } => Self::new(Diagnostic::new(
                     "Deleting remote objects requires `--unsafe`",
                 )

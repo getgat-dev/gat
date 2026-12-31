@@ -184,14 +184,6 @@ fn cache_sweep_prepares_only_existing_storage_and_never_writes_in_dry_run() {
     let claim = cache.claim().unwrap();
     let claim = claim.as_ref();
     cache.maintenance().sweep(claim, keep).unwrap().unwrap();
-    let uncertain = cache
-        .maintenance()
-        .sweep(claim, |_| {
-            Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Uncertain)
-        })
-        .unwrap()
-        .unwrap();
-    assert_eq!(uncertain.uncertain, 1);
     assert!(
         cache
             .maintenance()

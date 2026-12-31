@@ -13,13 +13,11 @@ const PROOF_REMOVAL_BATCH: usize = 1024;
 pub enum CacheSweepDecision {
     Keep,
     Delete,
-    Uncertain,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheSweepStats {
     pub deleted: usize,
-    pub uncertain: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -98,10 +96,7 @@ pub(crate) fn sweep_objects<E: Send>(
     let mut stats = CacheSweepStats::default();
     for result in results {
         match result? {
-            Ok(part) => {
-                stats.deleted += part.deleted;
-                stats.uncertain += part.uncertain;
-            }
+            Ok(part) => stats.deleted += part.deleted,
             Err(error) => return Ok(Err(error)),
         }
     }
@@ -214,10 +209,6 @@ fn sweep_entry<E>(
             };
             match decision {
                 CacheSweepDecision::Keep => l2_nonempty = true,
-                CacheSweepDecision::Uncertain => {
-                    stats.uncertain += 1;
-                    l2_nonempty = true;
-                }
                 CacheSweepDecision::Delete => {
                     if dry_run {
                         stats.deleted += 1;
