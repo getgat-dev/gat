@@ -339,6 +339,12 @@ connectivity or account permissions. `list` and `show` only inspect configuratio
     objects above 78 GiB and uploads objects of up to about 410 GiB. A larger
     object fails before its upload starts.
   </Accordion>
+  <Accordion title="Incomplete multipart uploads">
+    A push that is killed while it uploads a large object can leave an incomplete
+    multipart upload in S3, OSS or GCS, which the provider may bill for and
+    `gat gc` does not remove, so add a bucket lifecycle rule that aborts incomplete
+    multipart uploads after a few days.
+  </Accordion>
   <Accordion title="Private certificates and unsupported options">
     Private certificate authorities must be trusted by the build's TLS transport.
     There is no generic remote query option; `SSL_CERT_FILE` and `SSL_CERT_DIR`
