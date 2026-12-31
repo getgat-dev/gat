@@ -37,10 +37,13 @@ fn invalid_publication_preserves_live_lock_across_shapes() {
                 let error = publish(&layout, &lock(paths), after).unwrap_err();
                 assert!(matches!(
                     error,
-                    gat_io::DesiredPublicationError::Lock(gat_io::LockError::Domain(
-                        gat_io::LockDomainError::DirectoryPrefixConflict { .. }
-                            | gat_io::LockDomainError::DuplicatePath { .. }
-                    ))
+                    gat_io::DesiredPublicationError {
+                        lock: gat_io::LockOutcome::Unchanged,
+                        cause: gat_io::DesiredPublicationCause::Lock(gat_io::LockError::Domain(
+                            gat_io::LockDomainError::DirectoryPrefixConflict { .. }
+                                | gat_io::LockDomainError::DuplicatePath { .. }
+                        )),
+                    }
                 ));
                 assert_eq!(LockStore::load_repository(&layout).unwrap(), valid);
                 assert_eq!(temp.path().join("gat.lock").is_file(), before.is_flat());

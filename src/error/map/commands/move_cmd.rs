@@ -3,7 +3,7 @@
 use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::MoveError;
-use gat_engine::{WorktreeMoveError, WorktreeRollbackError};
+use gat_engine::{LockOutcome, WorktreeMoveError, WorktreeRollbackError};
 
 impl From<MoveError> for Failure {
     fn from(err: MoveError) -> Self {
@@ -71,16 +71,7 @@ impl From<MoveError> for Failure {
                     UserLine::authored("Original path: "),
                     UserLine::gat_path(src),
                 ]))
-                .with_hint(UserLine::compose([
-                    UserLine::authored(
-                        "Preserve the moved files and inspect gat.lock. If the original path is \
-                         still tracked, use ",
-                    ),
-                    UserLine::command("gat rm --cached"),
-                    UserLine::authored(" for that path, then "),
-                    UserLine::command("gat add"),
-                    UserLine::authored(" for the destination to reconcile tracking."),
-                ]));
+                .with_hint(reconcile_tracking_hint());
                 // Nothing else points the user to the replaced file.
                 let diagnostic = match backup {
                     Some(backup) => diagnostic.with_detail(UserLine::compose([
@@ -90,6 +81,23 @@ impl From<MoveError> for Failure {
                     None => diagnostic,
                 };
                 Self::new(diagnostic)
+            }
+            MoveError::Published { src, dst, source }
+                if source.lock_outcome() == LockOutcome::Uncertain =>
+            {
+                Self::from(*source).map_diagnostic(|diagnostic| {
+                    diagnostic
+                        .without_hints()
+                        .with_subject(UserLine::gat_path(&dst))
+                        .with_detail(UserLine::compose([
+                            UserLine::authored("The working-tree move completed from "),
+                            UserLine::gat_path(&src),
+                            UserLine::authored(" to "),
+                            UserLine::gat_path(&dst),
+                            UserLine::authored("; gat.lock may record only part of it."),
+                        ]))
+                        .with_hint(reconcile_tracking_hint())
+                })
             }
             MoveError::Published { src, dst, source } => {
                 Self::from(*source).map_diagnostic(|diagnostic| {
@@ -117,6 +125,19 @@ impl From<MoveError> for Failure {
             }
         }
     }
+}
+
+fn reconcile_tracking_hint() -> UserLine {
+    UserLine::compose([
+        UserLine::authored(
+            "Preserve the moved files and inspect gat.lock. If the original path is \
+             still tracked, use ",
+        ),
+        UserLine::command("gat rm --cached"),
+        UserLine::authored(" for that path, then "),
+        UserLine::command("gat add"),
+        UserLine::authored(" for the destination to reconcile tracking."),
+    ])
 }
 
 fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
@@ -187,8 +208,9 @@ mod tests {
         GatPath::parse_canonical(value).unwrap()
     }
 
-    fn publication_failure() -> RepositoryMutationError {
+    fn publication_failure(lock: LockOutcome) -> RepositoryMutationError {
         RepositoryMutationError::Publish {
+            lock,
             source: Box::new(
                 gat_io::AtomicError::PublishFailed {
                     path: "SENTINEL_PHYSICAL_PATH".into(),
@@ -243,7 +265,7 @@ mod tests {
                 MoveError::RollbackFailed {
                     src: path("original"),
                     dst: path("destination"),
-                    save_source: Box::new(publication_failure()),
+                    save_source: Box::new(publication_failure(LockOutcome::Unchanged)),
                     rollback_source: Box::new(WorktreeRollbackError::RestoreDestination(restore)),
                     backup: None,
                 }
@@ -273,7 +295,7 @@ mod tests {
         let failure: Failure = MoveError::RolledBack {
             src: path("original"),
             dst: path("destination"),
-            source: Box::new(publication_failure()),
+            source: Box::new(publication_failure(LockOutcome::Unchanged)),
         }
         .into();
         assert_eq!(
@@ -288,7 +310,7 @@ mod tests {
         let failure: Failure = MoveError::RollbackFailed {
             src: path("original"),
             dst: path("destination"),
-            save_source: Box::new(publication_failure()),
+            save_source: Box::new(publication_failure(LockOutcome::Unchanged)),
             rollback_source: Box::new(WorktreeRollbackError::Rename {
                 src: "original".into(),
                 dst: "destination".into(),
@@ -318,7 +340,7 @@ mod tests {
         let failure: Failure = MoveError::RollbackFailed {
             src: path("original"),
             dst: path("destination"),
-            save_source: Box::new(publication_failure()),
+            save_source: Box::new(publication_failure(LockOutcome::Unchanged)),
             rollback_source: Box::new(WorktreeRollbackError::Path(
                 gat_engine::WorktreePathError::Io {
                     operation: "SENTINEL_OPERATION",
@@ -366,6 +388,22 @@ mod tests {
             assert!(!failure.diagnostic().subject().unwrap().contains('\u{1b}'));
             assert_safe(&failure);
         }
+    }
+
+    #[test]
+    fn a_move_that_may_be_partly_recorded_says_so_and_how_to_reconcile_it() {
+        let failure: Failure = MoveError::Published {
+            src: path("original"),
+            dst: path("destination"),
+            source: Box::new(publication_failure(LockOutcome::Uncertain)),
+        }
+        .into();
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("gat.lock may record only part of it"));
+        assert!(!detail.contains("publication completed"));
+        let hint = failure.diagnostic().hints().join("\n");
+        assert!(hint.contains("gat rm --cached"), "{hint}");
+        assert_safe(&failure);
     }
 
     #[test]

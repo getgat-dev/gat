@@ -2,7 +2,7 @@ use super::query::DesiredQuery;
 use super::reconciliation::{
     ChangedShard, ChangedShardMeta, apply_shard_catalog_tx, shard_identities_for_tx,
 };
-use super::repository::{DesiredPublicationError, PreparedMaterialization};
+use super::repository::{DesiredPublicationError, LockOutcome, PreparedMaterialization};
 use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result, StateResultExt,
@@ -27,6 +27,7 @@ impl DesiredStateWrite<'_> {
     /// Publish the rows staged in this transaction and record the resulting
     /// files. Only the touched shards of a lock already in its configured
     /// shape are rewritten. Any other lock is rewritten in that shape.
+    /// The error says what became of the lock files.
     pub(super) fn publish(
         &self,
         layout: &crate::RepositoryLayout,
@@ -38,14 +39,21 @@ impl DesiredStateWrite<'_> {
             let lock = Lock {
                 entries: super::query::desired_rows_on(&self.tx, DesiredQuery::all())?,
             };
-            let evidence = LockStore::publish_complete_with_evidence(layout, &lock, levels)?;
-            return Ok(super::reconciliation::apply_full_lock_evidence_tx(
-                &self.tx, evidence,
-            )?);
+            let evidence = LockStore::publish_complete_with_evidence(layout, &lock, levels)
+                .map_err(|error| {
+                    // A reshape swaps the complete lock, and the shape tells
+                    // which one is live. It is missing if neither is.
+                    let outcome = match LockStore::current_repository_shard_levels(layout) {
+                        Ok(Some(live)) if live == levels => LockOutcome::Published,
+                        Ok(Some(_)) => LockOutcome::Unchanged,
+                        Ok(None) | Err(_) => LockOutcome::Uncertain,
+                    };
+                    DesiredPublicationError::new(outcome, error)
+                })?;
+            return super::reconciliation::apply_full_lock_evidence_tx(&self.tx, evidence)
+                .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error));
         }
-        if touched.is_empty() {
-            Ok(())
-        } else if levels.is_flat() {
+        if levels.is_flat() {
             self.publish_flat_streaming(layout)
         } else {
             self.publish_shards(layout, touched, PUBLISH_ROW_BUDGET)
@@ -79,8 +87,11 @@ impl DesiredStateWrite<'_> {
             super::test_support::record_retained_publish_rows(retained);
             publication.stage(&group, &publish_priors)?;
         }
-        let SparseShardPublish { published, removed } = publication.publish()?;
-        Ok(self.record_published_shards(&published, &removed, &priors)?)
+        let published = publication
+            .publish()
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Uncertain, error))?;
+        self.record_published_shards(&published, &priors)
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error))
     }
 
     /// Stream the complete desired state into one flat file, so its size
@@ -90,20 +101,20 @@ impl DesiredStateWrite<'_> {
         layout: &crate::RepositoryLayout,
     ) -> std::result::Result<(), DesiredPublicationError> {
         let priors = self.shard_identities(&BTreeSet::from([LockShardId::flat()]))?;
-        let SparseShardPublish { published, removed } =
-            self.with_desired_rows(DesiredQuery::all(), |mut rows| {
-                LockStore::publish_flat_streaming(layout, |emit| {
-                    while let Some(written) = rows
-                        .map_next(|row| emit(row.as_borrowed()))
-                        .map_err(|source| LockError::RowSource(Box::new(source)))?
-                    {
-                        written?;
-                    }
-                    Ok(())
-                })
-                .map_err(DesiredPublicationError::from)
-            })?;
-        Ok(self.record_published_shards(&published, &removed, &priors)?)
+        let published = self.with_desired_rows(DesiredQuery::all(), |mut rows| {
+            LockStore::publish_flat_streaming(layout, |emit| {
+                while let Some(written) = rows
+                    .map_next(|row| emit(row.as_borrowed()))
+                    .map_err(|source| LockError::RowSource(Box::new(source)))?
+                {
+                    written?;
+                }
+                Ok(())
+            })
+            .map_err(DesiredPublicationError::from)
+        })?;
+        self.record_published_shards(&published, &priors)
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error))
     }
 
     fn sparse_publish_priors(
@@ -163,7 +174,7 @@ impl DesiredStateWrite<'_> {
     /// identity update.
     ///
     /// `prior_catalog` must already be scoped to (at least) every shard
-    /// named in `changed_or_new` and `removed_shard_ids` -- callers obtain
+    /// named in `publication` -- callers obtain
     /// it via [`Self::shard_identities`] *before* publishing to disk, and
     /// reuse that exact same map both to accelerate publication's own
     /// unchanged-content fast path and here, rather than this function
@@ -172,11 +183,11 @@ impl DesiredStateWrite<'_> {
     /// never-seen shard) simply has no prior identity to XOR out.
     pub(crate) fn record_published_shards(
         &self,
-        changed_or_new: &[crate::lock::ShardEvidence],
-        removed_shard_ids: &[LockShardId],
+        publication: &SparseShardPublish,
         prior_catalog: &std::collections::HashMap<LockShardId, StoredShard>,
     ) -> Result<()> {
-        let changed_or_new: Vec<ChangedShardMeta> = changed_or_new
+        let changed_or_new: Vec<ChangedShardMeta> = publication
+            .published
             .iter()
             .map(|shard| {
                 let shard_id = shard.shard_id();
@@ -189,7 +200,8 @@ impl DesiredStateWrite<'_> {
                 }
             })
             .collect();
-        let removed: Vec<RemovedShard> = removed_shard_ids
+        let removed: Vec<RemovedShard> = publication
+            .removed
             .iter()
             .filter_map(|shard_id| {
                 prior_catalog.get(shard_id).map(|stored| RemovedShard {
@@ -661,9 +673,7 @@ impl StateStore {
     }
 
     /// Run `f` inside one explicit desired-state transaction, committing only
-    /// if `f` returns `Ok`. Publishing the lock files from within `f` puts
-    /// them and the mirror on one failure boundary: if writing any file fails,
-    /// the mirror never claims a desired state the lock did not reach.
+    /// if `f` returns `Ok`.
     pub(crate) fn desired_write<T, E>(
         &mut self,
         f: impl FnOnce(&DesiredStateWrite<'_>) -> std::result::Result<T, E>,

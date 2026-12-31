@@ -68,7 +68,7 @@ mod workspace;
 mod worktree;
 
 pub use gat_io::{
-    AddExclusion, AddExclusionReason, CachePresenceChecker, InvalidFileRemoteReason,
+    AddExclusion, AddExclusionReason, CachePresenceChecker, InvalidFileRemoteReason, LockOutcome,
     MergeAttributes, RemoteErrorClass,
 };
 

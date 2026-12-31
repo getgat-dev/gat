@@ -143,10 +143,11 @@ pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard
 use self::recovery::RecoveryCheckpoint;
 pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
 pub use self::repository::{
-    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
-    DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
-    MaterializationPreparationError, MountMutationSession, MountReplayResult, PinnedDesired,
-    PreparedMaterialization, PreparedRepositoryMove, RemovalCheck,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationCause,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, GitIgnoreProof,
+    GitIgnoreState, LockOutcome, MaterializationPreparationError, MountMutationSession,
+    MountReplayResult, PinnedDesired, PreparedMaterialization, PreparedRepositoryMove,
+    RemovalCheck,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::repository::{load_materialized_for_test, record_materialized_for_test};
@@ -2556,12 +2557,14 @@ mod tests {
         store
             .desired_write(|write| {
                 write.record_published_shards(
-                    &[crate::lock::flat_publish_test_support::shard_evidence(
-                        nsid(0),
-                        ShardContentIdentity::from_bytes([200u8; 32]),
-                        stat,
-                    )],
-                    &[nsid(1)],
+                    &crate::lock::SparseShardPublish {
+                        published: vec![crate::lock::flat_publish_test_support::shard_evidence(
+                            nsid(0),
+                            ShardContentIdentity::from_bytes([200u8; 32]),
+                            stat,
+                        )],
+                        removed: vec![nsid(1)],
+                    },
                     &prior_catalog,
                 )
             })

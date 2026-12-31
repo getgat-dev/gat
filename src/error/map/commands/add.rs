@@ -3,6 +3,7 @@
 use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::AddError;
+use gat_engine::LockOutcome;
 
 impl From<AddError> for Failure {
     fn from(err: AddError) -> Self {
@@ -40,17 +41,27 @@ impl From<AddError> for Failure {
             AddError::PathPolicy(source) => source.into(),
             AddError::RepositoryState(source) => (*source).into(),
             AddError::RepositoryMutation(source) => {
-                let published = source.is_after_publication();
+                let lock = source.lock_outcome();
                 let failure = Self::from(*source);
-                if !published {
-                    return failure;
+                match lock {
+                    LockOutcome::Unchanged => failure,
+                    LockOutcome::Uncertain => failure.map_diagnostic(|diagnostic| {
+                        diagnostic
+                            .without_hints()
+                            .with_detail("gat.lock may track only some of the added paths.")
+                            .with_hint(UserLine::compose([
+                                UserLine::authored("Repeat the same "),
+                                UserLine::command("gat add"),
+                                UserLine::authored(" to track the rest."),
+                            ]))
+                    }),
+                    LockOutcome::Published => failure.map_diagnostic(|diagnostic| {
+                        diagnostic.with_detail(
+                            "The added paths were already published to gat.lock; tracking \
+                             completed but metadata cleanup is incomplete.",
+                        )
+                    }),
                 }
-                failure.map_diagnostic(|diagnostic| {
-                    diagnostic.with_detail(
-                        "The added paths were already published to gat.lock; tracking completed \
-                         but metadata cleanup is incomplete.",
-                    )
-                })
             }
         }
     }
@@ -85,5 +96,27 @@ mod tests {
                 .contains("already published")
         );
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+    }
+
+    #[test]
+    fn a_failed_publication_says_what_became_of_the_lock() {
+        let detail = |lock| {
+            let failure: Failure = AddError::RepositoryMutation(Box::new(
+                gat_engine::RepositoryMutationError::Publish {
+                    lock,
+                    source: Box::new(
+                        gat_io::StateStoreError::InvalidRow {
+                            detail: String::new(),
+                        }
+                        .into(),
+                    ),
+                },
+            ))
+            .into();
+            failure.diagnostic().detail().unwrap()
+        };
+        assert!(!detail(LockOutcome::Unchanged).contains("gat.lock"));
+        assert!(detail(LockOutcome::Uncertain).contains("only some of the added paths"));
+        assert!(detail(LockOutcome::Published).contains("already published"));
     }
 }

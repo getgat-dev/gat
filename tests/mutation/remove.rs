@@ -205,7 +205,7 @@ fn rm_cached_changes_nothing_when_ownership_cannot_be_given_up() {
     let error = rm(&repo, &[PathBuf::from("a.bin")], true).unwrap_err();
     assert!(matches!(
         error,
-        RemoveError::RepositoryMutation(error) if !error.is_after_publication()
+        RemoveError::RepositoryMutation(error) if error.lock_outcome() == gat_engine::LockOutcome::Unchanged
     ));
     drop(rejecting);
     assert_eq!(tracked_and_owned(tmp.path(), &repo), (1, 1));

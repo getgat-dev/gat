@@ -69,7 +69,7 @@ impl From<RepositoryMutationError> for Failure {
             RepositoryMutationError::CheckEdits { source } => {
                 stage_diagnostic(source, "Gat couldn't check the selected files for local edits")
             }
-            RepositoryMutationError::Publish { source } => {
+            RepositoryMutationError::Publish { source, .. } => {
                 stage_diagnostic(source, "Gat couldn't publish the updated tracked state")
             }
             RepositoryMutationError::ForgetMaterialized { source } => {
@@ -114,6 +114,7 @@ mod tests {
     #[test]
     fn engine_mutation_sources_are_never_rendered() {
         let failure: Failure = RepositoryMutationError::Publish {
+            lock: gat_engine::LockOutcome::Unchanged,
             source: Box::new(
                 gat_io::AtomicError::PublishFailed {
                     path: "gat.lock".into(),
@@ -249,7 +250,10 @@ mod tests {
                 let error = match stage {
                     0 => RepositoryMutationError::Acquire { source },
                     1 => RepositoryMutationError::Read { source },
-                    2 => RepositoryMutationError::Publish { source },
+                    2 => RepositoryMutationError::Publish {
+                        lock: gat_engine::LockOutcome::Unchanged,
+                        source,
+                    },
                     3 => RepositoryMutationError::ForgetMaterialized { source },
                     _ => RepositoryMutationError::ReconcileGitIgnore { source },
                 };

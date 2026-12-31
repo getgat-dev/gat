@@ -16,9 +16,9 @@ use gat_core::lock::{Entry, LockDomainError, LockEntry};
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
-    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
-    DesiredStateOpenError, DesiredStateSession, MaterializationPreparationError,
-    PreparedMaterialization, WorktreeMutationError,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationCause,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, LockOutcome,
+    MaterializationPreparationError, PreparedMaterialization, WorktreeMutationError,
 };
 use std::cell::OnceCell;
 use std::sync::OnceLock;
@@ -187,6 +187,7 @@ pub enum RepositoryMutationError {
     },
     #[error("could not publish desired repository state")]
     Publish {
+        lock: LockOutcome,
         #[source]
         source: Box<SyncError>,
     },
@@ -203,12 +204,14 @@ pub enum RepositoryMutationError {
 }
 
 impl RepositoryMutationError {
-    /// Whether the mutation had already published its desired state when
-    /// it failed, so that what is tracked changed and only bookkeeping is
-    /// behind.
+    /// What the failed mutation left in `gat.lock`.
     #[must_use]
-    pub const fn is_after_publication(&self) -> bool {
-        matches!(self, Self::ReconcileGitIgnore { .. })
+    pub const fn lock_outcome(&self) -> LockOutcome {
+        match self {
+            Self::Publish { lock, .. } => *lock,
+            Self::ReconcileGitIgnore { .. } => LockOutcome::Published,
+            _ => LockOutcome::Unchanged,
+        }
     }
 
     fn acquire(source: DesiredMutationOpenError) -> Self {
@@ -229,9 +232,9 @@ impl RepositoryMutationError {
         }
     }
 
-    fn publish(source: DesiredPublicationError) -> Self {
-        let source = match source {
-            DesiredPublicationError::Lock(gat_io::LockError::Domain(
+    fn publish(error: DesiredPublicationError) -> Self {
+        let source = match error.cause {
+            DesiredPublicationCause::Lock(gat_io::LockError::Domain(
                 LockDomainError::DirectoryPrefixConflict {
                     ancestor,
                     descendant,
@@ -242,11 +245,11 @@ impl RepositoryMutationError {
                     descendant,
                 };
             }
-            DesiredPublicationError::State(source) => source.into(),
-            DesiredPublicationError::Lock(source) => source.into(),
-            DesiredPublicationError::Atomic(source) => source.into(),
+            DesiredPublicationCause::State(source) => source.into(),
+            DesiredPublicationCause::Lock(source) => source.into(),
         };
         Self::Publish {
+            lock: error.lock,
             source: Box::new(source),
         }
     }
@@ -506,9 +509,9 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         self.session
             .prepare_move(src, dst)
             .map(|plan| plan.map(|plan| PreparedMove { plan }))
-            .map_err(|error| match error {
-                DesiredPublicationError::State(source) => RepositoryMutationError::read(source),
-                error => RepositoryMutationError::publish(error),
+            .map_err(|error| match error.cause {
+                DesiredPublicationCause::State(source) => RepositoryMutationError::read(source),
+                DesiredPublicationCause::Lock(_) => RepositoryMutationError::publish(error),
             })
     }
 

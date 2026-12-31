@@ -4,7 +4,7 @@ use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::RemoveError;
 use gat_core::lexical_path::GatPath;
-use gat_engine::WorktreeRemoveError;
+use gat_engine::{LockOutcome, RepositoryMutationError, WorktreeRemoveError};
 
 /// The most edited files a refusal names.
 const LISTED_EDITS: usize = 10;
@@ -30,13 +30,7 @@ impl From<RemoveError> for Failure {
             RemoveError::Glob(source) => source.into(),
             RemoveError::Acquisition(source) => (*source).into(),
             RemoveError::PathPolicy(source) => source.into(),
-            RemoveError::RepositoryMutation(source) if source.is_after_publication() => {
-                after_publication(
-                    (*source).into(),
-                    "Reconciling .gitignore failed; materialized ownership cleanup completed.",
-                )
-            }
-            RemoveError::RepositoryMutation(source) => (*source).into(),
+            RemoveError::RepositoryMutation(source) => mutation_failure(*source),
             RemoveError::Cleanup(source) => after_publication(
                 cleanup_failure(*source),
                 "Working-tree cleanup failed; some selected files or empty directories may \
@@ -48,6 +42,34 @@ impl From<RemoveError> for Failure {
             ),
         }
     }
+}
+
+fn mutation_failure(error: RepositoryMutationError) -> Failure {
+    let stage = match error.lock_outcome() {
+        LockOutcome::Unchanged => return error.into(),
+        LockOutcome::Uncertain => {
+            return Failure::from(error).map_diagnostic(|diagnostic| {
+                diagnostic
+                    .without_hints()
+                    .with_detail(
+                        "gat.lock may still track some of the selected paths. No working-tree \
+                         file was deleted.",
+                    )
+                    .with_hint(UserLine::compose([
+                        UserLine::authored("Inspect gat.lock, then use "),
+                        UserLine::command("gat rm"),
+                        UserLine::authored(" for the paths it still tracks."),
+                    ]))
+            });
+        }
+        LockOutcome::Published if matches!(error, RepositoryMutationError::Publish { .. }) => {
+            "Working-tree files and .gitignore have not been updated."
+        }
+        LockOutcome::Published => {
+            "Reconciling .gitignore failed; materialized ownership cleanup completed."
+        }
+    };
+    after_publication(error.into(), stage)
 }
 
 fn local_edits(paths: &[GatPath]) -> Diagnostic {
@@ -116,7 +138,6 @@ fn after_publication(failure: Failure, stage: &'static str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_engine::RepositoryMutationError;
 
     const SENTINEL: &str = "SENTINEL_LOW_LEVEL_REMOVE_DETAIL";
 
@@ -248,5 +269,31 @@ mod tests {
                 .unwrap()
                 .contains("ownership cleanup completed")
         );
+    }
+
+    #[test]
+    fn a_failed_publication_says_what_became_of_the_lock_and_the_files() {
+        let detail = |lock| {
+            let failure: Failure =
+                RemoveError::RepositoryMutation(Box::new(RepositoryMutationError::Publish {
+                    lock,
+                    source: Box::new(
+                        gat_io::StateStoreError::InvalidRow {
+                            detail: String::new(),
+                        }
+                        .into(),
+                    ),
+                }))
+                .into();
+            failure.diagnostic().detail().unwrap()
+        };
+        assert!(!detail(LockOutcome::Unchanged).contains("gat.lock"));
+        let uncertain = detail(LockOutcome::Uncertain);
+        assert!(uncertain.contains("may still track some"));
+        assert!(uncertain.contains("No working-tree file was deleted"));
+        let published = detail(LockOutcome::Published);
+        assert!(published.contains("already published"));
+        assert!(published.contains("Working-tree files and .gitignore have not been updated"));
+        assert!(!published.contains("ownership cleanup completed"));
     }
 }

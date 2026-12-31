@@ -931,12 +931,9 @@ pub struct LockWriteGuard {
 }
 
 impl LockWriteGuard {
-    /// `true` when the sparse, touched-shard-scoped publication pipeline
-    /// applies (a matching on-disk shape, or -- for
-    /// `LockStore::acquire_current_or_target_shape` -- nothing tracked
-    /// yet, including the flat shape). `false` means the caller must fall
-    /// back to the full-`Lock` rewrite (which also performs any pending
-    /// reshape as a side effect).
+    /// `true` when rewriting only the touched files is enough, because the
+    /// live lock has the target shape or nothing is tracked yet. `false`
+    /// means the caller must rewrite the complete lock, which reshapes it.
     #[must_use]
     pub const fn can_publish_incrementally(&self) -> bool {
         self.incremental
@@ -945,25 +942,7 @@ impl LockWriteGuard {
 
 /// Acquire the repository lock and observe the live shape under it, so no
 /// concurrent reshape can invalidate the observation before publication.
-/// The sparse pipeline applies only when the live shape already matches
-/// `target`; a mismatch (or nothing tracked yet) selects the complete
-/// rewrite, which also reshapes.
 pub(crate) fn acquire_matching_shape(
-    layout: &crate::RepositoryLayout,
-    target: LockShardLevels,
-) -> Result<LockWriteGuard> {
-    let guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let shape = on_disk_shape(layout.root_path())?;
-    Ok(LockWriteGuard {
-        _guard: guard,
-        incremental: shape.is_some_and(|shape| shape.shard_levels() == target),
-    })
-}
-
-/// As [`acquire_matching_shape`], but nothing tracked yet also selects the
-/// sparse pipeline: there is no existing
-/// representation to conflict with.
-pub(crate) fn acquire_current_or_target_shape(
     layout: &crate::RepositoryLayout,
     target: LockShardLevels,
 ) -> Result<LockWriteGuard> {

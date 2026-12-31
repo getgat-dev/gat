@@ -200,9 +200,10 @@ impl LockStore {
         persistence::begin_reshape(layout, target)
     }
 
-    /// Test-support observation of the live lock representation.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
+    /// The shape of the live lock, or `None` if nothing is tracked.
+    ///
+    /// # Errors
+    /// Fails if the lock cannot be read or an interrupted reshape moved it.
     pub fn current_repository_shard_levels(
         layout: &crate::RepositoryLayout,
     ) -> Result<Option<LockShardLevels>> {
@@ -254,29 +255,14 @@ impl LockStore {
         persistence::observe_full_lock_with_evidence(root)
     }
 
-    /// Acquire the repo-wide lock and resolve whether
-    /// the sparse, touched-shard-scoped publication pipeline applies --
-    /// [`LockWriteGuard::can_publish_incrementally`] is `true` only when the
-    /// current on-disk shape already matches `target`. `target` is
-    /// caller-supplied rather than loaded here: `gat-io` owns filesystem
-    /// state, the repo-wide lock, and shape observation, while config/policy
-    /// resolution stays the engine's responsibility.
-    /// See [`LockWriteGuard`].
+    /// Acquire the repo-wide lock and resolve whether the live shape allows
+    /// [incremental publication](LockWriteGuard::can_publish_incrementally)
+    /// at `target`, which the caller resolved from the configuration.
     pub(crate) fn acquire_matching_shape(
         layout: &crate::RepositoryLayout,
         target: LockShardLevels,
     ) -> Result<LockWriteGuard> {
         persistence::acquire_matching_shape(layout, target)
-    }
-
-    /// As [`Self::acquire_matching_shape`], but treats "nothing tracked on
-    /// disk yet" as eligible for the sparse pipeline too, using the shape
-    /// `target` calls for. See [`LockWriteGuard`].
-    pub(crate) fn acquire_current_or_target_shape(
-        layout: &crate::RepositoryLayout,
-        target: LockShardLevels,
-    ) -> Result<LockWriteGuard> {
-        persistence::acquire_current_or_target_shape(layout, target)
     }
 
     /// Begin rewriting individual shards of a sharded lock. Kept crate-private

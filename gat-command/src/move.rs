@@ -7,9 +7,9 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
 use gat_engine::{
-    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, WorktreeMoveError,
-    WorktreePathError, WorktreeRollbackError, move_worktree_path, reject_infrastructure_path,
-    validate_mutation_path,
+    LockOutcome, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
+    WorktreeMoveError, WorktreePathError, WorktreeRollbackError, move_worktree_path,
+    reject_infrastructure_path, validate_mutation_path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +41,9 @@ pub enum MoveError {
     SourceNotTracked { path: GatPath },
     #[error("`{dst}` is already tracked by gat; use `gat mv --force {src} {dst}` to replace it")]
     DestinationTracked { src: GatPath, dst: GatPath },
-    #[error("metadata update failed after publishing the move")]
+    /// The files keep their new name, since `gat.lock` tracks it, or may do
+    /// so if the source reports [`LockOutcome::Uncertain`].
+    #[error("moved {src} to {dst}, but could not finish recording the move")]
     Published {
         src: GatPath,
         dst: GatPath,
@@ -137,7 +139,17 @@ pub fn move_path(
         ));
         let published = match prepared.publish(&confirmed) {
             Ok(published) => published,
-            Err(error) => return Err(rollback_or_report(error, pending, &src, &dst)),
+            Err(error) if error.lock_outcome() == LockOutcome::Unchanged => {
+                return Err(rollback_or_report(error, pending, &src, &dst));
+            }
+            Err(error) => {
+                pending.commit();
+                return Err(MoveError::Published {
+                    src,
+                    dst,
+                    source: Box::new(error),
+                });
+            }
         };
         pending.commit();
         // One rule covers a moved file and a moved directory alike.
