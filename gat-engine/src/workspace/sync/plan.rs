@@ -165,6 +165,7 @@ impl PreviewRecovery<'_> {
             return Ok(());
         }
         let trusted = self.trusted;
+        let mut unreadable = None;
         let recovered = cache.recover_files(
             &mut self.sources,
             &missing,
@@ -172,13 +173,18 @@ impl PreviewRecovery<'_> {
             |oid, path| {
                 // Pending paths already failed to supply their own content.
                 rows.binary_search_by(|row| row.path().cmp(path)).is_err()
-                    && trusted.is_none_or(|store| {
-                        store
-                            .materialized_rows_for([path])
-                            .is_ok_and(|prior| prior.first().is_none_or(|row| row.oid() != *oid))
+                    && trusted.is_none_or(|store| match store.materialized_rows_for([path]) {
+                        Ok(prior) => prior.first().is_none_or(|row| row.oid() != *oid),
+                        Err(error) => {
+                            unreadable.get_or_insert(error);
+                            false
+                        }
                     })
             },
         );
+        if let Some(error) = unreadable {
+            return Err(error.into());
+        }
         for (status, result) in slots.into_iter().zip(recovered) {
             if result? {
                 *status = ObjectVerification::Valid;
@@ -931,7 +937,7 @@ mod tests {
     use crate::test_harness::repository;
     use crate::workspace::sync::SyncOptions;
     use crate::workspace::sync::test_fixtures::{
-        ingest, preview_with_limits, set_strategy, sync, sync_with_limits, track,
+        evict, ingest, preview_with_limits, set_strategy, sync, sync_with_limits, track,
     };
     use gat_core::globs::GatGlobPattern;
     use gat_core::lexical_path::GatSubpath;
@@ -1000,6 +1006,63 @@ mod tests {
                 Act(SyncAction::Publish(publication))
                     if publication.entry == entry && publication.kind == kind));
         }
+    }
+
+    /// An unreadable ledger row cannot say whether its file may be read, so
+    /// recovery fails instead of calling the object missing.
+    #[test]
+    fn preview_recovery_reports_a_ledger_it_cannot_consult() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "z", b"previous");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let wanted = track(&repo, "a", b"shared");
+        track(&repo, "z", b"shared");
+        std::fs::write(tmp.path().join("z"), b"shared").unwrap();
+        evict(&repo, &wanted);
+
+        let lock = gat_io::LockStore::read_repository(repo.layout()).unwrap();
+        let store = StateStore::open(repo.layout()).unwrap();
+        let recover = || {
+            let row = BufferedRow::Pending {
+                kind: PendingCache {
+                    entry: wanted.clone(),
+                    intent: MaterializationIntent::Publish(PublishKind::Materialize, None),
+                    credited: false,
+                },
+                slot: 0,
+            };
+            let mut statuses = [ObjectVerification::Missing];
+            let resolved = PreviewRecovery {
+                sources: gat_io::RecoverySources::from_lock(
+                    repo.recovery_source(),
+                    &lock,
+                    &Selection::default(),
+                    Some(&store),
+                ),
+                trusted: Some(&store),
+            }
+            .resolve(
+                &repo.resolved_cache_root().unwrap().preview_client(),
+                &[row],
+                &[wanted.oid],
+                &mut statuses,
+                &mut CollectPlanSink::default(),
+            );
+            resolved.map(|()| statuses[0])
+        };
+        assert_eq!(recover().unwrap(), ObjectVerification::Valid);
+
+        gat_io::state_test_support::replace_raw_materialized_oid(
+            &tmp.path().join(".gat/state/state.sqlite3"),
+            "z",
+            &[0u8; 31],
+        );
+        assert_eq!(
+            recover().unwrap_err().kind(),
+            &crate::SyncErrorKind::State(crate::StateFailureKind::Corrupt)
+        );
     }
 
     #[test]
