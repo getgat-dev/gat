@@ -388,6 +388,24 @@ fn hooks_git_would_ignore_are_reported_and_not_installed() {
     assert!(!hook_installed(tmp.path()));
 }
 
+/// Git then looks for hooks in the root of the filesystem.
+#[test]
+fn an_empty_hooks_path_keeps_git_from_running_the_repositorys_hooks() {
+    let tmp = empty_git_repo();
+    let repo = gat_engine::test_support::repository(tmp.path());
+    git(tmp.path(), &["config", "--local", "core.hooksPath", ""]);
+
+    let outcome = converge(&repo, InitRequest::default());
+
+    assert_eq!(
+        outcome.hooks,
+        InitHooksOutcome::Overridden {
+            hooks_dir: "/".into()
+        }
+    );
+    assert!(!hook_installed(tmp.path()));
+}
+
 #[test]
 fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
     for user in [

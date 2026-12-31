@@ -194,16 +194,22 @@ impl GitIntegration {
     /// Returns an error if the configuration cannot be read or the configured
     /// path cannot be resolved.
     pub fn overriding_hooks_dir(&self) -> Result<Option<PathBuf>, GitIntegrationError> {
-        let configured = gix::open(&self.root)
-            .and_then(|repo| repo.config_snapshot().trusted_path("core.hooksPath"))
-            .map_err(|source| {
-                GitIntegrationError::new(
-                    GitIntegrationErrorKind::Config,
-                    &self.root,
-                    "resolving core.hooksPath",
-                    source,
-                )
-            })?;
+        const KEY: &str = "core.hooksPath";
+        let failed = |source| {
+            GitIntegrationError::new(
+                GitIntegrationErrorKind::Config,
+                &self.root,
+                "resolving core.hooksPath",
+                source,
+            )
+        };
+        let repo = gix::open(&self.root).map_err(failed)?;
+        let config = repo.config_snapshot();
+        // Git puts an empty path in front of `/post-merge` as it stands.
+        if config.string(KEY).is_some_and(|value| value.is_empty()) {
+            return Ok(Some(PathBuf::from("/")));
+        }
+        let configured = config.trusted_path(KEY).map_err(failed)?;
         // Git runs hooks at the worktree root, where a relative path starts.
         let Some(configured) = configured.map(|path| self.root.join(path)) else {
             return Ok(None);
