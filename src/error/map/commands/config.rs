@@ -13,7 +13,8 @@ impl From<ConfigError> for Failure {
                 resource,
                 action,
             } => Self::new(resource_diagnostic(&key, resource, action)),
-            ConfigError::UnknownKey { key } => Self::new(Diagnostic::new("Unknown config key")
+            ConfigError::UnknownKey { key } => Self::new(
+                Diagnostic::new("Unknown config key")
                     .with_subject(UserLine::config_key(&key))
                     .with_detail(UserLine::compose([
                         UserLine::authored("Expected one of: "),
@@ -23,39 +24,20 @@ impl From<ConfigError> for Failure {
                                 .map(|key| UserLine::config_key(key.as_str())),
                             ", ",
                         ),
-                    ]))),
-            ConfigError::WrongValueCount { key, got } => Self::new(Diagnostic::new("Wrong number of values")
+                    ])),
+            ),
+            ConfigError::ClearNotSupportedForScalar { key } => Self::new(
+                Diagnostic::new("`--clear` requires a list setting")
                     .with_subject(UserLine::config_key(key.as_str()))
-                    .with_detail(UserLine::compose([
-                        UserLine::authored("Expected one value, received "),
-                        UserLine::count(got),
-                        UserLine::authored("."),
-                    ]))
-                    .with_hint(UserLine::compose([
-                        UserLine::authored("Use "),
-                        UserLine::compose([
-                            UserLine::authored("gat config "),
-                            UserLine::identifier(key.as_str()),
-                            UserLine::authored(" <value>"),
-                        ])
-                        .inline(),
-                        UserLine::authored("."),
-                    ]))),
-            ConfigError::ClearNotSupportedForScalar { key } => Self::new(Diagnostic::new(
-                    "`--clear` requires a list setting",
-                )
-                .with_subject(UserLine::config_key(key.as_str()))
-                .with_hint("Use `--unset` to restore inheritance.")),
-            ConfigError::EmptyListNotAllowed { key } => Self::new(Diagnostic::new(
-                    "At least one value is required",
-                )
-                .with_subject(UserLine::config_key(key.as_str()))
-                .with_hint("Supply each list item as a separate argument, or use `--unset` to restore inheritance.")),
-            ConfigError::ClearAlwaysInvalid { ref key, .. } => Self::new(Diagnostic::new(
-                    "This setting requires a nonempty list",
-                )
-                .with_subject(UserLine::config_key(key.as_str()))
-                .with_hint("Supply at least one value, or use `--unset` to restore inheritance.")),
+                    .with_hint("Use `--unset` to restore inheritance."),
+            ),
+            ConfigError::ClearAlwaysInvalid { ref key, .. } => Self::new(
+                Diagnostic::new("This setting requires a nonempty list")
+                    .with_subject(UserLine::config_key(key.as_str()))
+                    .with_hint(
+                        "Supply at least one value, or use `--unset` to restore inheritance.",
+                    ),
+            ),
             ConfigError::Setting(source) => source.into(),
             ConfigError::Repository(source) => (*source).into(),
         }

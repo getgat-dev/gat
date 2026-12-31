@@ -27,8 +27,7 @@ mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
 pub use config::{
-    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
-    ConfigSource, ResourceAction, config,
+    ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigSource, ResourceAction, config,
 };
 pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
 pub use fetch::{FetchError, FetchOutcome, fetch};

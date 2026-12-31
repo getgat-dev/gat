@@ -8,11 +8,12 @@
 
 use gat::app::{self, Context};
 use gat_command::{
-    ConfigChange, ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome,
-    RemoteOutcome, RouteOutcome, StatusOutcome,
+    ConfigOutcome, DiffOutcome, DiffTarget, MountOutcome, RemoteOutcome, RouteOutcome,
+    StatusOutcome,
 };
 use gat_core::config::ConfigScope;
 use gat_core::progress::NoopProgress;
+use gat_core::settings::{SettingAssignment, SettingChange};
 use gat_engine::Repository as Repo;
 
 #[path = "common/mod.rs"]
@@ -148,15 +149,14 @@ fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     .unwrap();
 
     let app::Outcome::Configured(ConfigOutcome::Changed {
-        change: ConfigChange::Set { key, value },
+        change: SettingChange::Set(value),
         masked_by: None,
         scope: ConfigScope::Project,
     }) = outcome
     else {
         panic!("expected an effective setting change");
     };
-    assert_eq!(key.as_str(), "sync.auto_fetch");
-    assert_eq!(value, ConfigScalarValue::Boolean(true));
+    assert_eq!(value, SettingAssignment::SyncAutoFetch(true));
 }
 
 #[test]

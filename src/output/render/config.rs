@@ -5,20 +5,44 @@ use crate::output::list::render_omission;
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
-use gat_command::{ConfigChange, ConfigOutcome, ConfigScalarValue, ConfigSource};
-use gat_core::config::ConfigScope;
+use gat_command::{ConfigOutcome, ConfigSource};
+use gat_core::config::{ConfigScope, MaterializationMode};
 use gat_core::config_keys::SettingKey;
+use gat_core::git_ignore::GitIgnorePattern;
+use gat_core::settings::{SettingAssignment, SettingChange};
 
-fn config_scalar_line(value: &ConfigScalarValue) -> UserLine {
-    match value {
-        ConfigScalarValue::CacheLocation(value) => UserLine::path(value.as_path()),
-        ConfigScalarValue::Path(value) => UserLine::path(value),
-        ConfigScalarValue::Unsigned(value) => UserLine::number(i64::from(*value)),
-        ConfigScalarValue::IngestStrategy(value) => UserLine::identifier(&value.to_string()),
-        ConfigScalarValue::Boolean(value) => {
-            UserLine::authored(if *value { "true" } else { "false" })
+/// A setting's value as shown: one line, or the entries of a list.
+enum SettingValue<'a> {
+    Scalar(UserLine),
+    List(Vec<&'a str>),
+}
+
+fn setting_value(assignment: &SettingAssignment) -> SettingValue<'_> {
+    use SettingAssignment as A;
+    use SettingValue::{List, Scalar};
+    match assignment {
+        A::CacheLocation(value) => Scalar(UserLine::path(value.as_path())),
+        A::CacheMaterializationStrategy(value) => List(
+            value
+                .modes()
+                .iter()
+                .copied()
+                .map(MaterializationMode::as_str)
+                .collect(),
+        ),
+        A::CacheIngestStrategy(value) => Scalar(UserLine::authored(value.as_str())),
+        A::SyncTrustState(value)
+        | A::SyncAutoFetch(value)
+        | A::SyncAutoRepair(value)
+        | A::GitManageGitignore(value) => {
+            Scalar(UserLine::authored(if *value { "true" } else { "false" }))
         }
-        ConfigScalarValue::ShardLevels(value) => UserLine::number(i64::from(value.get())),
+        A::LockShardLevels(value) => Scalar(UserLine::number(i64::from(value.get()))),
+        A::GitIgnorePatterns(value) => List(value.iter().map(GitIgnorePattern::as_str).collect()),
+        A::NetworkReadinessTimeout(value)
+        | A::NetworkOperationTimeout(value)
+        | A::NetworkIoTimeout(value) => Scalar(UserLine::number(i64::from(value.get()))),
+        A::NetworkRequestConcurrency(value) => Scalar(UserLine::number(i64::from(value.get()))),
     }
 }
 
@@ -39,22 +63,17 @@ fn settings_line(scope: ConfigScope) -> UserLine {
 
 pub(super) fn render(output: &mut Output<'_>, outcome: &ConfigOutcome) -> Result<(), WriteFailure> {
     match outcome {
-        ConfigOutcome::Value { key, value, source } => render_config_values(
-            output,
-            *key,
-            std::iter::once(config_scalar_line(value)),
-            *source,
-        ),
-        ConfigOutcome::Values {
-            key,
-            values,
-            source,
-        } => render_config_values(
-            output,
-            *key,
-            values.iter().map(|value| UserLine::quoted(value)),
-            *source,
-        ),
+        ConfigOutcome::Value { value, source } => match setting_value(value) {
+            SettingValue::Scalar(line) => {
+                render_config_values(output, value.key(), std::iter::once(line), *source)
+            }
+            SettingValue::List(values) => render_config_values(
+                output,
+                value.key(),
+                values.into_iter().map(UserLine::quoted),
+                *source,
+            ),
+        },
         ConfigOutcome::Changed {
             scope,
             change,
@@ -66,33 +85,38 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &ConfigOutcome) -> Result
 fn render_change(
     output: &mut Output<'_>,
     scope: ConfigScope,
-    change: &ConfigChange,
+    change: &SettingChange,
     masked_by: Option<ConfigSource>,
 ) -> Result<(), WriteFailure> {
     match change {
-        ConfigChange::Set { key, value } => ui::success(
-            output,
-            &UserLine::compose([
-                UserLine::config_key(key.as_str()),
-                UserLine::authored(" set to "),
-                config_scalar_line(value),
-                UserLine::authored(" in "),
-                settings_line(scope),
-            ]),
-        )?,
-        ConfigChange::SetList { key, values } => {
-            render_list_change(output, scope, *key, values, masked_by.is_some())?;
+        SettingChange::Set(assignment) => {
+            let key = assignment.key();
+            match setting_value(assignment) {
+                SettingValue::Scalar(value) => ui::success(
+                    output,
+                    &UserLine::compose([
+                        UserLine::config_key(key.as_str()),
+                        UserLine::authored(" set to "),
+                        value,
+                        UserLine::authored(" in "),
+                        settings_line(scope),
+                    ]),
+                )?,
+                SettingValue::List(values) if values.is_empty() => ui::success(
+                    output,
+                    &UserLine::compose([
+                        UserLine::config_key(key.as_str()),
+                        UserLine::authored(" cleared in "),
+                        settings_line(scope),
+                        UserLine::authored(" (explicit empty list)"),
+                    ]),
+                )?,
+                SettingValue::List(values) => {
+                    render_list_change(output, scope, key, values, masked_by.is_some())?;
+                }
+            }
         }
-        ConfigChange::Cleared { key } => ui::success(
-            output,
-            &UserLine::compose([
-                UserLine::config_key(key.as_str()),
-                UserLine::authored(" cleared in "),
-                settings_line(scope),
-                UserLine::authored(" (explicit empty list)"),
-            ]),
-        )?,
-        ConfigChange::Unset { key } => ui::success(
+        SettingChange::Unset(key) => ui::success(
             output,
             &UserLine::compose([
                 UserLine::config_key(key.as_str()),
@@ -104,7 +128,7 @@ fn render_change(
     let Some(source) = masked_by else {
         return Ok(());
     };
-    let message = if matches!(change, ConfigChange::Unset { .. }) {
+    let message = if matches!(change, SettingChange::Unset(_)) {
         "The effective value still comes from "
     } else {
         "The saved setting is overridden by "
@@ -153,7 +177,7 @@ fn render_list_change(
     output: &mut Output<'_>,
     scope: ConfigScope,
     key: SettingKey,
-    values: &[String],
+    values: Vec<&str>,
     masked: bool,
 ) -> Result<(), WriteFailure> {
     ui::success_heading(
@@ -165,7 +189,7 @@ fn render_list_change(
     let omitted = value_rows(
         output,
         Stream::Stderr,
-        values.iter().map(|value| UserLine::quoted(value)),
+        values.into_iter().map(UserLine::quoted),
     )?;
     if omitted > 0 {
         // Reading a masked list would show a different scope's values.
@@ -217,6 +241,12 @@ mod tests {
     use super::*;
     use crate::app::Outcome;
 
+    fn patterns(patterns: &[impl ToString]) -> SettingAssignment {
+        SettingKey::GitIgnorePatterns
+            .parse_values(&patterns.iter().map(ToString::to_string).collect::<Vec<_>>())
+            .unwrap()
+    }
+
     #[test]
     fn config_source_is_dimmed_below_full_contrast_escaped_values() {
         let mut stdout = Vec::new();
@@ -260,10 +290,7 @@ mod tests {
             &mut Output::new(&mut stdout, &mut stderr),
             Outcome::Configured(ConfigOutcome::Changed {
                 scope: ConfigScope::Local,
-                change: ConfigChange::SetList {
-                    key: SettingKey::GitIgnorePatterns,
-                    values: vec!["a,b".into(), "data files".into()],
-                },
+                change: SettingChange::Set(patterns(&["a,b", "data files"])),
                 masked_by: None,
             }),
         )
@@ -277,13 +304,10 @@ mod tests {
 
     #[test]
     fn long_config_lists_keep_the_source_and_recommend_only_read_only_follow_up() {
-        let key = SettingKey::GitIgnorePatterns;
         let source = ConfigSource::Scope(ConfigScope::Local);
         let values = (0..21).map(|i| format!("item {i}")).collect::<Vec<_>>();
-        let change = ConfigChange::SetList {
-            key,
-            values: values.clone(),
-        };
+        let value = patterns(&values);
+        let change = SettingChange::Set(value.clone());
         let write = ConfigOutcome::Changed {
             scope: ConfigScope::Project,
             change: change.clone(),
@@ -294,11 +318,7 @@ mod tests {
             change,
             masked_by: Some(source),
         };
-        let read = ConfigOutcome::Values {
-            key,
-            source,
-            values,
-        };
+        let read = ConfigOutcome::Value { value, source };
         for full in [false, true] {
             for outcome in [&read, &write, &masked] {
                 let mut stdout = Vec::new();
@@ -306,7 +326,7 @@ mod tests {
                 let mut output = Output::new(&mut stdout, &mut stderr);
                 output.set_full_output(full);
                 render(&mut output, outcome).unwrap();
-                let bytes = if matches!(outcome, ConfigOutcome::Values { .. }) {
+                let bytes = if matches!(outcome, ConfigOutcome::Value { .. }) {
                     assert!(stderr.is_empty());
                     stdout
                 } else {
@@ -323,7 +343,7 @@ mod tests {
                 assert_eq!(text.contains("\"item 20\""), full, "{text}");
                 assert_eq!(text.contains("2 more"), !full, "{text}");
                 match outcome {
-                    ConfigOutcome::Values { .. } => {
+                    ConfigOutcome::Value { .. } => {
                         assert!(text.ends_with("  Source: local\n"), "{text}");
                         assert_eq!(text.contains("use -o"), !full, "{text}");
                     }
@@ -338,7 +358,7 @@ mod tests {
                         assert!(!text.contains("gat config"), "{text}");
                         assert_eq!(text.contains("edited configuration file"), !full, "{text}");
                     }
-                    _ => assert_eq!(
+                    ConfigOutcome::Changed { .. } => assert_eq!(
                         text.contains("`gat config git.ignore_patterns -o`"),
                         !full,
                         "{text}"
