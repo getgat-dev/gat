@@ -16,15 +16,24 @@ use std::error::Error;
 use std::sync::Arc;
 
 /// Everything receiving one route-resolved object can fail with.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
+    #[error("receive cancelled")]
     Cancelled,
+    #[error(
+        "could not resolve/open {} for `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
     RemoteOpen {
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
         source: Box<RemoteOpenError>,
     },
+    #[error(
+        "could not read from {} selected by `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
     RemoteRead {
         kind: RemoteErrorClass,
         remote_name: Arc<str>,
@@ -32,12 +41,15 @@ pub enum ReceiveError {
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
-    Cache(TransferCacheError),
+    #[error("{0}")]
+    Cache(#[source] TransferCacheError),
+    #[error("received object hash mismatch for `{path}`: expected {expected}, got {actual}")]
     HashMismatch {
         path: GatPath,
         expected: Oid,
         actual: Oid,
     },
+    #[error("the receive task for `{path}` did not complete normally")]
     TaskFailed {
         path: GatPath,
         source: tokio::task::JoinError,
@@ -133,58 +145,6 @@ impl ReceiveError {
                 path: path.clone(),
                 source,
             },
-        }
-    }
-}
-
-impl std::fmt::Display for ReceiveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Cancelled => f.write_str("receive cancelled"),
-            Self::RemoteOpen {
-                remote_name,
-                route,
-                path,
-                ..
-            } => write!(
-                f,
-                "could not resolve/open {} for `{path}`",
-                remote_context(remote_name, route.as_ref())
-            ),
-            Self::RemoteRead {
-                remote_name,
-                route,
-                path,
-                ..
-            } => write!(
-                f,
-                "could not read from {} selected by `{path}`",
-                remote_context(remote_name, route.as_ref())
-            ),
-            Self::Cache(error) => error.fmt(f),
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "received object hash mismatch for `{path}`: expected {expected}, got {actual}"
-            ),
-            Self::TaskFailed { path, .. } => {
-                write!(f, "the receive task for `{path}` did not complete normally")
-            }
-        }
-    }
-}
-
-impl Error for ReceiveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Cancelled | Self::HashMismatch { .. } => None,
-            Self::RemoteOpen { source, .. } => Some(source.as_ref()),
-            Self::RemoteRead { source, .. } => Some(source.as_ref()),
-            Self::Cache(error) => Some(error),
-            Self::TaskFailed { source, .. } => Some(source),
         }
     }
 }
