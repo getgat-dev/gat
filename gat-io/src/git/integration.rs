@@ -135,6 +135,15 @@ impl std::error::Error for GitIntegrationError {
     }
 }
 
+/// A hook file as Git would find it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct GitHook {
+    /// A hook need not be text: it may be a compiled program.
+    pub contents: Vec<u8>,
+    /// Whether Git may execute it. Git skips a hook that it may not.
+    pub executable: bool,
+}
+
 /// Physical access to files in a repository's common Git directory.
 #[derive(Debug)]
 pub struct GitIntegration {
@@ -176,11 +185,14 @@ impl GitIntegration {
     ///     integration.read_hook("../config");
     /// }
     /// ```
-    ///
-    /// A hook need not be text: it may be a compiled program.
-    pub fn read_hook(&self, name: ManagedHook) -> Result<Option<Vec<u8>>, GitIntegrationError> {
+    pub fn read_hook(&self, name: ManagedHook) -> Result<Option<GitHook>, GitIntegrationError> {
         let path = self.hook_path(name);
-        if_present(&path, std::fs::read(&path))
+        Ok(
+            if_present(&path, std::fs::read(&path))?.map(|contents| GitHook {
+                contents,
+                executable: is_executable(&path),
+            }),
+        )
     }
 
     /// The directory Git runs hooks from when `core.hooksPath` points away
@@ -371,6 +383,19 @@ fn if_present<T>(path: &Path, read: std::io::Result<T>) -> Result<Option<T>, Git
             source,
         )),
     }
+}
+
+/// Whether this process may execute `path`, which is what Git asks before it
+/// runs a hook.
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    rustix::fs::access(path, rustix::fs::Access::EXEC_OK).is_ok()
+}
+
+/// Windows has no execute permission, so Git runs any hook it finds.
+#[cfg(not(unix))]
+const fn is_executable(_path: &Path) -> bool {
+    true
 }
 
 fn write_error(path: &Path, source: crate::AtomicError) -> GitIntegrationError {

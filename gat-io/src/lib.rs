@@ -141,7 +141,7 @@ pub use file_state::FileStateError;
 pub use gatignore::{GatIgnore, GatIgnoreError};
 pub use git::{
     AddExclusion, AddExclusionReason, CloneHistory, GitCloneError, GitCloneErrorKind, GitDiscovery,
-    GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind,
+    GitDiscoveryError, GitDiscoveryErrorKind, GitHistoryError, GitHistoryErrorKind, GitHook,
     GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
     GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
     GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,

@@ -406,6 +406,33 @@ fn an_empty_hooks_path_keeps_git_from_running_the_repositorys_hooks() {
     assert!(!hook_installed(tmp.path()));
 }
 
+/// Git skips a hook that is not executable, so init must not call it
+/// installed.
+#[cfg(unix)]
+#[test]
+fn a_hook_that_lost_its_execute_permission_is_repaired() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let tmp = empty_git_repo();
+    let repo = gat_engine::test_support::repository(tmp.path());
+    converge(&repo, InitRequest::default());
+    let hook = tmp.path().join(".git/hooks/post-checkout");
+    let contents = std::fs::read(&hook).unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert_eq!(
+        converge(&repo, InitRequest::default()).hooks,
+        InitHooksOutcome::Installed(vec![ManagedHook::PostCheckout])
+    );
+
+    let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+    assert_ne!(mode & 0o100, 0);
+    assert_eq!(std::fs::read(&hook).unwrap(), contents);
+    assert_eq!(
+        converge(&repo, InitRequest::default()).hooks,
+        InitHooksOutcome::AlreadyInstalled
+    );
+}
+
 #[test]
 fn attributes_in_another_encoding_keep_their_bytes() {
     let tmp = git_repo_with_unmanaged_gitignore();

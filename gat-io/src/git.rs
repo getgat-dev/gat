@@ -33,7 +33,7 @@ pub(crate) use gitignore::{GitIgnoreVerification, verify_gitignore};
 pub use history::{GitHistoryError, GitHistoryErrorKind, HistoryCoverage, parse_cli_date};
 pub use ignore_matcher::GitIgnoreMatcher;
 pub use integration::{
-    GitIntegration, GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus,
+    GitHook, GitIntegration, GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus,
     MergeAttributes,
 };
 pub use location::{

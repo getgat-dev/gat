@@ -12,7 +12,8 @@ pub use gat_io::GitIntegrationStatus;
 /// What installing Gat's hooks came to.
 #[derive(Debug, PartialEq, Eq)]
 pub enum HookInstallation {
-    /// Every managed hook holds Gat's block; these had to change.
+    /// Every managed hook holds Gat's block and is executable; these had to
+    /// change.
     Installed(Vec<ManagedHook>),
     /// `core.hooksPath` makes Git run hooks from `hooks_dir` instead of the
     /// repository's own directory. That one is typically versioned or shared
@@ -198,7 +199,10 @@ impl InitializationService<'_> {
         }
         let mut updates = Vec::new();
         for hook in ManagedHook::ALL {
-            let existing = self.git.read_hook(hook)?.unwrap_or_default();
+            let existing = self.git.read_hook(hook)?;
+            // Git skips a hook that it may not execute.
+            let runs = existing.as_ref().is_none_or(|hook| hook.executable);
+            let existing = existing.map(|hook| hook.contents).unwrap_or_default();
             // A compiled hook, for example, is not text.
             let Some(new_at) = str::from_utf8(&existing).ok().and_then(shell_body_start) else {
                 return Ok(HookInstallation::Foreign {
@@ -209,7 +213,7 @@ impl InitializationService<'_> {
             if existing.is_empty() {
                 updated.splice(0..0, *b"#!/bin/sh\n");
             }
-            if updated != existing {
+            if !runs || updated != existing {
                 updates.push((hook, updated));
             }
         }
@@ -229,7 +233,7 @@ impl InitializationService<'_> {
             let Some(existing) = self.git.read_hook(hook)? else {
                 continue;
             };
-            let Some(updated) = managed_block::remove(&existing) else {
+            let Some(updated) = managed_block::remove(&existing.contents) else {
                 continue;
             };
             let rest_is_empty = updated
