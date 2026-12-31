@@ -121,7 +121,9 @@ pub(crate) fn classify_io(source: &std::io::Error) -> FilesystemFailureKind {
 pub(crate) const fn classify_io_kind(kind: std::io::ErrorKind) -> FilesystemFailureKind {
     match kind {
         std::io::ErrorKind::PermissionDenied => FilesystemFailureKind::PermissionDenied,
-        std::io::ErrorKind::StorageFull => FilesystemFailureKind::StorageExhausted,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            FilesystemFailureKind::StorageExhausted
+        }
         _ => FilesystemFailureKind::Unavailable,
     }
 }
@@ -267,6 +269,17 @@ mod tests {
                 .source())
             .any(|source| source.to_string().contains(SENTINEL))
         );
+    }
+
+    #[test]
+    fn a_full_volume_and_an_exhausted_quota_are_the_same_failure() {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        for kind in [StorageFull, QuotaExceeded] {
+            assert_eq!(
+                classify_io_kind(kind),
+                FilesystemFailureKind::StorageExhausted
+            );
+        }
     }
 
     #[test]
