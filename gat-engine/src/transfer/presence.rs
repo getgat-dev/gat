@@ -11,16 +11,12 @@ use std::error::Error;
 use std::sync::Arc;
 
 mod batch;
-pub(crate) use batch::{AdmittedPresence, PresenceGroups, presence_stream};
+pub(crate) use batch::{PresenceGroups, Probed, spawn_checks};
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PresenceProbeError {
     #[error("presence check cancelled")]
     Cancelled,
-    #[error("presence task failed")]
-    Task(#[source] Arc<tokio::task::JoinError>),
-    #[error("presence batch omitted an admitted result")]
-    Incomplete,
     #[error("file presence check failed")]
     File(#[from] std::io::Error),
     #[error("remote presence check failed")]
@@ -76,18 +72,14 @@ impl RemotePresenceError {
         obligation: &RemoteCopy,
         source: PresenceProbeError,
     ) -> Self {
-        if matches!(source, PresenceProbeError::Cancelled) {
-            return Self::Cancelled;
-        }
+        let kind = match &source {
+            PresenceProbeError::Cancelled => return Self::Cancelled,
+            PresenceProbeError::Remote(source) => source.class(),
+            PresenceProbeError::File(source) => remote_io_class(source.kind()),
+        };
         let (remote_name, route) = diagnostic_remote(catalog, policy, &obligation.remote);
         Self::PresenceCheck {
-            kind: match &source {
-                PresenceProbeError::Remote(source) => source.class(),
-                PresenceProbeError::File(source) => remote_io_class(source.kind()),
-                PresenceProbeError::Cancelled
-                | PresenceProbeError::Task(_)
-                | PresenceProbeError::Incomplete => RemoteErrorClass::Failed,
-            },
+            kind,
             remote_name,
             route,
             path: obligation.representative_path.clone(),
@@ -127,7 +119,6 @@ mod tests {
                 }),
                 RemoteErrorClass::Unavailable,
             ),
-            (PresenceProbeError::Incomplete, RemoteErrorClass::Failed),
         ] {
             let error = RemotePresenceError::presence_check(
                 operation.remotes_catalog(),

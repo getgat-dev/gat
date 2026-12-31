@@ -1143,6 +1143,7 @@ mod tests {
                     )
                 })
                 .collect();
+            let other = object(&operation, "origin", cached);
             let broken_path = objects[1].representative_path.clone();
             let mut downloader = operation.downloader(ProgressHandle::default()).unwrap().0;
             for object in objects {
@@ -1155,13 +1156,12 @@ mod tests {
             }
             let (release, released) = tokio::sync::oneshot::channel::<()>();
             if busy {
-                // Running work that reports nothing sends the batch to a worker.
-                downloader
-                    .spawned
-                    .spawn_stream(futures::StreamExt::filter_map(
-                        futures::stream::once(released),
-                        |_| std::future::ready(None),
-                    ));
+                // Running work sends the batch to a worker.
+                let index = downloader.in_flight.admit(other);
+                downloader.spawned.spawn(async move {
+                    let _ = released.await;
+                    Completion::CacheHit(index)
+                });
             }
             let before = fs_verifications();
             downloader.verify();

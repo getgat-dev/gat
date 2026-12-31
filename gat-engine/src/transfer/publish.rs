@@ -15,7 +15,7 @@
 
 use super::failure::LowestFailure;
 use super::in_flight::InFlight;
-use super::presence::{PresenceGroups, PresenceProbeError, RemotePresenceError, presence_stream};
+use super::presence::{PresenceGroups, Probed, RemotePresenceError, spawn_checks};
 use super::selection::CopyRequest;
 use super::spawned::Spawned;
 use super::upload::{
@@ -29,13 +29,11 @@ use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
 use crate::remote_executor::{RemoteExecutor, RemoteQueues, TransferQueue};
-use futures::StreamExt;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{
-    CacheVerificationFailure, CompletedCacheVerification, RemoteClient, VerifiedCacheEntry,
-    VerifiedCacheObject,
+    CacheVerificationFailure, CompletedCacheVerification, VerifiedCacheEntry, VerifiedCacheObject,
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
@@ -373,11 +371,14 @@ impl WaitingObligations {
 }
 
 enum RemoteCompletion<W> {
-    Presence {
-        index: usize,
-        result: Result<bool, PresenceProbeError>,
-    },
+    Presence(Probed),
     Work(W),
+}
+
+impl<W> From<Probed> for RemoteCompletion<W> {
+    fn from(probed: Probed) -> Self {
+        Self::Presence(probed)
+    }
 }
 
 /// Coordinator state, independent of the services it drives. Every
@@ -512,20 +513,6 @@ impl<M: Mode> PipelineState<M> {
             verification.remove(&oid);
         }
         eligible
-    }
-}
-
-impl<W: Send + 'static> Spawned<RemoteCompletion<W>> {
-    fn spawn_presence(
-        &mut self,
-        executor: &RemoteExecutor,
-        client: &RemoteClient,
-        entries: Vec<super::presence::AdmittedPresence>,
-    ) {
-        self.spawn_stream(
-            presence_stream(executor.clone(), client.clone(), entries)
-                .map(|(index, result)| RemoteCompletion::Presence { index, result }),
-        );
     }
 }
 
@@ -703,20 +690,20 @@ impl<'op, M: Mode> Pipeline<'op, M> {
                 client.presence_batch_limit(),
                 (index, object.oid, lease),
             ) {
-                self.spawned.spawn_presence(executor, client, group);
+                spawn_checks(&mut self.spawned, executor, client, group);
             }
         }
         // Obligations arrive one at a time; a partial batch starts only once
         // its remote has no started probe, so batches fill while one runs.
         for (id, entries) in self.state.presence_groups.start_idle() {
-            self.spawned
-                .spawn_presence(executor, self.services.remotes.opened(id), entries);
+            let client = self.services.remotes.opened(id);
+            spawn_checks(&mut self.spawned, executor, client, entries);
         }
     }
 
     fn process(&mut self, completion: RemoteCompletion<M::Work>) {
         match completion {
-            RemoteCompletion::Presence { index, result } => {
+            RemoteCompletion::Presence((index, result)) => {
                 let remote = self.state.in_flight.get(index).remote.id();
                 self.state.presence_groups.finished(remote);
                 match result {
@@ -880,6 +867,7 @@ fn cache_verification_error(path: GatPath, source: CacheVerificationError) -> Up
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transfer::presence::PresenceProbeError;
     use std::sync::Arc;
 
     /// Obligations stream in one at a time. File presence still shares
@@ -1331,6 +1319,10 @@ mod tests {
         test(&mut pipeline, &mut reported);
     }
 
+    fn check_failure() -> PresenceProbeError {
+        PresenceProbeError::File(std::io::Error::other("injected check failure"))
+    }
+
     /// Delivers a presence outcome as if its probe had been started.
     fn complete_presence<M: Mode>(
         pipeline: &mut Pipeline<'_, M>,
@@ -1339,7 +1331,7 @@ mod tests {
     ) {
         let remote = pipeline.state.in_flight.get(index).remote.id();
         pipeline.state.presence_groups.mark_started_for_test(remote);
-        pipeline.process(RemoteCompletion::Presence { index, result });
+        pipeline.process(RemoteCompletion::Presence((index, result)));
     }
 
     fn error_index<M: Mode>(pipeline: &Pipeline<'_, M>) -> Option<usize> {
@@ -1368,11 +1360,7 @@ mod tests {
         for order in orders {
             with_pipeline::<Check>(4, |pipeline, reported| {
                 for &index in &order {
-                    complete_presence(
-                        pipeline,
-                        index,
-                        outcomes[index].ok_or(PresenceProbeError::Incomplete),
-                    );
+                    complete_presence(pipeline, index, outcomes[index].ok_or_else(check_failure));
                 }
                 assert_eq!(error_index(pipeline), Some(1), "order {order:?}");
                 let mut record = |index, object: RemoteCopy, present| {
@@ -1479,7 +1467,7 @@ mod tests {
                 index: 2,
                 result: Err(WorkerError::Cancelled),
             }));
-            complete_presence(pipeline, 1, Err(PresenceProbeError::Incomplete));
+            complete_presence(pipeline, 1, Err(check_failure()));
             assert_eq!(error_index(pipeline), Some(1));
             complete_presence(pipeline, 0, Ok(true));
             assert!(matches!(

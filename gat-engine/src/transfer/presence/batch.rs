@@ -3,15 +3,14 @@
 use super::PresenceProbeError;
 use crate::remote_catalog::RemoteId;
 use crate::remote_executor::{LocalTransferError, PresenceLease, RemoteExecutor};
-use futures::{FutureExt, StreamExt, future::BoxFuture, stream::BoxStream};
+use crate::transfer::spawned::Spawned;
 use gat_core::oid::Oid;
-use std::{
-    collections::{BTreeMap, VecDeque},
-    sync::Arc,
-};
+use gat_io::RemoteClient;
+use std::collections::BTreeMap;
 
-pub(super) type ProbeResult = (usize, Result<bool, PresenceProbeError>);
-pub(crate) type AdmittedPresence = (usize, Oid, PresenceLease);
+/// A presence check's outcome for the entry at its input index.
+pub(crate) type Probed = (usize, Result<bool, PresenceProbeError>);
+type AdmittedPresence = (usize, Oid, PresenceLease);
 
 /// Groups admitted entries per remote into physical probe batches of up to
 /// that remote's batch limit, across scheduling rounds.
@@ -97,200 +96,117 @@ impl RemoteGroup {
     }
 }
 
-/// Callers acquire one logical presence lease per entry before grouping. Only
-/// metadata capabilities and bounded typed sends run on the admitted worker.
-pub fn presence_stream(
-    executor: RemoteExecutor,
-    client: gat_io::RemoteClient,
-    entries: Vec<AdmittedPresence>,
-) -> BoxStream<'static, ProbeResult> {
-    let limit = client.presence_batch_limit();
-    assert!(!entries.is_empty() && entries.len() <= limit);
-    if limit == 1 {
-        let (index, oid, lease) = entries.into_iter().next().unwrap();
-        return async move {
-            let _lease = lease;
-            (
-                index,
-                match executor.cancellable(client.contains_object(&oid)).await {
-                    Ok(result) => result.map_err(PresenceProbeError::Remote),
-                    Err(()) => Err(PresenceProbeError::Cancelled),
-                },
-            )
-        }
-        .into_stream()
-        .boxed();
-    }
-    let prepared = PreparedBatch::new(entries.into_iter().map(|(index, oid, lease)| {
-        (
-            index,
+/// Spawns the checks of a started group. Every entry becomes one completion.
+pub(crate) fn spawn_checks<C: From<Probed> + Send + 'static>(
+    spawned: &mut Spawned<C>,
+    executor: &RemoteExecutor,
+    client: &RemoteClient,
+    group: Vec<AdmittedPresence>,
+) {
+    let client = client.clone();
+    if client.presence_batch_limit() > 1 {
+        return spawn_file_checks(spawned, executor, group, move |oid| {
             client
-                .prepare_file_presence(&oid)
-                .expect("file batch capability"),
-            lease,
-        )
-    }));
-    file_stream(executor, prepared, gat_io::PreparedFilePresence::check)
-}
-
-struct PreparedBatch {
-    indices: VecDeque<usize>,
-    checks: Vec<gat_io::PreparedFilePresence>,
-    leases: Vec<PresenceLease>,
-}
-
-impl PreparedBatch {
-    fn new(
-        entries: impl ExactSizeIterator<Item = (usize, gat_io::PreparedFilePresence, PresenceLease)>,
-    ) -> Self {
-        let count = entries.len();
-        let mut batch = Self {
-            indices: VecDeque::with_capacity(count),
-            checks: Vec::with_capacity(count),
-            leases: Vec::with_capacity(count),
-        };
-        for (index, check, lease) in entries {
-            batch.indices.push_back(index);
-            batch.checks.push(check);
-            batch.leases.push(lease);
-        }
-        batch
+                .prepare_file_presence(oid)
+                .expect("only file remotes batch their checks")
+                .check()
+        });
+    }
+    for (index, oid, lease) in group {
+        let (executor, client) = (executor.clone(), client.clone());
+        spawned.spawn(async move {
+            let _lease = lease;
+            let result = match executor.cancellable(client.contains_object(&oid)).await {
+                Ok(result) => result.map_err(PresenceProbeError::Remote),
+                Err(()) => Err(PresenceProbeError::Cancelled),
+            };
+            C::from((index, result))
+        });
     }
 }
 
-fn file_stream(
-    executor: RemoteExecutor,
-    prepared: PreparedBatch,
-    mut probe: impl FnMut(gat_io::PreparedFilePresence) -> std::io::Result<bool> + Send + 'static,
-) -> BoxStream<'static, ProbeResult> {
-    // At most one send per admitted entry: try_send never waits for the reader,
-    // including when no results have been consumed yet.
-    let PreparedBatch {
-        indices,
-        checks,
-        leases,
-    } = prepared;
-    let (sender, receiver) = tokio::sync::mpsc::channel(checks.len());
-    // Both owners retain admission: dropping the stream cannot release a
-    // running worker's leases, and worker completion cannot admit fragmented
-    // replacement batches before the final result is delivered.
-    let leases = Arc::new(leases);
-    let worker_leases = leases.clone();
-    let cancellation = executor.cancellation();
-    let work = async move {
-        executor
+/// Runs a group's checks in order on one local worker. Each outcome is
+/// reported at once, so a slow check holds back only the ones after it.
+/// The worker owns the leases until the last check ends: neither an aborted
+/// task nor an early outcome admits further checks beside it.
+fn spawn_file_checks<C: From<Probed> + Send + 'static>(
+    spawned: &mut Spawned<C>,
+    executor: &RemoteExecutor,
+    group: Vec<AdmittedPresence>,
+    check: impl Fn(&Oid) -> std::io::Result<bool> + Send + 'static,
+) {
+    let executor = executor.clone();
+    let indices: Vec<_> = group.iter().map(|(index, ..)| *index).collect();
+    spawned.spawn_reporting(|reporter| async move {
+        let cancellation = executor.cancellation();
+        let worker = reporter.clone();
+        let checked = executor
             .local_transfer(move || {
-                let _leases = worker_leases;
-                for check in checks {
+                let probe = |(index, oid, _): &AdmittedPresence| {
                     let result = if cancellation.is_cancelled() {
                         Err(PresenceProbeError::Cancelled)
                     } else {
-                        probe(check).map_err(PresenceProbeError::File)
+                        check(oid).map_err(PresenceProbeError::File)
                     };
-                    if sender.try_send(result).is_err() {
-                        break;
-                    }
+                    C::from((*index, result))
+                };
+                let (last, earlier) = group.split_last().expect("a started group has entries");
+                for entry in earlier {
+                    worker.report(probe(entry));
                 }
+                probe(last)
             })
-            .await
-    }
-    .boxed();
-    FileBatch {
-        indices,
-        receiver,
-        work: WorkerState::Running(work),
-        leases: Some(leases),
-    }
-    .into_stream()
-}
-
-enum Failure {
-    Cancelled,
-    Task(Arc<tokio::task::JoinError>),
-}
-
-enum WorkerState<'a> {
-    Running(BoxFuture<'a, Result<(), LocalTransferError>>),
-    Finished(Result<(), Failure>),
-}
-
-struct FileBatch<'a> {
-    indices: VecDeque<usize>,
-    receiver: tokio::sync::mpsc::Receiver<Result<bool, PresenceProbeError>>,
-    work: WorkerState<'a>,
-    leases: Option<Arc<Vec<PresenceLease>>>,
-}
-
-impl<'a> FileBatch<'a> {
-    fn completed(&mut self, result: Result<(), LocalTransferError>) {
-        self.work = WorkerState::Finished(result.map_err(|error| match error {
-            LocalTransferError::Cancelled => Failure::Cancelled,
-            LocalTransferError::Task(source) => Failure::Task(Arc::new(source)),
-        }));
-    }
-
-    async fn next(&mut self) -> Option<ProbeResult> {
-        let index = *self.indices.front()?;
-        let message = loop {
-            let WorkerState::Running(work) = &mut self.work else {
-                break self.receiver.recv().await;
-            };
-            tokio::select! {
-                message = self.receiver.recv() => break message,
-                result = work => self.completed(result),
+            .await;
+        match checked {
+            Ok(completion) => completion,
+            // Both mean that the worker never started: a started one runs to
+            // its end, and its panic resumes here.
+            Err(LocalTransferError::Cancelled | LocalTransferError::Task(_)) => {
+                let cancelled =
+                    |index: &usize| C::from((*index, Err(PresenceProbeError::Cancelled)));
+                let (last, earlier) = indices.split_last().expect("a started group has entries");
+                for index in earlier {
+                    reporter.report(cancelled(index));
+                }
+                cancelled(last)
             }
-        };
-        // Earlier completions may be reported while later metadata is blocked.
-        // The final completion, or a closed channel, must drain started work.
-        if (message.is_none() || self.indices.len() == 1)
-            && let WorkerState::Running(work) = &mut self.work
-        {
-            let result = work.await;
-            self.completed(result);
         }
-        self.indices.pop_front();
-        if self.indices.is_empty() {
-            self.leases.take();
-        }
-        Some((
-            index,
-            message.unwrap_or_else(|| {
-                Err(match &self.work {
-                    WorkerState::Finished(Err(Failure::Cancelled)) => PresenceProbeError::Cancelled,
-                    WorkerState::Finished(Err(Failure::Task(source))) => {
-                        PresenceProbeError::Task(source.clone())
-                    }
-                    _ => PresenceProbeError::Incomplete,
-                })
-            }),
-        ))
-    }
-
-    fn into_stream(self) -> BoxStream<'a, ProbeResult> {
-        futures::stream::unfold(self, |mut batch| async move {
-            batch.next().await.map(|result| (result, batch))
-        })
-        .boxed()
-    }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::remote_session::RemoteHandle;
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn prepared(executor: &RemoteExecutor, handle: &RemoteHandle, count: usize) -> PreparedBatch {
-        PreparedBatch::new((0..count).map(|index| {
-            (
-                index * 3 + 1,
-                handle
-                    .client()
-                    .prepare_file_presence(&Oid::from_bytes([u8::try_from(index).unwrap(); 32]))
-                    .unwrap(),
-                executor.try_presence(handle.id()).unwrap(),
-            )
-        }))
+    /// `count` admitted entries for `handle`'s remote, at sparse indices.
+    fn group(
+        executor: &RemoteExecutor,
+        handle: &RemoteHandle,
+        count: usize,
+    ) -> Vec<AdmittedPresence> {
+        (0..count)
+            .map(|slot| {
+                let (_, oid, lease) = admitted(executor, handle.id(), slot);
+                (slot * 3 + 1, oid, lease)
+            })
+            .collect()
+    }
+
+    async fn collect(spawned: &mut Spawned<Probed>) -> Vec<Probed> {
+        let mut outcomes = Vec::new();
+        while let Some(outcome) = spawned.next().await {
+            outcomes.push(outcome);
+        }
+        outcomes
+    }
+
+    fn all_cancelled(outcomes: &[Probed]) -> bool {
+        outcomes
+            .iter()
+            .all(|(_, result)| matches!(result, Err(PresenceProbeError::Cancelled)))
     }
 
     fn admitted(executor: &RemoteExecutor, id: RemoteId, index: usize) -> AdmittedPresence {
@@ -431,24 +347,16 @@ mod tests {
         let (_remote, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        for count in [1, 7, handles[0].client().presence_batch_limit()] {
-            let entries = (0..count)
-                .map(|index| {
-                    (
-                        index * 3 + 1,
-                        Oid::from_bytes([u8::try_from(index).unwrap(); 32]),
-                        executor.try_presence(handles[0].id()).unwrap(),
-                    )
-                })
-                .collect();
+        let client = handles[0].client();
+        for count in [1, 7, client.presence_batch_limit()] {
             let before = executor.local_submissions();
-            let results = runtime.block_on(
-                presence_stream(executor.clone(), handles[0].client().clone(), entries)
-                    .collect::<Vec<_>>(),
-            );
-            assert_eq!(results.len(), count);
-            for (index, (actual, result)) in results.into_iter().enumerate() {
-                assert_eq!(actual, index * 3 + 1);
+            let mut spawned = Spawned::default();
+            let entries = group(&executor, &handles[0], count);
+            spawn_checks(&mut spawned, &executor, client, entries);
+            let outcomes = runtime.block_on(collect(&mut spawned));
+            assert_eq!(outcomes.len(), count);
+            for (slot, (index, result)) in outcomes.into_iter().enumerate() {
+                assert_eq!(index, slot * 3 + 1);
                 assert!(!result.unwrap());
             }
             assert_eq!(executor.local_submissions() - before, 1);
@@ -463,107 +371,92 @@ mod tests {
         let (_remote, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        let batch = prepared(&executor, &handles[0], 128);
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let (started, running) = tokio::sync::oneshot::channel();
-        let mut started = Some(started);
-        let (release, released) = std::sync::mpsc::channel();
-        let mut stream = file_stream(executor.clone(), batch, move |check| {
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut spawned = Spawned::default();
+        let entries = group(&executor, &handles[0], 128);
+        spawn_file_checks(&mut spawned, &executor, entries, move |_| {
             if observed.fetch_add(1, Ordering::Relaxed) == 1 {
-                started.take().unwrap().send(()).unwrap();
+                started.send(()).unwrap();
                 let _ = released.recv();
             }
-            check.check()
+            Ok(false)
         });
-        runtime.block_on(async {
-            assert_eq!(stream.next().await.unwrap().0, 1);
-            running.await.unwrap();
-            assert!(
-                executor.try_presence(handles[0].id()).is_none(),
-                "batch owns every logical lease until drained"
-            );
-            executor.cancellation().cancel();
-            assert!(
-                futures::poll!(stream.next()).is_pending(),
-                "started metadata still drains"
-            );
-            release.send(()).unwrap();
-            let rest = stream.collect::<Vec<_>>().await;
-            assert_eq!(rest.len(), 127);
-            assert!(!rest[0].1.as_ref().unwrap());
-            assert!(
-                rest[1..]
-                    .iter()
-                    .all(|(_, result)| matches!(result, Err(PresenceProbeError::Cancelled)))
-            );
-        });
+        assert!(matches!(
+            runtime.block_on(spawned.next()),
+            Some((1, Ok(false)))
+        ));
+        running.recv().unwrap();
+        assert!(
+            executor.try_presence(handles[0].id()).is_none(),
+            "the worker owns every lease until the last check ends"
+        );
+        executor.cancellation().cancel();
+        assert!(spawned.try_next().is_none(), "the started check drains");
+        release.send(()).unwrap();
+        let rest = runtime.block_on(collect(&mut spawned));
+        assert_eq!(rest.len(), 127);
+        assert!(matches!(rest[0], (4, Ok(false))));
+        assert!(all_cancelled(&rest[1..]));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(executor.try_presence(handles[0].id()).is_some());
     }
 
     #[test]
-    fn dropping_stream_retains_running_worker_admission() {
+    fn aborting_the_task_retains_the_running_workers_admission() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let entered = runtime.enter();
         let (_remote, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        let batch = prepared(&executor, &handles[0], 128);
-        let (started, running) = tokio::sync::oneshot::channel();
-        let mut started = Some(started);
-        let (release, released) = std::sync::mpsc::channel();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = calls.clone();
-        let mut stream = file_stream(executor.clone(), batch, move |check| {
-            if observed.fetch_add(1, Ordering::Relaxed) == 0 {
-                started.take().unwrap().send(()).unwrap();
-                let _ = released.recv();
-            }
-            check.check()
+        let (started, running) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let mut spawned = Spawned::<Probed>::default();
+        let entries = group(&executor, &handles[0], 128);
+        spawn_file_checks(&mut spawned, &executor, entries, move |_| {
+            started.send(()).unwrap();
+            let _ = released.recv();
+            Ok(false)
         });
-        runtime.block_on(async {
-            assert!(futures::poll!(stream.next()).is_pending());
-            running.await.unwrap();
-            drop(stream);
-            assert!(executor.try_presence(handles[0].id()).is_none());
-            release.send(()).unwrap();
-        });
+        running.recv().unwrap();
+        drop(spawned);
+        assert!(executor.try_presence(handles[0].id()).is_none());
+        drop(release);
         drop(entered);
-        // Runtime shutdown joins the blocking worker before checking release.
+        // Runtime shutdown joins the blocking worker.
         drop(runtime);
-        assert_eq!(calls.load(Ordering::Relaxed), 1);
-        let _reusable = prepared(&executor, &handles[0], 128);
+        assert_eq!(running.iter().count(), 127);
+        let _reusable = group(&executor, &handles[0], 128);
     }
 
-    /// A panic in the blocking worker is a bug: it resumes in the caller
-    /// instead of becoming a presence failure, and the batch's presence
+    /// A panic in the blocking worker is a bug: it resumes in the
+    /// coordinator instead of becoming a presence failure, and the group's
     /// leases are still released.
     #[test]
-    fn a_worker_panic_resumes_in_the_caller_and_releases_leases() {
+    fn a_worker_panic_resumes_in_the_coordinator_and_releases_leases() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let (_remote, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        let batch = prepared(&executor, &handles[0], 4);
-        let mut called = 0;
+        let mut spawned = Spawned::default();
+        let entries = group(&executor, &handles[0], 128);
+        let failing = entries[2].1;
+        spawn_file_checks(&mut spawned, &executor, entries, move |oid| {
+            assert!(*oid != failing, "fixture-owned task failure");
+            Ok(false)
+        });
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(
-                file_stream(executor.clone(), batch, move |check| {
-                    called += 1;
-                    assert!(called != 3, "fixture-owned task failure");
-                    check.check()
-                })
-                .collect::<Vec<_>>(),
-            )
+            runtime.block_on(collect(&mut spawned))
         }))
         .unwrap_err();
         assert_eq!(
             panicked.downcast_ref::<&str>(),
             Some(&"fixture-owned task failure")
         );
-        assert!(executor.try_presence(handles[0].id()).is_some());
+        let _reusable = group(&executor, &handles[0], 128);
     }
 
     #[test]
@@ -573,27 +466,21 @@ mod tests {
         let (_remote, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
         let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-        let batch = prepared(&executor, &handles[0], 7);
+        let mut spawned = Spawned::default();
+        let entries = group(&executor, &handles[0], 7);
         executor.cancellation().cancel();
-        let results = runtime.block_on(
-            file_stream(executor.clone(), batch, |_| {
-                panic!("cancelled check must not start")
-            })
-            .collect::<Vec<_>>(),
-        );
-        assert_eq!(results.len(), 7);
-        assert!(
-            results
-                .iter()
-                .all(|(_, result)| matches!(result, Err(PresenceProbeError::Cancelled)))
-        );
+        spawn_file_checks(&mut spawned, &executor, entries, |_| {
+            panic!("a cancelled check must not start")
+        });
+        let outcomes = runtime.block_on(collect(&mut spawned));
+        let indices: Vec<_> = outcomes.iter().map(|(index, _)| *index).collect();
+        assert_eq!(indices, [1, 4, 7, 10, 13, 16, 19]);
+        assert!(all_cancelled(&outcomes));
         assert_eq!(executor.local_submissions(), 0);
     }
 
     #[test]
     fn two_remotes_share_local_capacity_and_cancel_queued_batches_without_work() {
-        use crate::limits::LOCAL_TRANSFER_CONCURRENCY;
-
         for cancel in [false, true] {
             let runtime = tokio::runtime::Runtime::new().unwrap();
             let _entered = runtime.enter();
@@ -602,91 +489,43 @@ mod tests {
                     "first", "second",
                 ]);
             let executor = RemoteExecutor::new(crate::limits::ExecutionLimits::default().remote);
-            runtime.block_on(async {
-                // Occupy the same local admission used by transfers and network
-                // cache work. Barriers, not elapsed time, establish saturation.
-                let mut active = futures::stream::FuturesUnordered::new();
-                let mut releases = Vec::new();
-                let mut arrivals = Vec::new();
-                for _ in 0..LOCAL_TRANSFER_CONCURRENCY.get() {
-                    let (release, released) = std::sync::mpsc::channel();
-                    let (started, arrived) = tokio::sync::oneshot::channel();
-                    releases.push(release);
-                    arrivals.push(arrived);
-                    active.push(executor.local_transfer(move || {
-                        started.send(()).unwrap();
-                        let _ = released.recv();
-                    }));
-                }
-                assert!(futures::poll!(active.next()).is_pending());
-                for arrived in arrivals {
-                    arrived.await.unwrap();
-                }
-                assert_eq!(
-                    executor.local_submissions(),
-                    LOCAL_TRANSFER_CONCURRENCY.get()
+            // The local admission that transfers and network cache work share.
+            let workers = executor.hold_local_workers();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let mut spawned = Spawned::default();
+            for handle in &handles {
+                let calls = calls.clone();
+                let entries = group(&executor, handle, 128);
+                spawn_file_checks(&mut spawned, &executor, entries, move |_| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Ok(false)
+                });
+                assert!(executor.try_presence(handle.id()).is_none());
+            }
+            if cancel {
+                executor.cancellation().cancel();
+            } else {
+                drop(workers);
+            }
+            let outcomes = runtime.block_on(collect(&mut spawned));
+            assert_eq!(outcomes.len(), 256);
+            let (submissions, checks) = if cancel {
+                assert!(all_cancelled(&outcomes));
+                (0, 0)
+            } else {
+                assert!(
+                    outcomes
+                        .iter()
+                        .all(|(_, result)| matches!(result, Ok(false)))
                 );
-
-                let calls = Arc::new(AtomicUsize::new(0));
-                let mut batches = futures::stream::SelectAll::new();
-                for handle in &handles {
-                    let batch = prepared(&executor, handle, 128);
-                    let calls = calls.clone();
-                    batches.push(file_stream(executor.clone(), batch, move |check| {
-                        calls.fetch_add(1, Ordering::Relaxed);
-                        check.check()
-                    }));
-                }
-                assert!(futures::poll!(batches.next()).is_pending());
-                assert_eq!(
-                    executor.local_submissions(),
-                    LOCAL_TRANSFER_CONCURRENCY.get()
-                );
-                assert_eq!(calls.load(Ordering::Relaxed), 0);
-                for handle in &handles {
-                    assert!(executor.try_presence(handle.id()).is_none());
-                }
-                if cancel {
-                    executor.cancellation().cancel();
-                    let results = batches.by_ref().collect::<Vec<_>>().await;
-                    assert_eq!(results.len(), 256);
-                    assert!(
-                        results.iter().all(|(_, result)| matches!(
-                            result,
-                            Err(PresenceProbeError::Cancelled)
-                        ))
-                    );
-                    assert_eq!(
-                        executor.local_submissions(),
-                        LOCAL_TRANSFER_CONCURRENCY.get()
-                    );
-                    assert_eq!(calls.load(Ordering::Relaxed), 0);
-                }
-                for release in releases {
-                    release.send(()).unwrap();
-                }
-                while let Some(result) = active.next().await {
-                    result.unwrap();
-                }
-                if !cancel {
-                    let results = batches.collect::<Vec<_>>().await;
-                    assert_eq!(results.len(), 256);
-                    assert!(
-                        results
-                            .iter()
-                            .all(|(_, result)| matches!(result, Ok(false)))
-                    );
-                    assert_eq!(
-                        executor.local_submissions(),
-                        LOCAL_TRANSFER_CONCURRENCY.get() + 2
-                    );
-                    assert_eq!(calls.load(Ordering::Relaxed), 256);
-                }
-                for handle in &handles {
-                    // Every logical permit, not just one, is reusable.
-                    let _entries = prepared(&executor, handle, 128);
-                }
-            });
+                (2, 256)
+            };
+            assert_eq!(executor.local_submissions(), submissions);
+            assert_eq!(calls.load(Ordering::Relaxed), checks);
+            for handle in &handles {
+                // Every logical permit, not just one, is reusable.
+                let _entries = group(&executor, handle, 128);
+            }
         }
     }
 }

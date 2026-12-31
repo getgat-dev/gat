@@ -25,14 +25,15 @@
 //! a proof and an upload aborted mid-write never reaches its cleanup; and
 //! completions not yet collected are lost.
 
-use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
 enum Event<C> {
-    Completion(C),
-    /// A task ended and dropped everything it held, including its leases.
-    Finished,
+    /// Reported while its task still runs.
+    Reported(C),
+    /// A task's output. The task dropped everything it held, including its
+    /// leases.
+    Finished(C),
 }
 
 pub(super) struct Spawned<C> {
@@ -50,7 +51,13 @@ pub(super) struct Reporter<C>(mpsc::UnboundedSender<Event<C>>);
 impl<C> Reporter<C> {
     pub(super) fn report(&self, completion: C) {
         // The receiver lives as long as the task set.
-        let _ = self.0.send(Event::Completion(completion));
+        let _ = self.0.send(Event::Reported(completion));
+    }
+}
+
+impl<C> Clone for Reporter<C> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
     }
 }
 
@@ -67,9 +74,17 @@ impl<C: Send + 'static> Default for Spawned<C> {
 }
 
 impl<C: Send + 'static> Spawned<C> {
-    /// Spawns `work`; its output becomes one completion.
+    /// Spawns `work`; its output becomes one completion, sent only after
+    /// everything `work` held is dropped, so capacity its leases held is free
+    /// again once the completion is observed.
     pub(super) fn spawn(&mut self, work: impl Future<Output = C> + Send + 'static) {
-        self.spawn_stream(futures::stream::once(work));
+        let sender = self.sender.clone();
+        self.running += 1;
+        self.tasks.spawn(async move {
+            let completion = work.await;
+            // The receiver lives as long as the task set.
+            let _ = sender.send(Event::Finished(completion));
+        });
     }
 
     /// Spawns the work `work` returns, which can report completions of its own
@@ -82,26 +97,7 @@ impl<C: Send + 'static> Spawned<C> {
         self.spawn(work(reporter));
     }
 
-    /// Spawns `work`; each item becomes one completion. The task reports
-    /// that it finished only after dropping the stream, so capacity its
-    /// leases held is free again once [`Self::is_idle`] or a later
-    /// completion is observed.
-    pub(super) fn spawn_stream(&mut self, work: impl Stream<Item = C> + Send + 'static) {
-        let sender = self.sender.clone();
-        self.running += 1;
-        self.tasks.spawn(async move {
-            {
-                let mut work = std::pin::pin!(work);
-                while let Some(completion) = work.next().await {
-                    // The receiver lives as long as the task set.
-                    let _ = sender.send(Event::Completion(completion));
-                }
-            }
-            let _ = sender.send(Event::Finished);
-        });
-    }
-
-    /// Whether no spawned task is still running.
+    /// Whether every spawned task's output was collected.
     pub(super) const fn is_idle(&self) -> bool {
         self.running == 0
     }
@@ -109,27 +105,29 @@ impl<C: Send + 'static> Spawned<C> {
     /// A completion that is already available, without waiting.
     pub(super) fn try_next(&mut self) -> Option<C> {
         self.reap();
-        loop {
-            match self.receiver.try_recv() {
-                Ok(Event::Completion(completion)) => return Some(completion),
-                Ok(Event::Finished) => self.running -= 1,
-                Err(_) => return None,
-            }
-        }
+        let event = self.receiver.try_recv().ok()?;
+        Some(self.collect(event))
     }
 
     /// The next completion, or `None` once every task finished.
     pub(super) async fn next(&mut self) -> Option<C> {
-        loop {
-            if self.running == 0 {
-                return self.try_next();
-            }
+        while !self.is_idle() {
             tokio::select! {
-                event = self.receiver.recv() => match event.expect("the sender lives in self") {
-                    Event::Completion(completion) => return Some(completion),
-                    Event::Finished => self.running -= 1,
-                },
+                event = self.receiver.recv() => {
+                    return Some(self.collect(event.expect("the sender lives in self")));
+                }
                 Some(joined) = self.tasks.join_next() => propagate_panic(joined),
+            }
+        }
+        None
+    }
+
+    fn collect(&mut self, event: Event<C>) -> C {
+        match event {
+            Event::Reported(completion) => completion,
+            Event::Finished(completion) => {
+                self.running -= 1;
+                completion
             }
         }
     }
@@ -174,20 +172,6 @@ mod tests {
         }
         assert_eq!(seen, Some(1));
         assert_eq!(runtime.block_on(spawned.next()), None);
-        assert!(spawned.is_idle());
-    }
-
-    #[test]
-    fn a_stream_task_reports_every_item_then_finishes() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let mut spawned = Spawned::default();
-        spawned.spawn_stream(futures::stream::iter([1, 2, 3]));
-        let mut items = Vec::new();
-        while let Some(item) = runtime.block_on(spawned.next()) {
-            items.push(item);
-        }
-        assert_eq!(items, [1, 2, 3]);
         assert!(spawned.is_idle());
     }
 
