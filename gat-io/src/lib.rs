@@ -145,8 +145,8 @@ pub use git::{
     GitIgnoreFileError, GitIgnoreMatcher, GitIgnoreObservation, GitIgnoreUpdate, GitIntegration,
     GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus, GitLocation,
     GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,
-    HistoryCoverage, IndexLockError, IndexLockFiles, LockSnapshot, LockSnapshotError,
-    MergeAttributes, PrepareGitRepositoryError, PreparedGitRepository, ResolveCommitError,
+    HistoryCoverage, IndexLockError, LockSnapshot, LockSnapshotError, MergeAttributes,
+    PrepareGitRepositoryError, PreparedGitRepository, RecordedLockFiles, ResolveCommitError,
     ResolveCommitErrorKind, SnapshotComparisonError, SnapshotShard, mutate_gitignore,
     parse_cli_date, parse_location, prepare_git_repository, read_gitignore,
 };

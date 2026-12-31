@@ -83,16 +83,28 @@ impl Repository {
     pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
-        mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<HistoryCoverage, E>
     where
         E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
     {
         let reader = self.git_reader().map_err(E::from)?;
-        reader
-            .visit_history_lock_files::<HistoryCallbackError<E>>(selection, |file| {
-                visit(file).map_err(HistoryCallbackError)
-            })
-            .map_err(|HistoryCallbackError(error)| error)
+        visit_recorded_history(&mut reader.recorded_lock_files(), selection, visit)
     }
+}
+
+/// Lend each lock file or shard in history that `files` has not lent before.
+pub(crate) fn visit_recorded_history<E>(
+    files: &mut gat_io::RecordedLockFiles<'_>,
+    selection: &HistorySelection,
+    mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+) -> Result<HistoryCoverage, E>
+where
+    E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
+{
+    files
+        .visit_history::<HistoryCallbackError<E>>(selection, |file| {
+            visit(file).map_err(HistoryCallbackError)
+        })
+        .map_err(|HistoryCallbackError(error)| error)
 }

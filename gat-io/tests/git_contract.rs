@@ -464,7 +464,8 @@ fn staged_committed_and_historical_lock_leaves_reject_symlinks_and_gitlinks() {
                 gat_core::history::HistoryTraversal::Ancestors { per_root: None },
             );
             let error = reader
-                .visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |_| {
+                .recorded_lock_files()
+                .visit_history::<Box<dyn std::error::Error>>(&selection, |_| {
                     panic!("unsupported lock leaf must not reach history visitors")
                 })
                 .unwrap_err();

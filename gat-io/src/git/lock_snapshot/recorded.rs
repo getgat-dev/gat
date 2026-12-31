@@ -1,14 +1,16 @@
-//! The lock files recorded in the Git indexes of a repository's worktrees.
+//! The lock files recorded in a repository's history and in the Git indexes
+//! of its worktrees.
 
-use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use gat_core::history::HistorySelection;
 use gat_core::lock::validated::ValidatedLockFile;
 use gix::bstr::{BStr, ByteSlice};
 use gix::index::entry::Flags;
 
 use super::{LockSnapshotError, STAGED_LABEL, ShardReader, TreeReader, require_file};
 use crate::git::GitReader;
+use crate::git::history::{self, GitHistoryError, HistoryCoverage, SeenLockContent};
 
 /// Every entry of `gat.lock` in one index, at any stage of a merge.
 ///
@@ -37,24 +39,48 @@ pub struct IndexLockError {
     pub source: LockSnapshotError,
 }
 
-/// Reads the lock files in the indexes of every worktree, main and linked.
-/// Each distinct file is lent once, however often the indexes are visited.
-pub struct IndexLockFiles<'a> {
+/// Reads the lock files that a repository records in Git. Each distinct file
+/// is lent once, however many commits and indexes record it and however often
+/// they are visited.
+pub struct RecordedLockFiles<'a> {
     reader: &'a GitReader,
-    seen: HashSet<gix::ObjectId>,
+    seen: SeenLockContent,
 }
 
-impl<'a> IndexLockFiles<'a> {
+impl<'a> RecordedLockFiles<'a> {
     pub(in crate::git) fn new(reader: &'a GitReader) -> Self {
         Self {
             reader,
-            seen: HashSet::new(),
+            seen: SeenLockContent::default(),
         }
     }
 
-    /// Lend the lock files recorded since the last visit, including every
-    /// side of an unresolved merge. The sides need not agree on one shard
-    /// layout, so only individual documents are validated.
+    /// Lend each unseen lock file or shard reachable from the selected commits.
+    ///
+    /// History also covers older shard layouts, so only individual documents
+    /// are validated here. Use [`LockSnapshot::read_lock`] to check the
+    /// placement and consistency of all files at one revision.
+    ///
+    /// # Errors
+    ///
+    /// Returns the visitor's error, a [`GitHistoryError`] when history cannot
+    /// be traversed, or a lock error when a historical lock is invalid.
+    ///
+    /// [`LockSnapshot::read_lock`]: super::LockSnapshot::read_lock
+    pub fn visit_history<E>(
+        &mut self,
+        selection: &HistorySelection,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+    ) -> Result<HistoryCoverage, E>
+    where
+        E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
+    {
+        history::visit_lock_files(&self.reader.repo, selection, &mut self.seen, visit)
+    }
+
+    /// Lend each unseen lock file in the index of every worktree, main and
+    /// linked, including every side of an unresolved merge. The sides need not
+    /// agree on one shard layout, so only individual documents are validated.
     ///
     /// A registered worktree keeps its index even if its directory is gone.
     ///
@@ -62,7 +88,7 @@ impl<'a> IndexLockFiles<'a> {
     ///
     /// Returns [`IndexLockError`] when the worktrees cannot be listed, or an
     /// index or a lock file in it cannot be read.
-    pub fn visit(
+    pub fn visit_indexes(
         &mut self,
         mut visit: impl FnMut(&ValidatedLockFile<'_>),
     ) -> Result<(), IndexLockError> {
@@ -93,7 +119,7 @@ impl<'a> IndexLockFiles<'a> {
 fn visit_index(
     reader: &GitReader,
     worktree: &gix::Repository,
-    seen: &mut HashSet<gix::ObjectId>,
+    seen: &mut SeenLockContent,
     visit: &mut impl FnMut(&ValidatedLockFile<'_>),
 ) -> Result<(), LockSnapshotError> {
     if matches!(worktree.index_path().try_exists(), Ok(false)) {
@@ -106,7 +132,7 @@ fn visit_index(
         .map_err(|source| LockSnapshotError::Index(Box::new(source)))?;
     let shards = ShardReader::new(STAGED_LABEL);
     let mut visit_blob = |id: gix::ObjectId| {
-        if !seen.insert(id) {
+        if !seen.record_blob(id) {
             return Ok(());
         }
         let blob = reader.repo.find_blob(id).map_err(|source| {
@@ -155,9 +181,11 @@ mod tests {
     }
 
     /// The object IDs lent by one visit.
-    fn visited(files: &mut IndexLockFiles<'_>) -> Vec<Oid> {
+    fn visited(files: &mut RecordedLockFiles<'_>) -> Vec<Oid> {
         let mut oids = Vec::new();
-        files.visit(|file| oids.extend(file.oids())).unwrap();
+        files
+            .visit_indexes(|file| oids.extend(file.oids()))
+            .unwrap();
         oids.sort_unstable();
         oids
     }
@@ -171,7 +199,7 @@ mod tests {
         let tmp = test_support_git::empty_git_repo();
         let root = tmp.path();
         let reader = reader(root);
-        let mut files = reader.index_lock_files();
+        let mut files = reader.recorded_lock_files();
         assert!(visited(&mut files).is_empty(), "there is no index yet");
 
         for byte in ["a", "b"] {
@@ -180,6 +208,35 @@ mod tests {
             assert_eq!(visited(&mut files), oids([byte]));
             assert!(visited(&mut files).is_empty());
         }
+    }
+
+    #[test]
+    fn a_file_in_an_index_and_in_history_is_lent_once() {
+        let tmp = test_support_git::empty_git_repo();
+        let root = tmp.path();
+        let selection = HistorySelection::conservative_default();
+        let reader = reader(root);
+        let mut files = reader.recorded_lock_files();
+        let commit = |byte: &str| {
+            std::fs::write(root.join("gat.lock"), lock(byte)).unwrap();
+            test_support_git::commit_all(root, byte);
+        };
+        let history = |files: &mut RecordedLockFiles<'_>| {
+            let mut oids = Vec::new();
+            files
+                .visit_history::<Box<dyn std::error::Error>>(&selection, |file| {
+                    oids.extend(file.oids());
+                    Ok(())
+                })
+                .unwrap();
+            oids
+        };
+
+        commit("a");
+        assert_eq!(visited(&mut files), oids(["a"]));
+        commit("b");
+        assert_eq!(history(&mut files), oids(["b"]));
+        assert!(visited(&mut files).is_empty());
     }
 
     #[test]
@@ -192,7 +249,7 @@ mod tests {
         git(root, &["add", "--intent-to-add", "gat.lock"]);
 
         let reader = reader(root);
-        assert!(visited(&mut reader.index_lock_files()).is_empty());
+        assert!(visited(&mut reader.recorded_lock_files()).is_empty());
     }
 
     #[test]
@@ -212,7 +269,7 @@ mod tests {
         let index = reader.repo.open_index().unwrap();
         assert!(lock_entries(&index).all(|(entry, _)| entry.mode.is_sparse()));
 
-        assert_eq!(visited(&mut reader.index_lock_files()), oids(["a", "b"]));
+        assert_eq!(visited(&mut reader.recorded_lock_files()), oids(["a", "b"]));
     }
 
     #[test]
@@ -238,7 +295,10 @@ mod tests {
         git(&linked, &["add", "gat.lock"]);
         let failure = || {
             let reader = reader(&root);
-            let error = reader.index_lock_files().visit(|_| {}).unwrap_err();
+            let error = reader
+                .recorded_lock_files()
+                .visit_indexes(|_| {})
+                .unwrap_err();
             assert_eq!(
                 error.worktree.canonicalize().unwrap(),
                 linked.canonicalize().unwrap()

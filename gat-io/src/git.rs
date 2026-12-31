@@ -7,8 +7,6 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gat_core::git::{GitCommitId, GitRevisionSpec};
-use gat_core::history::HistorySelection;
-use gat_core::lock::validated::ValidatedLockFile;
 
 use crate::RepositoryLayout;
 
@@ -44,7 +42,7 @@ pub use location::{
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
 pub use lock_snapshot::{
-    IndexLockError, IndexLockFiles, LockSnapshot, LockSnapshotError, SnapshotComparisonError,
+    IndexLockError, LockSnapshot, LockSnapshotError, RecordedLockFiles, SnapshotComparisonError,
     SnapshotShard,
 };
 
@@ -135,10 +133,10 @@ impl GitReader {
         LockSnapshot::staged_with(self)
     }
 
-    /// The lock files recorded in the indexes of this repository's worktrees.
+    /// The lock files recorded in this repository's history and indexes.
     #[must_use]
-    pub fn index_lock_files(&self) -> IndexLockFiles<'_> {
-        IndexLockFiles::new(self)
+    pub fn recorded_lock_files(&self) -> RecordedLockFiles<'_> {
+        RecordedLockFiles::new(self)
     }
 
     /// Reads `gat.lock` at one revision through this opened repository.
@@ -178,28 +176,6 @@ impl GitReader {
     /// or the directory of a locked worktree is unavailable.
     pub fn other_worktrees(&self) -> Result<Vec<PathBuf>, GitHistoryError> {
         history::other_worktrees(&self.repo, &self.root)
-    }
-
-    /// Lend each validated lock file or shard reachable from the selected commits.
-    ///
-    /// Each distinct lock blob is read and certified once per call. History
-    /// also covers older shard layouts, so only individual documents are
-    /// validated here. Use [`LockSnapshot::read_lock`] to check the placement
-    /// and consistency of all files at one revision.
-    ///
-    /// # Errors
-    ///
-    /// Returns the visitor's error, a [`GitHistoryError`] when history cannot
-    /// be traversed, or a lock error when a historical lock is invalid.
-    pub fn visit_history_lock_files<E>(
-        &self,
-        selection: &HistorySelection,
-        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
-    ) -> Result<HistoryCoverage, E>
-    where
-        E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
-    {
-        history::visit_history_lock_files_with(&self.repo, selection, visit)
     }
 }
 

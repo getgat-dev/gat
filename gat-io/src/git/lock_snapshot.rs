@@ -2,13 +2,13 @@ mod availability;
 mod checkout;
 mod comparison;
 mod current;
-mod index;
 mod objects;
+mod recorded;
 mod trees;
 mod validation;
 
 pub use self::current::SnapshotComparisonError;
-pub use self::index::{IndexLockError, IndexLockFiles};
+pub use self::recorded::{IndexLockError, RecordedLockFiles};
 use std::rc::Rc;
 
 use gat_core::git::GitRevisionSpec;
@@ -192,7 +192,7 @@ impl LockSnapshot {
             .map_err(|source| LockSnapshotError::Index(Box::new(source)))?;
         let label = STAGED_LABEL;
         let mut shards = Vec::new();
-        for (entry, path) in index::lock_entries(&index) {
+        for (entry, path) in recorded::lock_entries(&index) {
             // A conflict can supply up to three versions of one shard.
             // Only stage zero represents the lock Git would commit.
             if entry.stage() != Stage::Unconflicted {

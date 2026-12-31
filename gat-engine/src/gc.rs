@@ -19,11 +19,11 @@ use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressUnit, with_progress,
 };
-use gat_io::{CacheSweepDecision, LiveLockOids, RemoteErrorClass};
+use gat_io::{CacheSweepDecision, LiveLockOids, RecordedLockFiles, RemoteErrorClass};
 use rayon::prelude::*;
 
 use crate::FilesystemFailureKind;
-use crate::history::{HistoryCoverage, HistoryError};
+use crate::history::{HistoryCoverage, HistoryError, visit_recorded_history};
 use crate::remote_catalog::RemoteCatalog;
 use crate::repository::Repository;
 use crate::session::Session;
@@ -359,14 +359,24 @@ fn mark_worktrees(
 /// Git takes no lock that a collection could wait for. A commit or a stash
 /// can move a row into the history after its refs were read, and a popped
 /// stash can move one out of it before that. Each pass covers one direction.
+///
+/// Each distinct file in `files` is read once: usually the index still records
+/// the lock of the last commit.
 fn mark_around_history<E>(
     keep: &mut HashSet<Oid>,
-    mut mark_locks: impl FnMut(&mut HashSet<Oid>) -> std::result::Result<(), E>,
-    history: impl FnOnce(&mut HashSet<Oid>) -> std::result::Result<HistoryCoverage, E>,
+    files: &mut RecordedLockFiles<'_>,
+    mut mark_locks: impl FnMut(
+        &mut HashSet<Oid>,
+        &mut RecordedLockFiles<'_>,
+    ) -> std::result::Result<(), E>,
+    history: impl FnOnce(
+        &mut HashSet<Oid>,
+        &mut RecordedLockFiles<'_>,
+    ) -> std::result::Result<HistoryCoverage, E>,
 ) -> std::result::Result<HistoryCoverage, E> {
-    mark_locks(keep)?;
-    let coverage = history(keep)?;
-    mark_locks(keep)?;
+    mark_locks(keep, files)?;
+    let coverage = history(keep, files)?;
+    mark_locks(keep, files)?;
     Ok(coverage)
 }
 
@@ -378,24 +388,25 @@ fn mark_repository(
     let git = repo.git_reader()?;
     let mut live = LiveLockOids::new(repo.layout());
     let mut worktree_locks = HashMap::new();
-    let mut index_files = git.index_lock_files();
+    let mut files = git.recorded_lock_files();
     // `git add` copies the working lock to the index, so read the index last.
-    let mut mark_locks = |keep: &mut HashSet<Oid>| -> Result<()> {
-        crate::observation::visit_tracked_oids(repo, &mut live, |oid| {
-            keep.insert(oid);
-        })?;
-        mark_worktrees(repo, repo.other_worktrees()?, &mut worktree_locks, keep)?;
-        index_files
-            .visit(|file| mark_file(keep, file))
-            .map_err(WorktreeLockError::from)?;
-        Ok(())
-    };
+    let mut mark_locks =
+        |keep: &mut HashSet<Oid>, files: &mut RecordedLockFiles<'_>| -> Result<()> {
+            crate::observation::visit_tracked_oids(repo, &mut live, |oid| {
+                keep.insert(oid);
+            })?;
+            mark_worktrees(repo, repo.other_worktrees()?, &mut worktree_locks, keep)?;
+            files
+                .visit_indexes(|file| mark_file(keep, file))
+                .map_err(WorktreeLockError::from)?;
+            Ok(())
+        };
     let Some(selection) = selection else {
-        mark_locks(&mut keep)?;
+        mark_locks(&mut keep, &mut files)?;
         return Ok((keep, false));
     };
-    let coverage = mark_around_history(&mut keep, mark_locks, |keep| {
-        repo.visit_history_lock_files::<GcError>(selection, |file| {
+    let coverage = mark_around_history(&mut keep, &mut files, mark_locks, |keep, files| {
+        visit_recorded_history::<GcError>(files, selection, |file| {
             mark_file(keep, file);
             Ok(())
         })
@@ -492,18 +503,19 @@ fn mark_prepared_repository(
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
     let mut worktree_locks = HashMap::new();
-    let mut index_files = prepared.index_lock_files();
+    let mut files = prepared.recorded_lock_files();
     let coverage = mark_around_history(
         &mut keep,
-        |keep| -> std::result::Result<(), PeerMarkError> {
+        &mut files,
+        |keep, files| -> std::result::Result<(), PeerMarkError> {
             mark_worktrees(repo, prepared.worktrees()?, &mut worktree_locks, keep)?;
-            index_files
-                .visit(|file| mark_file(keep, file))
+            files
+                .visit_indexes(|file| mark_file(keep, file))
                 .map_err(WorktreeLockError::from)?;
             Ok(())
         },
-        |keep| {
-            prepared.visit_history_lock_files::<PeerMarkError>(selection, |file| {
+        |keep, files| {
+            files.visit_history::<PeerMarkError>(selection, |file| {
                 mark_file(keep, file);
                 Ok(())
             })
@@ -1050,24 +1062,25 @@ mod tests {
             }
             let mut keep = HashSet::new();
             let mut live = LiveLockOids::new(repo.layout());
+            let git_reader = repo.git_reader().unwrap();
             mark_around_history(
                 &mut keep,
-                |keep| -> Result<()> {
+                &mut git_reader.recorded_lock_files(),
+                |keep, _| -> Result<()> {
                     crate::observation::visit_tracked_oids(&repo, &mut live, |oid| {
                         keep.insert(oid);
                     })?;
                     Ok(())
                 },
-                |keep| {
+                |keep, files| {
                     if popped {
                         git(&["stash", "pop", "-q"]);
                     }
                     let selection = HistorySelection::conservative_default();
-                    let coverage =
-                        repo.visit_history_lock_files::<GcError>(&selection, |file| {
-                            mark_file(keep, file);
-                            Ok(())
-                        })?;
+                    let coverage = visit_recorded_history::<GcError>(files, &selection, |file| {
+                        mark_file(keep, file);
+                        Ok(())
+                    })?;
                     if !popped {
                         git(&stash);
                     }

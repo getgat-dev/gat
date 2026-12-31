@@ -5,7 +5,6 @@ use gat_core::config::Config;
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
 use gat_core::lexical_path::GatSubpath;
-use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::progress::ProgressHandle;
 
 use super::BoxedSource;
@@ -378,23 +377,11 @@ impl PreparedGitRepository {
         Ok(directories)
     }
 
-    /// The lock files recorded in the index of every worktree. A private
-    /// clone has none.
+    /// The lock files recorded in history and in the index of every worktree.
+    /// A private clone has no index.
     #[must_use]
-    pub fn index_lock_files(&self) -> super::IndexLockFiles<'_> {
-        self.reader.index_lock_files()
-    }
-
-    /// Lend each distinct validated lock file or shard in the selected history.
-    pub fn visit_history_lock_files<E>(
-        &self,
-        selection: &gat_core::history::HistorySelection,
-        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
-    ) -> Result<super::HistoryCoverage, E>
-    where
-        E: From<super::GitHistoryError> + From<gat_core::lock::LockDomainError>,
-    {
-        self.reader.visit_history_lock_files(selection, visit)
+    pub fn recorded_lock_files(&self) -> super::RecordedLockFiles<'_> {
+        self.reader.recorded_lock_files()
     }
 }
 
