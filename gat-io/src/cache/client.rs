@@ -617,6 +617,17 @@ impl PreparedFreshVerification {
         on_hit: impl Fn(usize) + Sync,
         is_cancelled: impl Fn() -> bool + Sync,
     ) -> FreshVerification {
+        self.verify_with_probes(|_| None, on_hit, is_cancelled)
+    }
+
+    /// As [`Self::verify`], but an object whose `probe` still matches its proof
+    /// is not inspected again.
+    fn verify_with_probes(
+        self,
+        probe: impl Fn(&Oid) -> Option<StatProof> + Sync,
+        on_hit: impl Fn(usize) + Sync,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> FreshVerification {
         let results: Vec<Option<FreshResult>> = self
             .oids
             .par_iter()
@@ -625,8 +636,12 @@ impl PreparedFreshVerification {
                 if is_cancelled() {
                     return None;
                 }
-                let result =
-                    verify_fresh_object(&self.root.objects_dir, oid, self.priors.get(oid), None);
+                let result = verify_fresh_object(
+                    &self.root.objects_dir,
+                    oid,
+                    self.priors.get(oid),
+                    probe(oid),
+                );
                 if matches!(result, Ok((ObjectVerification::Valid, _))) {
                     on_hit(index);
                 }
@@ -1071,28 +1086,27 @@ impl CacheClient {
         }
     }
 
-    /// Persists the proofs of a finished batch. Returns the statuses of its
+    /// Persists every proof of a finished batch. Returns the statuses of its
     /// verified prefix, and any failure of the object right after it.
     pub fn commit_fresh_verification(
         &self,
         completed: FreshVerification,
     ) -> (Vec<ObjectVerification>, Result<()>) {
-        self.commit_fresh(&completed.oids, completed.results)
-    }
-
-    fn commit_fresh(
-        &self,
-        oids: &[Oid],
-        results: Vec<FreshResult>,
-    ) -> (Vec<ObjectVerification>, Result<()>) {
+        let FreshVerification { oids, results } = completed;
         let mut statuses = Vec::with_capacity(results.len());
         let mut deltas = Vec::new();
-        let result = results.into_iter().try_for_each(|result| {
-            let (status, delta) = result?;
-            statuses.push(status);
-            deltas.extend(delta);
-            Ok(())
-        });
+        let mut result = Ok(());
+        for verified in results {
+            match verified {
+                Ok((status, delta)) => {
+                    deltas.extend(delta);
+                    if result.is_ok() {
+                        statuses.push(status);
+                    }
+                }
+                Err(error) => result = result.and(Err(error)),
+            }
+        }
         // Best-effort: proofs only accelerate later verification.
         let _ = self.persist_proofs(&deltas);
         // A fresh observation supersedes any status memoized earlier in the
@@ -1116,17 +1130,10 @@ impl CacheClient {
         oids: &[Oid],
         probe: impl Fn(&Oid) -> Option<StatProof> + Sync,
     ) -> Result<Vec<ObjectVerification>> {
-        let priors = self.priors(oids);
-        #[cfg(any(test, feature = "test-support"))]
-        for _ in oids {
-            crate::cache::proof::test_support::record_fs_verification();
-        }
-        let objects_dir = self.objects_dir();
-        let results = oids
-            .par_iter()
-            .map(|oid| verify_fresh_object(objects_dir, oid, priors.get(oid), probe(oid)))
-            .collect();
-        let (statuses, result) = self.commit_fresh(oids, results);
+        let completed = self
+            .prepare_fresh_verification(oids.to_vec())
+            .verify_with_probes(probe, |_| {}, || false);
+        let (statuses, result) = self.commit_fresh_verification(completed);
         result.map(|()| statuses)
     }
 
@@ -1632,6 +1639,32 @@ mod tests {
             } else {
                 assert!(result.is_err());
             }
+        }
+
+        #[test]
+        fn a_failed_object_does_not_discard_the_proofs_of_later_ones() {
+            let tmp = tempfile::tempdir().unwrap();
+            let objects_dir = tmp.path().join("objects");
+            let oids = write_objects(&objects_dir, 3);
+            let failing = crate::cache::object::cache_path_oid(&objects_dir, &oids[1]);
+            crate::cache::object::unprotect(&failing).unwrap();
+            let _hook = crate::file_state::read_test_hooks::install(failing, |path| {
+                // Every hash observes a change.
+                let file = std::fs::File::options().append(true).open(path).unwrap();
+                file.set_len(file.metadata().unwrap().len() + 1).unwrap();
+            });
+            let cache = CacheClient::open(objects_dir.clone());
+            let completed = cache
+                .prepare_fresh_verification(oids.clone())
+                .verify(|_| {}, || false);
+            let (statuses, result) = cache.commit_fresh_verification(completed);
+            assert_eq!(statuses, [ObjectVerification::Valid]);
+            assert!(result.is_err());
+
+            let state = CacheState::open_for_test(&objects_dir);
+            assert!(state.lookup(&oids[0]).unwrap().is_some());
+            assert_eq!(state.lookup(&oids[1]).unwrap(), None);
+            assert!(state.lookup(&oids[2]).unwrap().is_some());
         }
 
         /// An unmemoized observation replaces a stale memoized status, such

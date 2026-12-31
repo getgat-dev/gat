@@ -65,7 +65,7 @@
 //! through the operation-scoped [`crate::CacheClient`] capability.
 use crate::cache::object::{CacheError, cache_path_oid, hash_file_oid};
 use crate::file_state::{
-    IdentityCheck, StatProof, check_known_oid, decode_stat_proof, encode_stat_proof,
+    FileStateError, IdentityCheck, StatProof, check_known_oid, decode_stat_proof, encode_stat_proof,
 };
 use crate::sql::{sql_chunk_size, sql_placeholders};
 use gat_core::oid::Oid;
@@ -722,7 +722,7 @@ impl CacheObservation {
 /// no/mismatched/undecodable prior proof     => one coherent hash of the object
 ///      coherent hash == expected OID => Valid; Upsert delta
 ///      coherent hash != expected OID => Corrupt; Remove delta
-///      observed pre/post change      => error (fail closed, no retry)
+///      observed pre/post change      => one more observation, then an error
 /// missing                                     => Missing, no delta
 /// symlink/directory/special file              => Corrupt; Remove delta
 /// ```
@@ -739,7 +739,22 @@ pub(super) fn verify_object_fs(
     verify_object_path_fs(&path, oid, prior)
 }
 
+/// Publishing an object that is already cached replaces it with the same
+/// verified bytes, so a single change during the read is not a failure.
 pub(super) fn verify_object_path_fs(
+    path: &Path,
+    oid: &Oid,
+    prior: Option<&StatProof>,
+) -> std::result::Result<(CacheObservation, Option<CachePublication>), CacheError> {
+    match observe_object(path, oid, prior) {
+        Err(CacheError::FileState(FileStateError::Observed { .. })) => {
+            observe_object(path, oid, prior)
+        }
+        observed => observed,
+    }
+}
+
+fn observe_object(
     path: &Path,
     oid: &Oid,
     prior: Option<&StatProof>,
@@ -1158,6 +1173,34 @@ mod tests {
         assert_eq!(state.lookup(&oid).unwrap(), None);
     }
 
+    /// Another client can publish the object again while it is hashed.
+    #[test]
+    fn an_object_replaced_once_during_its_hash_is_still_valid() {
+        let tmp = tempfile::tempdir().unwrap();
+        let objects_dir = tmp.path().join("objects");
+        let oid = write_object(&objects_dir, b"payload");
+        let path = cache_path_oid(&objects_dir, &oid);
+        let replacement = tmp.path().join("replacement");
+        fs::write(&replacement, b"payload").unwrap();
+        let modified = fs::metadata(&path).unwrap().modified().unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&replacement)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(1))
+            .unwrap();
+        let _hook = race_test_hooks::install(path.clone(), move |path| {
+            if replacement.exists() {
+                fs::rename(&replacement, path).unwrap();
+            }
+        });
+
+        let (observation, publication) = verify_object_fs(&objects_dir, &oid, None).unwrap();
+        let proof = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
+        assert_eq!(observation, CacheObservation::Valid { size: 7 });
+        assert_eq!(publication, Some(CachePublication::upsert(oid, proof)));
+    }
+
     /// A pre/post stat mismatch during the hash
     /// means the object mutated while being observed, so
     /// `verify_object_fs` must never report `ObjectVerification::Valid`
@@ -1165,11 +1208,11 @@ mod tests {
     /// matter what the transient hash happened to equal. Forces the race
     /// deterministically via `race_test_hooks` (a real thread-timing race
     /// would make this test flaky): the hook rewrites the object to
-    /// different, same-length bytes immediately before the hash attempt,
-    /// so `verify_object_fs` observes a pre/post stat mismatch and fails
+    /// different, same-length bytes immediately before every hash attempt,
+    /// so `verify_object_fs` never observes a stable object and fails
     /// closed with an error instead of silently reporting `Valid`.
     #[test]
-    fn verify_object_fs_fails_closed_on_a_mid_hash_rewrite_instead_of_reporting_valid() {
+    fn an_object_rewritten_during_every_hash_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
         let objects_dir = tmp.path().join("objects");
         let oid = write_object(&objects_dir, b"original!!!!");
@@ -1177,7 +1220,7 @@ mod tests {
         crate::cache::object::unprotect(&path).ok();
 
         // Rewrite the object to different, same-length bytes the instant
-        // before the hash attempt -- landing squarely inside
+        // before each hash attempt -- landing squarely inside
         // `verify_object_fs`'s own `coherent_observation` window (after
         // its "before" stat, before its "after" stat).
         let _hook = race_test_hooks::install(path, |p| {
@@ -1200,6 +1243,7 @@ mod tests {
              from an observation known to have changed mid-hash"
         );
     }
+
     #[test]
     fn malformed_and_legacy_proofs_are_reestablished_by_verification() {
         let tmp = tempfile::tempdir().unwrap();
