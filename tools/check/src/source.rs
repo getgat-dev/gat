@@ -10,6 +10,7 @@ pub fn check(root: &Path, rules: Rules, findings: &mut Vec<Finding>) -> Result<(
     for directory in [
         "src",
         "tests",
+        "benches",
         "gat-core",
         "gat-io",
         "gat-engine",
@@ -68,6 +69,7 @@ fn walk(root: &Path, directory: &Path, rules: Rules, findings: &mut Vec<Finding>
 fn test_source(name: &str) -> bool {
     let file = name.rsplit('/').next().unwrap_or(name);
     name.starts_with("tests/")
+        || name.starts_with("benches/")
         || name.contains("/tests/")
         || name.starts_with("test-support-")
         || matches!(file, "tests.rs" | "test_fixtures.rs" | "test_support.rs")
@@ -540,9 +542,10 @@ mod tests {
     }
 
     #[test]
-    fn out_of_line_test_modules_are_recognized_by_file_name() {
+    fn whole_file_test_code_is_recognized_by_name() {
         let sleep = "fn f(){ std::thread::sleep(todo!()); }";
         for name in [
+            "benches/x.rs",
             "gat-io/src/lock/persistence/tests.rs",
             "gat-io/src/remote/readiness_tests.rs",
             "gat-engine/src/workspace/sync/test_fixtures.rs",

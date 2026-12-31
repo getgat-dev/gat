@@ -9,7 +9,8 @@ cargo run --quiet --locked -p gat-check -- all
 cargo test --locked -p gat-check
 ```
 
-`task check` runs both, followed by installer and application tests.
+`task check` runs both, concurrently with the other checks: the checker's tests
+are part of the workspace test suite.
 
 ## Commands
 
@@ -31,8 +32,8 @@ The rules inspect syntax: grouped/renamed imports, block-local imports, inline
 modules, explicit test gates, and expression arguments in macros. Comments and
 literals are not API references. Cargo supplies dependency metadata, including
 renamed, target-specific, optional, and build dependencies; dev-dependencies are
-handled separately. Files under `tests/` or `test-support-*`, and out-of-line
-test modules named `tests.rs`, `*_tests.rs`, `test_fixtures.rs`, or
+handled separately. Files under `tests/`, `benches/`, or `test-support-*`, and
+out-of-line test modules named `tests.rs`, `*_tests.rs`, `test_fixtures.rs`, or
 `test_support.rs`, count as test code. Every package must declare the same MSRV
 as the application.
 
@@ -54,9 +55,9 @@ cfg gates on out-of-line modules with other names, or macro-generated code. Unre
 are skipped. Crate dependencies and opaque APIs remain the primary enforcement;
 these checks catch common regressions. Fixture isolation still needs review.
 
-Rust files under product, test-support, test, and tool roots are inspected.
-Symlinks/build directories are skipped; unreadable or malformed source fails the
-run. Platform-specific production code is inspected on every host.
+Rust files under product, test-support, test, benchmark, and tool roots are
+inspected. Symlinks/build directories are skipped; unreadable or malformed source
+fails the run. Platform-specific production code is inspected on every host.
 
 ## Lockfile policy
 
