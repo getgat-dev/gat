@@ -918,7 +918,7 @@ fn lifecycle_badge(status: lifecycle::Status) -> String {
     let color = match status {
         lifecycle::Status::Stable => "green",
         lifecycle::Status::Experimental => "yellow",
-        lifecycle::Status::Deprecated => "orange",
+        lifecycle::Status::Deprecated { .. } => "orange",
     };
     format!(
         r#"<Badge color="{color}" size="sm">{}</Badge>"#,

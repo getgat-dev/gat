@@ -9,7 +9,7 @@
 use clap::CommandFactory;
 use gat::app::{self, Context};
 use gat::cli::Cli;
-use gat::lifecycle::{self, NoticeKind, Status};
+use gat::lifecycle::{self, Status};
 use gat_core::progress::NoopProgress;
 
 #[path = "common/mod.rs"]
@@ -39,8 +39,7 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
 
 /// Every [`Status::Experimental`] command in
 /// [`lifecycle::REGISTRY`] must have concise `--help` text
-/// without lifecycle wording, dispatch to exactly one
-/// [`NoticeKind::Experimental`] notice naming it, and have command
+/// without lifecycle wording, dispatch to exactly its own notice, and have command
 /// reference metadata with `tag: "Experimental"` and the standard callout
 /// -- proving `cli.rs`, `app::run`, and the command references all agree
 /// with the lifecycle table.
@@ -82,13 +81,7 @@ fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
             )
         });
         let notices = context.lifecycle.take_notices();
-        assert_eq!(
-            notices.len(),
-            1,
-            "`gat {name}` must produce exactly one lifecycle notice, got {notices:?}"
-        );
-        assert_eq!(notices[0].kind, NoticeKind::Experimental);
-        assert_eq!(notices[0].subject, spec.subject);
+        assert_eq!(notices, [spec], "`gat {name}` must produce its own notice");
 
         // 3. Command references.
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

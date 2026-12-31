@@ -1,13 +1,13 @@
 //! Lifecycle policy: the registry ([`REGISTRY`]) of real CLI commands and
 //! config keys/values that are not [`Status::Stable`], the invocation-scoped
-//! sink ([`Lifecycle`]) that turns each observed [`Surface`] into at most one
-//! [`Notice`], and the warning projection (`DocTarget`/`DocWarning`/`DocPage`/
+//! sink ([`Lifecycle`]) that holds the entry of each observed [`Surface`] at
+//! most once, and the warning projection (`DocTarget`/`DocWarning`/`DocPage`/
 //! `command_page`/`config_key`) used by lifecycle consumers.
 //!
 //! This module does not construct [`crate::presentation::UserLine`]
 //! values or perform terminal rendering. It owns the lifecycle-policy
-//! sentence ([`Notice::reason`]) shared by runtime notices and documentation
-//! warnings ([`DocWarning`]); `output::notices` turns a [`Notice`] into
+//! sentence ([`Status::caveat`]) shared by runtime notices and documentation
+//! warnings ([`DocWarning`]); `output::notices` turns a [`FeatureSpec`] into
 //! approved text.
 //! It also never parses, persists, or gates anything, and
 //! [`REGISTRY`]/[`FeatureSpec`] never decide *when* a surface was
@@ -35,9 +35,11 @@ pub enum Status {
     /// those guarantees hold regardless of lifecycle status.
     Experimental,
     /// Still supported, ahead of an earliest possible removal rather than a
-    /// promised exact release; [`FeatureSpec::note`] may name the
-    /// alternative.
-    Deprecated,
+    /// promised exact release.
+    Deprecated {
+        /// The factual sentence its notice states, e.g. the alternative.
+        note: &'static str,
+    },
 }
 
 impl Status {
@@ -48,7 +50,18 @@ impl Status {
         match self {
             Self::Stable => "Stable",
             Self::Experimental => "Experimental",
-            Self::Deprecated => "Deprecated",
+            Self::Deprecated { .. } => "Deprecated",
+        }
+    }
+
+    /// The factual sentence stating what this status means for a user, or
+    /// `None` for [`Status::Stable`], which nobody needs to be told about.
+    #[must_use]
+    pub const fn caveat(self) -> Option<&'static str> {
+        match self {
+            Self::Stable => None,
+            Self::Experimental => Some("its interface or behavior may change."),
+            Self::Deprecated { note } => Some(note),
         }
     }
 }
@@ -56,7 +69,7 @@ impl Status {
 /// Descriptive lifecycle metadata for one product surface. See
 /// [`Surface`] for which kinds of surface this can describe. [`REGISTRY`] is
 /// a static table of these, keyed by [`Self::surface`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct FeatureSpec {
     /// Which product surface this describes, and its identity (e.g.
     /// `Surface::Command("gc")`) -- also the key a registry is looked up
@@ -67,87 +80,6 @@ pub struct FeatureSpec {
     pub subject: &'static str,
     /// Current lifecycle status.
     pub status: Status,
-    /// The factual sentence a deprecation notice states, e.g. "`safe` is
-    /// the stable default." for `cache.ingest_strategy=mmap`. Ignored for
-    /// other statuses.
-    pub note: Option<&'static str>,
-}
-
-/// The kind of one-shot message a [`FeatureSpec`] produces at runtime.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeKind {
-    Experimental,
-    Deprecated,
-}
-
-/// One lifecycle notice. `output::notices` renders this to
-/// stderr; this module only ever produces the typed value, never a
-/// rendered string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Notice {
-    pub kind: NoticeKind,
-    /// The originating [`FeatureSpec::surface`], reused as-is to
-    /// deduplicate notices within one invocation -- see [`Lifecycle`].
-    pub surface: Surface<'static>,
-    pub subject: &'static str,
-    pub note: Option<&'static str>,
-}
-
-impl Notice {
-    /// The factual sentence stating what this status means. The registry
-    /// `note` applies only to deprecations.
-    #[must_use]
-    pub const fn reason(&self) -> &'static str {
-        match (self.kind, self.note) {
-            (NoticeKind::Experimental, _) => "its interface or behavior may change.",
-            (NoticeKind::Deprecated, Some(note)) => note,
-            (NoticeKind::Deprecated, None) => "retained for compatibility.",
-        }
-    }
-}
-
-/// Builds the [`Notice`] a [`FeatureSpec`] produces at runtime, or `None`
-/// for [`Status::Stable`] (nothing to notice about). Callers report a
-/// `spec` here only once they've actually observed the surface it
-/// describes (see [`Lifecycle::observe`]) -- this
-/// function itself has no opinion on when that is.
-#[must_use]
-pub const fn notice_for(spec: &FeatureSpec) -> Option<Notice> {
-    let kind = match spec.status {
-        Status::Stable => return None,
-        Status::Experimental => NoticeKind::Experimental,
-        Status::Deprecated => NoticeKind::Deprecated,
-    };
-    Some(Notice {
-        kind,
-        surface: spec.surface,
-        subject: spec.subject,
-        note: spec.note,
-    })
-}
-
-/// Builds a `const` [`FeatureSpec`], reducing the repeated `None`
-/// boilerplate for the (usually absent) `note` field to a named, optional
-/// argument. Deliberately just a data-literal
-/// shorthand -- it doesn't generate any CLI/config *implementation*,
-/// only the static description table below.
-macro_rules! feature_spec {
-    (
-        surface: $surface:expr,
-        subject: $subject:expr,
-        status: $status:expr
-        $(, note: $note:expr)?
-        $(,)?
-    ) => {
-        FeatureSpec {
-            surface: $surface,
-            subject: $subject,
-            status: $status,
-            note: feature_spec!(@opt $($note)?),
-        }
-    };
-    (@opt) => { None };
-    (@opt $val:expr) => { Some($val) };
 }
 
 /// The single lifecycle source of truth: every non-Stable product
@@ -165,63 +97,64 @@ macro_rules! feature_spec {
 /// Runtime notices and lifecycle metadata must agree with this table while
 /// command help remains lifecycle-neutral.
 pub const REGISTRY: &[FeatureSpec] = &[
-    feature_spec!(
+    FeatureSpec {
         surface: Surface::Command("selection"),
         subject: "`gat selection`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::Command("gc"),
         subject: "`gat gc`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::Command("mount"),
         subject: "`gat mount`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::Command("route"),
         subject: "`gat route`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::Command("system"),
         subject: "`gat system`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::SettingKey("lock.shard_levels"),
         subject: "`lock.shard_levels`",
         status: Status::Experimental,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::ConfigValue {
             key: "cache.ingest_strategy",
             value: "safe",
         },
         subject: "`cache.ingest_strategy=safe`",
         status: Status::Stable,
-    ),
-    feature_spec!(
+    },
+    FeatureSpec {
         surface: Surface::ConfigValue {
             key: "cache.ingest_strategy",
             value: "hybrid",
         },
         subject: "`cache.ingest_strategy=hybrid`",
         status: Status::Experimental,
-    ),
+    },
     // `safe` is the stable default, not a semantic successor to `mmap`;
     // keep this factual rather than implying a drop-in migration.
-    feature_spec!(
+    FeatureSpec {
         surface: Surface::ConfigValue {
             key: "cache.ingest_strategy",
             value: "mmap",
         },
         subject: "`cache.ingest_strategy=mmap`",
-        status: Status::Deprecated,
-        note: "`safe` is the stable default.",
-    ),
+        status: Status::Deprecated {
+            note: "`safe` is the stable default.",
+        },
+    },
 ];
 
 /// Looks up the [`FeatureSpec`] whose [`FeatureSpec::surface`] equals
@@ -279,16 +212,16 @@ pub struct DocWarning {
 
 /// Renders the plain warning text for a non-Stable [`FeatureSpec`], or
 /// `None` for [`Status::Stable`] (nothing to warn about). Shares the same
-/// [`Notice::reason`] wording as the runtime notice path
+/// [`Status::caveat`] wording as the runtime notice path
 /// -- only the Markdown bold status word and the doc link wrapped around
 /// it are specific to this renderer.
 fn doc_warning_text(spec: &FeatureSpec) -> Option<String> {
-    let notice = notice_for(spec)?;
+    let caveat = spec.status.caveat()?;
     Some(format!(
         "{} is **{}**: {} See [Feature lifecycle](/references/feature-lifecycle).",
         spec.subject,
         spec.status.label(),
-        notice.reason()
+        caveat
     ))
 }
 
@@ -357,8 +290,8 @@ pub fn config_key(key: &str) -> DocPage {
     doc_page(DocTarget::SettingKey(key))
 }
 
-/// Invocation-scoped sink of observed surfaces, holding at most one [`Notice`]
-/// per [`Surface`].
+/// Invocation-scoped sink of observed surfaces, holding the [`REGISTRY`] entry
+/// of each one that needs a notice, once.
 ///
 /// One lives on `app::Context` for the whole process invocation (see
 /// `Context::lifecycle`); the process boundary (`main.rs`) drains and renders
@@ -367,7 +300,7 @@ pub fn config_key(key: &str) -> DocPage {
 /// experimental command still surfaces its notice.
 #[derive(Default)]
 pub struct Lifecycle {
-    notices: RefCell<Vec<Notice>>,
+    notices: RefCell<Vec<&'static FeatureSpec>>,
 }
 
 impl Lifecycle {
@@ -384,15 +317,16 @@ impl Lifecycle {
     /// [`Status::Stable`], or if its notice is already recorded.
     pub fn observe(&self, surface: Surface<'_>) {
         let mut notices = self.notices.borrow_mut();
-        if let Some(notice) = find(surface).and_then(notice_for)
-            && !notices.contains(&notice)
+        if let Some(spec) = find(surface)
+            && spec.status.caveat().is_some()
+            && !notices.contains(&spec)
         {
-            notices.push(notice);
+            notices.push(spec);
         }
     }
 
-    /// Drains every notice recorded so far, in observation order.
-    pub fn take_notices(&self) -> Vec<Notice> {
+    /// Drains the entries to notify about, in observation order.
+    pub fn take_notices(&self) -> Vec<&'static FeatureSpec> {
         std::mem::take(&mut *self.notices.borrow_mut())
     }
 }
@@ -410,30 +344,13 @@ mod tests {
             value: "mmap",
         })
         .unwrap();
-        let notice = notice_for(mmap).unwrap();
-        assert_eq!(notice.kind, NoticeKind::Deprecated);
-        assert_eq!(notice.reason(), "`safe` is the stable default.");
-    }
-
-    #[test]
-    fn notice_reasons_state_each_policy_factually() {
-        let reason = |kind, note| {
-            Notice {
-                kind,
-                surface: Surface::Command("test"),
-                subject: "test",
-                note,
+        assert_eq!(
+            mmap.status,
+            Status::Deprecated {
+                note: "`safe` is the stable default."
             }
-            .reason()
-        };
-        assert_eq!(
-            reason(NoticeKind::Experimental, Some("Ignored.")),
-            "its interface or behavior may change."
         );
-        assert_eq!(
-            reason(NoticeKind::Deprecated, None),
-            "retained for compatibility."
-        );
+        assert_eq!(mmap.status.caveat(), Some("`safe` is the stable default."));
     }
 
     #[test]
@@ -447,7 +364,7 @@ mod tests {
         };
         assert_eq!(status("safe"), Some(Status::Stable));
         assert_eq!(status("hybrid"), Some(Status::Experimental));
-        assert_eq!(status("mmap"), Some(Status::Deprecated));
+        assert!(matches!(status("mmap"), Some(Status::Deprecated { .. })));
         assert_eq!(status("teleport"), None);
         let registered = REGISTRY
             .iter()

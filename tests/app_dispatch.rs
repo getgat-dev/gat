@@ -447,11 +447,11 @@ fn sync_dry_run_suppresses_auto_fetch() {
 
 /// `gat gc`, an experimental command, dispatches
 /// successfully to `Outcome::GarbageCollected` *and* returns exactly one
-/// experimental [`gat::lifecycle::Notice`] for `gat gc` -- the
+/// experimental lifecycle notice for `gat gc` -- the
 /// notice is additive, never changing the outcome/success shape itself.
 #[test]
 fn gc_dispatch_returns_an_experimental_notice() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -463,7 +463,7 @@ fn gc_dispatch_returns_an_experimental_notice() {
 
     assert!(matches!(outcome, app::Outcome::GarbageCollected(_)));
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    assert_eq!(notices[0].status, Status::Experimental);
     assert_eq!(notices[0].subject, "`gat gc`");
 }
 
@@ -471,7 +471,7 @@ fn gc_dispatch_returns_an_experimental_notice() {
 /// validates its request, so a rejected invocation still carries it.
 #[test]
 fn rejected_experimental_command_still_returns_its_notice() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let context = Context::new(::test_support::repository(tmp.path()));
@@ -480,7 +480,7 @@ fn rejected_experimental_command_still_returns_its_notice() {
     assert!(app::run(cli, &context, &NoopProgress).is_err());
     let notices = context.lifecycle.take_notices();
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    assert_eq!(notices[0].status, Status::Experimental);
     assert_eq!(notices[0].subject, "`gat gc`");
 }
 
@@ -520,18 +520,19 @@ fn status_dispatch_returns_no_notices() {
 /// default, and the stable default `safe` none.
 #[test]
 fn config_ingest_strategy_value_notices() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
-    for (value, kind, note) in [
-        ("hybrid", NoticeKind::Experimental, None),
+    for (value, status) in [
+        ("hybrid", Status::Experimental),
         (
             "mmap",
-            NoticeKind::Deprecated,
-            Some("`safe` is the stable default."),
+            Status::Deprecated {
+                note: "`safe` is the stable default.",
+            },
         ),
     ] {
         let result = app::run(
@@ -542,13 +543,12 @@ fn config_ingest_strategy_value_notices() {
         result.unwrap();
         let notices = context.lifecycle.take_notices();
         assert_eq!(notices.len(), 1, "{value}");
-        assert_eq!(notices[0].kind, kind, "{value}");
+        assert_eq!(notices[0].status, status, "{value}");
         assert_eq!(
             notices[0].subject,
             format!("`cache.ingest_strategy={value}`"),
             "{value}"
         );
-        assert_eq!(notices[0].note, note, "{value}");
     }
 
     let result = app::run(

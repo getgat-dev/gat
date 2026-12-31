@@ -7,12 +7,10 @@
 //! into a `crate::lifecycle::Lifecycle` sink as they happen; the
 //! process adapter drains it here, once, before the durable outcome, so
 //! a notice never interleaves with -- or is mistaken for -- stdout
-//! output a script might be parsing. Deduplication by
-//! [`crate::lifecycle::Notice::surface`] happens once, at the
-//! `Lifecycle::observe` call site, not here -- by the time `emit` sees
-//! a notice list it's already the deduplicated set to print.
+//! output a script might be parsing. `Lifecycle::observe` deduplicates, so
+//! `emit` prints exactly the entries that it drains.
 
-use crate::lifecycle::{Lifecycle, Notice, NoticeKind};
+use crate::lifecycle::{FeatureSpec, Lifecycle};
 use crate::output::terminal as ui;
 use crate::output::{Output, Stream, WriteFailure};
 use crate::presentation::UserLine;
@@ -24,8 +22,8 @@ pub fn emit(output: &mut Output<'_>, lifecycle: &Lifecycle) -> Result<(), WriteF
     if notices.is_empty() {
         return Ok(());
     }
-    for notice in &notices {
-        ui::caution(output, &notice_line(notice))?;
+    for line in notices.into_iter().filter_map(notice_line) {
+        ui::caution(output, &line)?;
     }
     output.end_stderr_block()
 }
@@ -46,18 +44,17 @@ fn integration_hint_line() -> UserLine {
 }
 
 /// Builds the approved logical notice text as a [`UserLine`], the only
-/// place this wording decision is made for stderr rendering.
-fn notice_line(notice: &Notice) -> UserLine {
-    let verb = match notice.kind {
-        NoticeKind::Experimental => "Experimental: ",
-        NoticeKind::Deprecated => "Deprecated: ",
-    };
-    UserLine::compose([
-        UserLine::authored(verb),
-        UserLine::identifier(notice.subject),
+/// place this wording decision is made for stderr rendering. A stable feature
+/// has none.
+fn notice_line(spec: &FeatureSpec) -> Option<UserLine> {
+    let caveat = spec.status.caveat()?;
+    Some(UserLine::compose([
+        UserLine::authored(spec.status.label()),
+        UserLine::authored(": "),
+        UserLine::identifier(spec.subject),
         UserLine::authored(" - "),
-        UserLine::authored(notice.reason()),
-    ])
+        UserLine::authored(caveat),
+    ]))
 }
 
 #[cfg(test)]
@@ -69,21 +66,18 @@ mod tests {
     #[test]
     fn registered_notices_fit_one_line_at_the_default_width() {
         for spec in crate::lifecycle::REGISTRY {
-            let Some(notice) = crate::lifecycle::notice_for(spec) else {
+            let Some(line) = notice_line(spec) else {
                 continue;
             };
             let text = rendered(Stream::Stderr, Default::default(), |output| {
-                ui::caution(output, &notice_line(&notice))
+                ui::caution(output, &line)
             });
             let plain = strip_ansi(&text);
             assert_eq!(plain.lines().count(), 1, "{plain}");
         }
-        let notice = crate::lifecycle::notice_for(
-            crate::lifecycle::find(Surface::Command("route")).unwrap(),
-        )
-        .unwrap();
+        let route = crate::lifecycle::find(Surface::Command("route")).unwrap();
         assert_eq!(
-            notice_line(&notice).as_str(),
+            notice_line(route).unwrap().as_str(),
             "Experimental: `gat route` - its interface or behavior may change."
         );
     }
