@@ -365,6 +365,7 @@ pub(super) fn render_remote_status(
         &summary,
     )?;
     render_scope_note(output, Stream::Stdout, outcome.scope)?;
+    render_shallow_caution(output, outcome.shallow)?;
     if !outcome.missing.is_empty() {
         output.section(Stream::Stdout);
         let mode = output.layout(Stream::Stdout).detail_mode();
@@ -422,7 +423,7 @@ pub(super) fn render_remote_status(
         }
         ui::hints(output, Stream::Stdout, &hints)?;
     }
-    render_shallow_caution(output, outcome.shallow)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -886,6 +887,48 @@ mod tests {
             assert_eq!(error.stream, stream);
             assert_eq!(gat_core::oid::test_support::take_to_hex_calls(), 1);
         }
+    }
+
+    /// Both streams of an interactive run share one terminal.
+    #[derive(Clone, Default)]
+    struct SharedScreen(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl std::io::Write for SharedScreen {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remote_status_states_an_incomplete_selection_before_its_rows() {
+        let screen = SharedScreen::default();
+        render_remote_status(
+            &mut Output::new(&mut screen.clone(), &mut screen.clone()),
+            &RemoteStatusOutcome {
+                scope: SelectionScope::Explicit,
+                checked: 1,
+                missing: vec![MissingRemoteObject {
+                    requires_mount_scope: false,
+                    oid: Oid::from_bytes([7; 32]),
+                    representative_path: GatPath::parse_canonical("data.bin").unwrap(),
+                    remote_name: "origin".into(),
+                    route: None,
+                }],
+                shallow: true,
+            },
+        )
+        .unwrap();
+        let text = strip_ansi(&String::from_utf8(screen.0.take()).unwrap());
+        let position = |needle| text.find(needle).unwrap();
+        assert!(
+            position("selected paths only") < position("shallow clone")
+                && position("shallow clone") < position("data.bin"),
+            "{text}"
+        );
     }
 
     #[test]
