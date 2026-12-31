@@ -283,7 +283,7 @@ fn may_have_completed(error: &opendal::Error) -> bool {
     match error.kind() {
         opendal::ErrorKind::NotFound => true,
         opendal::ErrorKind::Unexpected => {
-            super::cause::<super::deadline::TransitFailure>(error).is_none()
+            super::cause::<super::request::TransitFailure>(error).is_none()
         }
         _ => false,
     }
@@ -845,6 +845,15 @@ mod tests {
         }
     }
 
+    fn limits(budget: &super::super::RemoteRequestBudget) -> super::super::request::RequestLimits {
+        let options = gat_core::settings::NetworkOptions::default();
+        super::super::request::RequestLimits {
+            budget: budget.clone(),
+            operation: options.operation_timeout.duration(),
+            io: options.io_timeout.duration(),
+        }
+    }
+
     #[test]
     fn cancelled_http_read_write_and_close_release_requests_and_abort_owned_writers() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
@@ -868,13 +877,10 @@ mod tests {
                     release: released,
                 }),
             );
-            let (budget, occupancy) = crate::remote::RemoteRequestBudget::with_test_observer(
-                std::num::NonZeroUsize::new(2).unwrap(),
-                std::num::NonZeroUsize::new(1).unwrap(),
-            );
+            let budget = super::super::RemoteRequestBudget::new(std::num::NonZeroUsize::MIN);
             let client = fixture
                 .client()
-                .with_test_layer(|op| op.layer(budget.layer));
+                .with_test_layer(|op| op.layer(limits(&budget)));
             // The future owns the release sender so panic/drop also unblocks
             // the fixture before its thread is joined.
             runtime.block_on(async move {
@@ -892,7 +898,7 @@ mod tests {
                             result = arrival => result.unwrap(),
                         }
                     } // Cooperative cancellation drops the pending network future.
-                    assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
+                    assert_eq!(budget.0.available_permits(), 1);
                     release.send(()).unwrap();
                 } else {
                     let prepared = client
@@ -925,9 +931,8 @@ mod tests {
                     }
                     release.send(()).unwrap();
                     writer.abort().await.unwrap();
-                    assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
+                    assert_eq!(budget.0.available_permits(), 1);
                 }
-                assert_eq!(occupancy.peak.load(Ordering::Acquire), 1);
             });
             let requests = fixture.requests.lock().unwrap();
             if phase != "read" {
@@ -1132,14 +1137,13 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let first = HttpFixture::new(vec![42; 3 * TRANSFER_CHUNK_SIZE], "200 OK");
         let second = HttpFixture::new(b"next".to_vec(), "200 OK");
-        let (budget, occupancy) = crate::remote::RemoteRequestBudget::with_test_observer(
-            std::num::NonZeroUsize::new(2).unwrap(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        );
+        let budget = super::super::RemoteRequestBudget::new(std::num::NonZeroUsize::MIN);
         let first_client = first
             .client()
-            .with_test_layer(|op| op.layer(budget.layer.clone()));
-        let second_client = second.client().with_test_layer(|op| op.layer(budget.layer));
+            .with_test_layer(|op| op.layer(limits(&budget)));
+        let second_client = second
+            .client()
+            .with_test_layer(|op| op.layer(limits(&budget)));
         runtime.block_on(async {
             let oid = Oid::from_bytes([1; 32]);
             let mut first_reader = first_client
@@ -1150,7 +1154,7 @@ mod tests {
                 first_reader.next().await.unwrap().unwrap().len(),
                 TRANSFER_CHUNK_SIZE
             );
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 1);
+            assert_eq!(budget.0.available_permits(), 0);
             let mut cancelled_reader = second_client
                 .open_read(PreparedRemoteRead(oid))
                 .await
@@ -1175,10 +1179,9 @@ mod tests {
                 assert_eq!(next.await.unwrap().unwrap(), b"next");
             }
             assert!(second_reader.next().await.unwrap().is_none());
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
+            assert_eq!(budget.0.available_permits(), 1);
             drop(second_reader);
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
-            assert_eq!(occupancy.peak.load(Ordering::Acquire), 1);
+            assert_eq!(budget.0.available_permits(), 1);
         });
         assert_eq!(first.requests.lock().unwrap().len(), 1);
         assert_eq!(second.requests.lock().unwrap().len(), 1);
@@ -1188,13 +1191,10 @@ mod tests {
     fn failed_http_read_releases_shared_request_capacity() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "500 Internal Server Error");
-        let (budget, occupancy) = crate::remote::RemoteRequestBudget::with_test_observer(
-            std::num::NonZeroUsize::new(1).unwrap(),
-            std::num::NonZeroUsize::new(1).unwrap(),
-        );
+        let budget = super::super::RemoteRequestBudget::new(std::num::NonZeroUsize::MIN);
         let client = fixture
             .client()
-            .with_test_layer(|op| op.layer(budget.layer));
+            .with_test_layer(|op| op.layer(limits(&budget)));
         runtime.block_on(async {
             for _ in 0..2 {
                 let mut reader = client
@@ -1203,9 +1203,8 @@ mod tests {
                     .unwrap();
                 assert!(reader.next().await.is_err());
                 drop(reader);
-                assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
+                assert_eq!(budget.0.available_permits(), 1);
             }
-            assert_eq!(occupancy.peak.load(Ordering::Acquire), 1);
         });
         assert_eq!(fixture.requests.lock().unwrap().len(), 2);
     }

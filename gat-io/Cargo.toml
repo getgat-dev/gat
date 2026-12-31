@@ -54,12 +54,11 @@ unicase = "2.10"
 unicode-normalization.workspace = true
 memmap2 = "0.9"
 reflink-copy = "0.1"
-mea = "0.6"
 bytes = "1"
 http = "1"
 futures.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
-opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "layers-concurrent-limit"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss"] }
 # Classifies opendal's request-signing failures (e.g. missing credentials) by
 # their typed kind, never by message text.
 reqsign-core.workspace = true

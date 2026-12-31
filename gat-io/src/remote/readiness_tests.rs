@@ -1,5 +1,4 @@
 use super::*;
-use opendal::layers::ConcurrentLimitSemaphore as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone)]
@@ -56,8 +55,7 @@ impl opendal::HttpTransport for Responses {
 
 fn client(mode: Mode) -> (RemoteClient, Arc<AtomicUsize>, RemoteRequestBudget) {
     let calls = Arc::new(AtomicUsize::new(0));
-    let budget =
-        RemoteRequestBudget::new(NonZeroUsize::new(1).unwrap(), NonZeroUsize::new(1).unwrap());
+    let budget = RemoteRequestBudget::new(NonZeroUsize::MIN);
     let operator = Operator::new(
         opendal::services::S3::default()
             .bucket("fixture")
@@ -82,7 +80,7 @@ fn client(mode: Mode) -> (RemoteClient, Arc<AtomicUsize>, RemoteRequestBudget) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn readiness_deadline_cancels_request_and_releases_permits() {
+async fn readiness_deadline_cancels_the_request_and_releases_its_permit() {
     let (client, calls, requests) = client(Mode::Pending);
     let budget = Duration::from_secs(2);
     let started = tokio::time::Instant::now();
@@ -91,8 +89,7 @@ async fn readiness_deadline_cancels_request_and_releases_permits() {
     );
     assert_eq!(started.elapsed(), budget);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(requests.http_semaphore.semaphore.available_permits(), 1);
-    // A second check reaches the transport only if the operation permit was released too.
+    assert_eq!(requests.0.available_permits(), 1);
     assert!(matches!(
         client.check(budget).await,
         Err(RemoteError::ReadinessTimedOut { .. })
@@ -103,7 +100,7 @@ async fn readiness_deadline_cancels_request_and_releases_permits() {
 #[tokio::test(start_paused = true)]
 async fn readiness_deadline_includes_request_admission() {
     let (client, calls, requests) = client(Mode::Empty);
-    let _permit = requests.http_semaphore.semaphore.acquire(1).await;
+    let _permit = requests.0.acquire().await.unwrap();
     assert!(matches!(
         client.check(Duration::from_secs(2)).await,
         Err(RemoteError::ReadinessTimedOut { .. })
@@ -168,7 +165,7 @@ async fn cancelling_internal_lister_releases_http_body_permit() {
         client.check(Duration::from_secs(2)).await,
         Err(RemoteError::ReadinessTimedOut { .. })
     ));
-    assert_eq!(requests.http_semaphore.semaphore.available_permits(), 1);
+    assert_eq!(requests.0.available_permits(), 1);
     assert!(matches!(
         client.check(Duration::from_secs(2)).await,
         Err(RemoteError::ReadinessTimedOut { .. })
@@ -193,7 +190,7 @@ async fn readiness_budget_does_not_apply_to_subsequent_io() {
 async fn queued_requests_do_not_spend_their_io_deadline() {
     let (client, calls, budget) = client(Mode::Empty);
     let options = gat_core::settings::NetworkOptions::default();
-    let permit = budget.http_semaphore.acquire().await;
+    let permit = budget.0.acquire().await.unwrap();
     let queued = client.check(100 * options.io_timeout.duration());
     tokio::pin!(queued);
     assert!(
@@ -228,6 +225,6 @@ async fn started_requests_time_out_and_retry_with_a_fresh_deadline() {
         ));
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
         assert!(started.elapsed() >= io_timeout * u32::try_from(attempts).unwrap());
-        assert_eq!(budget.http_semaphore.semaphore.available_permits(), 1);
+        assert_eq!(budget.0.available_permits(), 1);
     }
 }

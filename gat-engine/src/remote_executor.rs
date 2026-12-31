@@ -310,7 +310,6 @@ impl RemoteExecutor {
         limits: RemoteLimits,
         cancellation: TransferCancellation,
     ) -> Self {
-        let operation_limit = std::cmp::max(limits.presence.global, limits.transfer.global);
         Self(Arc::new(ExecutorState {
             cancellation,
             presence: RemoteBudget::new(limits.presence),
@@ -318,10 +317,7 @@ impl RemoteExecutor {
             local: Arc::new(Semaphore::new(LOCAL_TRANSFER_CONCURRENCY.get())),
             #[cfg(test)]
             local_submissions: std::sync::atomic::AtomicUsize::new(0),
-            request_budget: gat_io::RemoteRequestBudget::new(
-                operation_limit,
-                limits.physical_requests,
-            ),
+            request_budget: gat_io::RemoteRequestBudget::new(limits.physical_requests),
         }))
     }
 

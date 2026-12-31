@@ -12,20 +12,19 @@
 use crate::directory_sync::DirectorySync;
 use futures::StreamExt;
 use gat_core::endpoint::RemoteScheme;
-use mea::semaphore::{OwnedSemaphorePermit, Semaphore};
-use opendal::layers::{ConcurrentLimitLayer, RetryLayer};
+use opendal::layers::RetryLayer;
 use opendal::{ErrorKind, Operator};
 use std::num::NonZeroUsize;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-mod deadline;
 mod file;
 mod file_gc;
 mod file_url;
 pub use file_gc::{AbandonedUploads, FileDeleteBatch, FileDeleteOutcome, FileGc, FileObjectScan};
 mod interpolate;
+mod request;
 mod transfer;
 mod tuning;
 pub use transfer::{
@@ -39,140 +38,8 @@ pub use file::{
 };
 pub use interpolate::InterpolateError;
 pub(crate) use interpolate::interpolate_with;
+pub use request::RemoteRequestBudget;
 pub(crate) use tuning::upload_buffer_bytes;
-
-/// Shared operation-scoped remote request budget for network remotes.
-///
-/// `OpenDAL`'s per-reader/per-writer concurrency controls remain responsible
-/// for intra-object parallelism. The operation limit bounds `OpenDAL` operations,
-/// while the HTTP limit bounds aggregate physical requests shared by every
-/// remote operator opened through one operation.
-#[derive(Clone)]
-pub struct RemoteRequestBudget {
-    layer: ConcurrentLimitLayer<ObservedSemaphore>,
-    #[cfg(test)]
-    http_semaphore: ObservedSemaphore,
-}
-
-impl std::fmt::Debug for RemoteRequestBudget {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RemoteRequestBudget")
-            .finish_non_exhaustive()
-    }
-}
-
-impl RemoteRequestBudget {
-    /// Bounds concurrent `OpenDAL` operations by `operation_limit` and
-    /// concurrent physical HTTP requests by `http_limit`.
-    #[must_use]
-    pub fn new(operation_limit: NonZeroUsize, http_limit: NonZeroUsize) -> Self {
-        Self::with_http_semaphore(operation_limit, ObservedSemaphore::new(http_limit))
-    }
-
-    fn with_http_semaphore(
-        operation_limit: NonZeroUsize,
-        http_semaphore: ObservedSemaphore,
-    ) -> Self {
-        Self {
-            #[cfg(test)]
-            http_semaphore: http_semaphore.clone(),
-            layer: ConcurrentLimitLayer::with_semaphore(ObservedSemaphore::new(operation_limit))
-                .with_http_semaphore(http_semaphore),
-        }
-    }
-
-    #[cfg(test)]
-    fn with_test_observer(
-        operation_limit: NonZeroUsize,
-        http_limit: NonZeroUsize,
-    ) -> (Self, Arc<RequestOccupancy>) {
-        let occupancy = Arc::new(RequestOccupancy::default());
-        let http_semaphore = ObservedSemaphore {
-            semaphore: Arc::new(Semaphore::new(http_limit.get())),
-            occupancy: Some(Arc::clone(&occupancy)),
-        };
-        (
-            Self::with_http_semaphore(operation_limit, http_semaphore),
-            occupancy,
-        )
-    }
-}
-
-#[derive(Clone)]
-struct ObservedSemaphore {
-    semaphore: Arc<Semaphore>,
-    #[cfg(test)]
-    occupancy: Option<Arc<RequestOccupancy>>,
-}
-
-impl ObservedSemaphore {
-    fn new(limit: NonZeroUsize) -> Self {
-        Self {
-            semaphore: Arc::new(Semaphore::new(limit.get())),
-            #[cfg(test)]
-            occupancy: None,
-        }
-    }
-}
-
-struct ObservedPermit {
-    // Fields drop in declaration order. Decrement the observer before releasing
-    // capacity, which can immediately wake and count another request.
-    #[cfg(test)]
-    _occupancy: Option<RequestOccupancyGuard>,
-    _permit: OwnedSemaphorePermit,
-}
-
-impl opendal::layers::ConcurrentLimitSemaphore for ObservedSemaphore {
-    type Permit = ObservedPermit;
-
-    async fn acquire(&self) -> Self::Permit {
-        let permit = self.semaphore.clone().acquire_owned(1).await;
-        #[cfg(test)]
-        let occupancy = self.occupancy.as_ref().map(|occupancy| {
-            occupancy.acquire();
-            RequestOccupancyGuard {
-                occupancy: Arc::clone(occupancy),
-            }
-        });
-        ObservedPermit {
-            _permit: permit,
-            #[cfg(test)]
-            _occupancy: occupancy,
-        }
-    }
-}
-
-#[cfg(test)]
-#[derive(Default)]
-struct RequestOccupancy {
-    active: std::sync::atomic::AtomicUsize,
-    peak: std::sync::atomic::AtomicUsize,
-}
-
-#[cfg(test)]
-impl RequestOccupancy {
-    fn acquire(&self) {
-        use std::sync::atomic::Ordering;
-
-        let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
-        self.peak.fetch_max(active, Ordering::AcqRel);
-    }
-}
-
-#[cfg(test)]
-struct RequestOccupancyGuard {
-    occupancy: Arc<RequestOccupancy>,
-}
-
-#[cfg(test)]
-impl Drop for RequestOccupancyGuard {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering;
-
-        self.occupancy.active.fetch_sub(1, Ordering::AcqRel);
-    }
-}
 
 /// Retains the backend error for developer inspection without exposing its
 /// potentially secret-bearing formatting or concrete `OpenDAL` type.
@@ -226,17 +93,16 @@ const _: () = assert!(
     "backoff window must not be inverted"
 );
 
-/// Wraps a network [`Operator`] with gat's request deadlines, bounded retries,
-/// and the shared request budget, innermost first:
+/// Wraps a network [`Operator`] with gat's request limits and bounded retries,
+/// innermost first:
 ///
-/// - Deadlines wrap the transport itself, so they cover neither the wait for
-///   the budget's HTTP capacity nor backoff between attempts.
+/// - Limits wrap the transport itself, so they apply to every physical request,
+///   including multipart and range requests made by `OpenDAL`. Neither the wait
+///   for admission nor backoff between attempts counts towards a deadline.
 /// - Retries repeat only errors `OpenDAL` classifies as temporary, never
 ///   permission, missing-object, or configuration failures. Once
 ///   [`REMOTE_RETRY_MAX_TIMES`] is exhausted, the last error flows through
 ///   [`classify_opendal_error`] like any other.
-/// - The budget is outermost, so its HTTP permits are held through the
-///   response body, including multipart and range requests made by `OpenDAL`.
 ///
 /// Operators share the default `OpenDAL` reqwest transport and its connection
 /// pool. Each has its own provider configuration.
@@ -245,7 +111,8 @@ fn with_gat_defaults(
     request_budget: &RemoteRequestBudget,
     options: gat_core::settings::NetworkOptions,
 ) -> Operator {
-    op.layer(deadline::RequestDeadlines {
+    op.layer(request::RequestLimits {
+        budget: request_budget.clone(),
         operation: options.operation_timeout.duration(),
         io: options.io_timeout.duration(),
     })
@@ -256,7 +123,6 @@ fn with_gat_defaults(
             .with_max_delay(REMOTE_RETRY_MAX_DELAY)
             .with_max_times(REMOTE_RETRY_MAX_TIMES),
     )
-    .layer(request_budget.layer.clone())
 }
 
 /// Which file-remote URL rule a [`RemoteError::InvalidFileRemote`] violated.
@@ -511,13 +377,13 @@ pub enum OpenRemoteError {
 /// remote-level meaning (`Unexpected`, `IsADirectory`, `NotADirectory`,
 /// `AlreadyExists`, `IsSameFile`, `ConditionNotMatch`, `RangeNotSatisfied`,
 /// and any kind opendal adds later) are transient only while opendal marks
-/// them temporary or a [`deadline::TransitFailure`] caused them. [`RetryLayer`]
+/// them temporary or a [`request::TransitFailure`] caused them. [`RetryLayer`]
 /// marks every error it finally returns persistent, exhausted temporary and
 /// permanent ones alike, so a remote that keeps answering with server errors
 /// surfaces as [`RemoteError::OperationFailed`].
 pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
     use reqsign_core::ErrorKind as SigningKind;
-    let transient = source.is_temporary() || cause::<deadline::TransitFailure>(&source).is_some();
+    let transient = source.is_temporary() || cause::<request::TransitFailure>(&source).is_some();
     // The first request-signing failure, if signing is what failed.
     let signing = cause::<reqsign_core::Error>(&source).map(reqsign_core::Error::kind);
     let kind = match signing {
@@ -717,7 +583,7 @@ impl RemoteClient {
     ) -> Result<(), OpenRemoteError> {
         Self::open(
             template,
-            &RemoteRequestBudget::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            &RemoteRequestBudget::new(NonZeroUsize::MIN),
             resolver,
             gat_core::settings::NetworkOptions::default(),
         )
@@ -751,7 +617,7 @@ impl RemoteClient {
     pub fn open_for_test(template: &str) -> Result<Self, OpenRemoteError> {
         Self::open(
             template,
-            &RemoteRequestBudget::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            &RemoteRequestBudget::new(NonZeroUsize::MIN),
             &crate::InvocationInputs::from_pairs([] as [(&str, &str); 0])
                 .expect("an empty environment is valid")
                 .templates(),
@@ -942,7 +808,6 @@ pub fn initialize_backends() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use opendal::layers::ConcurrentLimitSemaphore;
 
     // Unit tests here build network backends only from fixed fixture options,
     // without ambient env/network dependencies. Ambient S3/Azblob construction has
@@ -955,7 +820,7 @@ mod tests {
         initialize_backends();
         RemoteBackend::open(
             url,
-            &RemoteRequestBudget::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            &RemoteRequestBudget::new(NonZeroUsize::MIN),
             gat_core::settings::NetworkOptions::default(),
         )
     }
@@ -1037,65 +902,6 @@ mod tests {
             Err(RemoteError::MissingFileRoot)
         ));
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
-    }
-
-    #[test]
-    fn request_occupancy_is_released_before_waking_the_next_waiter() {
-        use std::future::Future;
-        use std::sync::atomic::Ordering;
-        use std::task::{Context, Wake, Waker};
-
-        struct CheckReleased(Arc<RequestOccupancy>);
-        impl Wake for CheckReleased {
-            fn wake(self: Arc<Self>) {
-                assert_eq!(self.0.active.load(Ordering::Acquire), 0);
-            }
-        }
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (budget, occupancy) = RemoteRequestBudget::with_test_observer(
-                NonZeroUsize::new(1).unwrap(),
-                NonZeroUsize::new(1).unwrap(),
-            );
-            let first = budget.http_semaphore.acquire().await;
-            let mut next = std::pin::pin!(budget.http_semaphore.acquire());
-            let waker = Waker::from(Arc::new(CheckReleased(Arc::clone(&occupancy))));
-            assert!(
-                next.as_mut()
-                    .poll(&mut Context::from_waker(&waker))
-                    .is_pending()
-            );
-            drop(first);
-            let second = next.await;
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 1);
-            assert_eq!(occupancy.peak.load(Ordering::Acquire), 1);
-            drop(second);
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
-        });
-    }
-
-    #[test]
-    fn request_budget_observes_shared_http_occupancy() {
-        use std::sync::atomic::Ordering;
-
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        runtime.block_on(async {
-            let (budget, occupancy) = RemoteRequestBudget::with_test_observer(
-                NonZeroUsize::new(4).unwrap(),
-                NonZeroUsize::new(2).unwrap(),
-            );
-            let clone = budget.clone();
-            let first = budget.http_semaphore.acquire().await;
-            let second = clone.http_semaphore.acquire().await;
-
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 2);
-            assert_eq!(occupancy.peak.load(Ordering::Acquire), 2);
-
-            drop(second);
-            drop(first);
-            assert_eq!(occupancy.active.load(Ordering::Acquire), 0);
-        });
     }
 
     #[test]
@@ -1308,7 +1114,7 @@ mod tests {
     /// Missing credentials surface through opendal's own S3 signing path,
     /// gat's layers, and the typed signer error, so this fails if opendal
     /// and gat-io ever resolve different `reqsign-core` copies and the
-    /// downcast in `signing_error_kind` silently stops matching. Signing
+    /// downcast in [`classify_opendal_error`] silently stops matching. Signing
     /// fails before any request: the transport sees nothing.
     #[tokio::test]
     async fn missing_credentials_from_opendal_signing_classify_as_unavailable_credentials() {
@@ -1326,7 +1132,7 @@ mod tests {
         );
         let operator = with_gat_defaults(
             operator,
-            &RemoteRequestBudget::new(NonZeroUsize::MIN, NonZeroUsize::MIN),
+            &RemoteRequestBudget::new(NonZeroUsize::MIN),
             gat_core::settings::NetworkOptions::default(),
         );
 

@@ -971,7 +971,6 @@ dependencies = [
  "gix",
  "http",
  "libc",
- "mea",
  "memmap2",
  "opendal",
  "rayon",
@@ -2427,16 +2426,6 @@ checksum = "69b6441f590336821bb897fb28fc622898ccceb1d6cea3fde5ea86b090c4de98"
 dependencies = [
  "cfg-if",
  "digest 0.11.3",
-]
-
-[[package]]
-name = "mea"
-version = "0.6.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c709842c4ce65cb91e2666ad5319dfc1efc3af0d34f02075eddca9000d9f8afb"
-dependencies = [
- "hashbrown 0.17.2",
- "slab",
 ]
 
 [[package]]

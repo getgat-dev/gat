@@ -32,7 +32,7 @@ pub struct TransferLimits {
     pub in_flight: NonZeroUsize,
 }
 
-/// Independently-tunable sync/reconciliation resource bounds.
+/// Sync/reconciliation resource bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncLimits {
     /// How many buffered desired/materialized merge rows (resolved or
@@ -50,7 +50,8 @@ pub struct RemoteConcurrency {
     pub per_remote: NonZeroUsize,
 }
 
-/// Independently-tunable remote-I/O concurrency bounds by work class.
+/// Remote-I/O concurrency bounds by work class, all derived from the one
+/// configured request budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RemoteLimits {
     /// Lightweight object-presence probes.
@@ -63,7 +64,7 @@ pub struct RemoteLimits {
 }
 
 /// Execution bounds with named, nonzero fields for each resource domain.
-/// Customize fields on [`Self::default`] to retain unrelated production bounds.
+/// Production derives them from the network settings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionLimits {
     pub transfer: TransferLimits,
@@ -78,10 +79,9 @@ impl Default for ExecutionLimits {
 }
 
 impl ExecutionLimits {
-    /// Test fixture convenience for memory and concurrency bounds. Production
-    /// callers customize the named, nonzero fields instead. The global budget
-    /// independently caps aggregate work, including when a per-remote limit
-    /// is larger than the global limit.
+    /// Test fixture convenience for memory and concurrency bounds. The global
+    /// budget independently caps aggregate work, including when a per-remote
+    /// limit is larger than the global limit.
     ///
     /// # Panics
     /// Panics if any memory or concurrency limit is zero.

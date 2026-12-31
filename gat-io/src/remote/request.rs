@@ -1,10 +1,10 @@
-//! Deadlines for physical requests, and the mark of those that failed in
-//! transit.
+//! Admission and deadlines of physical requests, and the mark of those that
+//! failed in transit.
 //!
 //! `OpenDAL`'s own `TimeoutLayer` wraps whole service calls, so time spent
 //! waiting for shared request capacity, or for sibling parts of a multipart
-//! upload, would count as backend I/O. These deadlines wrap the transport
-//! instead: they start once a request is admitted.
+//! upload, would count as backend I/O. These limits wrap the transport
+//! instead: a deadline starts once its request is admitted.
 //!
 //! The transport takes a request body whole, so its progress is invisible
 //! here. Uploads share the uplink, so a fixed deadline would abandon and
@@ -14,7 +14,23 @@
 use futures::StreamExt;
 use opendal::raw::{Layer, Operation, Servicer};
 use opendal::{Buffer, HttpBody, HttpTransport, HttpTransporter, OperationContext};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Semaphore;
+
+/// Bounds the physical requests that every network remote opened with a clone
+/// of it has in flight at once, including the parts and ranges `OpenDAL` sends
+/// for one object.
+#[derive(Clone, Debug)]
+pub struct RemoteRequestBudget(pub(super) Arc<Semaphore>);
+
+impl RemoteRequestBudget {
+    #[must_use]
+    pub fn new(limit: NonZeroUsize) -> Self {
+        Self(Arc::new(Semaphore::new(limit.get())))
+    }
+}
 
 /// The rate at which one request body must at least be sent on average.
 const MIN_UPLOAD_BYTES_PER_SECOND: u64 = 16 * 1024;
@@ -24,10 +40,12 @@ const fn upload_allowance(body_bytes: usize) -> Duration {
     Duration::from_secs((body_bytes as u64).div_ceil(MIN_UPLOAD_BYTES_PER_SECOND))
 }
 
-/// Must be the innermost layer, so that layers limiting request concurrency
-/// admit a request before its deadline starts and retries get a fresh one.
-#[derive(Clone, Copy, Debug)]
-pub(super) struct RequestDeadlines {
+/// Admits every request to the shared budget, which it occupies until its
+/// response body ends or is dropped, and bounds its time from admission on.
+/// Must be inside the retry layer, so that each attempt is admitted anew.
+#[derive(Clone, Debug)]
+pub(super) struct RequestLimits {
+    pub budget: RemoteRequestBudget,
     /// Bounds a metadata lookup until its response arrives.
     pub operation: Duration,
     /// Bounds any other request until its response arrives, extended by the
@@ -35,45 +53,53 @@ pub(super) struct RequestDeadlines {
     pub io: Duration,
 }
 
-impl Layer for RequestDeadlines {
+impl Layer for RequestLimits {
     fn apply_context(&self, _: Servicer, inner: OperationContext) -> OperationContext {
-        let transport = HttpTransporter::new(DeadlineTransport {
+        let transport = HttpTransporter::new(LimitedTransport {
             inner: inner.http_transport().clone(),
-            deadlines: *self,
+            limits: self.clone(),
         });
         inner.with_http_transport(transport)
     }
 }
 
-struct DeadlineTransport {
+struct LimitedTransport {
     inner: HttpTransporter,
-    deadlines: RequestDeadlines,
+    limits: RequestLimits,
 }
 
-impl HttpTransport for DeadlineTransport {
+impl HttpTransport for LimitedTransport {
     async fn fetch(
         &self,
         request: http::Request<Buffer>,
     ) -> opendal::Result<http::Response<HttpBody>> {
+        let permit = Arc::clone(&self.limits.budget.0)
+            .acquire_owned()
+            .await
+            .expect("the request budget stays open");
         let deadline = match request.extensions().get::<Operation>() {
-            Some(Operation::Stat) => self.deadlines.operation,
-            _ => self.deadlines.io + upload_allowance(request.body().len()),
+            Some(Operation::Stat) => self.limits.operation,
+            _ => self.limits.io + upload_allowance(request.body().len()),
         };
         let response = tokio::time::timeout(deadline, self.inner.fetch(request))
             .await
             .unwrap_or_else(|_| Err(timed_out()))
             .map_err(mark_transient)?;
-        let io = self.deadlines.io;
+        let io = self.limits.io;
         Ok(response.map(|body| {
             body.map_inner(|stream| {
-                // A timed-out body ends the stream: its connection is unusable.
+                // The state is dropped as soon as the body ends or fails, which
+                // closes the connection before it releases the permit.
                 Box::new(Box::pin(futures::stream::unfold(
-                    Some(stream),
-                    move |stream| async move {
-                        let mut stream = stream?;
-                        match tokio::time::timeout(io, stream.next()).await {
-                            Ok(chunk) => Some((chunk?.map_err(mark_transient), Some(stream))),
-                            Err(_) => Some((Err(mark_transient(timed_out())), None)),
+                    Some((stream, permit)),
+                    move |body| async move {
+                        let mut body = body?;
+                        let chunk = tokio::time::timeout(io, body.0.next())
+                            .await
+                            .unwrap_or_else(|_| Some(Err(timed_out())))?;
+                        match chunk {
+                            Ok(chunk) => Some((Ok(chunk), Some(body))),
+                            Err(error) => Some((Err(mark_transient(error)), None)),
                         }
                     },
                 )))
@@ -136,9 +162,13 @@ mod tests {
             (MIB, 60 + 63, true),
             (MIB, 60 + 65, false),
         ] {
-            let transport = DeadlineTransport {
+            let transport = LimitedTransport {
                 inner: HttpTransporter::new(Delayed(Duration::from_secs(response))),
-                deadlines: RequestDeadlines { operation: io, io },
+                limits: RequestLimits {
+                    budget: RemoteRequestBudget::new(NonZeroUsize::MIN),
+                    operation: io,
+                    io,
+                },
             };
             let request = http::Request::new(Buffer::from(vec![0; body]));
             let result = transport.fetch(request).await;
