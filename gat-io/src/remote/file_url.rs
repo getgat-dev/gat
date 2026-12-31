@@ -71,12 +71,12 @@ mod tests {
     }
 
     #[test]
-    fn url_paths_are_percent_decoded_once_and_exclude_query_and_fragment() {
+    fn url_paths_are_percent_decoded_once_and_exclude_the_query() {
         for (path, expected) in [
             ("gat", "gat"),
             ("a%20b+c%23d", "a b+c#d"),
             ("100%2525", "100%25"),
-            ("gat#fragment", "gat"),
+            ("gat?dir_sync=disabled", "gat"),
         ] {
             let remote = parse_url(&url(path)).unwrap();
             assert_eq!(&*remote.root, Path::new(&absolute(expected)), "{path}");

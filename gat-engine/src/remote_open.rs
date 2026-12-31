@@ -22,6 +22,8 @@ pub enum RemoteOpenFailureKind {
     /// The directory of a file remote does not exist.
     MissingFileRoot,
     FileOnlyOption,
+    /// The URL has a fragment, which no backend reads.
+    UnexpectedFragment,
     DisallowedScheme,
     UnsupportedCapability,
     /// No usable credentials were found to sign requests (missing,
@@ -78,6 +80,7 @@ impl RemoteOpenError {
                 }
                 RemoteError::MissingFileRoot => RemoteOpenFailureKind::MissingFileRoot,
                 RemoteError::FileOnlyOption => RemoteOpenFailureKind::FileOnlyOption,
+                RemoteError::UnexpectedFragment => RemoteOpenFailureKind::UnexpectedFragment,
                 RemoteError::DisallowedScheme => RemoteOpenFailureKind::DisallowedScheme,
                 RemoteError::UnsupportedCapability { .. } => {
                     RemoteOpenFailureKind::UnsupportedCapability

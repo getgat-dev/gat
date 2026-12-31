@@ -368,6 +368,11 @@ pub enum RemoteError {
     #[error("remote option applies only to file remotes")]
     FileOnlyOption,
 
+    /// The URL has a fragment. No backend reads it, so a `#` meant as part of
+    /// a name would silently select another location.
+    #[error("remote url has a fragment")]
+    UnexpectedFragment,
+
     /// The URL names no [`RemoteScheme`] -- checked *before* the URL ever
     /// reaches opendal, so enabling an opendal Cargo feature alone can
     /// never implicitly make a scheme a supported gat remote. Gat's own
@@ -476,6 +481,7 @@ impl RemoteError {
             | Self::UnsupportedScheme { .. }
             | Self::InvalidFileRemote { .. }
             | Self::FileOnlyOption
+            | Self::UnexpectedFragment
             | Self::DisallowedScheme
             | Self::UnsupportedCapability { .. }
             | Self::PayloadLimitExceeded { .. }
@@ -650,12 +656,14 @@ impl RemoteBackend {
     ) -> Result<Self, RemoteError> {
         // Gat's own allowlist: an `OpenDAL` Cargo feature alone must never
         // make its scheme a supported gat remote.
-        match RemoteScheme::of_url(url).ok_or(RemoteError::DisallowedScheme)? {
+        let scheme = RemoteScheme::of_url(url).ok_or(RemoteError::DisallowedScheme)?;
+        // An unencoded `#` always starts the fragment.
+        if url.contains('#') {
+            return Err(RemoteError::UnexpectedFragment);
+        }
+        match scheme {
             RemoteScheme::File => file_url::parse(url).map(Self::File),
-            scheme @ (RemoteScheme::S3
-            | RemoteScheme::Azblob
-            | RemoteScheme::Gcs
-            | RemoteScheme::Oss) => {
+            RemoteScheme::S3 | RemoteScheme::Azblob | RemoteScheme::Gcs | RemoteScheme::Oss => {
                 NetworkRemote::open(url, scheme, request_budget, options).map(Self::Network)
             }
         }
@@ -1163,6 +1171,25 @@ mod tests {
             assert!(matches!(rejected(file_only), RemoteError::FileOnlyOption));
         }
         assert!(build_remote("s3://bucket/prefix?region=eu-west-1").is_ok());
+    }
+
+    /// A `#` in a name must not silently select the location before it.
+    #[test]
+    fn remotes_reject_a_fragment_without_repeating_it() {
+        const SECRET: &str = "SYNTHETIC-FRAGMENT-SECRET";
+        for prefix in [
+            "s3://bucket/team",
+            "file:///srv/gat",
+            "file:///?root=/srv/gat",
+        ] {
+            let error = rejected(&format!("{prefix}#{SECRET}"));
+            assert!(
+                matches!(error, RemoteError::UnexpectedFragment),
+                "{prefix}: {error}"
+            );
+            assert!(!full_chain_text(&error).contains(SECRET));
+        }
+        assert!(build_remote("s3://bucket/team%231?region=eu-west-1").is_ok());
     }
 
     /// A stable label for each remote-level cause, so the classification

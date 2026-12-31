@@ -127,6 +127,10 @@ pub(super) fn remote_open_diagnostic(
         }
         RemoteOpenFailureKind::FileOnlyOption => remote("Unsupported remote option".into())
             .with_hint("`dir_sync` applies only to `file://` remotes."),
+        RemoteOpenFailureKind::UnexpectedFragment => {
+            remote("The remote URL contains an unencoded `#`".into())
+                .with_hint("Write a `#` that is part of a name or value as `%23`.")
+        }
         RemoteOpenFailureKind::DisallowedScheme => {
             remote("Unsupported remote scheme".into()).with_hint(supported_schemes_hint())
         }
@@ -259,6 +263,16 @@ mod tests {
         let diagnostic = remote_open_diagnostic(&kind, &template);
         assert_eq!(diagnostic.summary(), "Unsupported remote option");
         assert!(diagnostic.hints().join(" ").contains("dir_sync"));
+        assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
+    }
+
+    #[test]
+    fn an_unencoded_hash_is_explained_without_repeating_the_fragment() {
+        let template = RemoteUrlTemplate::from("s3://bucket/team#SYNTHETIC-SECRET");
+        let diagnostic =
+            remote_open_diagnostic(&RemoteOpenFailureKind::UnexpectedFragment, &template);
+        assert!(diagnostic.hints().join(" ").contains("%23"));
+        assert!(!diagnostic.summary().contains("SYNTHETIC-SECRET"));
         assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
     }
 

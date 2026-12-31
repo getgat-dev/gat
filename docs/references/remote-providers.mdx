@@ -325,6 +325,7 @@ connectivity or account permissions. `list` and `show` only inspect configuratio
     You can also set `AZURE_STORAGE_SAS_TOKEN` and omit `sas_token` from the URL.
     Literal URLs and whole-URL references retain normal URL semantics; use
     references for individual values rather than embedding raw tokens in them.
+    Gat rejects a URL with a fragment, so write a literal `#` as `%23`.
   </Accordion>
   <Accordion title="Redacted output and untrusted remotes">
     `list` and `show` redact sensitive URL values without expanding templates or
