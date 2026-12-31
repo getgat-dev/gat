@@ -336,22 +336,7 @@ impl Mode for Publish {
                 });
                 match result {
                     Ok(verified) => pipeline.apply_verified_batch(oids, verified),
-                    // A failure belongs to the object it names, or to the
-                    // batch's only object. Otherwise verify the batch again
-                    // one object at a time, so that the failure lands on the
-                    // same object however admission grouped them. Earlier
-                    // obligations keep running, so a persistent failure ends
-                    // up at the lowest affected index.
-                    Err(source) => {
-                        let failed = source.oid().or(match oids[..] {
-                            [only] => Some(only),
-                            _ => None,
-                        });
-                        match failed {
-                            Some(failed) => pipeline.verification_failed(failed, oids, source),
-                            None => pipeline.state.retry_singly(oids),
-                        }
-                    }
+                    Err(source) => pipeline.verification_failed(oids, source),
                 }
             }
         }
@@ -411,9 +396,6 @@ struct PipelineState<M: Mode> {
     /// session's memoized result instead.
     verification: BTreeMap<Oid, WaitingObligations>,
     pending_verification: VecDeque<Oid>,
-    /// OIDs of a batch that failed without naming its object, verified
-    /// again one at a time before any other batch.
-    single_verification: VecDeque<Oid>,
     active_verifications: usize,
     /// Admitted presence entries waiting to share a physical probe batch.
     presence_groups: PresenceGroups,
@@ -429,7 +411,6 @@ impl<M: Mode> PipelineState<M> {
             uploads: TransferQueue::new(executor),
             verification: BTreeMap::new(),
             pending_verification: VecDeque::new(),
-            single_verification: VecDeque::new(),
             active_verifications: 0,
             presence_groups: PresenceGroups::default(),
             error: LowestFailure::default(),
@@ -470,8 +451,6 @@ impl<M: Mode> PipelineState<M> {
             let verification = &mut self.verification;
             self.pending_verification
                 .retain(|oid| Self::keep_eligible(verification, *oid, index));
-            self.single_verification
-                .retain(|oid| Self::keep_eligible(verification, *oid, index));
             self.presence.retain_before(index, |_| {});
             self.uploads.retain_before(index);
         }
@@ -480,14 +459,9 @@ impl<M: Mode> PipelineState<M> {
     /// Starts the next bounded batch of still-eligible OIDs, if a verification
     /// slot is free. Batches are disjoint because each OID is queued once.
     fn start_verification_batch(&mut self) -> Option<Vec<Oid>> {
-        if self.active_verifications == MAX_ACTIVE_VERIFICATIONS {
-            return None;
-        }
-        if let Some(oid) = self.single_verification.pop_front() {
-            self.active_verifications += 1;
-            return Some(vec![oid]);
-        }
-        if self.pending_verification.is_empty() {
+        if self.active_verifications == MAX_ACTIVE_VERIFICATIONS
+            || self.pending_verification.is_empty()
+        {
             return None;
         }
         self.active_verifications += 1;
@@ -505,18 +479,6 @@ impl<M: Mode> PipelineState<M> {
     /// The lowest obligation waiting for the running verification of `oid`.
     fn verification_error_index(&self, oid: Oid) -> usize {
         self.verification[&oid].minimum()
-    }
-
-    /// Queues a failed batch's OIDs for verification one at a time, lowest
-    /// waiting obligation first within the batch, so the first single that
-    /// fails lets the frontier drop the rest of the pass.
-    fn retry_singly(&mut self, oids: Vec<Oid>) {
-        let frontier = self.error.frontier().unwrap_or(usize::MAX);
-        let verification = &mut self.verification;
-        let mut retries = oids;
-        retries.retain(|oid| Self::keep_eligible(verification, *oid, frontier));
-        retries.sort_by_key(|oid| verification[oid].minimum());
-        self.single_verification.extend(retries);
     }
 
     fn retry_earlier_verification(&mut self, oids: Vec<Oid>) {
@@ -817,11 +779,18 @@ impl Pipeline<'_, Publish> {
         });
     }
 
-    /// Attributes a failed verification of `failed` to its lowest waiting
-    /// obligation and retries the batch's other OIDs that are still needed
-    /// before it.
-    fn verification_failed(&mut self, failed: Oid, oids: Vec<Oid>, source: CacheVerificationError) {
-        let error_index = self.state.verification_error_index(failed);
+    /// Attributes a failed batch to the lowest obligation waiting for the
+    /// object it names, or for any of its objects when the worker was lost,
+    /// and retries the batch's other OIDs that are still needed before it.
+    fn verification_failed(&mut self, oids: Vec<Oid>, source: CacheVerificationError) {
+        let error_index = match source.oid() {
+            Some(failed) => self.state.verification_error_index(failed),
+            None => oids
+                .iter()
+                .map(|oid| self.state.verification_error_index(*oid))
+                .min()
+                .expect("a verification batch is never empty"),
+        };
         let path = self
             .state
             .in_flight
@@ -1121,13 +1090,8 @@ mod tests {
         state.register_verification(oid(4), 4);
         let running = state.start_verification_batch().unwrap();
         state.register_verification(oid(5), 5);
-        let retry = state.start_verification_batch().unwrap();
-        state.finish_verification_batch();
-        state.retry_singly(retry);
-        state.register_verification(oid(6), 6);
         state.record_error(3, error());
         assert!(state.pending_verification.is_empty());
-        assert!(state.single_verification.is_empty());
         state.register_verification(oid(7), 7);
         state.finish_verification_batch();
         state.record_error(4, error());
@@ -1625,120 +1589,31 @@ mod tests {
         });
     }
 
-    /// A verification worker failure, which names no object.
-    fn worker_failure() -> CacheVerificationError {
-        let aborted = tokio::runtime::Handle::current().block_on(async {
-            let task = tokio::spawn(std::future::pending::<()>());
-            task.abort();
-            task.await.unwrap_err()
-        });
-        CacheVerificationError::Worker(aborted)
-    }
-
-    /// Delivers the verification of `oids` as failed by [`worker_failure`].
-    fn fail_verification(pipeline: &mut Pipeline<'_, Publish>, oids: Vec<Oid>) {
-        pipeline.process(RemoteCompletion::Work(PublishWork::Verification {
-            oids,
-            result: Err(worker_failure()),
-        }));
-    }
-
-    /// A worker failure that names no object, however admission grouped
-    /// the batch and whatever order the retries complete in, lands on the
-    /// lowest obligation whose object fails on its own.
+    /// A lost worker names no object. Its batch's lowest waiting obligation
+    /// fails, and nothing of the batch is verified again.
     #[test]
-    fn unnamed_verification_failures_are_retried_singly_in_any_grouping() {
-        for (grouping, retry_order) in [
-            (vec![vec![3, 1]], [3, 1]),
-            (vec![vec![3, 1]], [1, 3]),
-            (vec![vec![3], vec![1]], [1, 3]),
-            (vec![vec![1, 3]], [3, 1]),
-        ] {
-            with_pipeline::<Publish>(4, |pipeline, _| {
-                let all: Vec<Oid> = (0..4)
-                    .map(|index| pipeline.state.in_flight.get(index).oid)
-                    .collect();
-                let oid = |index: usize| all[index];
-                // Presence completion order decides batch membership.
-                let mut batches = Vec::new();
-                for group in &grouping {
-                    for index in group {
-                        pipeline.state.register_verification(oid(*index), *index);
-                    }
-                    let started = pipeline.state.start_verification_batch().unwrap();
-                    assert_eq!(started.len(), group.len());
-                    batches.push(started);
-                }
-                for batch in batches {
-                    fail_verification(pipeline, batch);
-                }
-                if grouping.len() == 1 {
-                    assert_eq!(error_index(pipeline), None, "the batch is retried first");
-                    let mut singles = Vec::new();
-                    while let Some(single) = pipeline.state.start_verification_batch() {
-                        assert_eq!(single.len(), 1);
-                        singles.extend(single);
-                    }
-                    assert_eq!(
-                        singles,
-                        [oid(1), oid(3)],
-                        "singles start lowest waiting obligation first"
-                    );
-                    for index in retry_order {
-                        if !pipeline.state.verification.contains_key(&oid(index)) {
-                            continue;
-                        }
-                        fail_verification(pipeline, vec![oid(index)]);
-                    }
-                }
-                assert_eq!(
-                    error_index(pipeline),
-                    Some(1),
-                    "{grouping:?} {retry_order:?}"
-                );
-            });
-        }
-    }
-
-    /// Cancellation observed while a batch that failed without naming its
-    /// object is verified again one object at a time starts no further
-    /// single verification: the singles already running drain, the rest
-    /// never run, and the outcome is cancellation.
-    #[test]
-    fn cancellation_stops_the_single_object_reverification_pass() {
-        let count = MAX_ACTIVE_VERIFICATIONS + 2;
-        with_pipeline::<Publish>(u8::try_from(count).unwrap(), |pipeline, reported| {
-            for index in 0..count {
+    fn a_lost_verification_worker_fails_the_lowest_waiting_obligation() {
+        with_pipeline::<Publish>(4, |pipeline, _| {
+            for index in [3, 1] {
                 let oid = pipeline.state.in_flight.get(index).oid;
                 pipeline.state.register_verification(oid, index);
             }
-            let batch = pipeline.state.start_verification_batch().unwrap();
-            assert_eq!(batch.len(), count);
-            fail_verification(pipeline, batch);
-            assert_eq!(pipeline.state.single_verification.len(), count);
-            // The first singles run against the real cache, which holds none
-            // of these objects.
-            Publish::start(pipeline);
-            let unstarted = count - MAX_ACTIVE_VERIFICATIONS;
-            assert_eq!(pipeline.state.single_verification.len(), unstarted);
-            pipeline.services.remote_executor.cancellation().cancel();
-            let mut record = |_, object: RemoteCopy, status| {
-                reported.push((object.oid.as_bytes()[0], status));
-            };
-            assert!(matches!(
-                pipeline.conclude(&mut record),
-                Err(PublishError::Upload(UploadError::Cancelled))
-            ));
-            assert!(pipeline.spawned.is_idle());
-            assert_eq!(
-                pipeline.state.single_verification.len(),
-                unstarted,
-                "no single verification starts after cancellation"
-            );
-            // Each running single either finished or skipped its object.
-            assert!(reported.iter().all(|&(tag, status)| {
-                usize::from(tag) < MAX_ACTIVE_VERIFICATIONS && status == PublishStatus::CacheMissing
+            let oids = pipeline.state.start_verification_batch().unwrap();
+            let lost = tokio::runtime::Handle::current().block_on(async {
+                let task = tokio::spawn(std::future::pending::<()>());
+                task.abort();
+                task.await.unwrap_err()
+            });
+            pipeline.process(RemoteCompletion::Work(PublishWork::Verification {
+                oids,
+                result: Err(CacheVerificationError::Worker(lost)),
             }));
+            assert_eq!(error_index(pipeline), Some(1));
+            assert_eq!(pipeline.state.start_verification_batch(), None);
+            assert!(matches!(
+                pipeline.conclude(&mut |_, _, _| {}),
+                Err(PublishError::Upload(UploadError::TaskFailed { .. }))
+            ));
         });
     }
 }
