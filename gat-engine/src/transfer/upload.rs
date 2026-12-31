@@ -39,14 +39,6 @@ impl std::fmt::Display for UploadPhase {
     }
 }
 
-/// Publication status of a failed file upload. Cancellation is pre-publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileUploadFailure {
-    Cancelled,
-    NotPublished,
-    Published,
-}
-
 /// Everything an upload can fail with.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
@@ -58,23 +50,20 @@ pub enum UploadError {
     )]
     FileWrite {
         kind: crate::FilesystemFailureKind,
-        state: FileUploadFailure,
+        /// Whether the object was already published when the write failed.
+        published: bool,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
         source: Box<gat_io::FileWriteError>,
     },
-    #[error("{primary}")]
-    FileCleanup {
-        #[source]
-        primary: Box<Self>,
-        cleanup: Box<gat_io::FileWriteError>,
-    },
+    /// The upload failed with `primary`, and what it left on the remote could
+    /// not be removed.
     #[error("{primary}")]
     Cleanup {
         #[source]
         primary: Box<Self>,
-        cleanup: Box<RemoteError>,
+        cleanup: Box<dyn std::error::Error + Send + Sync>,
     },
     #[error(transparent)]
     Cache(TransferCacheError),
@@ -131,23 +120,13 @@ pub(crate) fn worker_error(
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::FileWrite {
                 kind: crate::repository_access::classify_io(&source.source),
-                state: if source.is_published() {
-                    FileUploadFailure::Published
-                } else if source.phase == gat_io::FileWritePhase::Cancelled {
-                    FileUploadFailure::Cancelled
-                } else {
-                    FileUploadFailure::NotPublished
-                },
+                published: source.is_published(),
                 remote_name,
                 route,
                 path: object.representative_path.clone(),
                 source: Box::new(source),
             }
         }
-        WorkerError::FileCleanup { primary, cleanup } => UploadError::FileCleanup {
-            primary: Box::new(worker_error(catalog, policy, object, *primary)),
-            cleanup,
-        },
         WorkerError::Cleanup { primary, cleanup } => UploadError::Cleanup {
             primary: Box::new(worker_error(catalog, policy, object, *primary)),
             cleanup,
@@ -183,13 +162,9 @@ pub(crate) fn worker_error(
 pub(crate) enum WorkerError {
     Cancelled,
     FileWrite(gat_io::FileWriteError),
-    FileCleanup {
-        primary: Box<Self>,
-        cleanup: Box<gat_io::FileWriteError>,
-    },
     Cleanup {
         primary: Box<Self>,
-        cleanup: Box<RemoteError>,
+        cleanup: Box<dyn std::error::Error + Send + Sync>,
     },
     CacheOpen(CacheObjectOpenError),
     CacheRead(std::io::Error),
@@ -210,22 +185,30 @@ impl WorkerError {
             source => Self::Remote { phase, source },
         }
     }
+
+    /// Keeps `self` as the primary failure of an upload whose cleanup may have
+    /// failed too.
+    fn with_cleanup<E: std::error::Error + Send + Sync + 'static>(
+        self,
+        cleanup: Option<E>,
+    ) -> Self {
+        match cleanup {
+            Some(cleanup) => Self::Cleanup {
+                primary: Box::new(self),
+                cleanup: Box::new(cleanup),
+            },
+            None => self,
+        }
+    }
 }
 
 impl From<gat_io::FileUploadError> for WorkerError {
     fn from(error: gat_io::FileUploadError) -> Self {
         match error {
-            gat_io::FileUploadError::Cancelled => Self::Cancelled,
+            gat_io::FileUploadError::Cancelled { cleanup } => Self::Cancelled.with_cleanup(cleanup),
             gat_io::FileUploadError::CacheOpen(source) => Self::CacheOpen(source),
             gat_io::FileUploadError::CacheRead { source, cleanup } => {
-                let primary = Self::CacheRead(source);
-                match cleanup {
-                    Some(cleanup) => Self::FileCleanup {
-                        primary: Box::new(primary),
-                        cleanup: Box::new(cleanup),
-                    },
-                    None => primary,
-                }
+                Self::CacheRead(source).with_cleanup(cleanup)
             }
             gat_io::FileUploadError::Write(source) => Self::FileWrite(source),
         }
@@ -400,13 +383,7 @@ pub(crate) async fn execute_upload(
         // Coordinators drain spawned uploads, so the writer stays owned until
         // cleanup finishes. Only a task aborted while a panic unwinds the
         // coordinator skips `abort`, leaving the remote's partial write to it.
-        return match writer.abort().await {
-            Ok(()) => Err(primary),
-            Err(cleanup) => Err(WorkerError::Cleanup {
-                primary: Box::new(primary),
-                cleanup: Box::new(cleanup),
-            }),
-        };
+        return Err(primary.with_cleanup(writer.abort().await.err()));
     }
     Ok(())
 }
@@ -461,6 +438,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Cancelling a file upload is a cancellation, whether or not its staging
+    /// file could be removed.
+    #[test]
+    fn a_cancelled_file_upload_keeps_only_a_failed_cleanup() {
+        let cancelled = |cleanup| WorkerError::from(gat_io::FileUploadError::Cancelled { cleanup });
+        assert!(matches!(cancelled(None), WorkerError::Cancelled));
+        assert!(matches!(
+            cancelled(Some(std::io::ErrorKind::PermissionDenied.into())),
+            WorkerError::Cleanup { primary, .. } if matches!(*primary, WorkerError::Cancelled)
+        ));
     }
 
     /// The writer notices a changed source, but the cache is what is wrong.

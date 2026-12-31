@@ -42,12 +42,10 @@ fn create_missing_directory(
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FileWritePhase {
-    Cancelled,
     Stage,
     Copy,
     Sync,
     Publish,
-    Cleanup,
     DirectorySync,
 }
 
@@ -59,6 +57,7 @@ pub struct FileWriteError {
     pub phase: FileWritePhase,
     #[source]
     pub source: io::Error,
+    /// Why the staging file could not be removed either.
     pub cleanup: Option<io::Error>,
 }
 
@@ -68,12 +67,10 @@ impl FileWriteError {
     pub const fn is_published(&self) -> bool {
         match self.phase {
             FileWritePhase::DirectorySync => true,
-            FileWritePhase::Cancelled
-            | FileWritePhase::Stage
+            FileWritePhase::Stage
             | FileWritePhase::Copy
             | FileWritePhase::Sync
-            | FileWritePhase::Publish
-            | FileWritePhase::Cleanup => false,
+            | FileWritePhase::Publish => false,
         }
     }
 }
@@ -210,20 +207,23 @@ impl PreparedFilePresence {
     }
 }
 
+/// Why a file upload stopped. A `cleanup` error means that its staging file
+/// could not be removed.
 #[derive(Debug, thiserror::Error)]
 pub enum FileUploadError {
+    /// Nothing was published.
     #[error("file upload cancelled")]
-    Cancelled,
+    Cancelled { cleanup: Option<io::Error> },
     #[error("cache source open failed")]
     CacheOpen(#[source] crate::CacheObjectOpenError),
     #[error("cache source read failed")]
     CacheRead {
         #[source]
         source: io::Error,
-        cleanup: Option<FileWriteError>,
+        cleanup: Option<io::Error>,
     },
     #[error("file publication failed")]
-    Write(#[source] FileWriteError),
+    Write(#[from] FileWriteError),
 }
 
 /// See [`RemoteClient::presence_batch_limit`].
@@ -303,57 +303,46 @@ impl PreparedFileWrite {
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<(), FileUploadError> {
         if cancelled() {
-            return Err(FileUploadError::Cancelled);
+            return Err(FileUploadError::Cancelled { cleanup: None });
         }
         let mut source = source.open().map_err(FileUploadError::CacheOpen)?;
         if cancelled() {
-            return Err(FileUploadError::Cancelled);
+            return Err(FileUploadError::Cancelled { cleanup: None });
         }
-        let buffer_bytes = self.buffer_bytes();
-        let mut writer = self.begin().map_err(FileUploadError::Write)?;
-        let mut buffer = vec![0; buffer_bytes];
+        let mut remaining = self.size;
+        let mut buffer = vec![0; self.buffer_bytes()];
+        let mut writer = self.begin()?;
         loop {
             if cancelled() {
-                return Err(FileUploadError::Write(writer.fail(
-                    FileWritePhase::Cancelled,
-                    io::Error::from(io::ErrorKind::Interrupted),
-                )));
+                return Err(writer.cancel());
             }
             let count = match source.read(&mut buffer) {
                 Ok(count) => count,
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                Err(source) => {
-                    return Err(FileUploadError::CacheRead {
-                        source,
-                        cleanup: writer.abort().err(),
-                    });
-                }
+                Err(source) => return Err(writer.reject_source(source)),
             };
             if count == 0 {
                 break;
             }
-            if !matches!(writer.state, CopyState::Copying(remaining) if count as u64 <= remaining) {
-                return Err(FileUploadError::CacheRead {
-                    source: io::Error::new(io::ErrorKind::InvalidData, "cache source grew"),
-                    cleanup: writer.abort().err(),
-                });
-            }
-            if let Err(source) = writer.append(&buffer[..count]) {
-                return Err(FileUploadError::Write(
-                    writer.fail(FileWritePhase::Copy, source),
-                ));
+            let Some(rest) = remaining.checked_sub(count as u64) else {
+                return Err(writer.reject_source(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "cache source grew",
+                )));
+            };
+            remaining = rest;
+            if let Err(source) = writer.temporary.write_all(&buffer[..count]) {
+                return Err(writer.fail(FileWritePhase::Copy, source).into());
             }
         }
         drop(source);
-        if !matches!(writer.state, CopyState::Copying(0)) {
-            return Err(FileUploadError::CacheRead {
-                source: io::Error::new(io::ErrorKind::InvalidData, "cache source shrank"),
-                cleanup: writer.abort().err(),
-            });
+        if remaining > 0 {
+            return Err(writer.reject_source(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cache source shrank",
+            )));
         }
-        writer
-            .finish_checked(cancelled)
-            .map_err(FileUploadError::Write)
+        writer.finish(cancelled)
     }
 
     /// Start after local admission. Staging is beside the final name, including
@@ -391,42 +380,22 @@ impl PreparedFileWrite {
             directory_sync: self.directory_sync,
             temporary,
             destination: self.destination,
-            state: CopyState::Copying(self.size),
         })
     }
 }
 
-/// Owns a private staging file. Explicit abort reports cleanup
-/// errors; Drop is a best-effort fallback, not the normal cancellation path.
+/// Owns a private staging file. Every failure removes it explicitly to report
+/// cleanup errors; Drop is a best-effort fallback.
 struct FileObjectWriter {
     directory_sync: DirectorySync,
     temporary: tempfile::NamedTempFile,
     destination: PathBuf,
-    state: CopyState,
-}
-
-/// Only a healthy copy carries a remaining-byte budget. Failed copies can
-/// still be aborted, but cannot resume or proceed to publication.
-enum CopyState {
-    Copying(u64),
-    Failed,
 }
 
 impl FileObjectWriter {
-    /// Source identity verification remains the caller's responsibility.
-    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
-        let CopyState::Copying(remaining) = self.state else {
-            return Err(io::Error::other("copy previously failed"));
-        };
-        // Poison before attempting I/O: even a partially written chunk must
-        // never leave the staging file eligible for publication.
-        self.state = CopyState::Failed;
-        let remaining = remaining
-            .checked_sub(bytes.len() as u64)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "source grew"))?;
-        self.temporary.write_all(bytes)?;
-        self.state = CopyState::Copying(remaining);
-        Ok(())
+    /// Remove the staging file, returning why it could not be removed.
+    fn discard(self) -> Option<io::Error> {
+        self.temporary.close().err()
     }
 
     /// Preserve a primary failure while explicitly disposing of staging.
@@ -435,22 +404,29 @@ impl FileObjectWriter {
         FileWriteError {
             phase,
             source,
-            cleanup: self.temporary.close().err(),
+            cleanup: self.discard(),
         }
     }
 
-    fn abort(self) -> Result<(), FileWriteError> {
-        self.temporary.close().map_err(|source| FileWriteError {
-            phase: FileWritePhase::Cleanup,
-            source,
-            cleanup: None,
-        })
+    #[must_use]
+    fn cancel(self) -> FileUploadError {
+        FileUploadError::Cancelled {
+            cleanup: self.discard(),
+        }
     }
 
-    /// Once publication has started, it and its cleanup must drain. Publication
-    /// atomically replaces an existing regular file; source verification remains
-    /// the caller's responsibility.
-    fn finish_checked(self, cancelled: impl Fn() -> bool) -> Result<(), FileWriteError> {
+    #[must_use]
+    fn reject_source(self, source: io::Error) -> FileUploadError {
+        FileUploadError::CacheRead {
+            source,
+            cleanup: self.discard(),
+        }
+    }
+
+    /// Publish the copied bytes, whose completeness and identity the caller
+    /// has checked. Once publication has started, it and its cleanup must
+    /// drain. It atomically replaces an existing regular file.
+    fn finish(self, cancelled: impl Fn() -> bool) -> Result<(), FileUploadError> {
         self.finish_with(cancelled, std::fs::File::sync_all, DirectorySync::sync)
     }
 
@@ -462,71 +438,44 @@ impl FileObjectWriter {
         cancelled: impl Fn() -> bool,
         sync_file: impl FnOnce(&std::fs::File) -> io::Result<()>,
         sync_directory: impl FnOnce(DirectorySync, &Path) -> io::Result<()>,
-    ) -> Result<(), FileWriteError> {
+    ) -> Result<(), FileUploadError> {
         if cancelled() {
-            return Err(self.fail(
-                FileWritePhase::Cancelled,
-                io::Error::from(io::ErrorKind::Interrupted),
-            ));
-        }
-        match self.state {
-            CopyState::Failed => {
-                return Err(self.fail(
-                    FileWritePhase::Copy,
-                    io::Error::other("copy previously failed"),
-                ));
-            }
-            CopyState::Copying(0) => {}
-            CopyState::Copying(_) => {
-                return Err(self.fail(
-                    FileWritePhase::Copy,
-                    io::Error::new(io::ErrorKind::UnexpectedEof, "source shrank"),
-                ));
-            }
+            return Err(self.cancel());
         }
         if let Err(source) = sync_file(self.temporary.as_file()) {
-            return Err(self.fail(FileWritePhase::Sync, source));
+            return Err(self.fail(FileWritePhase::Sync, source).into());
         }
         if cancelled() {
-            return Err(self.fail(
-                FileWritePhase::Cancelled,
-                io::Error::from(io::ErrorKind::Interrupted),
-            ));
+            return Err(self.cancel());
         }
         // Preserve rejection of non-file destinations. Rename never follows a
         // leaf symlink, even if the entry changes after this check.
         match std::fs::symlink_metadata(&self.destination) {
             Ok(metadata) if !metadata.is_file() => {
-                return Err(self.fail(
-                    FileWritePhase::Publish,
-                    io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "destination is not a regular file",
-                    ),
-                ));
+                let source = io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "destination is not a regular file",
+                );
+                return Err(self.fail(FileWritePhase::Publish, source).into());
             }
             Ok(_) => {}
             Err(source) if source.kind() == io::ErrorKind::NotFound => {}
-            Err(source) => return Err(self.fail(FileWritePhase::Publish, source)),
+            Err(source) => return Err(self.fail(FileWritePhase::Publish, source).into()),
         }
-        match crate::atomic::persist_with_retry(self.temporary, &self.destination) {
-            Ok(_) => {
-                let parent = self.destination.parent().expect("object parent");
-                sync_directory(self.directory_sync, parent).map_err(|source| FileWriteError {
-                    phase: FileWritePhase::DirectorySync,
-                    source,
-                    cleanup: None,
-                })
+        crate::atomic::persist_with_retry(self.temporary, &self.destination).map_err(|error| {
+            FileWriteError {
+                phase: FileWritePhase::Publish,
+                source: error.error,
+                cleanup: error.file.close().err(),
             }
-            Err(error) => {
-                let cleanup = error.file.close().err();
-                Err(FileWriteError {
-                    phase: FileWritePhase::Publish,
-                    source: error.error,
-                    cleanup,
-                })
-            }
-        }
+        })?;
+        let parent = self.destination.parent().expect("object parent");
+        sync_directory(self.directory_sync, parent).map_err(|source| FileWriteError {
+            phase: FileWritePhase::DirectorySync,
+            source,
+            cleanup: None,
+        })?;
+        Ok(())
     }
 }
 
@@ -534,9 +483,10 @@ impl FileObjectWriter {
 mod tests {
     use super::*;
 
-    impl FileObjectWriter {
-        fn finish(self) -> Result<(), FileWriteError> {
-            self.finish_checked(|| false)
+    fn write_error(result: Result<(), FileUploadError>) -> FileWriteError {
+        match result {
+            Err(FileUploadError::Write(error)) => error,
+            other => panic!("expected a write failure, got {other:?}"),
         }
     }
 
@@ -798,11 +748,7 @@ mod tests {
             .unwrap_err();
         assert!(matches!(
             error,
-            FileUploadError::Write(FileWriteError {
-                phase: FileWritePhase::Cancelled,
-                cleanup: None,
-                ..
-            })
+            FileUploadError::Cancelled { cleanup: None }
         ));
         assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 0);
     }
@@ -814,10 +760,12 @@ mod tests {
         let writer = prepare(root.path(), 0).begin().unwrap();
         let calls = AtomicUsize::new(0);
         let error = writer
-            .finish_checked(|| calls.fetch_add(1, Ordering::Relaxed) == 1)
+            .finish(|| calls.fetch_add(1, Ordering::Relaxed) == 1)
             .unwrap_err();
-        assert_eq!(error.phase, FileWritePhase::Cancelled);
-        assert!(!error.is_published());
+        assert!(matches!(
+            error,
+            FileUploadError::Cancelled { cleanup: None }
+        ));
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
@@ -836,7 +784,7 @@ mod tests {
         }
         assert!(matches!(
             prepare(remote.path(), 4).upload(source, || true),
-            Err(FileUploadError::Cancelled)
+            Err(FileUploadError::Cancelled { cleanup: None })
         ));
         assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 0);
     }
@@ -898,7 +846,7 @@ mod tests {
         assert_eq!(error.source.kind(), io::ErrorKind::NotFound);
         assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
         std::fs::create_dir(&root).unwrap();
-        begin().unwrap().abort().unwrap();
+        assert!(begin().unwrap().discard().is_none());
     }
 
     #[test]
@@ -929,7 +877,7 @@ mod tests {
         let oid = Oid::from_bytes([5; 32]);
         let write = client.prepare_file_write(&oid, 0).unwrap();
         assert_eq!(write.directory_sync, DirectorySync::Disabled);
-        write.begin().unwrap().finish().unwrap();
+        write.begin().unwrap().finish(|| false).unwrap();
         let key = crate::cache::object_key_oid(&oid);
         assert!(second.path().join(&key).exists());
         assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
@@ -953,24 +901,14 @@ mod tests {
     }
 
     #[test]
-    fn partial_copy_is_invisible_and_abort_removes_staging() {
-        let root = tempfile::tempdir().unwrap();
-        let mut writer = prepare(root.path(), 6).begin().unwrap();
-        writer.append(b"abc").unwrap();
-        assert!(!root.path().join("object").exists());
-        writer.abort().unwrap();
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn competing_publishers_atomically_replace_complete_objects() {
         let root = tempfile::tempdir().unwrap();
         let mut first = prepare(root.path(), 3).begin().unwrap();
         let mut second = prepare(root.path(), 3).begin().unwrap();
-        first.append(b"one").unwrap();
-        second.append(b"two").unwrap();
-        first.finish().unwrap();
-        second.finish().unwrap();
+        first.temporary.write_all(b"one").unwrap();
+        second.temporary.write_all(b"two").unwrap();
+        first.finish(|| false).unwrap();
+        second.finish(|| false).unwrap();
         assert_eq!(std::fs::read(root.path().join("object")).unwrap(), b"two");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
@@ -980,8 +918,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut writer = prepare(root.path(), 3).begin().unwrap();
         std::fs::write(root.path().join("object"), b"old").unwrap();
-        writer.append(b"new").unwrap();
-        writer.finish().unwrap();
+        writer.temporary.write_all(b"new").unwrap();
+        writer.finish(|| false).unwrap();
         assert_eq!(std::fs::read(root.path().join("object")).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
     }
@@ -991,17 +929,17 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut first = prepare(root.path(), 3).begin().unwrap();
         let mut second = prepare(root.path(), 3).begin().unwrap();
-        first.append(b"one").unwrap();
-        second.append(b"two").unwrap();
+        first.temporary.write_all(b"one").unwrap();
+        second.temporary.write_all(b"two").unwrap();
         let gate = std::sync::Barrier::new(2);
         std::thread::scope(|scope| {
             let one = scope.spawn(|| {
                 gate.wait();
-                first.finish().unwrap();
+                first.finish(|| false).unwrap();
             });
             let two = scope.spawn(|| {
                 gate.wait();
-                second.finish().unwrap();
+                second.finish(|| false).unwrap();
             });
             one.join().unwrap();
             two.join().unwrap();
@@ -1014,10 +952,18 @@ mod tests {
     #[test]
     fn cleanup_failure_does_not_replace_the_primary_failure() {
         let root = tempfile::tempdir().unwrap();
-        let writer = prepare(root.path(), 0).begin().unwrap();
         // Fixture-owned fault: remove staging before its explicit cleanup.
-        std::fs::remove_file(writer.temporary.path()).unwrap();
-        let error = writer.fail(
+        let unstaged = || {
+            let writer = prepare(root.path(), 0).begin().unwrap();
+            std::fs::remove_file(writer.temporary.path()).unwrap();
+            writer
+        };
+        assert!(matches!(
+            unstaged().finish(|| true),
+            Err(FileUploadError::Cancelled { cleanup: Some(cleanup) })
+                if cleanup.kind() == io::ErrorKind::NotFound
+        ));
+        let error = unstaged().fail(
             FileWritePhase::Copy,
             io::Error::from(io::ErrorKind::PermissionDenied),
         );
@@ -1030,30 +976,15 @@ mod tests {
     }
 
     #[test]
-    fn short_and_growing_sources_never_publish() {
-        let root = tempfile::tempdir().unwrap();
-        let mut writer = prepare(root.path(), 4).begin().unwrap();
-        assert!(writer.append(b"excess").is_err());
-        assert!(writer.append(b"abc").is_err());
-        let error = writer.finish().unwrap_err();
-        assert_eq!(error.phase, FileWritePhase::Copy);
-        assert!(!error.is_published());
-        assert!(error.cleanup.is_none());
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
-    }
-
-    #[test]
     fn file_sync_failure_cleans_staging_without_publishing() {
         let root = tempfile::tempdir().unwrap();
         let mut writer = prepare(root.path(), 3).begin().unwrap();
-        writer.append(b"new").unwrap();
-        let error = writer
-            .finish_with(
-                || false,
-                |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
-                |_, _| panic!("directory sync must not start after failed sync"),
-            )
-            .unwrap_err();
+        writer.temporary.write_all(b"new").unwrap();
+        let error = write_error(writer.finish_with(
+            || false,
+            |_| Err(io::Error::from(io::ErrorKind::PermissionDenied)),
+            |_, _| panic!("directory sync must not start after failed sync"),
+        ));
         assert_eq!(error.phase, FileWritePhase::Sync);
         assert!(!error.is_published());
         assert_eq!(error.source.kind(), io::ErrorKind::PermissionDenied);
@@ -1066,14 +997,12 @@ mod tests {
         for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported] {
             let root = tempfile::tempdir().unwrap();
             let mut writer = prepare(root.path(), 3).begin().unwrap();
-            writer.append(b"new").unwrap();
-            let error = writer
-                .finish_with(
-                    || false,
-                    |_| Err(kind.into()),
-                    |_, _| panic!("directory sync must not follow failed file sync"),
-                )
-                .unwrap_err();
+            writer.temporary.write_all(b"new").unwrap();
+            let error = write_error(writer.finish_with(
+                || false,
+                |_| Err(kind.into()),
+                |_, _| panic!("directory sync must not follow failed file sync"),
+            ));
             assert_eq!(error.phase, FileWritePhase::Sync);
             assert!(!error.is_published());
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
@@ -1085,14 +1014,12 @@ mod tests {
     fn directory_io_error_remains_a_published_failure() {
         let root = tempfile::tempdir().unwrap();
         let mut writer = prepare(root.path(), 3).begin().unwrap();
-        writer.append(b"new").unwrap();
-        let error = writer
-            .finish_with(
-                || false,
-                std::fs::File::sync_all,
-                |_, _| Err(io::Error::from_raw_os_error(5)),
-            )
-            .unwrap_err();
+        writer.temporary.write_all(b"new").unwrap();
+        let error = write_error(writer.finish_with(
+            || false,
+            std::fs::File::sync_all,
+            |_, _| Err(io::Error::from_raw_os_error(5)),
+        ));
         assert_eq!(error.phase, FileWritePhase::DirectorySync);
         assert!(error.is_published());
         assert_eq!(error.source.raw_os_error(), Some(5));
@@ -1106,7 +1033,7 @@ mod tests {
         root: &Path,
         directory_sync: DirectorySync,
         sync: impl Fn() -> io::Result<()>,
-    ) -> (Result<(), FileWriteError>, Vec<(DirectorySync, PathBuf)>) {
+    ) -> (Result<(), FileUploadError>, Vec<(DirectorySync, PathBuf)>) {
         let attempts = std::cell::RefCell::new(Vec::new());
         let record = |mode, path: &Path| {
             attempts.borrow_mut().push((mode, path.to_owned()));
@@ -1118,10 +1045,13 @@ mod tests {
             destination: root.join("first").join("second").join("object"),
             size: 3,
         };
-        let result = write.begin_with(record).and_then(|mut writer| {
-            writer.append(b"new").unwrap();
-            writer.finish_with(|| false, std::fs::File::sync_all, record)
-        });
+        let result = write
+            .begin_with(record)
+            .map_err(FileUploadError::Write)
+            .and_then(|mut writer| {
+                writer.temporary.write_all(b"new").unwrap();
+                writer.finish_with(|| false, std::fs::File::sync_all, record)
+            });
         (result, attempts.into_inner())
     }
 
@@ -1157,9 +1087,7 @@ mod tests {
             attempts,
             [(DirectorySync::Required, root.path().to_owned())]
         );
-        let Err(error) = result else {
-            panic!("a failed directory sync must fail staging");
-        };
+        let error = write_error(result);
         assert_eq!(error.phase, FileWritePhase::Stage);
         assert_eq!(error.source.raw_os_error(), Some(5));
     }
@@ -1173,14 +1101,12 @@ mod tests {
                 std::fs::write(&destination, b"old").unwrap();
             }
             let mut writer = prepare(root.path(), 3).begin().unwrap();
-            writer.append(b"new").unwrap();
-            let error = writer
-                .finish_with(
-                    || false,
-                    std::fs::File::sync_all,
-                    |_, _| Err(io::ErrorKind::PermissionDenied.into()),
-                )
-                .unwrap_err();
+            writer.temporary.write_all(b"new").unwrap();
+            let error = write_error(writer.finish_with(
+                || false,
+                std::fs::File::sync_all,
+                |_, _| Err(io::ErrorKind::PermissionDenied.into()),
+            ));
             assert_eq!(error.phase, FileWritePhase::DirectorySync);
             assert!(error.is_published());
             assert!(error.cleanup.is_none());
@@ -1193,24 +1119,10 @@ mod tests {
     fn directory_destination_is_not_a_successful_winner() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir(root.path().join("object")).unwrap();
-        let error = prepare(root.path(), 0)
-            .begin()
-            .unwrap()
-            .finish()
-            .unwrap_err();
+        let error = write_error(prepare(root.path(), 0).begin().unwrap().finish(|| false));
         assert_eq!(error.phase, FileWritePhase::Publish);
         assert!(!error.is_published());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn short_source_is_cleaned_up() {
-        let root = tempfile::tempdir().unwrap();
-        let mut writer = prepare(root.path(), 4).begin().unwrap();
-        writer.append(b"abc").unwrap();
-        let error = writer.finish().unwrap_err();
-        assert_eq!(error.source.kind(), io::ErrorKind::UnexpectedEof);
-        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
     }
 
     #[cfg(unix)]
@@ -1220,11 +1132,7 @@ mod tests {
         let target = root.path().join("target");
         std::fs::write(&target, b"original").unwrap();
         std::os::unix::fs::symlink(&target, root.path().join("object")).unwrap();
-        let error = prepare(root.path(), 0)
-            .begin()
-            .unwrap()
-            .finish()
-            .unwrap_err();
+        let error = write_error(prepare(root.path(), 0).begin().unwrap().finish(|| false));
         assert!(!error.is_published());
         assert_eq!(std::fs::read(target).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);

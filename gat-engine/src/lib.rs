@@ -137,8 +137,8 @@ pub use repository_mutation::{
 };
 pub use resources::*;
 pub use transfer::{
-    CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
-    PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject, RemoteCopy,
+    CopyRequest, DownloadFailure, DownloadOutcome, Downloader, ObjectDemand, PresenceCheck,
+    PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject, RemoteCopy,
     RemotePresenceError, RepairResult, Routing, TransferCacheError, TransferCacheOperation,
     TransferFiles, TransferRoute, UploadCacheFailureKind, UploadError, UploadPhase, repair,
     visit_history_entries, visit_transfer_entries,

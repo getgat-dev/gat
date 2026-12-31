@@ -229,42 +229,29 @@ impl From<gat_engine::UploadError> for Failure {
 /// Presents the primary upload failure; `cleanup_failed` records that a
 /// cleanup wrapper around it also failed.
 fn upload_failure(err: &gat_engine::UploadError, cleanup_failed: bool) -> Failure {
-    use gat_engine::{
-        FileUploadFailure, FilesystemFailureKind, UploadCacheFailureKind, UploadError, UploadPhase,
-    };
+    use gat_engine::{FilesystemFailureKind, UploadCacheFailureKind, UploadError, UploadPhase};
     match err {
-        UploadError::Cleanup { primary, .. } | UploadError::FileCleanup { primary, .. } => {
-            upload_failure(primary, true)
-        }
+        UploadError::Cleanup { primary, .. } => upload_failure(primary, true),
         UploadError::Cancelled if cleanup_failed => Failure::new(Diagnostic::new(
             "Transfer cancelled, but upload cleanup failed",
         )),
         UploadError::Cancelled => cancelled(),
         UploadError::FileWrite {
             kind,
-            state,
+            published,
             remote_name,
             route,
             path,
-            source,
+            ..
         } => {
-            let cleanly_cancelled = *state == FileUploadFailure::Cancelled
-                && !cleanup_failed
-                && source.cleanup.is_none();
-            let action = match state {
-                FileUploadFailure::Published => {
-                    "The object is published, but upload cleanup or durability failed on "
-                }
-                FileUploadFailure::Cancelled => "File upload cancelled on ",
-                FileUploadFailure::NotPublished => "Could not publish the file upload to ",
+            let action = if *published {
+                "The object is published, but its directory could not be synced on "
+            } else {
+                "Could not publish the file upload to "
             };
             let summary = remote_action(action, remote_name, route.as_ref());
-            let diagnostic = if cleanly_cancelled {
-                super::super::cancelled(summary)
-            } else {
-                super::super::filesystem_diagnostic(*kind, summary)
-            }
-            .with_subject(UserLine::gat_path(path));
+            let diagnostic = super::super::filesystem_diagnostic(*kind, summary)
+                .with_subject(UserLine::gat_path(path));
             Failure::new(if *kind == FilesystemFailureKind::PermissionDenied {
                 diagnostic.with_hint(super::super::remote::FILE_REMOTE_PERMISSION_HINT)
             } else {
@@ -615,13 +602,9 @@ mod tests {
     fn cancellation_does_not_hide_a_failed_cleanup() {
         let cancelled = Failure::from(gat_engine::UploadError::Cancelled);
         assert!(cancelled.diagnostic().interrupted());
-        let failure = Failure::from(gat_engine::UploadError::FileCleanup {
+        let failure = Failure::from(gat_engine::UploadError::Cleanup {
             primary: Box::new(gat_engine::UploadError::Cancelled),
-            cleanup: Box::new(gat_io::FileWriteError {
-                phase: gat_io::FileWritePhase::Cleanup,
-                source: std::io::Error::other("CLEANUP-SECRET"),
-                cleanup: None,
-            }),
+            cleanup: Box::new(std::io::Error::other("CLEANUP-SECRET")),
         });
         assert_eq!(
             failure.diagnostic().summary(),
@@ -631,44 +614,14 @@ mod tests {
     }
 
     #[test]
-    fn file_cancellation_without_cleanup_failure_remains_interrupted() {
-        let failure = Failure::from(gat_engine::UploadError::FileWrite {
-            kind: gat_engine::FilesystemFailureKind::Unavailable,
-            state: gat_engine::FileUploadFailure::Cancelled,
-            remote_name: "origin".into(),
-            route: None,
-            path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
-            source: Box::new(gat_io::FileWriteError {
-                phase: gat_io::FileWritePhase::Cancelled,
-                source: std::io::Error::other("CANCELLATION-SECRET"),
-                cleanup: None,
-            }),
-        });
-        assert!(failure.diagnostic().interrupted());
-        assert!(!failure.diagnostic().summary().contains("SECRET"));
-    }
-
-    #[test]
     fn file_publication_diagnostic_is_honest_and_redacts_both_sources() {
-        for (state, phase) in [
-            (
-                gat_engine::FileUploadFailure::NotPublished,
-                gat_io::FileWritePhase::Copy,
-            ),
-            (
-                gat_engine::FileUploadFailure::Published,
-                gat_io::FileWritePhase::DirectorySync,
-            ),
-            (
-                gat_engine::FileUploadFailure::Cancelled,
-                gat_io::FileWritePhase::Cancelled,
-            ),
+        for (published, phase) in [
+            (false, gat_io::FileWritePhase::Copy),
+            (true, gat_io::FileWritePhase::DirectorySync),
         ] {
-            let published = state == gat_engine::FileUploadFailure::Published;
-            let cancelled = state == gat_engine::FileUploadFailure::Cancelled;
             let failure: Failure = gat_engine::UploadError::FileWrite {
                 kind: gat_engine::FilesystemFailureKind::Unavailable,
-                state,
+                published,
                 remote_name: "origin".into(),
                 route: None,
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
@@ -683,7 +636,6 @@ mod tests {
             assert!(!diagnostic.summary().contains("SECRET"));
             assert_eq!(diagnostic.subject(), Some("file.bin"));
             assert_eq!(diagnostic.summary().contains("is published"), published);
-            assert_eq!(diagnostic.summary().contains("cancelled"), cancelled);
         }
     }
 

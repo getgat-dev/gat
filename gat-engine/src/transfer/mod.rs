@@ -48,7 +48,7 @@ pub use repair::{RepairResult, repair};
 pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
 pub use selection::{visit_history_entries, visit_transfer_entries};
-pub use upload::{FileUploadFailure, UploadCacheFailureKind, UploadError, UploadPhase};
+pub use upload::{UploadCacheFailureKind, UploadError, UploadPhase};
 
 /// Classifies a failed local file operation that stands for a remote one.
 const fn remote_io_class(kind: std::io::ErrorKind) -> gat_io::RemoteErrorClass {
