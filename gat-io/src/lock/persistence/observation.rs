@@ -3,7 +3,7 @@
 
 use super::{
     EvidenceRows, FullShardEvidence, LockShardId, ResidentShard, Result, ShardEvidence, ShardFile,
-    certify_shards, decode_resident_shard, list_shard_files, read_shard_bytes,
+    certify_shards, decode_resident_shard, list_shard_files,
 };
 use crate::file_state::StatProof;
 use crate::lock::{
@@ -81,8 +81,7 @@ fn observe(
     file: &ShardFile,
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
 ) -> Result<Option<Change>> {
-    let path = &file.full_path;
-    let resolution = identity::resolve_shard_identity(path, prior, || read_shard_bytes(path))?;
+    let resolution = identity::resolve_shard_identity(&file.full_path, prior)?;
     let ShardIdentityResolution::Coherent {
         identity,
         proof,

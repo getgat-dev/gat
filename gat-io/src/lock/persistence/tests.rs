@@ -796,8 +796,8 @@ fn large_flat_and_sharded_writes_stream_canonical_bytes_and_borrow_rows() {
             std::fs::read_to_string(&files[0].full_path).unwrap(),
             canonical,
         );
-        let result = publish::save(lock.ordered_entries(), tmp.path(), levels).unwrap();
-        let shard = result.into_shards().pop().unwrap();
+        let mut result = publish::save(lock.ordered_entries(), tmp.path(), levels).unwrap();
+        let shard = result.pop().unwrap();
         let bytes = std::fs::read(&files[0].full_path).unwrap();
         assert_eq!(bytes, canonical.as_bytes());
         assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
@@ -816,9 +816,9 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
     let lock = Lock {
         entries: vec![entry("z", &"ab".repeat(32)), entry("a", &"cd".repeat(32))],
     };
-    let evidence =
+    let mut evidence =
         publish::save(lock.ordered_entries(), root.path(), LockShardLevels::FLAT).unwrap();
-    let shard = evidence.into_shards().pop().unwrap();
+    let shard = evidence.pop().unwrap();
     let mut rows = shard.entries.rows();
     for entry in lock.entries.iter().rev() {
         let (path, oid) = rows.next().unwrap();
@@ -2792,7 +2792,7 @@ fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
         super::super::test_support::render_entries_calls() - renders,
         1
     );
-    let [shard] = <[_; 1]>::try_from(evidence.into_shards()).ok().unwrap();
+    let [shard] = <[_; 1]>::try_from(evidence).ok().unwrap();
     let bytes = std::fs::read(temp.path().join("gat.lock")).unwrap();
     assert_eq!(shard.shard_id(), LockShardId::flat());
     assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
@@ -2841,7 +2841,7 @@ fn observe_full_lock_with_evidence_reads_every_shard_exactly_once_and_writes_not
 
     assert_eq!(
         read_delta,
-        evidence.shards.len(),
+        evidence.len(),
         "must read each live shard file exactly once, no re-reads"
     );
 
@@ -2877,11 +2877,11 @@ fn publication_and_resolve_shard_identity_agree_on_the_same_stat_only_hit() {
 
     // Read side: resolve_shard_identity must report a stat-only hit
     // reusing the prior identity, with no content read.
+    let (reads, guard) = count_reads(&path);
     let resolution =
-        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof))), || {
-            panic!("resolve_shard_identity must not read the shard on a stat-only hit")
-        })
-        .unwrap();
+        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof)))).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    drop(guard);
     match resolution {
         crate::lock::ShardIdentityResolution::StatOnly {
             identity: resolved_identity,
@@ -2940,11 +2940,11 @@ fn metadata_preserving_rewrite_is_trusted_identically_by_both_publication_and_re
 
     // Read side: trusts the stale `identity` (for "aaaa"), never
     // reading the actual current "bbbb" bytes.
+    let (reads, guard) = count_reads(&path);
     let resolution =
-        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof))), || {
-            panic!("a stat-only hit must never read the shard's actual bytes")
-        })
-        .unwrap();
+        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof)))).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    drop(guard);
     assert!(matches!(
         resolution,
         crate::lock::ShardIdentityResolution::StatOnly {

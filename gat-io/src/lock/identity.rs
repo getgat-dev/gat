@@ -9,7 +9,7 @@
 //! filesystem observation protocol shared by state refresh and
 //! current-revision observation.
 
-use super::{LockError, LockShardId, Result};
+use super::{LockShardId, Result};
 use crate::file_state::{StatProof, coherent_observation, observe_regular_file_no_follow};
 use gat_core::lock::{CanonicalDesiredIdentity, ShardContentIdentity};
 use std::path::Path;
@@ -24,7 +24,7 @@ pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     ShardContentIdentity::hash(bytes)
 }
 
-/// Test-only call counters for identity hashing and content reads.
+/// Test-only call counter for identity hashing.
 /// Thread-local so concurrently running tests cannot share counts.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
@@ -32,7 +32,6 @@ pub mod test_support {
 
     thread_local! {
         static HASH_SHARD_BYTES_CALLS: Cell<usize> = const { Cell::new(0) };
-        static CURRENT_IDENTITY_CONTENT_READ_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn record_hash_shard_bytes_call() {
@@ -41,14 +40,6 @@ pub mod test_support {
 
     pub fn hash_shard_bytes_call_count() -> usize {
         HASH_SHARD_BYTES_CALLS.with(Cell::get)
-    }
-
-    pub fn record_current_identity_content_read_call() {
-        CURRENT_IDENTITY_CONTENT_READ_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn current_identity_content_read_call_count() -> usize {
-        CURRENT_IDENTITY_CONTENT_READ_CALLS.with(Cell::get)
     }
 }
 
@@ -84,14 +75,13 @@ pub enum ShardIdentityResolution {
 ///   of [`StatProof::matches`]: a shard rewritten at the same size and
 ///   modification time keeps its prior identity, so every command reading
 ///   the desired mirror sees the old rows until the shard's stat changes.
-/// - **Content read**: otherwise `read` runs exactly once inside
+/// - **Content read**: otherwise the file is read exactly once inside
 ///   [`crate::file_state::coherent_observation`] and the bytes are hashed
 ///   once ([`ShardIdentityResolution::Coherent`]). A concurrent mutation
 ///   observed during the read fails the call instead of retrying.
 pub fn resolve_shard_identity(
     full_path: &Path,
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
-    read: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<ShardIdentityResolution> {
     if let Some((prior_identity, Some(prior_proof))) = prior
         && let Some(current) = observe_regular_file_no_follow(full_path)
@@ -102,7 +92,9 @@ pub fn resolve_shard_identity(
         });
     }
 
-    let observation = coherent_observation(full_path, |_| read())?;
+    let observation = coherent_observation(full_path, |_| {
+        super::persistence::read_shard_bytes(full_path)
+    })?;
     let identity = hash_shard_bytes(&observation.value);
     Ok(ShardIdentityResolution::Coherent {
         identity,
@@ -144,16 +136,8 @@ pub fn current_desired_identity_with_prior(
     let shard_files = super::persistence::list_shard_files(root)?;
 
     let contribution = |shard: &super::persistence::ShardFile| {
-        let resolution =
-            resolve_shard_identity(&shard.full_path, prior_for_shard(shard.shard_id), || {
-                #[cfg(any(test, feature = "test-support"))]
-                race_test_hooks::fire_before_read(&shard.full_path);
-                #[cfg(any(test, feature = "test-support"))]
-                test_support::record_current_identity_content_read_call();
-                std::fs::read(&shard.full_path)
-                    .map_err(|source| LockError::io("reading", &shard.full_path, source))
-            })?;
-        let identity = match resolution {
+        let prior = prior_for_shard(shard.shard_id);
+        let identity = match resolve_shard_identity(&shard.full_path, prior)? {
             ShardIdentityResolution::StatOnly { identity }
             | ShardIdentityResolution::Coherent { identity, .. } => identity,
         };

@@ -1,5 +1,5 @@
 //! Read-only inspection of the live lock and interrupted reshape
-//! transactions, plus the explicit recovery and cleanup entry points.
+//! transactions.
 
 use super::reshape_record::{TransactionDir, transaction_directories};
 use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result, ValidatedLock};
@@ -171,18 +171,6 @@ pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<Valid
         lock = None;
     }
     Ok((LockMaintenanceState { live, transactions }, lock))
-}
-
-pub(super) fn recover(
-    root: &Path,
-    transaction_id: &str,
-    choice: ReshapeRecoveryChoice,
-) -> Result<()> {
-    super::persistence::recover_prepared_reshape(root, transaction_id, choice)
-}
-
-pub(super) fn clean(root: &Path) -> Result<usize> {
-    super::persistence::clean_disposable_reshape_scratch(root)
 }
 
 fn inspect_transaction(txn: &TransactionDir, live_intact: bool) -> Result<ReshapeTransactionState> {

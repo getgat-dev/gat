@@ -47,8 +47,8 @@ pub use persistence::simulate_crash_after_first_rename;
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::test_support as flat_publish_test_support;
 pub(crate) use persistence::{
-    CheckoutPaths, EvidenceRows, FullLockEvidence, FullShardEvidence, ObservedShards, PathSummary,
-    ResidentShard, merged_paths, merged_rows, retain_shard,
+    CheckoutPaths, EvidenceRows, FullShardEvidence, ObservedShards, PathSummary, ResidentShard,
+    merged_paths, merged_rows, retain_shard,
 };
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
@@ -175,8 +175,8 @@ impl LockStore {
     }
 
     /// Publish the complete logical lock at the configured shard depth,
-    /// returning an opaque receipt for the I/O-owned desired-state mirror to
-    /// consume without rereading files. Physical shape selection and any
+    /// returning the evidence of every file for the I/O-owned desired-state
+    /// mirror to consume without rereading files. Physical shape selection and any
     /// required reshape remain internal. Validate the complete path set
     /// before writing or reshaping, including conflicts between paths that
     /// would land in different shards.
@@ -184,7 +184,7 @@ impl LockStore {
         layout: &crate::RepositoryLayout,
         lock: &'lock Lock,
         shard_levels: LockShardLevels,
-    ) -> Result<FullLockEvidence<'lock>> {
+    ) -> Result<Vec<FullShardEvidence<'lock>>> {
         persistence::publish_complete_with_evidence(layout, lock.validated_entries()?, shard_levels)
     }
 
@@ -224,12 +224,12 @@ impl LockStore {
         transaction_id: &str,
         choice: ReshapeRecoveryChoice,
     ) -> Result<()> {
-        maintenance::recover(layout.root_path(), transaction_id, choice)
+        persistence::recover_prepared_reshape(layout.root_path(), transaction_id, choice)
     }
 
     /// Remove reshape scratch proven safe to discard.
     pub fn clean_repository_reshape_scratch(layout: &crate::RepositoryLayout) -> Result<usize> {
-        maintenance::clean(layout.root_path())
+        persistence::clean_disposable_reshape_scratch(layout.root_path())
     }
 
     /// Observe all live lock shards using the caller's prior identity and proof,
@@ -249,7 +249,7 @@ impl LockStore {
     /// resulting physical evidence inside the I/O crate.
     pub(crate) fn observe_full_with_evidence(
         root: &std::path::Path,
-    ) -> Result<FullLockEvidence<'static>> {
+    ) -> Result<Vec<FullShardEvidence<'static>>> {
         persistence::observe_full_lock_with_evidence(root)
     }
 

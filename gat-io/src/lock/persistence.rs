@@ -220,7 +220,7 @@ pub(crate) fn publish_complete_with_evidence<'lock>(
     layout: &crate::RepositoryLayout,
     lock: OrderedEntries<'lock>,
     target: LockShardLevels,
-) -> Result<FullLockEvidence<'lock>> {
+) -> Result<Vec<FullShardEvidence<'lock>>> {
     let root = layout.root_path();
     let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
     match on_disk_shape(root)? {
@@ -318,19 +318,6 @@ impl EvidenceRows<'_> {
             .chain(sorted.iter().copied())
             .map(|entry| (entry.path.as_borrowed(), entry.oid))
             .chain(validated.into_iter().flat_map(ValidatedLockFile::rows))
-    }
-}
-
-/// The [`FullShardEvidence`] of every shard in a complete `gat.lock`
-/// publication or observation.
-pub(crate) struct FullLockEvidence<'lock> {
-    shards: Vec<FullShardEvidence<'lock>>,
-}
-
-impl<'lock> FullLockEvidence<'lock> {
-    /// Take ownership of every shard this save published or confirmed.
-    pub(crate) fn into_shards(self) -> Vec<FullShardEvidence<'lock>> {
-        self.shards
     }
 }
 
@@ -472,16 +459,16 @@ fn discover_shard_files(dir: &Path) -> Result<Vec<ShardFile>> {
 /// coherent read per shard and no filesystem mutation, for callers that
 /// adopt the current on-disk lock as canonical (recovery, repair, or the
 /// result of a reshape). Applies the same whole-lock validation as [`load`].
-pub(super) fn observe_full_lock_with_evidence(root: &Path) -> Result<FullLockEvidence<'static>> {
+pub(super) fn observe_full_lock_with_evidence(
+    root: &Path,
+) -> Result<Vec<FullShardEvidence<'static>>> {
     let observed = observe_shards(root, |_| None)?;
     #[cfg(any(test, feature = "test-support"))]
     for _ in &observed.changed {
         super::test_support::record_full_shard_text_read();
         super::test_support::record_full_lock_evidence_shard_read();
     }
-    Ok(FullLockEvidence {
-        shards: observed.changed,
-    })
+    Ok(observed.changed)
 }
 
 /// Equal names must set the same bit in every mask. An overlap only
@@ -588,7 +575,7 @@ pub(crate) struct ResidentShard<E = ()> {
     summary: PathSummary,
 }
 
-fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
+pub(super) fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
     #[cfg(any(test, feature = "test-support"))]
     super::identity::race_test_hooks::fire_before_read(path);
     std::fs::read(path).map_err(|source| LockError::io("reading", path, source))

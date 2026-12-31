@@ -671,7 +671,7 @@ impl StateStore {
     /// Rebuild the desired mirror and shard catalog from certified lock evidence.
     pub(crate) fn apply_full_lock_evidence(
         &mut self,
-        evidence: crate::lock::FullLockEvidence<'_>,
+        evidence: Vec<FullShardEvidence<'_>>,
     ) -> Result<()> {
         self.desired_write(|write| apply_full_lock_evidence_tx(&write.tx, evidence))
     }
@@ -964,11 +964,10 @@ fn apply_shard_refresh_tx(
 
 pub(super) fn apply_full_lock_evidence_tx(
     tx: &rusqlite::Transaction<'_>,
-    evidence: crate::lock::FullLockEvidence<'_>,
+    evidence: Vec<FullShardEvidence<'_>>,
 ) -> Result<()> {
     let mut prior = shard_identities_query(tx, None)?;
     let changed = evidence
-        .into_shards()
         .into_iter()
         .map(|shard| {
             let previous = prior

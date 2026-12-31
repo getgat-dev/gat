@@ -14,9 +14,8 @@
 
 use super::reshape::cleanup_completed_reshape;
 use super::{
-    EvidenceRows, FullLockEvidence, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish,
-    clear_directory, corrupt_shard, create_private, no_follow_leaf_kind, read_shard_bytes, shard,
-    sync_directory,
+    EvidenceRows, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish, clear_directory,
+    corrupt_shard, create_private, no_follow_leaf_kind, read_shard_bytes, shard, sync_directory,
 };
 use crate::atomic::{AtomicError, FinalizedFile, RepoLock};
 use crate::file_state::StatProof;
@@ -306,10 +305,10 @@ pub(super) fn save<'lock>(
     lock: OrderedEntries<'lock>,
     root: &Path,
     shard_levels: LockShardLevels,
-) -> Result<FullLockEvidence<'lock>> {
+) -> Result<Vec<FullShardEvidence<'lock>>> {
     let path = root.join("gat.lock");
     let staging = Staging::open(root)?;
-    let shards = if shard_levels.is_flat() {
+    if shard_levels.is_flat() {
         let staged = stage_shard(
             &staging.dir,
             &path,
@@ -319,10 +318,10 @@ pub(super) fn save<'lock>(
             ShardPublishPolicy::Replace,
         )?;
         clear_empty_shard_tree(&path)?;
-        vec![FullShardEvidence {
+        Ok(vec![FullShardEvidence {
             evidence: staged.publish(&path)?,
             entries: EvidenceRows::Flat(lock),
-        }]
+        }])
     } else {
         if lock.rows().next().is_none() {
             cleanup_completed_reshape(root)?;
@@ -333,9 +332,8 @@ pub(super) fn save<'lock>(
             &path,
             shard_levels,
             ShardPublishPolicy::SkipIfUnchanged { prior: None },
-        )?
-    };
-    Ok(FullLockEvidence { shards })
+        )
+    }
 }
 
 /// Remove a leftover shard directory that holds no file, so a flat lock can
