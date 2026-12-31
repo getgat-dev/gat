@@ -1240,10 +1240,12 @@ pub(crate) fn check_regular_file(
             }
         }
     }
-    let read = file.hash_with(|path, size| {
-        object::hash_live_file_unless_cancelled(path, size, cancelled)?
-            .ok_or(WorktreeMutationError::Cancelled)
-    })?;
+    let read = file
+        .hash_with(|path, size| {
+            object::hash_live_file_unless_cancelled(path, size, cancelled)?
+                .ok_or(WorktreeMutationError::Cancelled)
+        })
+        .map_err(WorktreeMutationError::reading(path))?;
     if read.oid != expected {
         return Ok(FileReuse::Changed(read.oid, read.proof));
     }

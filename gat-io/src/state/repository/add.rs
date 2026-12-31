@@ -675,4 +675,71 @@ mod tests {
             [true, false, false]
         );
     }
+
+    /// `path` is all that tells the user which selected file to look at.
+    #[test]
+    fn a_failure_to_read_a_file_names_it() {
+        type Disturb = fn(&Path);
+        let grow: Disturb = |file| {
+            fs::write(file, b"more than before").unwrap();
+        };
+        let remove: Disturb = |file| fs::remove_file(file).unwrap();
+        // A file that is already tracked is hashed before it is ingested.
+        for tracked in [false, true] {
+            for (disturb, changed) in [(grow, true), (remove, false)] {
+                let temp = tempfile::tempdir().unwrap();
+                let layout = RepositoryLayout::at(temp.path().to_owned());
+                let objects = temp.path().join("objects");
+                let file = temp.path().join("file");
+                fs::write(&file, b"payload").unwrap();
+                if tracked {
+                    let entry = Entry {
+                        path: path("file"),
+                        oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+                    };
+                    StateStore::publish_repository_for_test(
+                        &layout,
+                        &Lock {
+                            entries: vec![entry],
+                        },
+                        crate::lock::LockShardLevels::FLAT,
+                    )
+                    .unwrap();
+                    crate::cache::object::ingest(&objects, &b"payload"[..]).unwrap();
+                }
+                let _hook = crate::file_state::read_test_hooks::install(file, disturb);
+                // One worker finishes the copy before the disturbed hash.
+                let error = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap()
+                    .install(|| {
+                        DesiredStateSession::open(&layout)
+                            .unwrap()
+                            .prepare_materializations(
+                                &CacheClient::open(objects),
+                                vec![path("file")],
+                                |_| Some(IngestStrategy::Hybrid),
+                                &|| false,
+                                &ProgressHandle::default(),
+                            )
+                            .unwrap_err()
+                    });
+                let source = match error {
+                    Error::Worktree(source) if tracked => source,
+                    Error::Ingest(source) if !tracked => source,
+                    other => panic!("tracked {tracked}: {other:?}"),
+                };
+                let named =
+                    match &source {
+                        WorktreeMutationError::WorkingFileState { path, .. } if changed => path,
+                        WorktreeMutationError::Path(crate::WorktreePathError::Io {
+                            path, ..
+                        }) if !changed => path,
+                        other => panic!("changed {changed}: {other:?}"),
+                    };
+                assert_eq!(*named, path("file"));
+            }
+        }
+    }
 }

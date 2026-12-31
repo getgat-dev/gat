@@ -524,6 +524,7 @@ pub(crate) fn stage_file(
             .ok_or(WorktreeMutationError::Cancelled)
             .map(Some)
     })
+    .map_err(WorktreeMutationError::reading(path))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -538,6 +539,13 @@ pub enum WorktreeMutationError {
     Cache(#[from] CacheError),
     #[error(transparent)]
     FileState(#[from] crate::file_state::FileStateError),
+    /// As [`Self::FileState`], for the working file at `path`.
+    #[error("could not observe `{path}`")]
+    WorkingFileState {
+        path: GatPath,
+        #[source]
+        source: crate::file_state::FileStateError,
+    },
     #[error("{operation} `{path}` failed")]
     Io {
         operation: &'static str,
@@ -545,6 +553,26 @@ pub enum WorktreeMutationError {
         #[source]
         source: std::io::Error,
     },
+}
+
+impl WorktreeMutationError {
+    /// Name the working file at `path` in a failure to read it. Any other
+    /// failure concerns the cache or local state and stays as it is.
+    fn reading(path: &GatPath) -> impl FnOnce(Self) -> Self {
+        move |error| match error {
+            Self::Cache(CacheError::PathUnreadable { source, .. }) => WorktreePathError::Io {
+                operation: "reading",
+                path: path.clone(),
+                source,
+            }
+            .into(),
+            Self::FileState(source) => Self::WorkingFileState {
+                path: path.clone(),
+                source,
+            },
+            error => error,
+        }
+    }
 }
 
 /// Build privately beside the destination, then publish. Failed strategies

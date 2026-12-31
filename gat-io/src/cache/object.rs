@@ -48,21 +48,11 @@ pub enum CacheError {
         #[source]
         source: std::io::Error,
     },
-    /// A source path being ingested/materialized from could not be read
-    /// (opened, stat'd, mmap'd, or copied) -- a local filesystem failure
-    /// on the *input* side, kept distinct from any failure writing into
-    /// the cache itself.
+    /// A file outside the cache could not be read while its content was
+    /// hashed or ingested. The cache itself is not at fault.
     #[error("could not read `{}`", path.display())]
     PathUnreadable {
         path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    /// A streaming ingest source failed while being read. Unlike
-    /// [`Self::PathUnreadable`], this source has no local filesystem path
-    /// (for example, a remote object reader).
-    #[error("could not read the object ingest source")]
-    SourceUnreadable {
         #[source]
         source: std::io::Error,
     },
@@ -134,10 +124,7 @@ pub enum CacheError {
 impl CacheError {
     /// Only input failures can be resolved by choosing another source.
     pub(crate) const fn is_unreadable_source(&self) -> bool {
-        matches!(
-            self,
-            Self::PathUnreadable { .. } | Self::SourceUnreadable { .. }
-        )
+        matches!(self, Self::PathUnreadable { .. })
     }
 }
 
@@ -345,7 +332,7 @@ impl CacheWriter {
                 StagedObject::with_target(self.prepare_write().and_then(create_tmp_file))
             }
         };
-        staged.read_from(file, Some(size), staging, cancelled)
+        staged.read_from(path, file, size, staging, cancelled)
     }
 
     /// Add may reuse a verified object after learning the actual digest.
@@ -378,8 +365,8 @@ impl CacheWriter {
                 Ok((tmp, oid)) => Ok(Some(HashedObject { tmp: Ok(tmp), oid })),
                 // Only an actual change requires writable staging.
                 Err(error) if matches!(staging, Staging::Speculative) => {
-                    let oid = hash_live_file_oid(path, size)?;
-                    Ok(Some(HashedObject {
+                    let oid = hash_live_file_unless_cancelled(path, size, is_cancelled)?;
+                    Ok(oid.map(|oid| HashedObject {
                         tmp: Err(error),
                         oid,
                     }))
@@ -399,13 +386,15 @@ impl CacheWriter {
     /// Store everything `reader` yields, whatever its digest.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn ingest(&self, reader: impl Read) -> Result<(Ingested, CachePublication)> {
-        let staged = self
-            .begin_ingest()?
-            .staged
-            .read_from(reader, None, Staging::Required, || false)?
-            .expect("unconditional ingestion cannot be cancelled");
-        let object = staged.finish().finalize(&self.root.objects_dir)?;
+    #[allow(clippy::missing_panics_doc, reason = "Fixture bytes are readable")]
+    pub fn ingest(&self, mut reader: impl Read) -> Result<(Ingested, CachePublication)> {
+        let mut bytes = Vec::new();
+        reader
+            .read_to_end(&mut bytes)
+            .expect("fixture bytes are readable");
+        let mut ingest = self.begin_ingest()?;
+        ingest.append(&bytes)?;
+        let object = ingest.staged.finish().finalize(&self.root.objects_dir)?;
         Ingested::publish(object)
     }
 }
@@ -451,16 +440,18 @@ impl StagedObject {
         Ok(())
     }
 
-    /// Only a complete stream can reach publication. Cancellation drops
-    /// the partially staged file, including its partial digest.
+    /// Only a complete read of `path` through `reader` can reach publication.
+    /// Cancellation drops the partially staged file, including its partial
+    /// digest.
     fn read_from(
         mut self,
+        path: &Path,
         reader: impl Read,
-        size_hint: Option<u64>,
+        size_hint: u64,
         staging: Staging,
         cancelled: impl Fn() -> bool,
     ) -> Result<Option<Self>> {
-        let complete = read_stream(reader, size_hint, cancelled, |bytes| {
+        let complete = read_stream(path, reader, size_hint, cancelled, |bytes| {
             self.append(bytes, staging)
         })?;
         Ok(complete.then_some(self))
@@ -577,23 +568,26 @@ pub(crate) fn hash_candidate(
     before_file_hash(path);
     let file = File::open(path).map_err(|source| source_unreadable(path, source))?;
     let mut hasher = blake3::Hasher::new();
-    let complete = read_stream(file, Some(size), cancelled, |bytes| {
+    let complete = read_stream(path, file, size, cancelled, |bytes| {
         hasher.update(bytes);
         Ok(())
     })?;
     Ok(complete.then(|| Oid::from_bytes(*hasher.finalize().as_bytes())))
 }
 
+/// Hand the content of `path`, read through `reader`, to `append` in chunks.
+/// Returns `false` once `cancelled`.
 fn read_stream(
+    path: &Path,
     mut reader: impl Read,
-    size_hint: Option<u64>,
+    size_hint: u64,
     cancelled: impl Fn() -> bool,
     mut append: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<bool> {
     super::stream_buffer::with_stream_buffer(size_hint, |buf| {
         while !cancelled() {
             let n = read_uninterrupted(&mut reader, buf)
-                .map_err(|source| CacheError::SourceUnreadable { source })?;
+                .map_err(|source| source_unreadable(path, source))?;
             if n == 0 {
                 return Ok(true);
             }
@@ -718,6 +712,8 @@ impl LocalFile<'_> {
 
     fn copy(&self, tmp: &NamedTempFile) -> Result<u64> {
         let _permit = self.budget.acquire(self.size);
+        // Opening the source first tells an unreadable one from a failed copy.
+        File::open(self.path).map_err(|source| source_unreadable(self.path, source))?;
         std::fs::copy(self.path, tmp.path())
             .and_then(|size| {
                 // `fcopyfile` and `CopyFileExW` also copy the modification
@@ -1023,18 +1019,24 @@ const PARALLEL_HASH_BLOCK: usize = 1024 * 1024;
 /// would kill this process. Use [`hash_live_file_oid`] for any other file.
 /// The size hint only selects a read strategy.
 pub(super) fn hash_file_oid(path: &Path, size_hint: u64) -> Result<Oid> {
-    hash_file(path, size_hint, |hasher| {
+    #[cfg(any(test, feature = "test-support"))]
+    before_file_hash(path);
+    let mut hasher = blake3::Hasher::new();
+    if size_hint <= PARALLEL_HASH_THRESHOLD {
+        File::open(path).and_then(|file| hasher.update_reader(file).map(drop))
+    } else {
         hasher.update_mmap_rayon(path).map(drop)
-    })
+    }
+    .map_err(|source| entry_unreadable(path, source))?;
+    Ok(Oid::from_bytes(*hasher.finalize().as_bytes()))
 }
 
 /// Hash all of a working file, which any program may change at any time. The
 /// caller must detect such a change; reading rather than mapping the file
 /// guarantees that it gets to.
 pub(crate) fn hash_live_file_oid(path: &Path, size_hint: u64) -> Result<Oid> {
-    hash_file(path, size_hint, |hasher| {
-        update_from_blocks(hasher, File::open(path)?, || false).map(drop)
-    })
+    hash_live_file_unless_cancelled(path, size_hint, || false)
+        .map(|oid| oid.expect("an unconditional hash is never cancelled"))
 }
 
 /// Like [`hash_live_file_oid`], but `None` once `cancelled`, which is checked
@@ -1047,29 +1049,13 @@ pub(crate) fn hash_live_file_unless_cancelled(
     if size_hint <= PARALLEL_HASH_THRESHOLD {
         return hash_candidate(path, size_hint, cancelled);
     }
-    let mut complete = false;
-    let oid = hash_file(path, size_hint, |hasher| {
-        complete = update_from_blocks(hasher, File::open(path)?, cancelled)?;
-        Ok(())
-    })?;
-    Ok(complete.then_some(oid))
-}
-
-fn hash_file(
-    path: &Path,
-    size_hint: u64,
-    update_large: impl FnOnce(&mut blake3::Hasher) -> std::io::Result<()>,
-) -> Result<Oid> {
     #[cfg(any(test, feature = "test-support"))]
     before_file_hash(path);
     let mut hasher = blake3::Hasher::new();
-    if size_hint <= PARALLEL_HASH_THRESHOLD {
-        File::open(path).and_then(|file| hasher.update_reader(file).map(drop))
-    } else {
-        update_large(&mut hasher)
-    }
-    .map_err(|source| source_unreadable(path, source))?;
-    Ok(Oid::from_bytes(*hasher.finalize().as_bytes()))
+    let complete = File::open(path)
+        .and_then(|file| update_from_blocks(&mut hasher, file, cancelled))
+        .map_err(|source| source_unreadable(path, source))?;
+    Ok(complete.then(|| Oid::from_bytes(*hasher.finalize().as_bytes())))
 }
 
 /// Hash everything `reader` yields on the current Rayon pool, or return
@@ -1080,17 +1066,15 @@ fn update_from_blocks(
     mut reader: impl Read,
     cancelled: impl Fn() -> bool,
 ) -> std::io::Result<bool> {
-    let mut block = vec![0; PARALLEL_HASH_BLOCK];
+    let mut block = Vec::with_capacity(PARALLEL_HASH_BLOCK);
     while !cancelled() {
-        let mut filled = 0;
-        while filled < block.len() {
-            match read_uninterrupted(&mut reader, &mut block[filled..])? {
-                0 => break,
-                count => filled += count,
-            }
-        }
-        hasher.update_rayon(&block[..filled]);
-        if filled < block.len() {
+        block.clear();
+        reader
+            .by_ref()
+            .take(PARALLEL_HASH_BLOCK as u64)
+            .read_to_end(&mut block)?;
+        hasher.update_rayon(&block);
+        if block.len() < PARALLEL_HASH_BLOCK {
             return Ok(true);
         }
     }
@@ -1452,24 +1436,29 @@ mod tests {
         }
 
         let tmp = tempfile::tempdir().unwrap();
-        let objects = tmp.path().join("objects");
         let payload = b"interrupted source";
-        let ingested = ingest(
-            &objects,
-            InterruptedReader {
-                bytes: Cursor::new(payload),
-                interrupt: false,
-            },
-        )
-        .unwrap();
+        let reader = InterruptedReader {
+            bytes: Cursor::new(payload),
+            interrupt: false,
+        };
+        let staged = StagedObject::new(tmp.path())
+            .unwrap()
+            .read_from(
+                Path::new("source"),
+                reader,
+                payload.len() as u64,
+                Staging::Required,
+                || false,
+            )
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            ingested.oid,
-            Oid::from_bytes(*blake3::hash(payload).as_bytes())
-        );
-        assert_eq!(ingested.size, payload.len() as u64);
-        assert_eq!(
-            std::fs::read(cache_path_oid(&objects, &ingested.oid)).unwrap(),
+            std::fs::read(staged.tmp.as_ref().unwrap().path()).unwrap(),
             payload
+        );
+        assert_eq!(
+            staged.finish().oid(),
+            Oid::from_bytes(*blake3::hash(payload).as_bytes())
         );
     }
 
@@ -1703,9 +1692,13 @@ mod tests {
         let mut bytes = &b"firstsecond"[..];
         let cancelled = std::cell::Cell::new(false);
         let result = staged
-            .read_from(&mut bytes, Some(5), Staging::Speculative, || {
-                cancelled.replace(true)
-            })
+            .read_from(
+                Path::new("source"),
+                &mut bytes,
+                5,
+                Staging::Speculative,
+                || cancelled.replace(true),
+            )
             .unwrap();
         assert!(result.is_none());
         assert_eq!(bytes, b"second");
@@ -1738,22 +1731,61 @@ mod tests {
     }
 
     #[test]
-    fn ingest_classifies_source_read_failures_separately_from_cache_writes() {
-        struct FailingReader;
-
-        impl std::io::Read for FailingReader {
-            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
-                Err(std::io::Error::other("source-read-sentinel"))
-            }
-        }
-
+    fn every_strategy_names_an_unreadable_source_rather_than_the_cache() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = ingest(&tmp.path().join("objects"), FailingReader).unwrap_err();
-        assert!(matches!(
-            err,
-            CacheError::SourceUnreadable { ref source }
-                if source.to_string() == "source-read-sentinel"
-        ));
+        let writer = crate::CacheRoot::for_test(tmp.path()).writer();
+        let absent = tmp.path().join("absent");
+        for strategy in [
+            None,
+            Some(IngestStrategy::Safe),
+            Some(IngestStrategy::Hybrid),
+            Some(IngestStrategy::Mmap),
+        ] {
+            let error = writer
+                .stage_file(&absent, 7, strategy, Staging::Required, || false)
+                .err();
+            assert!(
+                matches!(&error, Some(CacheError::PathUnreadable { path, .. }) if *path == absent),
+                "{strategy:?}: {error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_cached_object_is_not_an_unreadable_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        for size in [PARALLEL_HASH_THRESHOLD, PARALLEL_HASH_THRESHOLD + 1] {
+            assert!(matches!(
+                hash_file_oid(&tmp.path().join("absent"), size),
+                Err(CacheError::EntryUnreadable { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn cancellation_reaches_the_hash_that_replaces_a_failed_speculative_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("source");
+        std::fs::write(&source, b"payload").unwrap();
+        // The cache directory cannot be created, so staging always fails.
+        let objects = tmp.path().join("objects");
+        std::fs::write(&objects, b"obstruction").unwrap();
+        let writer = crate::CacheRoot::for_test(&objects).writer();
+        let stage = |cancelled_after: usize| {
+            let checks = std::cell::Cell::new(0);
+            writer.stage_file(
+                &source,
+                7,
+                Some(IngestStrategy::Safe),
+                Staging::Speculative,
+                || checks.replace(checks.get() + 1) >= cancelled_after,
+            )
+        };
+        assert!(stage(1).unwrap().is_none());
+        assert_eq!(
+            stage(usize::MAX).unwrap().unwrap().oid(),
+            Oid::from_bytes(*blake3::hash(b"payload").as_bytes())
+        );
     }
 
     #[test]
@@ -2253,10 +2285,7 @@ mod tests {
     }
 
     #[test]
-    fn ingest_leaves_no_orphaned_temp_file_when_reader_errors() {
-        // A reader that fails partway through must not leave a leftover
-        // temp file behind -- `NamedTempFile`'s `Drop` cleans it up even
-        // though `ingest` returns early via `?` before publication.
+    fn a_failed_read_names_the_source_and_leaves_no_temporary_file() {
         struct FailingReader {
             emitted: usize,
         }
@@ -2272,10 +2301,18 @@ mod tests {
             }
         }
         let tmp = tempfile::tempdir().unwrap();
-        let objects_dir = tmp.path().join("objects");
-        let err = ingest(&objects_dir, FailingReader { emitted: 0 });
-        assert!(err.is_err());
-        let leftovers: Vec<_> = std::fs::read_dir(&objects_dir)
+        let staged = StagedObject::new(tmp.path()).unwrap().read_from(
+            Path::new("source"),
+            FailingReader { emitted: 0 },
+            4,
+            Staging::Required,
+            || false,
+        );
+        assert!(matches!(
+            staged.err(),
+            Some(CacheError::PathUnreadable { path, .. }) if path == Path::new("source")
+        ));
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
             .unwrap()
             .filter_map(std::result::Result::ok)
             .collect();
@@ -2613,7 +2650,13 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let staged = StagedObject::new(tmp.path())
                 .unwrap()
-                .read_from(&b"payload"[..], None, Staging::Required, || false)
+                .read_from(
+                    Path::new("source"),
+                    &b"payload"[..],
+                    7,
+                    Staging::Required,
+                    || false,
+                )
                 .unwrap()
                 .unwrap();
             let object = staged.finish().finalize(tmp.path()).unwrap();

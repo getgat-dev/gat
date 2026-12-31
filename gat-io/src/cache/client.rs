@@ -154,17 +154,10 @@ impl CacheObjectReader {
     pub fn read_part(&mut self, limit: usize) -> std::io::Result<Vec<u8>> {
         let length = usize::try_from(self.size.saturating_sub(self.position))
             .unwrap_or(usize::MAX)
-            .min(limit);
-        let mut bytes = vec![0; length.max(1)];
-        let mut filled = 0;
-        while filled < bytes.len() {
-            let count = self.read(&mut bytes[filled..])?;
-            if count == 0 {
-                break;
-            }
-            filled += count;
-        }
-        bytes.truncate(filled);
+            .min(limit)
+            .max(1);
+        let mut bytes = Vec::with_capacity(length);
+        self.by_ref().take(length as u64).read_to_end(&mut bytes)?;
         Ok(bytes)
     }
 }
@@ -386,7 +379,7 @@ impl ReuseChecks<'_> {
             Ok((CacheObservation::Valid { .. }, proof)) => return Ok((true, proof)),
             Ok((CacheObservation::Missing, proof)) => return Ok((false, proof)),
             Ok((CacheObservation::Corrupt, proof)) => proof,
-            Err(error) if error.is_unreadable_source() => Some(CachePublication::remove(*oid)),
+            Err(CacheError::EntryUnreadable { .. }) => Some(CachePublication::remove(*oid)),
             Err(error) => return Err(error),
         };
         // A matching working file can replace a damaged or unreadable

@@ -12,21 +12,15 @@ thread_local! {
 /// Runs `f` with a worker-local scratch buffer at least
 /// `min(size_hint, STREAM_BUFFER_SIZE)` bytes long (and at least 1 byte,
 /// so a zero-size object still gets a usable buffer to detect EOF with).
-/// `size_hint` is the object's known size, or `None` when streaming from
-/// a source of unknown length (in which case the full
-/// [`STREAM_BUFFER_SIZE`] is used).
+/// `size_hint` is the object's expected size.
 ///
 /// The buffer only ever grows to the largest size a worker thread has needed
 /// so far. `f` must not run Rayon work, which could enter this function again
 /// on the same thread.
-pub(super) fn with_stream_buffer<T>(size_hint: Option<u64>, f: impl FnOnce(&mut [u8]) -> T) -> T {
-    let wanted = size_hint
-        .map_or(STREAM_BUFFER_SIZE, |size| {
-            usize::try_from(size)
-                .unwrap_or(usize::MAX)
-                .min(STREAM_BUFFER_SIZE)
-        })
-        .max(1);
+pub(super) fn with_stream_buffer<T>(size_hint: u64, f: impl FnOnce(&mut [u8]) -> T) -> T {
+    let wanted = usize::try_from(size_hint)
+        .unwrap_or(usize::MAX)
+        .clamp(1, STREAM_BUFFER_SIZE);
     STREAM_BUFFER.with(|cell| {
         let mut buf = cell.borrow_mut();
         if buf.len() < wanted {
@@ -46,34 +40,27 @@ mod tests {
 
     #[test]
     fn stream_buffer_is_sized_to_the_hint_when_smaller_than_the_cap() {
-        with_stream_buffer(Some(4096), |buf| {
+        with_stream_buffer(4096, |buf| {
             assert_eq!(buf.len(), 4096);
         });
     }
 
     #[test]
     fn stream_buffer_caps_at_stream_buffer_size_for_a_larger_hint() {
-        with_stream_buffer(Some(u64::MAX), |buf| {
-            assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
-        });
-    }
-
-    #[test]
-    fn stream_buffer_uses_the_full_cap_with_no_hint() {
-        with_stream_buffer(None, |buf| {
+        with_stream_buffer(u64::MAX, |buf| {
             assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
         });
     }
 
     #[test]
     fn stream_buffer_never_shrinks_below_a_prior_larger_call_on_the_same_thread() {
-        with_stream_buffer(Some(STREAM_BUFFER_SIZE as u64), |buf| {
+        with_stream_buffer(STREAM_BUFFER_SIZE as u64, |buf| {
             assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
         });
         // Reusing the worker-local buffer for a small object must not
         // reallocate: the returned slice is still only as long as this
         // call asked for, but the underlying allocation stays put.
-        with_stream_buffer(Some(64), |buf| {
+        with_stream_buffer(64, |buf| {
             assert_eq!(buf.len(), 64);
         });
         let retained_capacity = STREAM_BUFFER.with(|cell| cell.borrow().capacity());
@@ -82,7 +69,7 @@ mod tests {
 
     #[test]
     fn stream_buffer_gives_at_least_one_byte_for_a_zero_size_hint() {
-        with_stream_buffer(Some(0), |buf| {
+        with_stream_buffer(0, |buf| {
             assert_eq!(buf.len(), 1);
         });
     }
@@ -90,18 +77,18 @@ mod tests {
     #[test]
     fn stream_buffer_reuses_capacity_across_repeated_calls_without_exceeding_the_cap() {
         // Repeated calls with a variety of hints (including ones above the
-        // cap and unknown-size `None`) must never grow the underlying
+        // cap) must never grow the underlying
         // allocation past `STREAM_BUFFER_SIZE`, and once the buffer has
         // reached the cap it must be reused verbatim (no further
         // reallocation) for every later call on this thread.
         let hints = [
-            Some(1u64),
-            Some(4096),
-            None,
-            Some(STREAM_BUFFER_SIZE as u64 * 8),
-            Some(64),
-            None,
-            Some(STREAM_BUFFER_SIZE as u64),
+            1,
+            4096,
+            u64::MAX,
+            STREAM_BUFFER_SIZE as u64 * 8,
+            64,
+            u64::MAX,
+            STREAM_BUFFER_SIZE as u64,
         ];
         for hint in hints {
             with_stream_buffer(hint, |buf| {
@@ -125,17 +112,17 @@ mod tests {
     fn stream_buffer_growth_from_intermediate_sizes_stays_within_budget() {
         std::thread::spawn(|| {
             let intermediate = STREAM_BUFFER_SIZE * 3 / 4;
-            with_stream_buffer(Some(intermediate as u64), |buf| {
+            with_stream_buffer(intermediate as u64, |buf| {
                 assert_eq!(buf.len(), intermediate);
             });
-            let allocation = with_stream_buffer(None, |buf| {
+            let allocation = with_stream_buffer(u64::MAX, |buf| {
                 assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
                 buf.as_ptr() as usize
             });
             STREAM_BUFFER.with(|cell| {
                 assert_eq!(cell.borrow().capacity(), STREAM_BUFFER_SIZE);
             });
-            with_stream_buffer(Some(7), |buf| {
+            with_stream_buffer(7, |buf| {
                 assert_eq!(buf.as_ptr() as usize, allocation);
             });
         })

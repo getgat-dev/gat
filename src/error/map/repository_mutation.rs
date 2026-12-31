@@ -296,4 +296,40 @@ mod tests {
             crate::error::map::assert_sentinel_hidden(&failure, "SENTINEL");
         }
     }
+
+    #[test]
+    fn a_selected_file_that_cannot_be_read_is_named() {
+        let path = || gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap();
+        let unreadable = || gat_io::WorktreePathError::Io {
+            operation: "SENTINEL_OPERATION",
+            path: path(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SENTINEL_SOURCE"),
+        };
+        let changed = || gat_io::WorktreeMutationError::WorkingFileState {
+            path: path(),
+            source: gat_io::FileStateError::Observed {
+                path: "SENTINEL_PHYSICAL_PATH".into(),
+            },
+        };
+        for (source, cause) in [
+            (
+                gat_engine::SyncError::from(unreadable()),
+                "Could not access this path.",
+            ),
+            (changed().into(), "A file was modified concurrently."),
+        ] {
+            let failure: Failure = RepositoryStateError::Ingest {
+                source: Box::new(source),
+            }
+            .into();
+            let diagnostic = failure.diagnostic();
+            assert_eq!(
+                diagnostic.summary(),
+                "Gat couldn't store the selected file content"
+            );
+            assert_eq!(diagnostic.subject(), Some("data/a.bin"));
+            assert!(diagnostic.detail().unwrap().contains(cause));
+            crate::error::map::assert_sentinel_hidden(&failure, "SENTINEL");
+        }
+    }
 }

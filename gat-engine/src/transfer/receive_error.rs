@@ -4,7 +4,6 @@
 use super::receive::{ReceiveObject, WorkerError};
 use super::{
     TransferCacheError, TransferCacheOperation, TransferRoute, diagnostic_remote, remote_context,
-    remote_io_class,
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
@@ -122,12 +121,6 @@ impl ReceiveError {
         match source {
             WorkerError::Cancelled => Self::Cancelled,
             WorkerError::Remote(source) => remote_read(source.class(), Box::new(source)),
-            // Reading a file remote's source file is a remote read even though
-            // the cache ingest performs it.
-            WorkerError::Cache(CacheError::SourceUnreadable { source }) => remote_read(
-                remote_io_class(source.kind()),
-                Box::new(CacheError::SourceUnreadable { source }),
-            ),
             WorkerError::Cache(source) => {
                 Self::cache(TransferCacheOperation::StoreDownload, path, source)
             }

@@ -2,6 +2,7 @@
 //! repository mutation, and comparison workflows. Expected per-path outcomes remain data in [`super::SyncOutcome`].
 
 use gat_core::config::ConfigScope;
+use gat_core::lexical_path::GatPath;
 use gat_io::AtomicError;
 use gat_io::CacheError;
 use gat_io::DesiredRefreshError;
@@ -69,7 +70,10 @@ pub enum SyncErrorKind {
         kind: WorktreePathFailureKind,
         path: String,
     },
-    FileState(FileStateFailureKind),
+    FileState {
+        kind: FileStateFailureKind,
+        path: Option<String>,
+    },
     WorktreeMutation {
         kind: FilesystemFailureKind,
         path: Option<String>,
@@ -144,7 +148,7 @@ impl std::fmt::Display for SyncError {
         let stage = match self.kind {
             SyncErrorKind::WorktreePath { .. } => "validate a working-tree path",
             SyncErrorKind::Filesystem(_)
-            | SyncErrorKind::FileState(_)
+            | SyncErrorKind::FileState { .. }
             | SyncErrorKind::WorktreeMutation { .. } => "synchronize the working tree",
             SyncErrorKind::Lock(_) => "read or write gat.lock",
             SyncErrorKind::State(_) => "read or write local state",
@@ -199,7 +203,11 @@ use crate::repository_access::classify_lock_kind as classify_lock;
 
 fn classify_cache_operation(source: &CacheError) -> SyncErrorKind {
     match source {
-        CacheError::FileState(source) => SyncErrorKind::FileState(classify_file_state(source)),
+        CacheError::FileState(source) => classify_file_state(source, None),
+        CacheError::PathUnreadable { source, .. } => SyncErrorKind::WorktreeMutation {
+            kind: classify_io(source),
+            path: None,
+        },
         source => SyncErrorKind::Cache(classify_cache(source)),
     }
 }
@@ -257,10 +265,13 @@ fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKin
     }
 }
 
-const fn classify_file_state(source: &FileStateError) -> FileStateFailureKind {
-    match source {
-        FileStateError::NotRegularFile { .. } => FileStateFailureKind::UnsupportedFileType,
-        FileStateError::Observed { .. } => FileStateFailureKind::Conflict,
+fn classify_file_state(source: &FileStateError, path: Option<&GatPath>) -> SyncErrorKind {
+    SyncErrorKind::FileState {
+        kind: match source {
+            FileStateError::NotRegularFile { .. } => FileStateFailureKind::UnsupportedFileType,
+            FileStateError::Observed { .. } => FileStateFailureKind::Conflict,
+        },
+        path: path.map(ToString::to_string),
     }
 }
 
@@ -275,8 +286,9 @@ fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
         }
         WorktreeMutationError::State(source) => SyncErrorKind::State(classify_state(source)),
         WorktreeMutationError::Cache(source) => classify_cache_operation(source),
-        WorktreeMutationError::FileState(source) => {
-            SyncErrorKind::FileState(classify_file_state(source))
+        WorktreeMutationError::FileState(source) => classify_file_state(source, None),
+        WorktreeMutationError::WorkingFileState { path, source } => {
+            classify_file_state(source, Some(path))
         }
         WorktreeMutationError::Io { path, source, .. } => SyncErrorKind::WorktreeMutation {
             kind: classify_io(source),
@@ -371,10 +383,7 @@ impl From<WorktreePathError> for SyncError {
 
 impl From<FileStateError> for SyncError {
     fn from(source: FileStateError) -> Self {
-        Self::new(
-            SyncErrorKind::FileState(classify_file_state(&source)),
-            source,
-        )
+        Self::new(classify_file_state(&source, None), source)
     }
 }
 
@@ -536,7 +545,25 @@ mod tests {
         });
         assert_eq!(
             SyncError::from(changed).kind(),
-            &SyncErrorKind::FileState(FileStateFailureKind::Conflict)
+            &SyncErrorKind::FileState {
+                kind: FileStateFailureKind::Conflict,
+                path: None,
+            }
+        );
+    }
+
+    #[test]
+    fn an_unreadable_working_file_is_not_a_cache_failure() {
+        let unreadable = CacheError::PathUnreadable {
+            path: "private-path-marker".into(),
+            source: std::io::ErrorKind::PermissionDenied.into(),
+        };
+        assert_eq!(
+            SyncError::from(unreadable).kind(),
+            &SyncErrorKind::WorktreeMutation {
+                kind: FilesystemFailureKind::PermissionDenied,
+                path: None,
+            }
         );
     }
 }

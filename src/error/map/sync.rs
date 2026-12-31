@@ -67,13 +67,18 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             };
             diagnostic.with_subject(UserLine::path_text(path))
         }
-        SyncErrorKind::FileState(kind) => match kind {
-            FileStateFailureKind::UnsupportedFileType => {
-                Diagnostic::new("Expected an existing regular file")
-            }
-            FileStateFailureKind::Conflict => Diagnostic::new("A file was modified concurrently")
-                .with_hint(CONCURRENT_WRITER_HINT),
-        },
+        SyncErrorKind::FileState { kind, path } => {
+            let diagnostic = match kind {
+                FileStateFailureKind::UnsupportedFileType => {
+                    Diagnostic::new("Expected an existing regular file")
+                }
+                FileStateFailureKind::Conflict => {
+                    Diagnostic::new("A file was modified concurrently")
+                        .with_hint(CONCURRENT_WRITER_HINT)
+                }
+            };
+            with_optional_path(diagnostic, path.as_deref())
+        }
         SyncErrorKind::WorktreeMutation { kind, path } => with_optional_path(
             filesystem_diagnostic(*kind, "Could not synchronize the working tree"),
             path.as_deref(),

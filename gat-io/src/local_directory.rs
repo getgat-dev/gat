@@ -190,18 +190,10 @@ fn valid_ignore(path: &Path) -> std::io::Result<bool> {
         }
         Ok(_) => {}
     }
-    let mut bytes = [0; 4];
-    let mut file = std::fs::File::open(path)?;
-    let mut len = 0;
-    while len < bytes.len() {
-        match file.read(&mut bytes[len..]) {
-            Ok(0) => break,
-            Ok(count) => len += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if !matches!(&bytes[..len], b"*" | b"*\n" | b"*\r\n") {
+    // One byte more than the longest accepted content.
+    let mut bytes = Vec::with_capacity(4);
+    std::fs::File::open(path)?.take(4).read_to_end(&mut bytes)?;
+    if !matches!(&bytes[..], b"*" | b"*\n" | b"*\r\n") {
         // This file is the storage invariant, not a user-editable ignore list.
         // Refuse conflicting contents rather than silently overwriting them.
         return Err(std::io::ErrorKind::InvalidData.into());

@@ -968,11 +968,8 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _entered = runtime.enter();
         let lower: fn() -> WorkerError = remote_failure;
-        let higher: fn() -> WorkerError = || {
-            WorkerError::Cache(gat_io::CacheError::SourceUnreadable {
-                source: std::io::Error::other("injected remote read failure"),
-            })
-        };
+        let higher: fn() -> WorkerError =
+            || WorkerError::Remote(gat_io::RemoteError::MissingFileRoot);
         for order in [[0, 1], [1, 0]] {
             let error = two_failed_downloads([lower, higher], order);
             assert!(

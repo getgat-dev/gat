@@ -169,7 +169,6 @@ pub(crate) fn classify_cache_filesystem(source: &gat_io::CacheError) -> Filesyst
         CacheError::DirectoryUnavailable { source, .. }
         | CacheError::TempFileUnavailable { source, .. }
         | CacheError::PathUnreadable { source, .. }
-        | CacheError::SourceUnreadable { source }
         | CacheError::EntryUnwritable { source, .. }
         | CacheError::EntryUnreadable { source, .. }
         | CacheError::CopyFailed { source, .. }
