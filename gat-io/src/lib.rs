@@ -151,8 +151,7 @@ pub use git::{
     parse_cli_date, parse_location, prepare_git_repository, read_gitignore,
 };
 pub use journal::mount::{
-    MountJournal, MountJournalError, MountJournalValidationError, MountTxnChange, MountTxnPhase,
-    MountTxnRecord,
+    MountJournal, MountJournalError, MountJournalValidationError, MountTxnChange, MountTxnRecord,
 };
 pub use lock::{
     CandidateInvalidReason, CompletedLockReshape, LiveLockInvalidReason, LiveLockOids,
@@ -183,11 +182,11 @@ pub use state::{
     DesiredPublicationCause, DesiredPublicationError, DesiredQuery, DesiredRefresh,
     DesiredRefreshError, DesiredStateOpenError, DesiredStateSession, DesiredWalk, EarlierCopies,
     GitIgnoreProof, GitIgnoreState, LockOutcome, MaterializationPreparationError, MaterializedRow,
-    MountMutationSession, MountReplayResult, ObservedDesired, PinnedDesired,
-    PreparedMaterialization, PreparedRepositoryMove, RemovalCheck, StateDatabaseHealth,
-    StateMaintenanceError, StateMutation, StateSqlError, StateSqlErrorKind, StateStore,
-    StateStoreError, count_stale_sidecars, inspect_database, inspect_database_for_repair,
-    rebuild_atomically, remove_stale_sidecars,
+    MountMutationSession, ObservedDesired, PinnedDesired, PreparedMaterialization,
+    PreparedRepositoryMove, RemovalCheck, StateDatabaseHealth, StateMaintenanceError,
+    StateMutation, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
+    count_stale_sidecars, inspect_database, inspect_database_for_repair, rebuild_atomically,
+    remove_stale_sidecars,
 };
 pub use worktree::{
     CacheRepairBatch, EntryKind as WorktreeEntryKind, FileIdentity, FileRemoval,

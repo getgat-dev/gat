@@ -239,7 +239,6 @@ fn mount_journal_is_repository_bound_and_preserves_typed_records() {
     let layout = layout(repository.path());
     let journal = MountJournal::open(&layout);
     let record = MountTxnRecord {
-        phase: gat_io::MountTxnPhase::Publish,
         shard_levels: gat_core::lock::LockShardLevels::FLAT,
         change: MountTxnChange::Add {
             target: GatPath::parse_canonical("data").unwrap(),

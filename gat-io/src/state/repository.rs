@@ -713,17 +713,6 @@ impl StateStore {
     }
 }
 
-/// Result of replaying one mount transaction's staged desired rows.
-///
-/// `publication_may_have_landed` is deliberately independent of
-/// `imported`: a durable lock-file publication can succeed before the
-/// surrounding `SQLite` transaction fails to commit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MountReplayResult {
-    pub imported: usize,
-    pub publication_may_have_landed: bool,
-}
-
 /// One opaque, lock-stable mount state session.
 ///
 /// The session owns the refreshed `SQLite` connection and physical shape lock
@@ -803,22 +792,21 @@ impl<'repo> MountMutationSession<'repo> {
         self.0.store.clear_materialized_prefix(target)
     }
 
-    /// Import bounded windows of entries. They share one transaction, and
-    /// each affected shard is published once after the last window.
+    /// Import bounded windows of entries and return their number. They share
+    /// one transaction, and each affected shard is published once after the
+    /// last window.
     ///
-    /// `after_publish` runs before the transaction commits and
-    /// `after_commit` after it, neither of them for an empty import.
+    /// `after_publish` runs between publication and the commit, but not for an
+    /// empty import.
     pub fn replay_windows<E>(
         &mut self,
         mut next_window: impl FnMut() -> Result<Option<Vec<Entry>>, E>,
-        result: &mut MountReplayResult,
         after_publish: impl FnOnce() -> Result<(), E>,
-        after_commit: impl FnOnce() -> Result<(), E>,
-    ) -> Result<(), E>
+    ) -> Result<usize, E>
     where
         E: From<StateStoreError> + From<DesiredPublicationError>,
     {
-        let imported = self.0.publish(
+        self.0.publish(
             |write, levels| {
                 let mut imported = 0;
                 let mut touched = BTreeSet::new();
@@ -826,16 +814,10 @@ impl<'repo> MountMutationSession<'repo> {
                     write.stage_entries(&entries, levels, &mut touched)?;
                     imported += entries.len();
                 }
-                result.publication_may_have_landed = imported != 0;
                 Ok((imported, touched))
             },
             after_publish,
-        )?;
-        if imported != 0 {
-            result.imported += imported;
-            after_commit()?;
-        }
-        Ok(())
+        )
     }
 
     /// The desired paths and `.gitignore` record of this session's state.
@@ -2087,13 +2069,10 @@ mod tests {
                 })
                 .collect::<std::collections::VecDeque<_>>();
             let expected: Vec<_> = windows.iter().flatten().cloned().collect();
-            let mut result = MountReplayResult::default();
             let mut publications = 0usize;
-            session
+            let imported = session
                 .replay_windows::<PublishError>(
                     || Ok(windows.pop_front()),
-                    &mut result,
-                    || Ok(()),
                     || {
                         publications += 1;
                         Ok(())
@@ -2102,8 +2081,7 @@ mod tests {
                 .unwrap();
 
             assert!(windows.is_empty());
-            assert_eq!(result.imported, 12);
-            assert!(result.publication_may_have_landed);
+            assert_eq!(imported, 12);
             assert_eq!(publications, 1);
             assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 12);
             let mut published = LockStore::load_all(layout.root_path()).unwrap().entries;
@@ -2138,16 +2116,13 @@ mod tests {
                 let mut windows = entries.chunks(3);
                 let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
                 let before = lock::test_support::render_entries_calls();
-                let mut result = MountReplayResult::default();
-                session
+                let imported = session
                     .replay_windows::<PublishError>(
                         || Ok(windows.next().map(<[Entry]>::to_vec)),
-                        &mut result,
-                        || Ok(()),
                         || Ok(()),
                     )
                     .unwrap();
-                assert_eq!(result.imported, entries.len());
+                assert_eq!(imported, entries.len());
                 assert_eq!(lock::test_support::render_entries_calls() - before, 1);
                 assert_eq!(
                     LockStore::load_all(layout.root_path()).unwrap().entries,
@@ -2236,19 +2211,13 @@ mod tests {
         let blocked = layout.root_path().join(shards[1].canonical().as_str());
         std::fs::create_dir_all(&blocked).unwrap();
         let mut windows = entries.chunks(1);
-        let mut result = MountReplayResult::default();
-        assert!(
-            session
-                .replay_windows::<PublishError>(
-                    || Ok(windows.next().map(<[Entry]>::to_vec)),
-                    &mut result,
-                    || Ok(()),
-                    || Ok(()),
-                )
-                .is_err()
-        );
-        assert!(result.publication_may_have_landed);
-        assert_eq!(result.imported, 0);
+        let error = session
+            .replay_windows::<DesiredPublicationError>(
+                || Ok(windows.next().map(<[Entry]>::to_vec)),
+                || Ok(()),
+            )
+            .unwrap_err();
+        assert_eq!(error.lock, LockOutcome::Unchanged);
         assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 0);
         // The obstruction is found while staging, before any shard lands.
         assert!(
@@ -2262,16 +2231,10 @@ mod tests {
 
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
         let mut windows = entries.chunks(1);
-        let mut result = MountReplayResult::default();
-        session
-            .replay_windows::<PublishError>(
-                || Ok(windows.next().map(<[Entry]>::to_vec)),
-                &mut result,
-                || Ok(()),
-                || Ok(()),
-            )
+        let imported = session
+            .replay_windows::<PublishError>(|| Ok(windows.next().map(<[Entry]>::to_vec)), || Ok(()))
             .unwrap();
-        assert_eq!(result.imported, entries.len());
+        assert_eq!(imported, entries.len());
         let mut published = LockStore::load_all(layout.root_path()).unwrap().entries;
         published.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -2292,17 +2255,12 @@ mod tests {
                 path: gp("mounted/published.bin"),
                 oid: oid('c'),
             }]);
-            let mut result = MountReplayResult::default();
             let outcome = session.replay_windows::<PublishError>(
                 || Ok(windows.take()),
-                &mut result,
                 || Err(PublishError::InjectedAfterPublish),
-                || Ok(()),
             );
 
             assert!(matches!(outcome, Err(PublishError::InjectedAfterPublish)));
-            assert_eq!(result.imported, 0);
-            assert!(result.publication_may_have_landed);
             assert!(
                 LockStore::load_all(layout.root_path())
                     .unwrap()

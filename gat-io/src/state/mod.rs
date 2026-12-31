@@ -146,8 +146,7 @@ pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationCause,
     DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, GitIgnoreProof,
     GitIgnoreState, LockOutcome, MaterializationPreparationError, MountMutationSession,
-    MountReplayResult, PinnedDesired, PreparedMaterialization, PreparedRepositoryMove,
-    RemovalCheck,
+    PinnedDesired, PreparedMaterialization, PreparedRepositoryMove, RemovalCheck,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::repository::{load_materialized_for_test, record_materialized_for_test};

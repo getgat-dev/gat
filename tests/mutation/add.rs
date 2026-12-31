@@ -3385,8 +3385,6 @@ fn writer_holds_the_shape_selection_guard_across_a_concurrent_reshape_attempt() 
                     session
                         .replay_windows::<gat_io::DesiredPublicationError>(
                             || Ok(new_entries.take()),
-                            &mut gat_io::MountReplayResult::default(),
-                            || Ok(()),
                             || Ok(()),
                         )
                         .unwrap();

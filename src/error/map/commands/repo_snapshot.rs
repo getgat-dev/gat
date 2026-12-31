@@ -27,6 +27,9 @@ pub(in crate::error::map) fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind
             super::super::mount::recovery_diagnostic(*kind)
         }
         RepoSnapshotErrorKind::MountPending => super::super::mount::pending_diagnostic(),
+        RepoSnapshotErrorKind::MountGitIgnore(kind) => {
+            super::super::mount::gitignore_diagnostic(kind)
+        }
         RepoSnapshotErrorKind::Configuration(scope, kind) => {
             super::super::config::configuration_diagnostic(kind, config_load_summary(*scope))
         }

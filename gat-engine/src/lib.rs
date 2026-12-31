@@ -81,7 +81,9 @@ pub use gc::{
     GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
     GcRepositoryIssue, WorktreeLockError, WorktreeLockFailure,
 };
-pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
+pub use gitignore::{
+    GitIgnoreClean, GitIgnoreError, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus,
+};
 pub use history::{HistoryCoverage, HistoryError, HistoryErrorKind, parse_cli_date};
 pub use initialization::{
     GitIntegrationStatus, HookInstallation, InitializationError, InitializationErrorKind,

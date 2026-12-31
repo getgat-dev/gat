@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{RepositoryLayout, ValidatedLock, WorktreeClient, WorktreePathError};
 
-const MOUNT_TXN_VERSION: u32 = 2;
+const MOUNT_TXN_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum MountTxnOp {
@@ -86,14 +86,6 @@ impl MountTxnChange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountTxnPhase {
-    /// Configuration and desired rows may be incomplete; replay uses staged rows.
-    Publish,
-    /// Publication is durable; only `.gitignore` reconciliation and journal cleanup remain.
-    Regenerate,
-}
-
 #[derive(Debug, Clone)]
 pub struct MountTxnRecord {
     pub change: MountTxnChange,
@@ -102,7 +94,6 @@ pub struct MountTxnRecord {
     pub post_config: Config,
     pub pre_config: Config,
     pub shard_levels: gat_core::lock::LockShardLevels,
-    pub phase: MountTxnPhase,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -151,7 +142,6 @@ struct EncodedMountTxnRecord<'a> {
     pre_config: &'a Config,
     row_windows: usize,
     shard_levels: gat_core::lock::LockShardLevels,
-    published: bool,
 }
 
 /// The fields every journal version shares, decoded before the rest so that a
@@ -173,7 +163,6 @@ struct DecodedMountTxnRecord {
     pre_config: Config,
     row_windows: usize,
     shard_levels: gat_core::lock::LockShardLevels,
-    published: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -324,21 +313,12 @@ impl MountJournal {
             post_config: decoded.post_config,
             pre_config: decoded.pre_config,
             shard_levels: decoded.shard_levels,
-            phase: if decoded.published {
-                MountTxnPhase::Regenerate
-            } else {
-                MountTxnPhase::Publish
-            },
         };
-        if record.phase == MountTxnPhase::Publish {
-            if let Some(target) = record.change.new_target() {
-                WorktreeClient::reject_infrastructure(target)?;
-            }
-            self.validate_staged_files(record.change.row_windows())?;
-            gat_core::lock::validated::validate_entry_windows(
-                self.validated_staged_windows(&record),
-            )?;
+        if let Some(target) = record.change.new_target() {
+            WorktreeClient::reject_infrastructure(target)?;
         }
+        self.validate_staged_files(record.change.row_windows())?;
+        gat_core::lock::validated::validate_entry_windows(self.validated_staged_windows(&record))?;
         Ok(Some(record))
     }
 
@@ -355,7 +335,6 @@ impl MountJournal {
             pre_config: &record.pre_config,
             row_windows: record.change.row_windows(),
             shard_levels: record.shard_levels,
-            published: record.phase == MountTxnPhase::Regenerate,
         };
         let body = serde_json::to_string_pretty(&encoded)
             .map_err(|source| MountJournalError::serde("serializing", &path, source))?;
@@ -675,7 +654,6 @@ mod tests {
             post_config: Config::default(),
             pre_config: Config::default(),
             shard_levels: gat_core::lock::LockShardLevels::FLAT,
-            phase: MountTxnPhase::Publish,
         }
     }
 
@@ -1087,33 +1065,6 @@ mod tests {
                 matches!(journal.read(), Err(MountJournalError::InvalidRecord { reason, .. }) if reason == expected)
             );
         }
-    }
-
-    #[test]
-    fn completed_publication_does_not_require_staged_rows() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repository = layout(tmp.path());
-        let journal = MountJournal::open(&repository);
-        let mut completed = record();
-        completed.change = MountTxnChange::Add {
-            target: GatPath::parse_canonical("data").unwrap(),
-            row_windows: 1,
-        };
-        completed.phase = MountTxnPhase::Regenerate;
-        journal.write(&completed).unwrap();
-        assert_eq!(
-            journal.read().unwrap().unwrap().phase,
-            MountTxnPhase::Regenerate
-        );
-        completed.phase = MountTxnPhase::Publish;
-        journal.write(&completed).unwrap();
-        assert!(matches!(
-            journal.read(),
-            Err(MountJournalError::InvalidRecord {
-                reason: MountJournalValidationError::MissingStagedWindow { window: 0 },
-                ..
-            })
-        ));
     }
 
     #[test]

@@ -3,7 +3,7 @@
 use super::super::{Diagnostic, Failure};
 use super::commands::repo_snapshot::acquisition_diagnostic;
 use crate::presentation::UserLine;
-use gat_engine::{MountRecoveryFailureKind, MountWorkflowError};
+use gat_engine::{GitIgnoreFailureKind, MountRecoveryFailureKind, MountWorkflowError};
 
 impl From<MountWorkflowError> for Failure {
     fn from(error: MountWorkflowError) -> Self {
@@ -26,6 +26,13 @@ pub(super) fn pending_diagnostic() -> Diagnostic {
             "gat mount list",
             " to complete it, then retry.",
         ))
+}
+
+/// The mount change is published before `.gitignore` is touched.
+pub(super) fn gitignore_diagnostic(kind: &GitIgnoreFailureKind) -> Diagnostic {
+    super::sync::classify_gitignore(kind)
+        .reframe("Gat couldn't reconcile .gitignore")
+        .with_detail("The mount change itself is complete.")
 }
 
 pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic {
@@ -113,6 +120,39 @@ mod tests {
             "This change would leave an undefined remote"
         );
         assert_eq!(failure.diagnostic().subject(), Some("origin"));
+    }
+
+    #[test]
+    fn a_failed_gitignore_update_names_its_cause_and_the_completed_change() {
+        const SENTINEL: &str = "SENTINEL-mount-gitignore-technical";
+        let failure = |source: gat_io::GitIgnoreFileError| {
+            Failure::from(MountWorkflowError::ReconcileGitIgnore {
+                source: Box::new(source.into()),
+            })
+        };
+        for (source, cause) in [
+            (
+                gat_io::GitIgnoreFileError::NotRegularFile {
+                    path: SENTINEL.into(),
+                },
+                ".gitignore is not a regular file.",
+            ),
+            (
+                gat_io::GitIgnoreFileError::Read {
+                    path: SENTINEL.into(),
+                    source: std::io::Error::other(SENTINEL),
+                },
+                "Could not reconcile .gitignore.",
+            ),
+        ] {
+            let failure = failure(source);
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.summary(), "Gat couldn't reconcile .gitignore");
+            let detail = diagnostic.detail().unwrap();
+            assert!(detail.contains(cause), "{detail}");
+            assert!(detail.contains("The mount change itself is complete."));
+            assert_sentinel_hidden(&failure, SENTINEL);
+        }
     }
 
     #[test]

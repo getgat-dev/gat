@@ -67,6 +67,8 @@ pub enum RepoSnapshotErrorKind {
     RepositoryLock(FilesystemFailureKind),
     MountRecovery(MountRecoveryFailureKind),
     MountPending,
+    /// The mount change itself is complete.
+    MountGitIgnore(crate::GitIgnoreFailureKind),
     Configuration(
         Option<gat_core::config::ConfigScope>,
         crate::ConfigAccessFailureKind,
@@ -120,6 +122,7 @@ impl std::fmt::Display for RepoSnapshotError {
             RepoSnapshotErrorKind::MountPending => {
                 "read a repository with an unfinished mount change"
             }
+            RepoSnapshotErrorKind::MountGitIgnore(_) => "update .gitignore after a mount change",
             RepoSnapshotErrorKind::Configuration(_, _) => "load repository configuration",
             RepoSnapshotErrorKind::State(_) => "open repository state",
             RepoSnapshotErrorKind::Lock(_) => "read gat.lock",
@@ -197,6 +200,9 @@ impl MountWorkflowError {
         RepoSnapshotErrorKind::MountRecovery(match self {
             Self::Acquire { source } => return classify_acquisition(source),
             Self::PublishConfig { source } => return classify_repository(source),
+            Self::ReconcileGitIgnore { source } => {
+                return RepoSnapshotErrorKind::MountGitIgnore(source.failure_kind());
+            }
             Self::RecoveryConflict | Self::Path(_) => MountRecoveryFailureKind::Conflict,
             Self::ReadJournal { .. } => MountRecoveryFailureKind::InterruptedTransaction,
             Self::StageRows { .. } | Self::WriteJournal { .. } | Self::Cleanup { .. } => {
@@ -205,8 +211,7 @@ impl MountWorkflowError {
             Self::OpenState { .. }
             | Self::ReadState { .. }
             | Self::DeleteRows { .. }
-            | Self::ReplayRows { .. }
-            | Self::ReconcileGitIgnore { .. } => MountRecoveryFailureKind::RepositoryState,
+            | Self::ReplayRows { .. } => MountRecoveryFailureKind::RepositoryState,
             #[cfg(any(test, feature = "test-support"))]
             Self::Fault(_) => MountRecoveryFailureKind::RepositoryState,
         })
