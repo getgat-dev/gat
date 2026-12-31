@@ -192,11 +192,11 @@ pub use state::{
 pub use worktree::{
     CacheRepairBatch, EntryKind as WorktreeEntryKind, FileIdentity, FileRemoval,
     Materialization as WorktreeMaterialization, MovePathError, Obstruction as WorktreeObstruction,
-    PendingMove, RecoveryEvidence, RecoveryMode, RecoverySources, RemovalReceipt, RemovePathError,
-    RestoreMoveDestinationError, Retirement as WorktreeRetirement, RollbackMoveError,
-    WorktreeBatch, WorktreeCheck, WorktreeCheckout, WorktreeClient, WorktreeFileStatus,
-    WorktreeGuard, WorktreeMutationError, WorktreePathError, WorktreeSource, WorktreeStatusKind,
-    WorktreeValidation,
+    ObstructionPreview as WorktreeObstructionPreview, PendingMove, RecoveryEvidence, RecoveryMode,
+    RecoverySources, RemovalReceipt, RemovePathError, RestoreMoveDestinationError,
+    Retirement as WorktreeRetirement, RollbackMoveError, WorktreeBatch, WorktreeCheck,
+    WorktreeCheckout, WorktreeClient, WorktreeFileStatus, WorktreeGuard, WorktreeMutationError,
+    WorktreePathError, WorktreeSource, WorktreeStatusKind, WorktreeValidation,
 };
 
 #[cfg(any(test, feature = "test-support"))]

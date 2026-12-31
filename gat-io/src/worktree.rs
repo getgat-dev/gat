@@ -41,7 +41,7 @@ use removal::{
     unlink_with_receipt,
 };
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 pub use verification::{
     FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeFileStatus,
     WorktreeStatusKind, WorktreeValidation,
@@ -155,11 +155,13 @@ impl<'root> WorktreeClient<'root> {
         remove_and_prune(self.root, self.working_directory, files, progress)
     }
 
-    /// Read-only preview of the obstruction [`WorktreeCheckout::materialize`] would
-    /// report for `path` in the current working tree. Symlinked ancestors are
-    /// not obstructions; the publication itself rejects them.
-    pub fn obstruction(&self, path: &GatPath) -> PathResult<Option<Obstruction>> {
-        obstruction(self.root, path)
+    /// Look for what would obstruct an ordered series of publications.
+    #[must_use]
+    pub const fn obstructions(self) -> ObstructionPreview<'root> {
+        ObstructionPreview {
+            root: self.root,
+            missing: None,
+        }
     }
 
     /// Read-only preview of whether removing exactly `removed` and pruning
@@ -714,18 +716,40 @@ fn stage(
         })
 }
 
-/// What [`materialize`] would find in the way, without its symlink rejection.
-fn obstruction(root: &Path, path: &GatPath) -> PathResult<Option<Obstruction>> {
-    let dest = resolve_worktree_path(root, path)?;
-    // The planner authorizes any retiring link. A preview must not inspect
-    // the leaf through that link while it is still on disk.
-    match check_ancestors(root, path, Access::Read) {
-        Ok(Ancestry::Obstructed(_)) => Ok(Some(Obstruction::Ancestor)),
-        Ok(Ancestry::Missing(_)) | Err(WorktreePathError::SymlinkAncestor { .. }) => Ok(None),
-        Ok(Ancestry::Directories) => Ok(
-            (entry_kind(&dest, path)? == EntryKind::Directory).then_some(Obstruction::Directory)
-        ),
-        Err(error) => Err(error),
+/// Read-only preview of the obstructions [`WorktreeCheckout::materialize`]
+/// would report in the current working tree.
+pub struct ObstructionPreview<'root> {
+    root: &'root Path,
+    /// The last directory found missing. A preview creates nothing, so no
+    /// later path beneath it needs another look.
+    missing: Option<PathBuf>,
+}
+
+impl ObstructionPreview<'_> {
+    /// What is in the way at `path`. Symlinked ancestors are not
+    /// obstructions; the publication itself rejects them.
+    pub fn find(&mut self, path: &GatPath) -> PathResult<Option<Obstruction>> {
+        let dest = resolve_worktree_path(self.root, path)?;
+        if self
+            .missing
+            .as_ref()
+            .is_some_and(|missing| dest.starts_with(missing))
+        {
+            return Ok(None);
+        }
+        // The planner authorizes any retiring link. A preview must not inspect
+        // the leaf through that link while it is still on disk.
+        match check_ancestors(self.root, path, Access::Read) {
+            Ok(Ancestry::Obstructed(_)) => Ok(Some(Obstruction::Ancestor)),
+            Ok(Ancestry::Missing(ancestor)) => {
+                self.missing = Some(ancestor);
+                Ok(None)
+            }
+            Err(WorktreePathError::SymlinkAncestor { .. }) => Ok(None),
+            Ok(Ancestry::Directories) => Ok((entry_kind(&dest, path)? == EntryKind::Directory)
+                .then_some(Obstruction::Directory)),
+            Err(error) => Err(error),
+        }
     }
 }
 
@@ -1141,10 +1165,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("directory/child")).unwrap();
         std::fs::write(root.path().join("file"), b"user data").unwrap();
-        let client = WorktreeClient::new(root.path());
+        let mut obstructions = WorktreeClient::new(root.path()).obstructions();
         for (candidate, expected) in [
             ("missing", None),
             ("missing/nested", None),
+            ("missing/nested/deeper", None),
+            ("missing-sibling", None),
             ("file", None),
             ("directory/child/new", None),
             ("directory", Some(Obstruction::Directory)),
@@ -1153,7 +1179,7 @@ mod tests {
             ("file/nested/deeper", Some(Obstruction::Ancestor)),
         ] {
             assert_eq!(
-                client.obstruction(&path(candidate)).unwrap(),
+                obstructions.find(&path(candidate)).unwrap(),
                 expected,
                 "{candidate}"
             );

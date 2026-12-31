@@ -148,6 +148,7 @@ struct BlockedPreview {
 /// tracked files with one file retains N paths until the subtree is decided.
 pub(super) struct DryRunPlanSink<'a> {
     worktree: WorktreeClient<'a>,
+    obstructions: gat_io::WorktreeObstructionPreview<'a>,
     checkout: gat_io::WorktreeCheckout<'a>,
     /// Planned removals that may still be an ancestor of a later path. Each
     /// remains a prefix of the latest path, so these are bounded by its
@@ -163,6 +164,7 @@ impl<'a> DryRunPlanSink<'a> {
     pub(super) fn new(repo: &'a Repo) -> Self {
         Self {
             worktree: repo.worktree_client(),
+            obstructions: repo.worktree_client().obstructions(),
             checkout: repo.worktree_client().checkout(),
             removed: Vec::new(),
             blocked: Vec::new(),
@@ -221,7 +223,7 @@ impl<'a> DryRunPlanSink<'a> {
             self.outcome.record_publication(publication.kind);
             return Ok(());
         }
-        match self.worktree.obstruction(path)? {
+        match self.obstructions.find(path)? {
             None => self.outcome.record_publication(publication.kind),
             Some(Obstruction::Ancestor) => {
                 self.outcome.record_obstruction(path, Obstruction::Ancestor);
