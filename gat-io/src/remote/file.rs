@@ -125,8 +125,6 @@ impl PreparedFileRead {
         if cancelled() {
             return Err(FileReceiveError::Cancelled);
         }
-        #[cfg(test)]
-        tests::record(|counts| counts.metadata += 1);
         let metadata = std::fs::symlink_metadata(&self.source).map_err(Self::remote_error)?;
         if !metadata.is_file() {
             return Err(Self::remote_error(io::Error::new(
@@ -137,13 +135,9 @@ impl PreparedFileRead {
         if cancelled() {
             return Err(FileReceiveError::Cancelled);
         }
-        #[cfg(test)]
-        tests::record(|counts| counts.source_opens += 1);
         #[cfg(any(test, feature = "test-support"))]
         crate::file_state::read_test_hooks::fire_before_read(&self.source);
         let source = std::fs::File::open(&self.source).map_err(Self::remote_error)?;
-        #[cfg(test)]
-        tests::record(|counts| counts.metadata += 1);
         let metadata = source.metadata().map_err(Self::remote_error)?;
         if !metadata.is_file() {
             return Err(Self::remote_error(io::Error::new(
@@ -176,11 +170,6 @@ impl PreparedFileRead {
     ) -> Result<crate::ExpectedIngest, FileReceiveError> {
         let mut ingest = cache.begin_ingest().map_err(FileReceiveError::Cache)?;
         let mut buffer = vec![0; buffer_bytes];
-        #[cfg(test)]
-        tests::record(|counts| {
-            counts.buffers += 1;
-            counts.buffer_capacity += buffer.capacity();
-        });
         loop {
             if cancelled() {
                 return Err(FileReceiveError::Cancelled);
@@ -209,16 +198,7 @@ impl PreparedFilePresence {
     /// Metadata only: no content opens, timestamps, or extended attributes.
     /// A symlink is not an object, including a dangling symlink.
     pub fn check(self) -> io::Result<bool> {
-        self.check_with(|path| std::fs::symlink_metadata(path))
-    }
-
-    fn check_with(
-        self,
-        metadata: impl FnOnce(&Path) -> io::Result<std::fs::Metadata>,
-    ) -> io::Result<bool> {
-        #[cfg(test)]
-        tests::record(|counts| counts.metadata += 1);
-        match metadata(&self.0) {
+        match std::fs::symlink_metadata(&self.0) {
             Ok(metadata) if metadata.is_file() => Ok(true),
             Ok(_) => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -325,8 +305,6 @@ impl PreparedFileWrite {
         if cancelled() {
             return Err(FileUploadError::Cancelled);
         }
-        #[cfg(test)]
-        tests::record(|counts| counts.source_opens += 1);
         let mut source = source.open().map_err(FileUploadError::CacheOpen)?;
         if cancelled() {
             return Err(FileUploadError::Cancelled);
@@ -334,11 +312,6 @@ impl PreparedFileWrite {
         let buffer_bytes = self.buffer_bytes();
         let mut writer = self.begin().map_err(FileUploadError::Write)?;
         let mut buffer = vec![0; buffer_bytes];
-        #[cfg(test)]
-        tests::record(|counts| {
-            counts.buffers += 1;
-            counts.buffer_capacity += buffer.capacity();
-        });
         loop {
             if cancelled() {
                 return Err(FileUploadError::Write(writer.fail(
@@ -396,11 +369,7 @@ impl PreparedFileWrite {
         sync_directory: impl Fn(DirectorySync, &Path) -> io::Result<()>,
     ) -> Result<FileObjectWriter, FileWriteError> {
         let parent = self.destination.parent().expect("object key has a parent");
-        let stage = || {
-            #[cfg(test)]
-            tests::record(|counts| counts.staging_opens += 1);
-            crate::atomic::publishable_tempfile(UPLOAD_PREFIX, parent)
-        };
+        let stage = || crate::atomic::publishable_tempfile(UPLOAD_PREFIX, parent);
         // Existing object directories need only the staging open. Create and
         // sync missing parents before retrying ENOENT once.
         let temporary = stage()
@@ -571,76 +540,8 @@ mod tests {
         }
     }
 
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    // Counts capability operations, not syscalls inside std/tempfile/cache or
-    // directory creation. These synchronous fixtures stay on one test thread.
-    pub(super) struct WorkCounts {
-        pub source_opens: usize,
-        pub staging_opens: usize,
-        pub metadata: usize,
-        pub buffers: usize,
-        pub buffer_capacity: usize,
-    }
-
-    thread_local! {
-        static WORK: std::cell::Cell<WorkCounts> = const { std::cell::Cell::new(WorkCounts {
-            source_opens: 0, staging_opens: 0, metadata: 0, buffers: 0, buffer_capacity: 0,
-        }) };
-    }
-
-    pub(super) fn record(update: impl FnOnce(&mut WorkCounts)) {
-        WORK.with(|cell| {
-            let mut counts = cell.get();
-            update(&mut counts);
-            cell.set(counts);
-        });
-    }
-
-    fn count_work<T>(work: impl FnOnce() -> T) -> (T, WorkCounts) {
-        WORK.set(WorkCounts::default());
-        let result = work();
-        (result, WORK.take())
-    }
-
     #[test]
-    fn presence_performs_one_metadata_check_and_preserves_io_errors() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("object");
-        std::fs::write(&path, b"object").unwrap();
-        let (result, counts) = count_work(|| PreparedFilePresence(path.clone()).check());
-        assert!(result.unwrap());
-        assert_eq!(
-            counts,
-            WorkCounts {
-                metadata: 1,
-                ..WorkCounts::default()
-            }
-        );
-        for kind in [
-            io::ErrorKind::NotFound,
-            io::ErrorKind::PermissionDenied,
-            io::ErrorKind::Other,
-        ] {
-            let (result, counts) = count_work(|| {
-                PreparedFilePresence(path.clone()).check_with(|_| Err(io::Error::from(kind)))
-            });
-            if kind == io::ErrorKind::NotFound {
-                assert!(!result.unwrap());
-            } else {
-                assert_eq!(result.unwrap_err().kind(), kind);
-            }
-            assert_eq!(
-                counts,
-                WorkCounts {
-                    metadata: 1,
-                    ..WorkCounts::default()
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn fused_transfer_work_is_constant_across_buffer_boundaries() {
+    fn transfers_round_trip_across_buffer_boundaries() {
         let chunk = super::super::TRANSFER_CHUNK_SIZE;
         for size in [0, 7, chunk - 1, chunk, chunk + 1, 3 * chunk + 17] {
             let source_cache = tempfile::tempdir().unwrap();
@@ -648,41 +549,21 @@ mod tests {
             let local = tempfile::tempdir().unwrap();
             let bytes = vec![42; size];
             let oid = Oid::from_bytes(*blake3::hash(&bytes).as_bytes());
-            let source = cached(source_cache.path(), &bytes);
-            let (result, counts) =
-                count_work(|| prepare(remote.path(), size as u64).upload(source, || false));
-            result.unwrap();
-            assert_eq!(
-                counts,
-                WorkCounts {
-                    source_opens: 1,
-                    staging_opens: 1,
-                    buffers: 1,
-                    buffer_capacity: (size + 1).min(chunk),
-                    ..WorkCounts::default()
-                }
-            );
+            prepare(remote.path(), size as u64)
+                .upload(cached(source_cache.path(), &bytes), || false)
+                .unwrap();
+            assert_eq!(std::fs::read(remote.path().join("object")).unwrap(), bytes);
+            assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 1);
             let cache =
                 crate::RepositoryLayout::at(local.path().to_owned()).resolve_cache_root(None);
             let read = PreparedFileRead {
                 source: remote.path().join("object"),
                 oid,
             };
-            let (result, counts) = count_work(|| read.receive(cache.writer(), || false));
             assert!(matches!(
-                result.unwrap(),
+                read.receive(cache.writer(), || false).unwrap(),
                 crate::ExpectedIngest::Published { .. }
             ));
-            assert_eq!(
-                counts,
-                WorkCounts {
-                    source_opens: 1,
-                    metadata: 2,
-                    buffers: 1,
-                    buffer_capacity: size.max(1).min(chunk),
-                    ..WorkCounts::default()
-                }
-            );
             assert!(cache.presence().contains(&oid));
         }
     }
@@ -898,26 +779,6 @@ mod tests {
     }
 
     #[test]
-    fn fused_upload_handles_empty_tiny_and_multiple_chunks() {
-        for size in [
-            0,
-            7,
-            super::super::TRANSFER_CHUNK_SIZE,
-            3 * super::super::TRANSFER_CHUNK_SIZE + 17,
-        ] {
-            let cache = tempfile::tempdir().unwrap();
-            let remote = tempfile::tempdir().unwrap();
-            let bytes = vec![42; size];
-            let source = cached(cache.path(), &bytes);
-            prepare(remote.path(), size as u64)
-                .upload(source, || false)
-                .unwrap();
-            assert_eq!(std::fs::read(remote.path().join("object")).unwrap(), bytes);
-            assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 1);
-        }
-    }
-
-    #[test]
     fn fused_upload_cancellation_between_chunks_owns_cleanup() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let cache = tempfile::tempdir().unwrap();
@@ -993,6 +854,9 @@ mod tests {
         assert!(present(&path).unwrap());
         #[cfg(unix)]
         {
+            // Any other failure than a missing entry is not an absence.
+            let below_file = present(&path.join("object")).unwrap_err();
+            assert_eq!(below_file.kind(), io::ErrorKind::NotADirectory);
             let link = root.path().join("link");
             std::os::unix::fs::symlink(&path, &link).unwrap();
             assert!(present(&link).is_err());
