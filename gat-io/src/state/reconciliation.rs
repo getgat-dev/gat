@@ -170,7 +170,9 @@ fn prefer_indexed_paths(paths: usize, incoming: u128, catalog: &ShardCatalog) ->
 const CONFLICT_PATHS: &str = "SELECT path FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
 
 /// Read the whole catalog, or only the shards a sparse mutation touched.
-fn shard_identities_query(
+/// The scoped read never costs more than those shards, however many others
+/// the catalog has.
+pub(super) fn shard_identities_query(
     conn: &Connection,
     shard_ids: Option<&BTreeSet<LockShardId>>,
 ) -> Result<ShardCatalog> {
@@ -228,18 +230,6 @@ fn shard_identities_query(
         )
     })?;
     Ok(out)
-}
-
-/// The exact-shard-id-scoped counterpart of [`StateStore::all_shard_identities`],
-/// run against an open [`DesiredStateWrite`](super::DesiredStateWrite) transaction so sparse mutation
-/// publication (`gat add`/`rm`/`mv`) can look up only the shards it already
-/// knows it touched, instead of first materializing the entire `lock_shards`
-/// catalog (proportional to the total shard count `Q`).
-pub(crate) fn shard_identities_for_tx(
-    tx: &rusqlite::Transaction<'_>,
-    shard_ids: &BTreeSet<LockShardId>,
-) -> Result<ShardCatalog> {
-    shard_identities_query(tx, Some(shard_ids))
 }
 
 /// What `reconciliation_meta` records of the managed block's last

@@ -1,6 +1,6 @@
 use super::query::{DesiredQuery, IN_NESTED_SHARD};
 use super::reconciliation::{
-    ChangedShard, ChangedShardMeta, apply_shard_catalog_tx, shard_identities_for_tx,
+    ChangedShard, ChangedShardMeta, apply_shard_catalog_tx, shard_identities_query,
 };
 use super::repository::{DesiredPublicationError, LockOutcome, PreparedMaterialization};
 use super::schema::{BulkImport, RETIRE_DESIRED};
@@ -213,19 +213,17 @@ impl DesiredStateWrite<'_> {
         apply_shard_catalog_tx(&self.tx, &changed_or_new, &[], &removed)
     }
 
-    /// Fetch the `lock_shards` catalog rows for exactly `shard_ids`, in one
-    /// chunked query scoped to that set -- never the entire catalog
-    /// (proportional to the total shard count `Q`), regardless of how
-    /// large the rest of it is. Callers that both need a publish-time
-    /// prior-proof accelerator and must later record the same shards'
-    /// prior identity (e.g. [`Self::record_published_shards`]) should
-    /// call this once, before publishing to disk, and reuse the same map
-    /// for both, rather than querying twice.
+    /// Fetch the `lock_shards` catalog rows for exactly `shard_ids`.
+    /// Callers that both need a publish-time prior-proof accelerator and
+    /// must later record the same shards' prior identity (e.g.
+    /// [`Self::record_published_shards`]) should call this once, before
+    /// publishing to disk, and reuse the same map for both, rather than
+    /// querying twice.
     pub(crate) fn shard_identities(
         &self,
         shard_ids: &BTreeSet<LockShardId>,
     ) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
-        shard_identities_for_tx(&self.tx, shard_ids)
+        shard_identities_query(&self.tx, Some(shard_ids))
     }
 
     /// Add has already verified the content and the lock generation. Write
