@@ -154,7 +154,7 @@ fn retain_download_remainder(pending: &mut opendal::Buffer) {
 pub struct AsyncRemoteWriter {
     client: RemoteClient,
     oid: Oid,
-    /// Absent once a create conflict discarded the upload.
+    /// Absent once [`Self::close`] discarded the upload.
     inner: Option<opendal::Writer>,
     conditional: bool,
     part_bytes: usize,
@@ -170,7 +170,7 @@ impl AsyncRemoteWriter {
     /// before any of it is sent.
     ///
     /// # Panics
-    /// After [`Self::close`] discarded a conflicting upload.
+    /// After [`Self::close`] discarded the upload.
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RemoteError> {
         // The provider's part limit and the reservation both rely on
         // full parts and on the prepared size.
@@ -189,14 +189,15 @@ impl AsyncRemoteWriter {
     }
 
     /// Publish the object. The object is available when another publisher won
-    /// the race to create it, so that also succeeds.
+    /// the race to create it, or when only the response to our own request was
+    /// lost, so that also succeeds.
     ///
     /// # Errors
     /// [`RemoteError::SourceSizeChanged`] when bytes are missing. The caller
     /// must abort after any error.
     ///
     /// # Panics
-    /// After an earlier call discarded a conflicting upload.
+    /// After an earlier call discarded the upload.
     pub async fn close(&mut self) -> Result<(), RemoteError> {
         if self.remaining > 0 {
             return Err(RemoteError::SourceSizeChanged);
@@ -205,24 +206,28 @@ impl AsyncRemoteWriter {
         let Err(error) = inner.close().await else {
             return Ok(());
         };
-        match create_conflict(&error).filter(|_| self.conditional) {
+        let undecided = match create_conflict(&error).filter(|_| self.conditional) {
             Some(CreateConflict::Exists) => {
                 // Our multipart upload still holds storage. Failing to discard
                 // it does not make the published object unavailable.
                 let _ = self.abort().await;
-                Ok(())
+                return Ok(());
             }
-            // The caller's abort reports an upload that cannot be discarded.
-            Some(CreateConflict::Undecided) if self.abort().await.is_ok() => {
-                // The writer holds an operation permit that the presence
-                // check needs too.
-                self.inner = None;
-                self.client.resolve_conflict(&self.oid, error).await
-            }
-            _ => Err(classify_opendal_error(error)),
+            Some(CreateConflict::Undecided) => true,
+            None => may_have_completed(&error),
+        };
+        // The caller's abort reports an upload that cannot be discarded.
+        if !undecided || self.abort().await.is_err() {
+            return Err(classify_opendal_error(error));
         }
+        self.inner = None;
+        self.client.resolve_undecided(&self.oid, error).await
     }
 
+    /// Discard an unfinished upload, so that its parts hold no storage.
+    ///
+    /// # Errors
+    /// An upload that may still exist.
     pub async fn abort(&mut self) -> Result<(), RemoteError> {
         match &mut self.inner {
             Some(inner) => {
@@ -235,14 +240,20 @@ impl AsyncRemoteWriter {
 
 /// Bound the whole cleanup attempt, including shared request admission and
 /// backend retries. Ordinary transfer cancellation does not interrupt cleanup.
+///
+/// An upload the remote no longer knows needs no cleanup: an interrupted
+/// request, or an attempt whose response was lost, already ended it.
 async fn abort_with_timeout(
     timeout: std::time::Duration,
     abort: impl std::future::Future<Output = opendal::Result<()>>,
 ) -> Result<(), RemoteError> {
-    tokio::time::timeout(timeout, abort)
-        .await
-        .map_err(|_| RemoteError::CleanupTimedOut)?
-        .map_err(classify_opendal_error)
+    match tokio::time::timeout(timeout, abort).await {
+        Ok(Err(error)) if error.kind() != opendal::ErrorKind::NotFound => {
+            Err(classify_opendal_error(error))
+        }
+        Ok(_) => Ok(()),
+        Err(_) => Err(RemoteError::CleanupTimedOut),
+    }
 }
 
 /// Why a remote refused to create an object.
@@ -261,6 +272,20 @@ fn create_conflict(error: &opendal::Error) -> Option<CreateConflict> {
         }
         opendal::ErrorKind::Conflict => Some(CreateConflict::Undecided),
         _ => None,
+    }
+}
+
+/// Whether a multipart upload may have published its object although the remote
+/// rejected the request to complete it. A repeated request whose first response
+/// was lost finds no upload left, which providers report as a missing or an
+/// unexpected resource. An unreachable remote cannot decide it either.
+fn may_have_completed(error: &opendal::Error) -> bool {
+    match error.kind() {
+        opendal::ErrorKind::NotFound => true,
+        opendal::ErrorKind::Unexpected => {
+            super::cause::<super::deadline::TransitFailure>(error).is_none()
+        }
+        _ => false,
     }
 }
 
@@ -416,21 +441,17 @@ impl RemoteClient {
         };
         match create_conflict(&error).filter(|_| conditional) {
             Some(CreateConflict::Exists) => Ok(()),
-            Some(CreateConflict::Undecided) => self.resolve_conflict(oid, error).await,
+            Some(CreateConflict::Undecided) => self.resolve_undecided(oid, error).await,
             None => Err(classify_opendal_error(error)),
         }
     }
 
-    /// Succeeds if the request that conflicted with ours published `oid`, and
-    /// otherwise fails with our `conflict`.
-    async fn resolve_conflict(
-        &self,
-        oid: &Oid,
-        conflict: opendal::Error,
-    ) -> Result<(), RemoteError> {
+    /// Succeeds if `oid` is published although publishing it failed with
+    /// `error`, and otherwise fails with that error.
+    async fn resolve_undecided(&self, oid: &Oid, error: opendal::Error) -> Result<(), RemoteError> {
         match self.contains_object(oid).await {
             Ok(true) => Ok(()),
-            Ok(false) | Err(_) => Err(classify_opendal_error(conflict)),
+            Ok(false) | Err(_) => Err(classify_opendal_error(error)),
         }
     }
 
@@ -1335,12 +1356,9 @@ mod tests {
     fn a_failed_cleanup_after_a_completion_conflict_is_still_a_publication() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "412 Precondition Failed");
-        let client = fixture.client().with_test_layer(|op| {
-            let transport =
-                opendal::HttpTransporter::new(DeniedAbort(op.context().http_transport().clone()));
-            let context = op.context().with_http_transport(transport);
-            op.with_context(context)
-        });
+        let client = fixture
+            .client()
+            .with_test_layer(|op| answered(&op, http::Method::DELETE, http::StatusCode::FORBIDDEN));
         runtime.block_on(async {
             let size = 10 * TRANSFER_CHUNK_SIZE;
             let prepared = client
@@ -1356,66 +1374,92 @@ mod tests {
         });
     }
 
-    struct DeniedAbort(opendal::HttpTransporter);
+    /// A request whose response the client never saw may have ended the
+    /// upload, so aborting it finds nothing left to discard.
+    #[test]
+    fn aborting_an_upload_the_remote_no_longer_knows_succeeds() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let fixture = HttpFixture::new(Vec::new(), "403 Forbidden");
+        let client = fixture
+            .client()
+            .with_test_layer(|op| answered(&op, http::Method::DELETE, http::StatusCode::NOT_FOUND));
+        runtime.block_on(async {
+            let size = 10 * TRANSFER_CHUNK_SIZE;
+            let prepared = client
+                .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
+                .unwrap();
+            let mut writer = client
+                .open_writer(&Oid::from_bytes([1; 32]), prepared)
+                .await
+                .unwrap();
+            write_parts(&mut writer, size).await.unwrap();
+            assert!(matches!(
+                writer.close().await,
+                Err(RemoteError::PermissionDenied { .. })
+            ));
+            writer.abort().await.unwrap();
+        });
+    }
 
-    impl opendal::HttpTransport for DeniedAbort {
+    /// Answers every request with one method itself, with an empty body.
+    struct Answered {
+        inner: opendal::HttpTransporter,
+        method: http::Method,
+        status: http::StatusCode,
+    }
+
+    impl opendal::HttpTransport for Answered {
         async fn fetch(
             &self,
             request: http::Request<opendal::Buffer>,
         ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-            if request.method() == http::Method::DELETE {
-                return Err(opendal::Error::new(
-                    opendal::ErrorKind::PermissionDenied,
-                    "provider denied abort",
-                ));
+            if request.method() != self.method {
+                return self.inner.fetch(request).await;
             }
-            self.0.fetch(request).await
+            Ok(http::Response::builder()
+                .status(self.status)
+                .header(http::header::CONTENT_LENGTH, 0)
+                .body(opendal::HttpBody::new(futures::stream::empty(), Some(0)))
+                .unwrap())
         }
     }
 
+    fn answered(
+        op: &opendal::Operator,
+        method: http::Method,
+        status: http::StatusCode,
+    ) -> opendal::Operator {
+        let transport = opendal::HttpTransporter::new(Answered {
+            inner: op.context().http_transport().clone(),
+            method,
+            status,
+        });
+        op.clone()
+            .with_context(op.context().with_http_transport(transport))
+    }
+
     /// A conflicting request only shows that another publisher was busy with
-    /// the object, so the object itself decides. One operation permit covers
-    /// the upload and then the check.
+    /// the object, and a missing upload only that some request ended it, so
+    /// the object itself decides.
     #[test]
-    fn an_undecided_create_conflict_succeeds_only_if_the_object_exists() {
-        struct Presence(opendal::HttpTransporter, http::StatusCode);
-
-        impl opendal::HttpTransport for Presence {
-            async fn fetch(
-                &self,
-                request: http::Request<opendal::Buffer>,
-            ) -> opendal::Result<http::Response<opendal::HttpBody>> {
-                if request.method() != http::Method::HEAD {
-                    return self.0.fetch(request).await;
-                }
-                Ok(http::Response::builder()
-                    .status(self.1)
-                    .header("content-length", "7")
-                    .body(opendal::HttpBody::new(futures::stream::empty(), None))
-                    .unwrap())
-            }
-        }
-
+    fn an_undecided_publication_succeeds_only_if_the_object_exists() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
-        let conflict = b"<Error><Code>ConditionalRequestConflict</Code></Error>";
-        for exists in [false, true] {
-            for size in [7, 10 * TRANSFER_CHUNK_SIZE] {
-                let fixture = HttpFixture::new(conflict.to_vec(), "409 Conflict");
-                let one = std::num::NonZeroUsize::MIN;
-                let budget = crate::remote::RemoteRequestBudget::new(one, one);
-                let client = fixture.client().with_test_layer(|op| {
-                    let status = if exists {
-                        http::StatusCode::OK
-                    } else {
-                        http::StatusCode::NOT_FOUND
-                    };
-                    let transport = opendal::HttpTransporter::new(Presence(
-                        op.context().http_transport().clone(),
-                        status,
-                    ));
-                    let context = op.context().with_http_transport(transport);
-                    op.with_context(context).layer(budget.layer)
-                });
+        let conflict: (&str, &[u8]) = (
+            "409 Conflict",
+            b"<Error><Code>ConditionalRequestConflict</Code></Error>",
+        );
+        let ended: (&str, &[u8]) = ("404 Not Found", b"<Error><Code>NoSuchUpload</Code></Error>");
+        let multipart = 10 * TRANSFER_CHUNK_SIZE;
+        for ((status, response), size) in [(conflict, 7), (conflict, multipart), (ended, multipart)]
+        {
+            for (presence, exists) in [
+                (http::StatusCode::OK, true),
+                (http::StatusCode::NOT_FOUND, false),
+            ] {
+                let fixture = HttpFixture::new(response.to_vec(), status);
+                let client = fixture
+                    .client()
+                    .with_test_layer(|op| answered(&op, http::Method::HEAD, presence));
                 let oid = Oid::from_bytes([1; 32]);
                 let prepared = client
                     .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
@@ -1434,9 +1478,9 @@ mod tests {
                 if exists {
                     result.unwrap();
                 } else {
-                    // The conflict is reported, not the absence it left behind.
+                    // The failure is reported, not the absence it left behind.
                     let error = result.unwrap_err();
-                    assert!(!matches!(error, RemoteError::NotFound { .. }));
+                    assert!(!matches!(error, RemoteError::NotFound { .. }), "{status}");
                 }
                 let requests = fixture.requests.lock().unwrap();
                 assert_eq!(
