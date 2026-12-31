@@ -1314,6 +1314,50 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
     }
 }
 
+/// The project configuration is shared, but a narrower one is not.
+#[test]
+fn automatic_setup_reuses_only_remotes_visible_wherever_the_mount_is() {
+    let source = source_repo(&[("asset.bin", '2')]);
+    let source_config = source_with_default_remote(source.path());
+    gat_engine::test_support::repository(source.path())
+        .write_scoped_config_fixture(&source_config, ConfigScope::Project)
+        .unwrap();
+    commit_all(source.path(), "source config");
+    let definition = &source_config.remotes.by_name[&RemoteName::from("archive")];
+
+    for (local_name, scope, expected, imported) in [
+        ("mirror", ConfigScope::Project, "archive", true),
+        ("archive", ConfigScope::Project, "archive-2", true),
+        ("mirror", ConfigScope::Local, "mirror", false),
+    ] {
+        let destination = git_repo();
+        let repo = gat_engine::test_support::repository(destination.path());
+        let mut local = Config::default();
+        local
+            .remotes
+            .by_name
+            .insert(local_name.into(), definition.clone());
+        repo.write_scoped_config_fixture(&local, ConfigScope::Local)
+            .unwrap();
+
+        let request = add_request(source.path(), Some("vendor"), scope);
+        mount(&repo, request, &NoopProgress).unwrap();
+
+        let written = repo.load_config_scoped(scope).unwrap();
+        assert_eq!(written.routes.by_name["vendor"].remote.as_str(), expected);
+        assert_eq!(written.remotes.by_name[expected], *definition);
+        assert_eq!(
+            imported,
+            !repo
+                .load_config_scoped(ConfigScope::Local)
+                .unwrap()
+                .remotes
+                .by_name
+                .contains_key(expected)
+        );
+    }
+}
+
 #[test]
 fn an_update_replaces_unedited_files_and_a_removal_leaves_them() {
     let source = git_repo();

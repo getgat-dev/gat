@@ -10,7 +10,8 @@ use crate::{
     RepositoryError,
 };
 use gat_core::config::{
-    Config, ConfigScope, MountConfig, RESERVED_DEFAULT_ROUTE_NAME, RouteConfig, RoutesConfig,
+    Config, ConfigScope, MountConfig, RESERVED_DEFAULT_ROUTE_NAME, RemoteConfig, RouteConfig,
+    RoutesConfig,
 };
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
@@ -431,16 +432,14 @@ fn add_mount(
             let route = if no_setup {
                 None
             } else {
-                bootstrap_target_route(
+                let setup = StorageSetup {
                     layers,
                     scope,
-                    &mut scoped,
-                    &effective,
-                    prepared.config(),
-                    remote.as_ref(),
-                    &target,
-                    &name,
-                )?
+                    scoped: &mut scoped,
+                    effective: &effective,
+                    source: prepared.config(),
+                };
+                setup.bootstrap_route(remote.as_ref(), &target, &name)?
             };
             let selection = Selection::from_scope_patterns(path, include, exclude);
             let applied = mount.apply(MountTransition {
@@ -549,16 +548,14 @@ fn update_mount(
                 let route = if request.no_setup {
                     None
                 } else {
-                    bootstrap_target_route(
+                    let setup = StorageSetup {
                         layers,
-                        request.scope,
-                        &mut scoped,
-                        &effective,
-                        prepared_source.config(),
-                        request.remote.as_ref(),
-                        &target,
-                        &request.name,
-                    )?
+                        scope: request.scope,
+                        scoped: &mut scoped,
+                        effective: &effective,
+                        source: prepared_source.config(),
+                    };
+                    setup.bootstrap_route(request.remote.as_ref(), &target, &request.name)?
                 };
                 let selection = Selection::from_scope_patterns(path, include, exclude);
                 let applied = mount.apply(MountTransition {
@@ -710,155 +707,137 @@ fn find_route_by_path<'a>(
     routes.by_name.iter().find(|(_, route)| route.path == *path)
 }
 
-/// Bootstraps the mount target's route in `scoped`, with the remote it needs.
-#[allow(clippy::too_many_arguments)]
-fn bootstrap_target_route(
-    layers: &ConfigLayers,
-    write_scope: ConfigScope,
-    scoped: &mut Config,
-    effective: &Config,
-    source: &Config,
-    explicit: Option<&RemoteName>,
-    target: &GatPath,
-    mount_name: &MountName,
-) -> Result<Option<MountRouteBootstrap>> {
-    let remote = if let Some(name) = explicit {
-        Some(resolve_explicit_remote(scoped, effective, source, name)?)
-    } else if find_route_by_path(&effective.routes, target).is_some() {
-        None
-    } else {
-        resolve_default_remote(scoped, effective, source)
-    };
-    match remote {
-        Some(remote) => write_route_if_changed(
-            layers,
-            write_scope,
-            scoped,
-            effective,
-            target,
-            &remote,
-            mount_name,
-        ),
-        None => Ok(None),
+/// Stores what a mount needs to transfer its files in the configuration that
+/// will be written at `scope`.
+struct StorageSetup<'a> {
+    layers: &'a ConfigLayers,
+    scope: ConfigScope,
+    /// The configuration to write, and what it puts into effect.
+    scoped: &'a mut Config,
+    effective: &'a Config,
+    source: &'a Config,
+}
+
+impl StorageSetup<'_> {
+    /// Routes the mount's target to `explicit`, or to the source's default
+    /// remote unless the target already has a route.
+    fn bootstrap_route(
+        mut self,
+        explicit: Option<&RemoteName>,
+        target: &GatPath,
+        mount_name: &MountName,
+    ) -> Result<Option<MountRouteBootstrap>> {
+        let remote = if let Some(name) = explicit {
+            Some(self.explicit_remote(name)?)
+        } else if find_route_by_path(&self.effective.routes, target).is_some() {
+            None
+        } else {
+            self.default_remote()
+        };
+        match remote {
+            Some(remote) => self.write_route_if_changed(target, &remote, mount_name),
+            None => Ok(None),
+        }
+    }
+
+    fn explicit_remote(&mut self, name: &RemoteName) -> Result<RemoteName> {
+        if self.effective.remotes.by_name.contains_key(name) {
+            return Ok(name.clone());
+        }
+        let Some(remote) = self.source.remotes.by_name.get(name) else {
+            return Err(MountError::ExplicitRemoteNotFound { name: name.clone() });
+        };
+        Ok(self.reuse_by_url_or_import(name, remote))
+    }
+
+    fn default_remote(&mut self) -> Option<RemoteName> {
+        let name = self.source.remotes.default.as_ref()?;
+        let remote = self.source.remotes.by_name.get(name)?;
+        Some(self.reuse_by_url_or_import(name, remote))
+    }
+
+    /// Finds a remote with the URL of `remote`, or imports it under a new name.
+    /// The configuration of a higher scope can be missing wherever else the
+    /// written one is used, so a remote defined only there is not reused.
+    fn reuse_by_url_or_import(
+        &mut self,
+        preferred: &RemoteName,
+        remote: &RemoteConfig,
+    ) -> RemoteName {
+        let visible: BTreeMap<_, _> = ConfigScope::ALL
+            .into_iter()
+            .filter(|scope| scope.precedence() <= self.scope.precedence())
+            .flat_map(|scope| &self.layers.scoped(scope).remotes.by_name)
+            .collect();
+        if let Some((name, _)) = visible
+            .into_iter()
+            .find(|(_, existing)| existing.url.as_template_str() == remote.url.as_template_str())
+        {
+            return name.clone();
+        }
+        let name = RemoteName::from_string(unused_name(preferred.as_str(), |candidate| {
+            self.effective.remotes.by_name.contains_key(candidate)
+        }));
+        self.scoped
+            .remotes
+            .by_name
+            .insert(name.clone(), remote.clone());
+        name
+    }
+
+    fn write_route_if_changed(
+        &mut self,
+        target: &GatPath,
+        remote: &RemoteName,
+        mount_name: &MountName,
+    ) -> Result<Option<MountRouteBootstrap>> {
+        let routes = &self.effective.routes;
+        let existing = find_route_by_path(routes, target);
+        let previous = existing.map(|(_, route)| route.remote.clone());
+        if previous.as_ref() == Some(remote) {
+            return Ok(None);
+        }
+        let name = if let Some((name, _)) = existing {
+            if let Some(defining_scope) = super::defining_scope::<RouteConfig>(self.layers, name)
+                && self.scope.precedence() < defining_scope.precedence()
+            {
+                return Err(MountError::RouteScopeConflict {
+                    route: name.clone(),
+                    target: target.clone(),
+                    remote: remote.clone(),
+                    defining_scope,
+                    write_scope: self.scope,
+                });
+            }
+            name.clone()
+        } else {
+            RouteName::from_string(unused_name(mount_name.as_str(), |candidate| {
+                candidate == RESERVED_DEFAULT_ROUTE_NAME || routes.by_name.contains_key(candidate)
+            }))
+        };
+        self.scoped.routes.by_name.insert(
+            name.clone(),
+            RouteConfig {
+                path: target.clone(),
+                remote: remote.clone(),
+            },
+        );
+        Ok(Some(MountRouteBootstrap {
+            name,
+            path: target.clone(),
+            remote: remote.clone(),
+            previous,
+        }))
     }
 }
 
-fn resolve_explicit_remote(
-    scoped: &mut Config,
-    effective: &Config,
-    source: &Config,
-    name: &RemoteName,
-) -> Result<RemoteName> {
-    if effective.remotes.by_name.contains_key(name) {
-        return Ok(name.clone());
-    }
-    if let Some(url) = source.remotes.by_name.get(name) {
-        return Ok(reuse_by_url_or_import(scoped, effective, name, &url.url));
-    }
-    Err(MountError::ExplicitRemoteNotFound { name: name.clone() })
-}
-
-fn resolve_default_remote(
-    scoped: &mut Config,
-    effective: &Config,
-    source: &Config,
-) -> Option<RemoteName> {
-    let name = source.remotes.default.as_ref()?;
-    let url = source.remotes.by_name.get(name)?;
-    Some(reuse_by_url_or_import(scoped, effective, name, &url.url))
-}
-
-fn reuse_by_url_or_import(
-    scoped: &mut Config,
-    effective: &Config,
-    preferred: &RemoteName,
-    url: &gat_core::endpoint::RemoteUrlTemplate,
-) -> RemoteName {
-    if let Some(name) = effective
-        .remotes
-        .by_name
-        .iter()
-        .find(|(_, existing)| existing.url.as_template_str() == url.as_template_str())
-        .map(|(name, _)| name.clone())
-    {
-        return name;
-    }
-    let mut candidate = preferred.to_string();
+/// `preferred`, or the first of `preferred-2`, `preferred-3`, ... not in use.
+fn unused_name(preferred: &str, is_used: impl Fn(&str) -> bool) -> String {
+    let mut candidate = preferred.to_owned();
     let mut suffix = 1;
-    while effective.remotes.by_name.contains_key(candidate.as_str())
-        || scoped.remotes.by_name.contains_key(candidate.as_str())
-    {
+    while is_used(&candidate) {
         suffix += 1;
         candidate = format!("{preferred}-{suffix}");
     }
-    let candidate = RemoteName::from_string(candidate);
-    scoped
-        .remotes
-        .by_name
-        .insert(candidate.clone(), url.clone().into());
     candidate
-}
-
-fn find_effective_route_by_path(
-    layers: &ConfigLayers,
-    effective: &Config,
-    path: &GatPath,
-) -> Option<(RouteName, RemoteName, ConfigScope)> {
-    let (name, route) = find_route_by_path(&effective.routes, path)?;
-    let scope = super::defining_scope::<RouteConfig>(layers, name)?;
-    Some((name.clone(), route.remote.clone(), scope))
-}
-
-fn write_route_if_changed(
-    layers: &ConfigLayers,
-    write_scope: ConfigScope,
-    scoped: &mut Config,
-    effective: &Config,
-    target: &GatPath,
-    remote: &RemoteName,
-    mount_name: &MountName,
-) -> Result<Option<MountRouteBootstrap>> {
-    let existing = find_effective_route_by_path(layers, effective, target);
-    let previous = existing.as_ref().map(|(_, remote, _)| remote.clone());
-    if previous.as_ref() == Some(remote) {
-        return Ok(None);
-    }
-    if let Some((name, _, defining_scope)) = &existing
-        && write_scope.precedence() < defining_scope.precedence()
-    {
-        return Err(MountError::RouteScopeConflict {
-            route: name.clone(),
-            target: target.clone(),
-            remote: remote.clone(),
-            defining_scope: *defining_scope,
-            write_scope,
-        });
-    }
-    let route_name = if let Some((name, _, _)) = existing {
-        name
-    } else {
-        let mut candidate = mount_name.to_string();
-        let mut suffix = 1;
-        while candidate == RESERVED_DEFAULT_ROUTE_NAME
-            || effective.routes.by_name.contains_key(candidate.as_str())
-            || scoped.routes.by_name.contains_key(candidate.as_str())
-        {
-            suffix += 1;
-            candidate = format!("{mount_name}-{suffix}");
-        }
-        RouteName::from_string(candidate)
-    };
-    scoped.routes.by_name.insert(
-        route_name.clone(),
-        RouteConfig {
-            path: target.clone(),
-            remote: remote.clone(),
-        },
-    );
-    Ok(Some(MountRouteBootstrap {
-        name: route_name,
-        path: target.clone(),
-        remote: remote.clone(),
-        previous,
-    }))
 }
