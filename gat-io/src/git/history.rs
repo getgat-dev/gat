@@ -1474,10 +1474,11 @@ mod ownership_tests {
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
         let parent = tempfile::tempdir().unwrap();
-        let linked = std::fs::canonicalize(parent.path()).unwrap().join("linked");
+        let linked = parent.path().join("linked");
         let path = linked.to_str().unwrap();
         git(dir, &["worktree", "add", "-q", "--detach", path]);
-        git(dir, &["worktree", "lock", path]);
+        // Its name still identifies the worktree once the directory is gone.
+        git(dir, &["worktree", "lock", "linked"]);
         assert_eq!(reader(dir).other_worktrees().unwrap().len(), 1);
 
         std::fs::remove_dir_all(&linked).unwrap();
@@ -1485,7 +1486,7 @@ mod ownership_tests {
         assert_eq!(error.kind(), GitHistoryErrorKind::UnavailableWorktree);
         assert!(error.root().unwrap().ends_with("linked"));
 
-        git(dir, &["worktree", "unlock", path]);
+        git(dir, &["worktree", "unlock", "linked"]);
         assert!(reader(dir).other_worktrees().unwrap().is_empty());
     }
 

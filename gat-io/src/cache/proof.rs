@@ -1760,9 +1760,12 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let oid = fixture::CacheFixture::new(tmp.path()).publish_cold(b"original");
         let path = cache_path_oid(tmp.path(), &oid);
+        // Growing each time, a replacement shows even within one clock tick.
         let _hook = race_test_hooks::install(path, |path| {
+            let mut content = std::fs::read(path).unwrap();
+            content.push(b'x');
             std::fs::remove_file(path).unwrap();
-            std::fs::write(path, b"replaced content").unwrap();
+            std::fs::write(path, content).unwrap();
         });
         assert!(matches!(
             verify_object_fs(tmp.path(), &oid, None),

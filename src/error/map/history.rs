@@ -192,7 +192,7 @@ mod tests {
     fn an_unavailable_locked_worktree_is_named_by_its_directory() {
         let tmp = ::test_support::git_repo_with_initial_commit();
         let parent = tempfile::tempdir().unwrap();
-        let linked = std::fs::canonicalize(parent.path()).unwrap().join("linked");
+        let linked = parent.path().join("linked");
         for args in [&["worktree", "add", "-q"][..], &["worktree", "lock"]] {
             test_support_git::GitCommand::new(tmp.path(), args)
                 .arg(&linked)

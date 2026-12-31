@@ -1659,7 +1659,7 @@ mod tests {
             crate::cache::object::unprotect(&failing).unwrap();
             let _hook = crate::file_state::read_test_hooks::install(failing, |path| {
                 // Every hash observes a change.
-                let file = std::fs::File::options().append(true).open(path).unwrap();
+                let file = std::fs::File::options().write(true).open(path).unwrap();
                 file.set_len(file.metadata().unwrap().len() + 1).unwrap();
             });
             let cache = CacheClient::open(objects_dir.clone());
