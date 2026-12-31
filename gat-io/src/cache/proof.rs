@@ -127,6 +127,19 @@ pub(crate) enum CacheStateError {
     },
 }
 
+impl CacheStateError {
+    /// Whether the database itself is damaged, so that replacing it helps.
+    pub(super) const fn is_damage(&self) -> bool {
+        match self {
+            Self::ConnectionFailed { source, .. } | Self::QueryFailed { source, .. } => {
+                crate::database_health::is_corrupt(source)
+            }
+            Self::IntegrityCheckFailed { .. } => true,
+            Self::UnsupportedSchemaVersion { .. } => false,
+        }
+    }
+}
+
 /// A failure that maintenance of the proof database reports. Its physical
 /// cause is available only as a technical source.
 #[derive(Debug, thiserror::Error)]

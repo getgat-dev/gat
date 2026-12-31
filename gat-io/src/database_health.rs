@@ -1,6 +1,17 @@
 //! Why a local `SQLite` database cannot be used, shared by the state and cache
 //! inspections.
 
+/// Whether `SQLite` found the database itself damaged. Only that authorizes a
+/// rebuild: a busy, inaccessible or full database fails too, but may be intact.
+pub(crate) const fn is_corrupt(error: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(error, _)
+            if matches!(error.code, DatabaseCorrupt | NotADatabase)
+    )
+}
+
 /// A database diagnostic forwarded transparently as a technical error source.
 #[derive(Debug)]
 pub struct DbErrorSource(Box<dyn std::error::Error + Send + Sync>);

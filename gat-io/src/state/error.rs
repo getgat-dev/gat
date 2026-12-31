@@ -24,12 +24,10 @@ pub struct StateSqlError {
 impl StateSqlError {
     pub(crate) const fn from_sqlite(source: rusqlite::Error) -> Self {
         let kind = match &source {
+            source if crate::database_health::is_corrupt(source) => StateSqlErrorKind::Corrupt,
             rusqlite::Error::SqliteFailure(error, _) => match error.code {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
                     StateSqlErrorKind::Busy
-                }
-                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
-                    StateSqlErrorKind::Corrupt
                 }
                 rusqlite::ErrorCode::PermissionDenied | rusqlite::ErrorCode::ReadOnly => {
                     StateSqlErrorKind::PermissionDenied

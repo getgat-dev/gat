@@ -306,7 +306,7 @@ impl RepositoryInspection<'_> {
     pub fn cache(&self) -> Result<CacheInspect, MaintenanceError> {
         let cache_root = self.repo.maintenance().cache_root()?;
         let cache = cache_root.maintenance();
-        let db = inspect_cache_db(&cache)?;
+        let db = inspect_cache_db(&cache, None)?;
         let temporary = cache
             .count_temporary_objects()
             .map_err(MaintenanceError::cache)?;
@@ -395,7 +395,7 @@ impl MaintenanceService<'_> {
         // The claim must end before this operation takes its own lease.
         let metadata_rebuilt = {
             let claim = cache_root.claim().map_err(MaintenanceError::cache_lease)?;
-            match (inspect_cache_db(&cache)?, claim) {
+            match (inspect_cache_db(&cache, claim.as_ref())?, claim) {
                 (CacheDbState::UnsupportedVersion(version), _) => {
                     return Ok(CacheRepair::UnsupportedVersion { version });
                 }
@@ -522,20 +522,20 @@ impl MaintenanceService<'_> {
     pub fn clean_cache(&self, purge: CachePurge) -> Result<CacheClean, MaintenanceError> {
         let cache_root = self.cache_root()?;
         let cache = cache_root.maintenance();
+        let claim = if purge.objects || purge.temporary {
+            cache_root.claim().map_err(MaintenanceError::cache_lease)?
+        } else {
+            None
+        };
         if purge.objects
-            && let CacheDbState::UnsupportedVersion(version) = inspect_cache_db(&cache)?
+            && let CacheDbState::UnsupportedVersion(version) =
+                inspect_cache_db(&cache, claim.as_ref())?
         {
             return Err(MaintenanceError::new(
                 MaintenanceErrorKind::UnsupportedCacheSchema { version },
                 UnsupportedCacheSchema { version },
             ));
         }
-
-        let claim = if purge.objects || purge.temporary {
-            cache_root.claim().map_err(MaintenanceError::cache_lease)?
-        } else {
-            None
-        };
         let temporary = if purge.temporary {
             let purged = claim
                 .as_ref()
@@ -727,8 +727,14 @@ const fn requires_recovery(status: PreparedReshapeStatus) -> bool {
 
 fn inspect_cache_db(
     cache: &gat_io::CacheMaintenance<'_>,
+    claim: Option<&gat_io::CacheClaim>,
 ) -> Result<CacheDbState, MaintenanceError> {
-    cache.inspect_database().map_err(MaintenanceError::cache)
+    claim
+        .map_or_else(
+            || cache.inspect_database(),
+            |claim| cache.inspect_database_for_repair(claim),
+        )
+        .map_err(MaintenanceError::cache)
 }
 
 #[cfg(test)]

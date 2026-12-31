@@ -1,11 +1,12 @@
 use super::object::TEMP_PREFIX;
 use super::proof::{
-    CACHE_DB_FILENAME, CACHE_DB_SIDECARS, CacheState, CacheStateError, SCHEMA_VERSION,
+    CACHE_DB_FILENAME, CACHE_DB_SIDECARS, CacheProofError, CacheState, CacheStateError,
+    SCHEMA_VERSION,
 };
-use crate::database_health::{DatabaseUnreadable, DbErrorSource, DbIntegrityFailure};
+use crate::database_health::{DatabaseUnreadable, DbErrorSource, DbIntegrityFailure, is_corrupt};
 use crate::local_directory::{remove_dir_if_empty, remove_file_if_present};
 use rayon::prelude::*;
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -25,7 +26,7 @@ pub enum CacheMaintenanceError {
         source: std::io::Error,
     },
     #[error(transparent)]
-    Proof(#[from] crate::cache::proof::CacheProofError),
+    Proof(#[from] CacheProofError),
 }
 
 pub struct CacheMaintenance<'cache> {
@@ -43,7 +44,37 @@ impl<'cache> CacheMaintenance<'cache> {
     /// Returns an error if the database cannot be reached or keeps changing
     /// during the inspection. Damage is a finding, not an error.
     pub fn inspect_database(&self) -> Result<CacheDatabaseHealth, CacheMaintenanceError> {
-        inspect_database(self.root)
+        let path = self.root.objects_dir.join(CACHE_DB_FILENAME);
+        if let Some(health) = inspect_file(&path)? {
+            return Ok(health);
+        }
+        crate::sql::inspect_without_writing(&path, inspect_connection, |health| {
+            matches!(health, Ok(health) if !matches!(health, CacheDatabaseHealth::Unreadable(_)))
+        })
+        .flatten()
+        .map_err(inspection_failed)
+    }
+
+    /// As [`Self::inspect_database`], for the holder of the claim. `SQLite` may
+    /// create the files it needs to read a log that an interrupted process left.
+    ///
+    /// # Errors
+    /// Returns an error if cache storage cannot be prepared or the database
+    /// cannot be reached.
+    pub fn inspect_database_for_repair(
+        &self,
+        _claim: &super::CacheClaim,
+    ) -> Result<CacheDatabaseHealth, CacheMaintenanceError> {
+        let path = self.root.objects_dir.join(CACHE_DB_FILENAME);
+        if let Some(health) = inspect_file(&path)? {
+            return Ok(health);
+        }
+        self.prepare_directory()?;
+        inspect_connection(Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        ))
+        .map_err(inspection_failed)
     }
 
     /// Replace the database files. The claim excludes every other operation
@@ -80,10 +111,9 @@ impl<'cache> CacheMaintenance<'cache> {
         // are purged. Unlinking it would leave them reading files that a new
         // connection no longer shares.
         match CacheState::open_strict(&directory) {
-            Ok(state) => state
-                .clear()
-                .map_err(crate::cache::proof::CacheProofError::from)?,
-            Err(_unusable) => rebuild_database(&directory)?,
+            Ok(state) => state.clear().map_err(CacheProofError::from)?,
+            Err(error) if error.is_damage() => rebuild_database(&directory)?,
+            Err(error) => return Err(CacheProofError::from(error).into()),
         }
         Ok(purged)
     }
@@ -122,65 +152,70 @@ impl CacheMaintenanceError {
     }
 }
 
-fn inspect_database(
-    root: &crate::cache::root::CacheRootInner,
-) -> Result<CacheDatabaseHealth, CacheMaintenanceError> {
-    let path = root.objects_dir.join(CACHE_DB_FILENAME);
-    let meta = match std::fs::symlink_metadata(&path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(CacheDatabaseHealth::Absent);
-        }
-        Err(source) => return Err(CacheMaintenanceError::io(path, source)),
-    };
-    if !meta.is_file() {
-        return Ok(CacheDatabaseHealth::Unreadable(
+/// The finding, if there is no regular file to open.
+fn inspect_file(path: &Path) -> Result<Option<CacheDatabaseHealth>, CacheMaintenanceError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => Ok(None),
+        Ok(_) => Ok(Some(CacheDatabaseHealth::Unreadable(
             DatabaseUnreadable::NotARegularFile,
-        ));
+        ))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(Some(CacheDatabaseHealth::Absent))
+        }
+        Err(source) => Err(CacheMaintenanceError::io(path, source)),
     }
-    crate::sql::inspect_without_writing(&path, inspect_connection, |health| {
-        !matches!(health, CacheDatabaseHealth::Unreadable(_))
-    })
-    .map_err(|source| {
-        crate::cache::proof::CacheProofError::from(CacheStateError::QueryFailed {
-            operation: "inspecting the database",
-            source,
-        })
-        .into()
-    })
 }
 
-fn inspect_connection(conn: rusqlite::Result<Connection>) -> CacheDatabaseHealth {
+fn inspection_failed(source: rusqlite::Error) -> CacheMaintenanceError {
+    CacheProofError::from(CacheStateError::QueryFailed {
+        operation: "inspecting the database",
+        source,
+    })
+    .into()
+}
+
+/// Only confirmed damage is a finding, because it authorizes a rebuild.
+fn inspect_connection(conn: rusqlite::Result<Connection>) -> rusqlite::Result<CacheDatabaseHealth> {
     let conn = match conn {
         Ok(conn) => conn,
-        Err(source) => {
-            return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::OpenFailed(
-                DbErrorSource::new(source),
+        Err(error) => {
+            return Ok(CacheDatabaseHealth::Unreadable(
+                DatabaseUnreadable::OpenFailed(confirmed_damage(error)?),
             ));
         }
     };
     let version: i64 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
         Ok(version) => version,
-        Err(source) => {
-            return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::SchemaVersionUnreadable(
-                DbErrorSource::new(source),
+        Err(error) => {
+            return Ok(CacheDatabaseHealth::Unreadable(
+                DatabaseUnreadable::SchemaVersionUnreadable(confirmed_damage(error)?),
             ));
         }
     };
-    if version != 0 && version != SCHEMA_VERSION {
-        return CacheDatabaseHealth::UnsupportedVersion(version);
+    if version == 0 {
+        return Ok(CacheDatabaseHealth::Unreadable(
+            DatabaseUnreadable::NotInitialized { version },
+        ));
     }
     if version != SCHEMA_VERSION {
-        return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::NotInitialized { version });
+        return Ok(CacheDatabaseHealth::UnsupportedVersion(version));
     }
     match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
-        Ok(result) if result == "ok" => CacheDatabaseHealth::Healthy,
-        Ok(result) => CacheDatabaseHealth::Unreadable(DatabaseUnreadable::IntegrityCheckFailed(
-            DbIntegrityFailure::new(result),
+        Ok(result) if result == "ok" => Ok(CacheDatabaseHealth::Healthy),
+        Ok(result) => Ok(CacheDatabaseHealth::Unreadable(
+            DatabaseUnreadable::IntegrityCheckFailed(DbIntegrityFailure::new(result)),
         )),
-        Err(source) => CacheDatabaseHealth::Unreadable(
-            DatabaseUnreadable::IntegrityCheckUnrunnable(DbErrorSource::new(source)),
-        ),
+        Err(error) => Ok(CacheDatabaseHealth::Unreadable(
+            DatabaseUnreadable::IntegrityCheckUnrunnable(confirmed_damage(error)?),
+        )),
+    }
+}
+
+fn confirmed_damage(error: rusqlite::Error) -> rusqlite::Result<DbErrorSource> {
+    if is_corrupt(&error) {
+        Ok(DbErrorSource::new(error))
+    } else {
+        Err(error)
     }
 }
 
@@ -191,7 +226,7 @@ fn rebuild_database(
     std::fs::create_dir_all(objects_dir)
         .map_err(|source| CacheMaintenanceError::io(objects_dir, source))?;
     remove_database_files(objects_dir)?;
-    CacheState::open_strict(directory).map_err(crate::cache::proof::CacheProofError::from)?;
+    CacheState::open_strict(directory).map_err(CacheProofError::from)?;
     Ok(())
 }
 
@@ -249,10 +284,11 @@ fn purge_namespace(path: &Path) -> Result<usize, CacheMaintenanceError> {
     Ok(purged)
 }
 
-/// The database goes last, so an interrupted removal never leaves sidecars that
-/// `SQLite` would replay into its replacement.
+/// The database goes first. `SQLite` discards a log it finds beside a missing
+/// database, while a database without its log could pass for an earlier,
+/// healthy one.
 fn remove_database_files(objects_dir: &Path) -> Result<(), CacheMaintenanceError> {
-    for suffix in CACHE_DB_SIDECARS.into_iter().chain([""]) {
+    for suffix in std::iter::once("").chain(CACHE_DB_SIDECARS) {
         let path = objects_dir.join(format!("{CACHE_DB_FILENAME}{suffix}"));
         remove_file_if_present(&path).map_err(|source| CacheMaintenanceError::io(path, source))?;
     }
@@ -363,5 +399,89 @@ mod tests {
                 .join(format!("{CACHE_DB_FILENAME}-journal"))
                 .exists()
         );
+    }
+
+    /// A database that is only inaccessible may be intact, and other
+    /// repositories can share it.
+    #[test]
+    fn only_damage_is_reported_as_an_unreadable_database() {
+        use rusqlite::ffi;
+        let inspect = |code| {
+            inspect_connection(Err(rusqlite::Error::SqliteFailure(
+                ffi::Error::new(code),
+                None,
+            )))
+        };
+        for code in [
+            ffi::SQLITE_BUSY,
+            ffi::SQLITE_CANTOPEN,
+            ffi::SQLITE_PERM,
+            ffi::SQLITE_IOERR,
+        ] {
+            assert!(inspect(code).is_err(), "{code}");
+        }
+        for code in [ffi::SQLITE_NOTADB, ffi::SQLITE_CORRUPT] {
+            assert!(matches!(
+                inspect(code),
+                Ok(CacheDatabaseHealth::Unreadable(
+                    DatabaseUnreadable::OpenFailed(_)
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_busy_version_read_cannot_authorize_a_rebuild() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join(CACHE_DB_FILENAME);
+        let writer = Connection::open(&path).unwrap();
+        writer
+            .execute_batch("PRAGMA user_version = 1; BEGIN EXCLUSIVE")
+            .unwrap();
+        let reader = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        reader.busy_timeout(std::time::Duration::ZERO).unwrap();
+        assert!(inspect_connection(Ok(reader)).is_err());
+    }
+
+    /// Removal can be interrupted after any file.
+    #[test]
+    fn a_log_that_outlives_its_database_is_never_replayed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oid = gat_core::oid::Oid::from_bytes([1; 32]);
+        let file = tmp.path().join("observed");
+        std::fs::write(&file, b"observed").unwrap();
+        let proof = crate::file_state::observe_regular_file_no_follow(&file).unwrap();
+        let log = tmp.path().join(format!("{CACHE_DB_FILENAME}-wal"));
+        // Keep a real log: closing the last connection would remove it.
+        let state = CacheState::open_for_test(tmp.path());
+        state.upsert(&oid, &proof).unwrap();
+        let pending = std::fs::read(&log).unwrap();
+        assert!(!pending.is_empty());
+        drop(state);
+
+        std::fs::remove_file(tmp.path().join(CACHE_DB_FILENAME)).unwrap();
+        std::fs::write(&log, pending).unwrap();
+        let state = CacheState::open_for_test(tmp.path());
+        assert_eq!(state.lookup(&oid).unwrap(), None);
+        state.upsert(&oid, &proof).unwrap();
+        assert_eq!(state.lookup(&oid).unwrap(), Some(proof));
+    }
+
+    #[test]
+    fn repair_reads_a_log_whose_shared_memory_file_is_gone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = super::super::CacheRoot::for_test(tmp.path());
+        let log = tmp.path().join(format!("{CACHE_DB_FILENAME}-wal"));
+        let state = CacheState::open_for_test(tmp.path());
+        let pending = std::fs::read(&log).unwrap();
+        drop(state);
+        std::fs::write(&log, pending).unwrap();
+        let claim = root.claim().unwrap().unwrap();
+        assert!(matches!(
+            root.maintenance()
+                .inspect_database_for_repair(&claim)
+                .unwrap(),
+            CacheDatabaseHealth::Healthy
+        ));
     }
 }
