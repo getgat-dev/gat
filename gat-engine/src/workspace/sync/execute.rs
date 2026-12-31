@@ -747,7 +747,7 @@ mod tests {
         assert_eq!(
             err.kind(),
             &SyncErrorKind::WorktreePath {
-                kind: WorktreePathFailureKind::OutsideRepository,
+                kind: WorktreePathFailureKind::SymlinkAncestor,
                 path: "link/out.bin".to_string(),
             },
             "expected symlink-ancestor rejection"
@@ -815,7 +815,7 @@ mod tests {
         assert_eq!(
             err.kind(),
             &SyncErrorKind::WorktreePath {
-                kind: WorktreePathFailureKind::OutsideRepository,
+                kind: WorktreePathFailureKind::SymlinkAncestor,
                 path: "link/out.bin".to_string(),
             }
         );

@@ -32,7 +32,10 @@ pub enum CacheFailureKind {
 /// Semantic working-tree path failure classes needed by root diagnostics.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorktreePathFailureKind {
-    OutsideRepository,
+    /// The host reads the path as something other than a relative one.
+    NotMaterializable,
+    SymlinkAncestor,
+    NestedRepository,
     InfrastructurePath,
     UnsupportedFileType,
     Filesystem(FilesystemFailureKind),
@@ -247,10 +250,14 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
 
 fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKind, String) {
     match source {
-        WorktreePathError::NotMaterializable { path }
-        | WorktreePathError::NestedRepository { path }
-        | WorktreePathError::SymlinkAncestor { path, .. } => {
-            (WorktreePathFailureKind::OutsideRepository, path.clone())
+        WorktreePathError::NotMaterializable { path } => {
+            (WorktreePathFailureKind::NotMaterializable, path.clone())
+        }
+        WorktreePathError::SymlinkAncestor { path, .. } => {
+            (WorktreePathFailureKind::SymlinkAncestor, path.clone())
+        }
+        WorktreePathError::NestedRepository { path } => {
+            (WorktreePathFailureKind::NestedRepository, path.clone())
         }
         WorktreePathError::ForbiddenInfrastructurePath { path } => {
             (WorktreePathFailureKind::InfrastructurePath, path.clone())
@@ -442,6 +449,38 @@ mod tests {
                 .downcast_ref::<LockError>()
                 .is_some()
         );
+    }
+
+    /// Each refusal needs a different remedy, so none stands in for another.
+    #[test]
+    fn a_refused_path_keeps_the_reason_it_was_refused() {
+        let path = || "data/a.bin".to_string();
+        for (source, expected) in [
+            (
+                WorktreePathError::NotMaterializable { path: path() },
+                WorktreePathFailureKind::NotMaterializable,
+            ),
+            (
+                WorktreePathError::SymlinkAncestor {
+                    path: path(),
+                    ancestor: PathBuf::from("private-root-marker/data"),
+                    verb: "mutate",
+                },
+                WorktreePathFailureKind::SymlinkAncestor,
+            ),
+            (
+                WorktreePathError::NestedRepository { path: path() },
+                WorktreePathFailureKind::NestedRepository,
+            ),
+        ] {
+            assert_eq!(
+                SyncError::from(source).kind(),
+                &SyncErrorKind::WorktreePath {
+                    kind: expected,
+                    path: path(),
+                }
+            );
+        }
     }
 
     #[test]

@@ -154,7 +154,7 @@ fn sync_finishes_progress_when_reconciliation_fails_mid_run() {
             if matches!(
                 source.kind(),
                 gat_engine::SyncErrorKind::WorktreePath {
-                    kind: gat_engine::SyncWorktreePathFailureKind::OutsideRepository,
+                    kind: gat_engine::SyncWorktreePathFailureKind::SymlinkAncestor,
                     ..
                 }
             )

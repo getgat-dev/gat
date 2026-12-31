@@ -49,9 +49,14 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
         SyncErrorKind::Cache(kind) => classify_cache(kind),
         SyncErrorKind::WorktreePath { kind, path } => {
             let diagnostic = match kind {
-                WorktreePathFailureKind::OutsideRepository => {
-                    Diagnostic::new("Path escapes the repository root")
-                        .with_hint("Pass a path that stays inside the repository root.")
+                WorktreePathFailureKind::NotMaterializable => {
+                    super::worktree_path::not_materializable_diagnostic()
+                }
+                WorktreePathFailureKind::SymlinkAncestor => {
+                    super::worktree_path::symlink_ancestor_diagnostic()
+                }
+                WorktreePathFailureKind::NestedRepository => {
+                    super::worktree_path::nested_repository_diagnostic()
                 }
                 WorktreePathFailureKind::InfrastructurePath => {
                     super::worktree_path::infrastructure_path_diagnostic()
@@ -178,6 +183,42 @@ mod tests {
     use gat_io::StateStoreError;
 
     use super::*;
+
+    /// Sync and the commands that inspect the path themselves state one
+    /// refusal in the same words.
+    #[test]
+    fn a_refused_path_reads_the_same_as_outside_reconciliation() {
+        use gat_io::WorktreePathError;
+        let path = || "data/a.bin".to_string();
+        let refusals = || {
+            [
+                WorktreePathError::NotMaterializable { path: path() },
+                WorktreePathError::SymlinkAncestor {
+                    path: path(),
+                    ancestor: PathBuf::from("private-ancestor-marker"),
+                    verb: "mutate",
+                },
+                WorktreePathError::NestedRepository { path: path() },
+            ]
+        };
+        let summaries = [
+            "Path cannot be represented on this host",
+            "Path traverses a symlinked ancestor directory",
+            "This path is inside a nested Git repository",
+        ];
+        for ((refusal, same), summary) in refusals().into_iter().zip(refusals()).zip(summaries) {
+            let reconciled: Failure = SyncError::from(refusal).into();
+            let direct: Failure = same.into();
+            let diagnostic = reconciled.diagnostic();
+            assert_eq!(diagnostic.summary(), summary);
+            assert_eq!(diagnostic.subject(), Some("data/a.bin"));
+            assert_eq!(
+                format!("{diagnostic:?}"),
+                format!("{:?}", direct.diagnostic())
+            );
+            assert!(!format!("{diagnostic:?}").contains("marker"));
+        }
+    }
 
     #[test]
     fn lock_diagnostic_hides_physical_path() {

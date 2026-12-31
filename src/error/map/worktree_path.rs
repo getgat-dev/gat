@@ -11,6 +11,22 @@ pub(super) fn infrastructure_path_diagnostic() -> Diagnostic {
     .with_hint("Gat reserves `.git` at any depth, and `.gat`, `gat.lock`, `gat.yaml`, `.gitignore`, and `.gatignore` at the root, including names a filesystem can resolve to them, such as `git~1`.")
 }
 
+pub(super) fn not_materializable_diagnostic() -> Diagnostic {
+    Diagnostic::new("Path cannot be represented on this host").with_hint(
+        "Windows reads the start of this path as a drive. Rename the path on another system.",
+    )
+}
+
+pub(super) fn symlink_ancestor_diagnostic() -> Diagnostic {
+    Diagnostic::new("Path traverses a symlinked ancestor directory")
+        .with_hint("Remove or replace the symlinked ancestor directory before retrying.")
+}
+
+pub(super) fn nested_repository_diagnostic() -> Diagnostic {
+    Diagnostic::new("This path is inside a nested Git repository")
+        .with_hint("Run Gat from inside that repository to track its files.")
+}
+
 pub(super) fn symlink_diagnostic() -> Diagnostic {
     Diagnostic::new("Gat does not track symlinks")
         .with_hint("Pass the symlink's real target to track it.")
@@ -18,22 +34,14 @@ pub(super) fn symlink_diagnostic() -> Diagnostic {
 
 pub(super) fn worktree_path_diagnostic(err: &WorktreePathError) -> Diagnostic {
     match err {
-        WorktreePathError::NotMaterializable { path } => Diagnostic::new(
-            "Path cannot be represented on this host",
-        )
-        .with_subject(UserLine::path_text(path))
-        .with_hint(
-            "Windows reads the start of this path as a drive. Rename the path on another system.",
-        ),
+        WorktreePathError::NotMaterializable { path } => {
+            not_materializable_diagnostic().with_subject(UserLine::path_text(path))
+        }
         WorktreePathError::SymlinkAncestor { path, .. } => {
-            Diagnostic::new("Path traverses a symlinked ancestor directory")
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Remove or replace the symlinked ancestor directory before retrying.")
+            symlink_ancestor_diagnostic().with_subject(UserLine::path_text(path))
         }
         WorktreePathError::NestedRepository { path } => {
-            Diagnostic::new("This path is inside a nested Git repository")
-                .with_subject(UserLine::path_text(path))
-                .with_hint("Run Gat from inside that repository to track its files.")
+            nested_repository_diagnostic().with_subject(UserLine::path_text(path))
         }
         WorktreePathError::ForbiddenInfrastructurePath { path } => {
             infrastructure_path_diagnostic().with_subject(UserLine::path_text(path))

@@ -192,7 +192,7 @@ fn scoped_link_checkout_leaves_only_a_ledger_removal_below_it() {
         assert!(matches!(
             failure.kind(),
             SyncErrorKind::WorktreePath {
-                kind: WorktreePathFailureKind::OutsideRepository,
+                kind: WorktreePathFailureKind::SymlinkAncestor,
                 ..
             }
         ));

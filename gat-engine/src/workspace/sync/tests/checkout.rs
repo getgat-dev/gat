@@ -798,7 +798,7 @@ fn materialize_rejects_symlinked_parent_path() {
     assert_eq!(
         err.kind(),
         &SyncErrorKind::WorktreePath {
-            kind: WorktreePathFailureKind::OutsideRepository,
+            kind: WorktreePathFailureKind::SymlinkAncestor,
             path: "link/out.bin".to_string(),
         },
         "expected symlink-ancestor rejection"
@@ -883,7 +883,7 @@ fn remove_rejects_symlinked_parent_path() {
     assert_eq!(
         err.kind(),
         &SyncErrorKind::WorktreePath {
-            kind: WorktreePathFailureKind::OutsideRepository,
+            kind: WorktreePathFailureKind::SymlinkAncestor,
             path: "link/victim.bin".to_string(),
         },
         "expected symlink-ancestor rejection"
