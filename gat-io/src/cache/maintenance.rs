@@ -1,8 +1,11 @@
 use super::object::TEMP_PREFIX;
-use super::proof::{CACHE_DB_FILENAME, CACHE_DB_SIDECARS, CacheState, SCHEMA_VERSION};
+use super::proof::{
+    CACHE_DB_FILENAME, CACHE_DB_SIDECARS, CacheState, CacheStateError, SCHEMA_VERSION,
+};
 use crate::database_health::{DatabaseUnreadable, DbErrorSource, DbIntegrityFailure};
 use crate::local_directory::{remove_dir_if_empty, remove_file_if_present};
-use rusqlite::{Connection, OpenFlags};
+use rayon::prelude::*;
+use rusqlite::Connection;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug)]
@@ -34,23 +37,34 @@ impl<'cache> CacheMaintenance<'cache> {
         Self { root }
     }
 
+    /// Check the database without creating or changing any file.
+    ///
+    /// # Errors
+    /// Returns an error if the database cannot be reached or keeps changing
+    /// during the inspection. Damage is a finding, not an error.
     pub fn inspect_database(&self) -> Result<CacheDatabaseHealth, CacheMaintenanceError> {
         inspect_database(self.root)
     }
 
-    pub fn rebuild_database(&self) -> Result<(), CacheMaintenanceError> {
-        let directory = self
-            .root
-            .prepare_directory()
-            .map_err(|error| CacheMaintenanceError::io(error.path, error.source))?;
-        rebuild_database(&directory)
+    /// Replace the database files. The claim excludes every other operation
+    /// that records proofs, which would keep writing to the unlinked files.
+    pub fn rebuild_database(
+        &self,
+        _claim: &super::CacheClaim,
+    ) -> Result<(), CacheMaintenanceError> {
+        rebuild_database(&self.prepare_directory()?)
     }
 
     pub fn count_temporary_objects(&self) -> Result<usize, CacheMaintenanceError> {
         temporary_entries(&self.root.objects_dir, false)
     }
 
-    pub fn purge_temporary_objects(&self) -> Result<usize, CacheMaintenanceError> {
+    /// Delete every unpublished file. The claim proves that no ingest still
+    /// writes one of them.
+    pub fn purge_temporary_objects(
+        &self,
+        _claim: &super::CacheClaim,
+    ) -> Result<usize, CacheMaintenanceError> {
         temporary_entries(&self.root.objects_dir, true)
     }
 
@@ -61,25 +75,25 @@ impl<'cache> CacheMaintenance<'cache> {
         _claim: &super::CacheClaim,
     ) -> Result<usize, CacheMaintenanceError> {
         let purged = purge_objects(&self.root.objects_dir)?;
-        if matches!(self.inspect_database()?, CacheDatabaseHealth::Healthy) {
-            self.clear_database()?;
-        } else {
-            self.rebuild_database()?;
+        let directory = self.prepare_directory()?;
+        // Read-only commands can keep a healthy database open while objects
+        // are purged. Unlinking it would leave them reading files that a new
+        // connection no longer shares.
+        match CacheState::open_strict(&directory) {
+            Ok(state) => state
+                .clear()
+                .map_err(crate::cache::proof::CacheProofError::from)?,
+            Err(_unusable) => rebuild_database(&directory)?,
         }
         Ok(purged)
     }
 
-    /// Read-only commands can keep a healthy database open while objects are
-    /// purged. Unlinking it would leave them writing to files that a new
-    /// connection no longer shares.
-    fn clear_database(&self) -> Result<(), CacheMaintenanceError> {
-        let directory = self
-            .root
+    fn prepare_directory(
+        &self,
+    ) -> Result<super::root::PreparedCacheDirectory<'_>, CacheMaintenanceError> {
+        self.root
             .prepare_directory()
-            .map_err(|error| CacheMaintenanceError::io(error.path, error.source))?;
-        CacheState::open_strict(&directory)
-            .and_then(|state| state.clear())
-            .map_err(|source| crate::cache::proof::CacheProofError::from(source).into())
+            .map_err(|error| CacheMaintenanceError::io(error.path, error.source))
     }
 
     /// Sweep independent first-level directories concurrently, deleting
@@ -124,44 +138,50 @@ fn inspect_database(
             DatabaseUnreadable::NotARegularFile,
         ));
     }
-    // A read-only connection may still create WAL coordination files.
-    root.prepare_directory()
-        .map_err(|error| CacheMaintenanceError::io(error.path, error.source))?;
-    let conn = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    crate::sql::inspect_without_writing(&path, inspect_connection, |health| {
+        !matches!(health, CacheDatabaseHealth::Unreadable(_))
+    })
+    .map_err(|source| {
+        crate::cache::proof::CacheProofError::from(CacheStateError::QueryFailed {
+            operation: "inspecting the database",
+            source,
+        })
+        .into()
+    })
+}
+
+fn inspect_connection(conn: rusqlite::Result<Connection>) -> CacheDatabaseHealth {
+    let conn = match conn {
         Ok(conn) => conn,
         Err(source) => {
-            return Ok(CacheDatabaseHealth::Unreadable(
-                DatabaseUnreadable::OpenFailed(DbErrorSource::new(source)),
+            return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::OpenFailed(
+                DbErrorSource::new(source),
             ));
         }
     };
     let version: i64 = match conn.query_row("PRAGMA user_version", [], |row| row.get(0)) {
         Ok(version) => version,
         Err(source) => {
-            return Ok(CacheDatabaseHealth::Unreadable(
-                DatabaseUnreadable::SchemaVersionUnreadable(DbErrorSource::new(source)),
+            return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::SchemaVersionUnreadable(
+                DbErrorSource::new(source),
             ));
         }
     };
     if version != 0 && version != SCHEMA_VERSION {
-        return Ok(CacheDatabaseHealth::UnsupportedVersion(version));
+        return CacheDatabaseHealth::UnsupportedVersion(version);
     }
     if version != SCHEMA_VERSION {
-        return Ok(CacheDatabaseHealth::Unreadable(
-            DatabaseUnreadable::NotInitialized { version },
-        ));
+        return CacheDatabaseHealth::Unreadable(DatabaseUnreadable::NotInitialized { version });
     }
-    Ok(
-        match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
-            Ok(result) if result == "ok" => CacheDatabaseHealth::Healthy,
-            Ok(result) => CacheDatabaseHealth::Unreadable(
-                DatabaseUnreadable::IntegrityCheckFailed(DbIntegrityFailure::new(result)),
-            ),
-            Err(source) => CacheDatabaseHealth::Unreadable(
-                DatabaseUnreadable::IntegrityCheckUnrunnable(DbErrorSource::new(source)),
-            ),
-        },
-    )
+    match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
+        Ok(result) if result == "ok" => CacheDatabaseHealth::Healthy,
+        Ok(result) => CacheDatabaseHealth::Unreadable(DatabaseUnreadable::IntegrityCheckFailed(
+            DbIntegrityFailure::new(result),
+        )),
+        Err(source) => CacheDatabaseHealth::Unreadable(
+            DatabaseUnreadable::IntegrityCheckUnrunnable(DbErrorSource::new(source)),
+        ),
+    }
 }
 
 fn rebuild_database(
@@ -208,21 +228,23 @@ fn purge_namespace(path: &Path) -> Result<usize, CacheMaintenanceError> {
     else {
         return Ok(0);
     };
-    let mut purged = 0;
-    for entry in entries {
-        let entry = entry.map_err(|source| CacheMaintenanceError::io(path, source))?;
-        let entry_path = entry.path();
-        let file_type = entry
-            .file_type()
-            .map_err(|source| CacheMaintenanceError::io(&entry_path, source))?;
-        if file_type.is_dir() {
-            purged += purge_namespace(&entry_path)?;
-        } else if remove_file_if_present(&entry_path)
-            .map_err(|source| CacheMaintenanceError::io(&entry_path, source))?
-        {
-            purged += 1;
-        }
-    }
+    let entries = entries
+        .collect::<std::io::Result<Vec<_>>>()
+        .map_err(|source| CacheMaintenanceError::io(path, source))?;
+    let purged = entries
+        .into_par_iter()
+        .map(|entry| {
+            let path = entry.path();
+            let removed = match entry.file_type() {
+                Ok(file_type) if file_type.is_dir() => return purge_namespace(&path),
+                Ok(_) => remove_file_if_present(&path),
+                Err(source) => Err(source),
+            };
+            removed
+                .map(usize::from)
+                .map_err(|source| CacheMaintenanceError::io(path, source))
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
     remove_dir_if_empty(path).map_err(|source| CacheMaintenanceError::io(path, source))?;
     Ok(purged)
 }

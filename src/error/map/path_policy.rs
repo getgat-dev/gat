@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat-engine` path-policy errors.
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use super::remote_catalog::unknown_remote_diagnostic;
 use crate::presentation::UserLine;
 use gat_engine::{PathPolicyError, UnknownRemoteOverrideError};
@@ -12,7 +12,7 @@ impl From<UnknownRemoteOverrideError> for Failure {
 }
 
 pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diagnostic {
-    Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown remote in route")
+    Diagnostic::new("Unknown remote in route")
         .with_subject(UserLine::identifier(route))
         .with_detail(UserLine::compose([
             UserLine::authored("Unknown remote "),
@@ -59,7 +59,7 @@ mod tests {
             remote: "backup".to_string(),
         });
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::RemoteNotFound);
+        assert_eq!(diagnostic.summary(), "Unknown remote in route");
         assert_eq!(diagnostic.subject(), Some("assets"));
         assert!(diagnostic.detail().unwrap().contains("backup"));
         assert_sentinel_hidden(&failure, SENTINEL);

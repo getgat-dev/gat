@@ -1,6 +1,6 @@
 //! `Failure` mapping for [`gat_engine::DesiredRevisionError`].
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use super::repository::repository_access_diagnostic;
 use gat_engine::DesiredRevisionError;
 
@@ -8,11 +8,8 @@ use gat_engine::DesiredRevisionError;
 pub(super) const RERUN_HINT: &str = "Run the command again to observe the current state.";
 
 pub(super) fn desired_state_changed_diagnostic() -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::Conflict,
-        "The desired state (gat.lock) changed during this operation",
-    )
-    .with_hint(RERUN_HINT)
+    Diagnostic::new("The desired state (gat.lock) changed during this operation")
+        .with_hint(RERUN_HINT)
 }
 
 impl From<DesiredRevisionError> for Failure {
@@ -22,6 +19,7 @@ impl From<DesiredRevisionError> for Failure {
                 Self::new(repository_access_diagnostic(source.kind()))
             }
             DesiredRevisionError::Stale(_) => Self::new(desired_state_changed_diagnostic()),
+            DesiredRevisionError::Configuration(source) => (*source).into(),
         }
     }
 }
@@ -41,7 +39,10 @@ mod tests {
         ));
 
         let failure = Failure::from(err);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::RepositoryLocked);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Another Gat process is modifying this repository"
+        );
         let rendered = format!(
             "{}{}{:?}",
             failure.diagnostic().summary(),
@@ -55,7 +56,6 @@ mod tests {
     fn stale_desired_revision_keeps_its_conflict_diagnostic() {
         let failure = Failure::from(DesiredRevisionError::Stale(StaleDesiredRevisionError));
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
         assert_eq!(
             failure.diagnostic().summary(),
             "The desired state (gat.lock) changed during this operation"

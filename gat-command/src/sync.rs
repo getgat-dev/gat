@@ -19,8 +19,7 @@ use gat_engine::{
 /// fetch, repair, or reconciliation is dispatched. Preview suppresses transfers.
 #[derive(Clone, Debug)]
 pub struct SyncRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
+    pub selection: super::RequestedSelection,
     pub force: bool,
     pub dry_run: bool,
     pub trust_state: bool,
@@ -41,6 +40,7 @@ pub struct SyncOutcome {
     /// Paths whose cache content was successfully repaired.
     pub repaired: usize,
     pub repair_failures: Vec<super::RepairFailure>,
+    /// The depth that `gat.lock` was or, for a preview, would be given.
     pub reshaped: Option<LockShardLevels>,
     pub shallow: bool,
 }
@@ -181,7 +181,7 @@ pub fn sync(
 ) -> Result<SyncOutcome, SyncError> {
     if request.dry_run {
         // Another process may rewrite the ledger while the plan reads it.
-        let (outcome, scope) = super::retry_changed(
+        let (preview, scope) = super::retry_changed(
             || repo.preview_sync(progress, |config| resolve_options(&request, config)),
             |error| {
                 matches!(error, SyncError::Reconciliation(error) if matches!(
@@ -192,16 +192,15 @@ pub fn sync(
         )?;
         return Ok(SyncOutcome {
             scope,
-            outcome,
+            outcome: preview.outcome,
             fetched: 0,
             repaired: 0,
             repair_failures: Vec::new(),
-            reshaped: None,
+            reshaped: preview.reshape,
             shallow: false,
         });
     }
-    let desired = DesiredOperation::acquire(repo, progress)?;
-    let mut operation = desired.finish_selection();
+    let mut operation = Operation::acquire(repo, progress)?;
     let request = resolve_request(request, operation.config())?;
     sync_with_operation_impl(&mut operation, request, progress)
 }
@@ -221,7 +220,7 @@ pub fn pull_with_desired_operation(
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), desired.operation().config())?;
+        selection::resolve(&request.selection, desired.operation().config())?;
     // Current paths receive one credit each. Historical prefetch and
     // checkout can update the activity without counting files again.
     let pulling = progress.begin(ProgressSpec::items(
@@ -246,20 +245,18 @@ pub fn pull_with_desired_operation(
         },
         pulling.handle(),
     );
-    let mut operation = desired.finish_recovery().map_err(|error| {
-        let completed = match &fetched {
-            Ok(success) => success.objects,
-            Err(super::FetchError::Partial { completed, .. }) => *completed,
-            Err(_) => Default::default(),
-        };
+    // Recovery evidence is persisted even after a failed fetch, whose own
+    // failure is the one to report.
+    let recovered = desired.finish_recovery();
+    let fetched = fetched?;
+    let mut operation = recovered.map_err(|error| {
         SyncChanges {
-            fetched: completed.downloaded,
-            recovered: completed.recovered,
+            fetched: fetched.objects.downloaded,
+            recovered: fetched.objects.recovered,
             ..SyncChanges::default()
         }
         .failure(error.into())
     })?;
-    let fetched = fetched?;
     let request = ReconciliationRequest {
         fetched: fetched.objects.downloaded,
         recovered: fetched.objects.recovered,
@@ -291,9 +288,10 @@ pub fn sync_with_operation(
 /// whatever stays missing is reported. Local failures, such as a cache that
 /// cannot be written, are returned.
 pub fn hook(repo: &Repository, progress: &dyn ProgressReporter) -> Result<SyncOutcome, SyncError> {
-    let mut operation = DesiredOperation::acquire(repo, progress)?.finish_selection();
+    let mut operation = Operation::acquire(repo, progress)?;
     let config = operation.config();
-    let ResolvedSelection { selection, scope } = selection::resolve(None, config)?;
+    let ResolvedSelection { selection, scope } =
+        selection::resolve(&super::RequestedSelection::Configured, config)?;
     let fetch = if config.sync.auto_fetch() {
         Fetch::BestEffort
     } else {
@@ -334,7 +332,7 @@ enum Fetch {
     Required,
     /// Remote failures (see [`super::FetchError::is_remote_failure`]) are
     /// ignored and still-missing objects are reported; local failures fail
-    /// the invocation.
+    /// the invocation. An object its remote lacks does not stop the fetch.
     BestEffort,
 }
 
@@ -382,8 +380,7 @@ fn resolve_options(
     request: &SyncRequest,
     config: &gat_core::config::Config,
 ) -> Result<(EngineSyncOptions, super::SelectionScope), SyncError> {
-    let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), config)?;
+    let ResolvedSelection { selection, scope } = selection::resolve(&request.selection, config)?;
     let options = EngineSyncOptions {
         selection: selection.into_owned(),
         force: request.force,
@@ -484,7 +481,8 @@ fn reconcile(
 
     let failure = if transfers.fetch && !outcome.missing.is_empty() {
         progress.set_activity(ProgressActivity::FetchingObjects);
-        let attempt = super::fetch::fetch_objects(operation, &mut pass, remote);
+        let attempt =
+            super::fetch::fetch_objects(operation, &mut pass, remote, fetch == Fetch::BestEffort);
         progress.set_activity(ProgressActivity::Working);
         // A partial download contributes once to the whole sync, even if a
         // signal prevents a second reconciliation pass.
@@ -592,7 +590,7 @@ mod tests {
                 };
                 let resolved = resolve_request(
                     SyncRequest {
-                        selection: Some(Selection::root()),
+                        selection: Selection::root().into(),
                         force: false,
                         dry_run: false,
                         trust_state: false,

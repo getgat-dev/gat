@@ -159,36 +159,48 @@ fn add_reuses_one_cache_session_across_batches_and_skips_it_for_reuse() {
     );
 }
 
+#[cfg(feature = "test-support")]
 #[test]
-fn add_error_after_multiple_batches_drops_one_cache_session_without_publishing_state() {
+fn add_checks_every_argument_before_it_stores_any_content() {
     let (tmp, repo) = repository();
     std::fs::create_dir(tmp.path().join("nested")).unwrap();
     std::fs::write(tmp.path().join("top.bin"), b"top").unwrap();
     std::fs::write(tmp.path().join("nested/child.bin"), b"child").unwrap();
+    let cache_opens = gat_engine::test_support::cache_db_opens();
 
-    let cache_opens_before = gat_engine::test_support::cache_db_opens();
-    let error = add(
-        &repo,
-        AddRequest {
-            paths: vec![spec("top.bin"), spec("nested"), spec("missing*")],
+    for invalid in ["missing.bin", "gat.lock"] {
+        let request = AddRequest {
+            paths: vec![spec("top.bin"), spec("nested"), spec(invalid)],
             force: false,
-        },
-    )
-    .unwrap_err();
+        };
+        // A window of one stores each file as soon as it is queued.
+        let error = gat_command::test_support::add_with_window(
+            &repo,
+            request,
+            std::num::NonZeroUsize::MIN,
+            &NoopProgress,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            AddError::NoMatch { .. } | AddError::Path(_)
+        ));
+        assert_eq!(gat_engine::test_support::cache_db_opens(), cache_opens);
+        assert!(!tmp.path().join(".gat/objects").exists());
+    }
+}
 
-    assert!(matches!(error, gat_command::AddError::NoMatch { .. }));
-    assert_eq!(
-        gat_engine::test_support::cache_db_opens() - cache_opens_before,
-        1,
-        "failed add must not reopen the proof client between batches or during cleanup"
-    );
-    assert!(
-        gat_engine::test_support::load_materialized_for_test(&repo)
-            .unwrap()
-            .entries
-            .is_empty(),
-        "an add error before publication must not record partial materialized state"
-    );
+#[test]
+fn an_unmatched_pattern_publishes_nothing_and_leaves_queued_files_unstored() {
+    let (tmp, repo) = repository();
+    std::fs::write(tmp.path().join("top.bin"), b"top").unwrap();
+    let request = AddRequest {
+        paths: vec![spec("top.bin"), spec("missing*")],
+        force: false,
+    };
+    assert!(matches!(add(&repo, request), Err(AddError::NoMatch { .. })));
+    assert!(!tmp.path().join(".gat/objects").exists());
+    assert!(!tmp.path().join("gat.lock").exists());
 }
 
 #[test]
@@ -312,7 +324,7 @@ fn add_repairs_deleted_cache_objects_and_whole_cache() {
     let synced = gat_command::sync(
         &repo,
         gat_command::SyncRequest {
-            selection: Some(gat_core::selection::Selection::root()),
+            selection: gat_core::selection::Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,
@@ -888,9 +900,14 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     // The error owns its path. No candidate needs a complete owned entry.
     assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
     let mut remaining = Vec::new();
-    gat_command::visit_ls_files(&repo, None, &NoopProgress, |entry| {
-        remaining.push(entry.into_owned().path);
-    })
+    gat_command::visit_ls_files(
+        &repo,
+        &gat_command::RequestedSelection::Configured,
+        &NoopProgress,
+        |entry| {
+            remaining.push(entry.into_owned().path);
+        },
+    )
     .unwrap();
     assert_eq!(
         remaining.iter().map(GatPath::as_str).collect::<Vec<_>>(),
@@ -947,6 +964,81 @@ fn moves_and_removals_refuse_a_global_mount_that_appears_while_they_prepare() {
         assert_eq!(std::fs::read(&file).unwrap(), b"payload");
         assert_eq!(std::fs::read(tmp.path().join("gat.lock")).unwrap(), lock);
     }
+}
+
+/// Cancels the invocation when a mutation starts to prepare.
+struct CancelledMeanwhile(gat_engine::TransferCancellation);
+
+impl gat_core::progress::ProgressReporter for CancelledMeanwhile {
+    fn begin(&self, spec: gat_core::progress::ProgressSpec) -> gat_core::progress::ProgressTask {
+        use gat_core::progress::ProgressOperation::{Adding, ResolvingSelection};
+        if matches!(spec.operation(), Adding | ResolvingSelection) {
+            self.0.cancel();
+        }
+        NoopProgress.begin(spec)
+    }
+}
+
+#[test]
+fn a_mutation_cancelled_while_it_prepares_changes_nothing() {
+    use gat_engine::{RepoSnapshotErrorKind, RepositoryStateError};
+
+    let (tmp, repo) = repository();
+    std::fs::write(tmp.path().join("file.bin"), b"payload").unwrap();
+    std::fs::write(tmp.path().join("new.bin"), b"new payload").unwrap();
+    common::add_paths(&repo, &["file.bin".into()]);
+    let lock = std::fs::read(tmp.path().join("gat.lock")).unwrap();
+    let cancellable = || {
+        let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
+        let progress = CancelledMeanwhile(invocation.cancellation());
+        (invocation.repository_at(tmp.path().to_owned()), progress)
+    };
+
+    for path in ["new.bin", "."] {
+        let (repo, progress) = cancellable();
+        let request = AddRequest {
+            paths: vec![spec(path)],
+            force: false,
+        };
+        match gat_command::add(&repo, request, &progress, &|_| {}) {
+            Err(AddError::RepositoryState(error)) => {
+                assert!(matches!(*error, RepositoryStateError::Cancelled));
+            }
+            result => panic!("expected a cancelled add, got {result:?}"),
+        }
+    }
+    for files in [RemovedFiles::Keep, RemovedFiles::ForceDelete] {
+        let (repo, progress) = cancellable();
+        let request = RemoveRequest {
+            paths: vec![spec("file.bin")],
+            files,
+        };
+        match gat_command::remove(&repo, request, &progress) {
+            Err(RemoveError::Acquisition(error)) => {
+                assert_eq!(*error.kind(), RepoSnapshotErrorKind::Cancelled);
+            }
+            result => panic!("expected a cancelled removal, got {result:?}"),
+        }
+    }
+    let (repo, progress) = cancellable();
+    let request = MoveRequest {
+        src: GatPath::parse_canonical("file.bin").unwrap(),
+        dst: GatPath::parse_canonical("moved.bin").unwrap(),
+        force: false,
+    };
+    match gat_command::move_path(&repo, request, &progress) {
+        Err(MoveError::Acquisition(error)) => {
+            assert_eq!(*error.kind(), RepoSnapshotErrorKind::Cancelled);
+        }
+        result => panic!("expected a cancelled move, got {result:?}"),
+    }
+
+    assert_eq!(std::fs::read(tmp.path().join("gat.lock")).unwrap(), lock);
+    assert_eq!(
+        std::fs::read(tmp.path().join("file.bin")).unwrap(),
+        b"payload"
+    );
+    assert!(!tmp.path().join("moved.bin").exists());
 }
 
 fn remove_file(repo: &Repository, path: &str, files: RemovedFiles) -> Result<(), RemoveError> {

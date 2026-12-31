@@ -118,8 +118,9 @@ Remote history:
       --all-history
           Walk every commit-bearing ref and its ancestors
 
-          Includes refs beyond branches and tags. Use `--depth` to limit the
-          walk. Conflicts with other tip selectors.
+          Includes refs beyond branches and tags, every stash, and the HEAD of
+          each worktree. Use `--depth` to limit the walk. Conflicts with other
+          tip selectors.
 
       --ancestors
           Walk all ancestors of each selected tip (default tip is HEAD)

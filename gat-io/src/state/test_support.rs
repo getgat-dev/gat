@@ -14,6 +14,7 @@ thread_local! {
     static DESIRED_ROWS_CALLS: Cell<usize> = const { Cell::new(0) };
     static DESIRED_SHARD_CALLS: Cell<usize> = const { Cell::new(0) };
     static CANDIDATE_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
+    static WALKED_PATHS: Cell<usize> = const { Cell::new(0) };
     static EXISTING_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
     static REMOVE_PATHS_CALLS: Cell<usize> = const { Cell::new(0) };
     static SCOPED_SHARD_IDENTITIES_CALLS: Cell<usize> = const { Cell::new(0) };
@@ -107,6 +108,10 @@ pub fn record_candidate_row_visited() {
     CANDIDATE_ROWS_VISITED.with(|c| c.set(c.get() + 1));
 }
 
+pub fn record_walked_path() {
+    WALKED_PATHS.with(|c| c.set(c.get() + 1));
+}
+
 /// Count rows examined during directory conflict checks. A single
 /// SQL statement can still read the entire desired mirror.
 pub fn record_existing_row_visited() {
@@ -171,6 +176,8 @@ pub struct Snapshot {
     pub candidate_rows: usize,
     /// Indexed rows examined for directory conflicts.
     pub conflict_rows: usize,
+    /// Desired paths lent to a walk that can skip directories.
+    pub walked_paths: usize,
 }
 
 #[must_use]
@@ -181,5 +188,6 @@ pub fn snapshot() -> Snapshot {
         shard_queries: DESIRED_SHARD_CALLS.with(Cell::get),
         candidate_rows: CANDIDATE_ROWS_VISITED.with(Cell::get),
         conflict_rows: EXISTING_ROWS_VISITED.with(Cell::get),
+        walked_paths: WALKED_PATHS.with(Cell::get),
     }
 }

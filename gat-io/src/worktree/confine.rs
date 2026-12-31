@@ -125,15 +125,68 @@ pub(super) fn confine_read(root: &Path, path: &GatPath) -> PathResult<PathBuf> {
     Ok(dest)
 }
 
+/// Whether `rel` names something Gat or Git owns: a reserved name at the
+/// root, or a Git directory at any depth.
 pub(crate) fn is_infrastructure_path(rel: &str) -> bool {
-    // A lock created on a case-sensitive filesystem must also be safe
-    // to materialize on a case-insensitive one.
-    let mut components = rel.split('/');
-    let root = components.next().unwrap_or_default();
-    crate::repository_layout::RESERVED_ROOT_NAMES
+    let root = rel.split('/').next().unwrap_or_default();
+    resolves_to_any(root, &crate::repository_layout::RESERVED_ROOT_NAMES)
+        || enters_git_directory(rel)
+}
+
+/// Whether any component of `rel` is a Git directory's name.
+pub(crate) fn enters_git_directory(rel: &str) -> bool {
+    rel.split('/').any(is_git_directory_name)
+}
+
+/// Whether some filesystem resolves `name` to `.git`.
+pub(crate) fn is_git_directory_name(name: &str) -> bool {
+    resolves_to_any(name, &[".git"])
+}
+
+/// Whether some filesystem resolves `name` to one of `reserved`. Case is
+/// ignored almost everywhere; NTFS also accepts a stream suffix, trailing
+/// dots and spaces, and a generated short name; HFS+ ignores some code
+/// points, and Apple's filesystems equate the Kelvin sign with `k`. Every
+/// host rejects all of them, because the lock and the volume can come from
+/// elsewhere.
+fn resolves_to_any(name: &str, reserved: &[&str]) -> bool {
+    // Every reserved name starts with `.` or `g`, and its short name with
+    // `g`. Locks are checked row by row, so other names must stay cheap.
+    if !name.starts_with(|first: char| matches!(first, '.' | 'g' | 'G') || !first.is_ascii()) {
+        return false;
+    }
+    let name: String = name
+        .chars()
+        .take_while(|&c| c != ':')
+        .filter(|c| {
+            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                | '\u{206a}'..='\u{206f}' | '\u{feff}')
+        })
+        .map(|c| if c == '\u{212a}' { 'k' } else { c })
+        .collect();
+    let name = name.trim_end_matches(['.', ' ']);
+    reserved
         .iter()
-        .any(|name| root.eq_ignore_ascii_case(name))
-        || components.any(|name| name.eq_ignore_ascii_case(".git"))
+        .any(|reserved| name.eq_ignore_ascii_case(reserved) || is_short_name(name, reserved))
+}
+
+/// Whether NTFS could generate `name` as the short name of `long`: six
+/// characters of the stem, or two and a hash once those are taken, then `~`,
+/// a digit, and three characters of the extension.
+fn is_short_name(name: &str, long: &str) -> bool {
+    let long = long.trim_start_matches('.');
+    let (long_stem, long_extension) = long.split_once('.').unwrap_or((long, ""));
+    let (stem, extension) = name.split_once('.').unwrap_or((name, ""));
+    let Some((stem, number)) = stem.split_once('~') else {
+        return false;
+    };
+    let hashed = stem.len() == 6
+        && stem.is_char_boundary(2)
+        && stem[..2].eq_ignore_ascii_case(&long_stem[..2])
+        && stem[2..].bytes().all(|byte| byte.is_ascii_hexdigit());
+    matches!(number.as_bytes(), [b'1'..=b'9'])
+        && (hashed || stem.eq_ignore_ascii_case(&long_stem[..long_stem.len().min(6)]))
+        && extension.eq_ignore_ascii_case(&long_extension[..long_extension.len().min(3)])
 }
 
 pub(super) fn reject_infrastructure_path(rel: &str) -> PathResult<()> {
@@ -295,5 +348,98 @@ mod tests {
         assert!(is_infrastructure_path("vendor/.git/config"));
         assert!(!is_infrastructure_path("vendor/.gitignore"));
         assert!(!is_infrastructure_path("gat.lock.backup"));
+    }
+
+    #[test]
+    fn every_filesystem_alias_of_a_git_directory_is_reserved() {
+        for alias in [
+            "git~1",
+            "GIT~1",
+            ".git.",
+            ".git ",
+            ".git. .",
+            ".git::$INDEX_ALLOCATION",
+            "git~1:stream",
+            ".g\u{200c}it",
+            "\u{feff}.GIT",
+        ] {
+            for path in [
+                format!("{alias}/hooks/post-merge"),
+                format!("vendor/{alias}/config"),
+                format!("vendor/{alias}"),
+            ] {
+                assert!(is_infrastructure_path(&path), "{path:?}");
+            }
+        }
+        for ordinary in [
+            "git",
+            "git~",
+            "git~10",
+            "git~1.txt",
+            "github~1",
+            ".gitattributes",
+            ".git-old/config",
+            ".github/file",
+            "g\u{200c}it",
+            "data/CON",
+            "a:b.txt",
+        ] {
+            assert!(!is_infrastructure_path(ordinary), "{ordinary:?}");
+        }
+    }
+
+    #[test]
+    fn every_filesystem_alias_of_a_reserved_root_name_is_reserved_at_the_root() {
+        for name in crate::repository_layout::RESERVED_ROOT_NAMES {
+            let (first, rest) = name.split_at(2);
+            for alias in [
+                name.to_uppercase(),
+                format!("{name}."),
+                format!("{name} . "),
+                format!("{name}::$INDEX_ALLOCATION"),
+                format!("{first}\u{200c}{rest}"),
+                format!("\u{feff}{name}"),
+            ] {
+                assert!(is_infrastructure_path(&alias), "{alias:?}");
+                assert!(is_infrastructure_path(&format!("{alias}/gat.yaml")));
+            }
+        }
+        for alias in [
+            "gat~1/gat.yaml",
+            "GAT~2",
+            "ga1f0e~1",
+            "GAT~1.LOC",
+            "gat~1.yam",
+            "GITIGN~1",
+            "gi7eba~1",
+            "gatign~1",
+            "gat.loc\u{212a}",
+        ] {
+            assert!(is_infrastructure_path(alias), "{alias:?}");
+        }
+        for ordinary in [
+            "gat",
+            "gat~1.txt",
+            "gat.lock.backup",
+            "gat.yml",
+            ".gatx",
+            "genome/gat~1",
+            "data/.gat.",
+            "g\u{e9}t~1",
+            "g\u{20ac}ab~1",
+        ] {
+            assert!(!is_infrastructure_path(ordinary), "{ordinary:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_of_a_reserved_name_is_never_a_materialization_target() {
+        let root = tempfile::tempdir().unwrap();
+        for alias in ["git~1/hooks/post-merge", ".gat./gat.yaml", "gat~1.yam"] {
+            assert!(matches!(
+                confine_mutation(root.path(), &path(alias)),
+                Err(WorktreePathError::ForbiddenInfrastructurePath { .. })
+            ));
+        }
     }
 }

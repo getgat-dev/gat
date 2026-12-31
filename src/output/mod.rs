@@ -16,6 +16,7 @@ pub mod progress;
 mod records;
 pub mod render;
 mod rows;
+mod standard_stream;
 pub(crate) mod sync_summary;
 mod system;
 mod terminal;
@@ -24,6 +25,7 @@ mod writer;
 
 pub use layout::{OutputLayout, ReportPaths};
 pub use records::{FileListing, RecordFormat};
+pub use standard_stream::StandardStream;
 pub use writer::{Output, Stream, WriteFailure};
 
 pub(crate) use terminal::CLAP_STYLES;

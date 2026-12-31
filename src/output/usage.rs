@@ -171,14 +171,21 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
     error
 }
 
-/// A misplaced argument can be a remote URL with credentials. Redact it, but
-/// keep the option name of a `--flag=URL` argument.
+/// Whether `text` has the punctuation of a URL or of userinfo beside a host.
+/// This includes scp-like locations and URLs missing a slash, but not a file
+/// name such as `icon@2x.png`.
+fn may_carry_credentials(text: &str) -> bool {
+    text.contains("://") || (text.contains('@') && text.contains(':'))
+}
+
+/// A misplaced argument can be a remote location with credentials. Redact it,
+/// but keep the option name of a `--flag=URL` argument.
 fn safe_argument(raw: &str) -> Cow<'_, str> {
-    if !raw.contains("://") {
+    if !may_carry_credentials(raw) {
         return sanitize_line(raw);
     }
     let shown = match raw.split_once('=') {
-        Some((flag, url)) if flag.starts_with('-') && !flag.contains("://") => {
+        Some((flag, url)) if flag.starts_with('-') && !may_carry_credentials(flag) => {
             format!("{flag}={}", display_url(url))
         }
         _ => display_url(raw),
@@ -385,6 +392,19 @@ mod tests {
                 !text.contains("SENTINEL") && !text.contains("KEY"),
                 "{args:?}: {text}"
             );
+        }
+        for (argument, shown) in [
+            ("KEY:SENTINEL@host:repo", "<unparseable-url-redacted>"),
+            ("KEY:SENTINEL@host", "<unparseable-url-redacted>"),
+            ("SENTINEL@host:repo", "host:repo"),
+            ("https:/KEY:SENTINEL@host/x", "<unparseable-url-redacted>"),
+            ("https:KEY:SENTINEL@host/x", "<unparseable-url-redacted>"),
+            ("--KEY:SENTINEL@host?x=1", "<unparseable-url-redacted>"),
+            ("icon@2x.png", "icon@2x.png"),
+        ] {
+            assert_eq!(safe_argument(argument), shown);
+            let text = strip_ansi(&render_at(&["ls-files", argument], Stream::Stderr, 200));
+            assert!(!text.contains("SENTINEL"), "{text}");
         }
         let text = strip_ansi(&render_at(
             &["remote", "update", "origin", URL],

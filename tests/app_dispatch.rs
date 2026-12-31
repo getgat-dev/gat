@@ -498,10 +498,7 @@ fn status_rejects_an_explicitly_empty_remote_name() {
     let Err(error) = app::run(parse(&["status", "--remote", ""]), &context, &NoopProgress) else {
         panic!("an empty remote name must be rejected");
     };
-    assert_eq!(
-        error.diagnostic().code(),
-        gat::error::ErrorCode::RemoteNotFound
-    );
+    assert_eq!(error.diagnostic().summary(), "Unknown remote");
 }
 
 /// A stable command like `gat status` carries no lifecycle notices.

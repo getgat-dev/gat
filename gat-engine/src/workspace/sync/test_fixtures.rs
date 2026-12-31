@@ -111,13 +111,14 @@ pub(crate) fn preview_with_limits(
     limits: crate::limits::ExecutionLimits,
 ) -> Result<SyncOutcome> {
     let config = repo.load_config().expect("load test repository config");
-    PreviewState::open(repo, None)?.plan(
+    let preview = PreviewState::open(repo, None)?.plan(
         &config,
         &repo.resolved_cache_root_from(&config),
         &limits,
         opts,
         None,
-    )
+    )?;
+    Ok(preview.outcome)
 }
 
 pub(super) fn sync_or_preview(

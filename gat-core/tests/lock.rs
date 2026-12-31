@@ -39,61 +39,6 @@ fn typed_upsert_replaces_an_existing_path() {
 }
 
 #[test]
-fn bulk_upsert_preserves_last_write_semantics_without_repeated_scans() {
-    let mut lock = Lock {
-        entries: vec![entry("existing.bin", 'a')],
-    };
-    lock.upsert_many([
-        entry("new.bin", 'b'),
-        entry("existing.bin", 'c'),
-        entry("new.bin", 'd'),
-    ]);
-
-    assert_eq!(
-        lock.entries,
-        vec![entry("existing.bin", 'c'), entry("new.bin", 'd')]
-    );
-}
-
-#[test]
-fn every_short_batch_matches_sequential_updates() {
-    // Exercise repeated replacements, new paths, and their insertion order.
-    let keys = ["first", "new-z", "last", "new-a"];
-    for mut combination in 0..keys.len().pow(4) {
-        let mut batched = Lock {
-            entries: vec![entry("first", 'a'), entry("last", 'b')],
-        };
-        let mut sequential = batched.clone();
-        let updates = ['c', 'd', 'e', 'f'].map(|digit| {
-            let key = keys[combination % keys.len()];
-            combination /= keys.len();
-            sequential.upsert(path(key), oid(digit));
-            entry(key, digit)
-        });
-        batched.upsert_many(updates);
-        assert_eq!(batched, sequential);
-    }
-}
-
-#[test]
-fn bulk_upsert_handles_empty_and_single_entry_batches() {
-    let mut lock = Lock {
-        entries: vec![entry("first.bin", 'a'), entry("second.bin", 'b')],
-    };
-    lock.upsert_many([]);
-    lock.upsert_many([entry("first.bin", 'c')]);
-    lock.upsert_many([entry("added.bin", 'd')]);
-    assert_eq!(
-        lock.entries,
-        vec![
-            entry("first.bin", 'c'),
-            entry("second.bin", 'b'),
-            entry("added.bin", 'd'),
-        ]
-    );
-}
-
-#[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",

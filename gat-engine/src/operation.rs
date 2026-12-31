@@ -7,10 +7,18 @@
 use super::operation_config::OperationConfig;
 use super::session::Session;
 use crate::desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
-use crate::repository::Repository;
+use crate::repository::{ConfigRevisions, Repository};
 use gat_core::lock::CanonicalDesiredIdentity;
-use gat_core::progress::{ProgressActivity, ProgressHandle};
+use gat_core::progress::{ProgressActivity, ProgressHandle, ProgressReporter};
 use gat_io::{LockStore, RepoLock, StateStore};
+
+/// Which `gat.lock` generation an operation acts on.
+enum Generation {
+    /// None was read yet. The first locked step adopts the live one, if the
+    /// configuration read from these documents is still current.
+    Unobserved(ConfigRevisions),
+    Captured(CanonicalDesiredIdentity),
+}
 
 /// One operation's repository reference, captured configuration and desired
 /// generation, and mutable session, owned together so that a caller can never
@@ -21,7 +29,7 @@ use gat_io::{LockStore, RepoLock, StateStore};
 pub struct Operation<'repo> {
     repo: &'repo Repository,
     config: OperationConfig,
-    desired: CanonicalDesiredIdentity,
+    generation: Generation,
     session: Session,
 }
 
@@ -98,18 +106,53 @@ impl<'repo> Operation<'repo> {
         Self {
             repo,
             config,
-            desired,
+            generation: Generation::Captured(desired),
             session,
         }
+    }
+
+    /// Completes an interrupted mount change and captures the configuration,
+    /// but leaves `gat.lock` to the first step that changes something. A
+    /// command that only reconciles thus observes the lock once. One that
+    /// selects from it needs a [`crate::DesiredOperation`].
+    ///
+    /// # Errors
+    /// Fails if the repository lock, mount recovery or configuration fails.
+    pub fn acquire(
+        repo: &'repo Repository,
+        progress: &dyn ProgressReporter,
+    ) -> Result<Self, crate::RepoSnapshotError> {
+        let (_guard, pinned) = crate::repo_snapshot::lock_and_pin_config(repo, progress)?;
+        let config = OperationConfig::compile(repo, pinned.effective)?;
+        let session = Session::new(repo, config.config());
+        Ok(Self {
+            repo,
+            config,
+            generation: Generation::Unobserved(pinned.revisions),
+            session,
+        })
     }
 
     pub const fn repo(&self) -> &'repo Repository {
         self.repo
     }
 
-    /// The `gat.lock` generation this operation selects from.
-    pub(crate) const fn desired_identity(&self) -> CanonicalDesiredIdentity {
-        self.desired
+    /// The `gat.lock` generation this operation acts on, once observed.
+    pub(crate) const fn desired_identity(&self) -> Option<CanonicalDesiredIdentity> {
+        match self.generation {
+            Generation::Unobserved(_) => None,
+            Generation::Captured(identity) => Some(identity),
+        }
+    }
+
+    /// Before the first observation of `gat.lock`, checks that it belongs to
+    /// the captured configuration. The caller holds the repository lock.
+    fn confirm_configuration(&self) -> Result<(), crate::RepositoryError> {
+        if let Generation::Unobserved(revisions) = &self.generation {
+            self.repo.mounts().require_settled()?;
+            revisions.require_current(self.repo)?;
+        }
+        Ok(())
     }
 
     /// This operation's compiled effective path policy (mount ownership and
@@ -196,11 +239,11 @@ impl<'repo> Operation<'repo> {
     /// and still rejects every other change.
     ///
     /// Returns the new shard levels when a reshape happened. `on_reshape` runs
-    /// only after the mismatch and the captured generation are confirmed.
+    /// only after the mismatch is confirmed and what was captured still holds.
     ///
     /// # Errors
-    /// Returns [`DesiredRevisionError`] when the captured generation is stale
-    /// or the lock cannot be reshaped or observed.
+    /// Returns [`DesiredRevisionError`] when the captured generation or
+    /// configuration is stale or the lock cannot be reshaped or observed.
     pub fn reshape_lock_if_needed(
         &mut self,
         on_reshape: impl FnOnce(),
@@ -209,10 +252,13 @@ impl<'repo> Operation<'repo> {
         let Some(reshape) = LockStore::begin_repository_reshape(self.repo.layout(), target)? else {
             return Ok(None);
         };
-        self.repo.require_desired_identity(self.desired)?;
+        self.confirm_configuration()?;
+        if let Some(captured) = self.desired_identity() {
+            self.repo.require_desired_identity(captured)?;
+        }
         on_reshape();
         let completed = reshape.apply()?;
-        self.desired = self.repo.current_desired_identity()?;
+        self.generation = Generation::Captured(self.repo.current_desired_identity()?);
         drop(completed);
         Ok(Some(target))
     }
@@ -235,7 +281,11 @@ impl<'repo> Operation<'repo> {
     /// the captured generation, so the rows a pass reads are exactly the ones
     /// it was allowed to act on. A changed `gat.lock` is rejected before any
     /// working file or materialized state changes. The refreshed mirror stays:
-    /// it is derived data. The captured configuration needs no such check.
+    /// it is derived data.
+    ///
+    /// Without a captured generation this adopts the live one, once the
+    /// configuration is confirmed. Later passes compare with it and need not
+    /// check the configuration again.
     ///
     /// Reconciliation can recover objects into the cache, so this holds the
     /// cache first, as the lock order requires.
@@ -253,13 +303,18 @@ impl<'repo> Operation<'repo> {
             .repo
             .acquire_repository_lock()
             .map_err(DesiredRevisionError::from)?;
+        self.confirm_configuration()?;
         phase(ProgressActivity::LoadingMaterializedState);
         let mut store = StateStore::open(self.repo.layout())?;
         phase(ProgressActivity::LoadingTrackedState);
         let live = store.refresh_desired_state(self.repo.layout())?.identity();
-        if live != self.desired {
+        if self
+            .desired_identity()
+            .is_some_and(|captured| captured != live)
+        {
             return Err(DesiredRevisionError::from(StaleDesiredRevisionError).into());
         }
+        self.generation = Generation::Captured(live);
         Ok(MutationGuard {
             operation: self,
             store,
@@ -417,6 +472,82 @@ mod contract_tests {
             gat_io::lock_test_support::reshape_full_loads(),
             loads_before
         );
+    }
+
+    fn unobserved(repo: &Repo) -> Operation<'_> {
+        Operation::acquire(repo, &gat_core::progress::NoopProgress).unwrap()
+    }
+
+    #[test]
+    fn the_first_locked_step_adopts_the_live_lock_and_later_ones_hold_to_it() {
+        for reshape in [false, true] {
+            let (_tmp, repo) = tracked_repo();
+            let mut config = gat_core::config::Config::default();
+            config.lock.shard_levels = Some(LockShardLevels::new(u8::from(reshape)).unwrap());
+            repo.write_config_fixture(&config).unwrap();
+            let mut operation = unobserved(&repo);
+            let edited = Lock {
+                entries: vec![entry("a.bin", 1), entry("later.bin", 2)],
+            };
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                &edited,
+                LockShardLevels::FLAT,
+            )
+            .unwrap();
+
+            let reshaped = operation.reshape_lock_if_needed(|| {}).unwrap();
+            assert_eq!(reshaped.is_some(), reshape);
+            let guard = operation.mutate(None).unwrap();
+            assert_eq!(guard.store.load_desired_as_lock().unwrap(), edited);
+            drop(guard);
+
+            repo.publish_lock_fixture(&Lock::default()).unwrap();
+            assert_stale(&operation.mutate(None).map(drop).unwrap_err());
+        }
+    }
+
+    #[test]
+    fn the_first_locked_step_rejects_a_configuration_that_may_not_match_the_lock() {
+        type Change = fn(&Repo, &std::path::Path);
+        let edit: Change = |repo, _| {
+            let mut config = repo
+                .load_config_scoped(gat_core::config::ConfigScope::Project)
+                .unwrap();
+            config.sync.trust_state = Some(true);
+            repo.write_config_fixture(&config).unwrap();
+        };
+        // The journal alone marks a mount change as unfinished.
+        let mount: Change = |_, root| {
+            std::fs::write(root.join(".gat/mount-transaction.json"), "{}").unwrap();
+        };
+        for (change, expected) in [
+            (
+                edit,
+                crate::SyncMutationAuthorityFailureKind::ConfigurationChanged(
+                    gat_core::config::ConfigScope::Project,
+                ),
+            ),
+            (mount, crate::SyncMutationAuthorityFailureKind::MountPending),
+        ] {
+            let (tmp, repo) = tracked_repo();
+            let mut config = gat_core::config::Config::default();
+            config.lock.shard_levels = Some(LockShardLevels::new(1).unwrap());
+            repo.write_config_fixture(&config).unwrap();
+            let mut operation = unobserved(&repo);
+            change(&repo, tmp.path());
+
+            assert!(matches!(
+                operation.reshape_lock_if_needed(|| panic!("must not start")),
+                Err(crate::DesiredRevisionError::Configuration(_))
+            ));
+            let error = operation.mutate(None).map(drop).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                &crate::SyncErrorKind::MutationAuthority(expected)
+            );
+            assert!(tmp.path().join("gat.lock").is_file());
+        }
     }
 
     #[test]
@@ -604,7 +735,7 @@ mod contract_tests {
         .unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let refreshed = crate::test_support::refresh_desired_index(&repo, &mut store).unwrap();
-        assert_ne!(refreshed.identity(), operation.desired_identity());
+        assert_ne!(Some(refreshed.identity()), operation.desired_identity());
 
         let error = operation.mutate(None).map(drop).unwrap_err();
         assert_stale(&error);

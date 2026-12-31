@@ -71,7 +71,6 @@ mod tests {
         let mut config = Config::default();
         config.remotes.default = Some(origin.clone());
         for name in [&origin, &alternate] {
-            // hygiene-ok: synthetic URL used only to build an in-memory catalog; never dialed.
             config.remotes.by_name.insert(
                 name.clone(),
                 RemoteConfig::from("s3://bucket/models".to_string()),
@@ -98,7 +97,7 @@ mod tests {
         for path in paths {
             let resolved = routes.resolve::<RepairError>(path).unwrap();
             assert_eq!(catalog.remote_name(resolved.id()).unwrap(), origin);
-            assert_eq!(policy.route_name(&resolved).unwrap(), None);
+            assert_eq!(policy.route(&resolved).unwrap(), None);
         }
         assert_eq!(gat_engine::test_support::remote_route_resolutions(), before);
 
@@ -112,7 +111,6 @@ mod tests {
     #[test]
     fn a_path_without_an_override_route_or_default_is_a_missing_remote() {
         let mut config = Config::default();
-        // hygiene-ok: synthetic URL used only to build an in-memory catalog; never dialed.
         config.remotes.by_name.insert(
             RemoteName::from("origin"),
             RemoteConfig::from("s3://bucket/models".to_string()),

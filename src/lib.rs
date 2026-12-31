@@ -8,6 +8,11 @@
 //! The production library surface is the application/presentation shell.
 //! Semantic values are imported from `gat-core` directly.
 
+#![deny(
+    clippy::print_stderr,
+    reason = "diagnostics go through the output renderer"
+)]
+
 pub mod app;
 pub mod cli;
 pub mod error;

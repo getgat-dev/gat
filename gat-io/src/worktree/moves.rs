@@ -131,6 +131,15 @@ pub(super) fn move_path(
             _ => src != dst,
         }
     };
+    let failed = |source| MovePathError::Rename {
+        src: src.to_string(),
+        dst: dst.to_string(),
+        source,
+    };
+    // Without a source, neither create directories nor disturb the destination.
+    if entry_kind(&full_src, src)? == EntryKind::Missing {
+        return Err(failed(std::io::ErrorKind::NotFound.into()));
+    }
     let parent = full_dst.parent().expect("repository-relative destination");
     std::fs::create_dir_all(parent).map_err(|source| MovePathError::CreateParent {
         path: dst.to_string(),
@@ -172,11 +181,7 @@ pub(super) fn move_path(
         if let Some(backup) = pending.backup.take() {
             restore_move_destination(backup, &full_dst)?;
         }
-        return Err(MovePathError::Rename {
-            src: src.to_string(),
-            dst: dst.to_string(),
-            source,
-        });
+        return Err(failed(source));
     }
     Ok(pending)
 }
@@ -367,17 +372,31 @@ mod tests {
 
     #[test]
     fn failed_move_restores_destination_before_returning() {
-        let (temp, src, dst) = move_fixture();
-        std::fs::remove_file(temp.path().join("source")).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("source")).unwrap();
+        std::fs::write(temp.path().join("source/inner"), b"destination bytes").unwrap();
+        // A directory cannot move into itself, which only the rename detects.
         assert!(matches!(
-            move_path(temp.path(), &src, &dst, true),
+            move_path(temp.path(), &path("source"), &path("source/inner"), true),
             Err(MovePathError::Rename { .. })
         ));
+        assert_eq!(names(temp.path()), ["source"]);
+        assert_eq!(names(&temp.path().join("source")), ["inner"]);
         assert_eq!(
-            std::fs::read(temp.path().join("destination")).unwrap(),
+            std::fs::read(temp.path().join("source/inner")).unwrap(),
             b"destination bytes"
         );
-        assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn moving_a_missing_source_creates_no_directories() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(matches!(
+            move_path(temp.path(), &path("gone"), &path("new/deep/gone"), false),
+            Err(MovePathError::Rename { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(names(temp.path()).is_empty());
     }
 
     #[test]

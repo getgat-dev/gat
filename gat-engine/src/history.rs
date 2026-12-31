@@ -3,7 +3,7 @@
 //! Selection and result values remain semantic, while repository opening,
 //! revision resolution, traversal, and object reads stay in `gat-io`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gat_core::git::GitTimestamp;
 use gat_core::history::HistorySelection;
@@ -78,6 +78,12 @@ impl Repository {
     fn history_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
         gat_io::GitReader::open(self.layout())
             .map_err(|error| HistoryError(gat_io::GitHistoryError::from(error)))
+    }
+
+    pub(crate) fn other_worktrees(&self) -> Result<Vec<PathBuf>, HistoryError> {
+        self.history_reader()?
+            .other_worktrees()
+            .map_err(HistoryError)
     }
 
     /// Lend each distinct lock file or shard once, after complete validation.

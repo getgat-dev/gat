@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
 use gat_core::cache_location::CacheLocation;
@@ -50,9 +51,10 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
         let second_repo = repository(second.path());
         let second_oid = track(&second_repo, second.path(), "second.bin", b"second");
         commit_all(second.path(), "second");
+        let unseen = track(&second_repo, second.path(), "unseen.bin", b"unseen");
         let remote = remote_name.as_ref().map(|_| remote_for(&repo));
         // Reuse the repository history, restoring the swept inventory before
-        // each selection so every mode starts with the same five objects.
+        // each selection so every mode starts with the same six objects.
         for mode in ["no-history", "tips", "all-history"] {
             let full_history = mode == "all-history";
             for (oid, bytes) in [
@@ -61,6 +63,7 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                 (tip, b"tip"),
                 (uncommitted, b"uncommitted"),
                 (second_oid, b"second"),
+                (unseen, b"unseen"),
             ] {
                 if let Some(remote) = &remote {
                     remote.write(&object_key_oid(&oid), bytes).unwrap();
@@ -104,8 +107,9 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                 (current_oid, true),
                 (old, full_history),
                 (tip, true),
-                (uncommitted, false),
+                (uncommitted, true),
                 (second_oid, true),
+                (unseen, false),
             ] {
                 let present = if let Some(remote) = &remote {
                     remote.exists(&object_key_oid(&oid)).unwrap()
@@ -197,7 +201,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         assert_eq!(report.decision(), GcDecision::ProtectUncertain);
         assert_eq!(
             report.incomplete_repositories,
-            [GcRepositoryFailureKind::CloneFailed]
+            [GcRepositoryFailureKind::Unavailable]
         );
         options.dry_run = false;
         let error = repo.garbage_collect(&options, &NoopProgress).unwrap_err();
@@ -218,7 +222,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         assert_eq!(report.decision(), GcDecision::DeleteUncertain);
         assert_eq!(
             report.incomplete_repositories,
-            [GcRepositoryFailureKind::CloneFailed]
+            [GcRepositoryFailureKind::Unavailable]
         );
     }
 }
@@ -474,6 +478,188 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
 
     assert!(cache_root(&repo).presence().contains(&branch_oid));
     assert!(cache_root(&repo).presence().contains(&custom_oid));
+}
+
+/// Every file below `dir` with its contents.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(self::files(&path));
+        } else {
+            let contents = std::fs::read(&path).unwrap();
+            files.insert(path, contents);
+        }
+    }
+    files
+}
+
+#[test]
+fn default_history_keeps_snapshots_that_no_branch_reaches() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let repo = repository(root);
+    use_shared_cache(&repo, shared.path());
+    commit_all(root, "configure");
+    let mut kept = Vec::new();
+
+    let base = head(root);
+    kept.push(track(&repo, root, "tracking.bin", b"tracking"));
+    commit_all(root, "remote-tracking branch only");
+    git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(root, &["reset", "-q", "--hard", &base]);
+
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("linked");
+    let path = linked.to_str().unwrap();
+    git(root, &["worktree", "add", "-q", "--detach", path]);
+    let linked_repo = repository(&linked);
+    for (checkout, checkout_root) in [(&repo, root), (&linked_repo, linked.as_path())] {
+        git(checkout_root, &["checkout", "-q", "--detach"]);
+        let name = if checkout_root == root {
+            "main"
+        } else {
+            "linked"
+        };
+        kept.push(track(checkout, checkout_root, "old.bin", name.as_bytes()));
+        commit_all(checkout_root, "detached");
+        untrack(checkout, checkout_root, "old.bin");
+        commit_all(checkout_root, "detached tip");
+    }
+
+    for name in ["first.bin", "second.bin"] {
+        kept.push(track(&repo, root, name, name.as_bytes()));
+        git(root, &["stash", "-q", "--include-untracked"]);
+    }
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let history = HistorySelection::conservative_default();
+    let before = files(&root.join(".git"));
+    for (repo, repositories) in [(&repo, &[][..]), (&collector_repo, &peers)] {
+        let (orphan, _) = cache_root(repo)
+            .writer()
+            .ingest(std::io::Cursor::new(b"orphan"))
+            .unwrap();
+        let report = repo
+            .garbage_collect(
+                &GcOptions {
+                    repositories,
+                    dry_run: false,
+                    unsafe_override: false,
+                    remote: None,
+                    history: Some(&history),
+                },
+                &NoopProgress,
+            )
+            .unwrap();
+        assert_eq!(report.deleted(), 1);
+        let present = cache_root(repo).presence();
+        assert!(!present.contains(&orphan.oid));
+        for oid in &kept {
+            assert!(present.contains(oid), "{oid} was deleted");
+        }
+    }
+    assert!(
+        before == files(&root.join(".git")),
+        "collection wrote to Git"
+    );
+}
+
+#[test]
+fn working_locks_of_every_local_worktree_are_kept_or_stop_the_collection() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "configure");
+    let linked_parent = tempfile::tempdir().unwrap();
+    let add = |name: &str| {
+        let path = linked_parent.path().join(name);
+        let text = path.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "--detach", text]);
+        path
+    };
+    let (linked, _without_lock, gone) = (add("linked"), add("without-lock"), add("gone"));
+    let gone_repo = repository(&gone);
+    let committed = track(&gone_repo, &gone, "committed.bin", b"committed");
+    commit_all(&gone, "reachable from a worktree HEAD only");
+    std::fs::rename(&gone, linked_parent.path().join("moved")).unwrap();
+    let linked_repo = repository(&linked);
+    let kept = [
+        track(&main, root, "main.bin", b"main"),
+        track(&linked_repo, &linked, "linked.bin", b"linked"),
+        committed,
+    ];
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let history = HistorySelection::conservative_default();
+    let gc = |repo: &Repository, repositories, history| {
+        repo.garbage_collect(
+            &GcOptions {
+                repositories,
+                dry_run: false,
+                unsafe_override: false,
+                remote: None,
+                history,
+            },
+            &NoopProgress,
+        )
+    };
+    let collections = [
+        (&main, &[][..]),
+        (&linked_repo, &[][..]),
+        (&collector_repo, &peers[..]),
+    ];
+    let before = (files(root), files(linked_parent.path()));
+    for (repo, repositories) in collections {
+        assert_eq!(gc(repo, repositories, Some(&history)).unwrap().deleted(), 0);
+    }
+    assert!(
+        before == (files(root), files(linked_parent.path())),
+        "gc wrote to a worktree"
+    );
+
+    for (broken, others) in [
+        (linked.as_path(), [collections[0], collections[2]]),
+        (root, [collections[1], collections[2]]),
+    ] {
+        let lock = broken.join("gat.lock");
+        let valid = std::fs::read(&lock).unwrap();
+        std::fs::write(&lock, "<<<<<<< ours\n").unwrap();
+        for (repo, repositories) in others {
+            match gc(repo, repositories, None).unwrap_err() {
+                GcError::WorktreeLock(error) => {
+                    assert!(repositories.is_empty());
+                    assert_eq!(
+                        error.root.canonicalize().unwrap(),
+                        broken.canonicalize().unwrap()
+                    );
+                }
+                GcError::IncompleteKeepSet { issues, .. } => {
+                    assert!(!repositories.is_empty());
+                    assert_eq!(issues[0].kind(), GcRepositoryFailureKind::Inspection);
+                }
+                error => panic!("unexpected failure: {error:?}"),
+            }
+        }
+        std::fs::write(&lock, valid).unwrap();
+    }
+    let present = cache_root(&main).presence();
+    assert!(kept.iter().all(|oid| present.contains(oid)));
+
+    // Without history, only the working locks count.
+    assert_eq!(gc(&linked_repo, &[], None).unwrap().deleted(), 1);
+    let present = cache_root(&main).presence();
+    assert_eq!(kept.map(|oid| present.contains(&oid)), [true, true, false]);
 }
 
 #[test]

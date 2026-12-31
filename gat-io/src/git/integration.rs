@@ -283,13 +283,15 @@ impl GitIntegration {
     pub fn uninstall_merge_driver(&self) -> Result<GitIntegrationStatus, GitIntegrationError> {
         let path = self.common_dir.join("config");
         mutate_config(&path, |file| {
-            if file
+            let mut status = GitIntegrationStatus::Unchanged;
+            // Git merges repeated sections, and each call removes only one.
+            while file
                 .remove_section("merge", Some("gat-lock".into()))
-                .is_none()
+                .is_some()
             {
-                return Ok(GitIntegrationStatus::Unchanged);
+                status = GitIntegrationStatus::Changed;
             }
-            Ok(GitIntegrationStatus::Changed)
+            Ok(status)
         })
     }
 
@@ -664,6 +666,24 @@ mod error_tests {
             assert_eq!(mutate(&integration).unwrap(), expected);
             assert!(!lock_path.exists());
         }
+    }
+
+    #[test]
+    fn uninstalling_the_merge_driver_removes_every_section_that_names_it() {
+        let temp = test_support_git::empty_git_repo();
+        let integration = GitIntegration::open(&RepositoryLayout::at(temp.path().into())).unwrap();
+        let config = temp.path().join(".git/config");
+        let section = "[merge \"gat-lock\"]\n\tdriver = gat merge-driver %O %A %B\n";
+        std::fs::write(&config, format!("{section}[user]\n\tname = Me\n{section}")).unwrap();
+
+        assert_eq!(
+            integration.uninstall_merge_driver().unwrap(),
+            GitIntegrationStatus::Changed
+        );
+        assert_eq!(
+            std::fs::read_to_string(&config).unwrap(),
+            "[user]\n\tname = Me\n"
+        );
     }
 
     #[test]

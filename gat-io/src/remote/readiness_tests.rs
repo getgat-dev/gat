@@ -144,6 +144,23 @@ async fn retries_do_not_restart_readiness_deadline() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
+/// An unreachable remote stays distinguishable from one that rejects requests
+/// after the last retry.
+#[tokio::test(start_paused = true)]
+async fn an_unreachable_remote_is_unavailable_once_retries_are_exhausted() {
+    let (client, calls, _) = client(Mode::Retry);
+    let error = client.check(Duration::from_secs(60)).await.unwrap_err();
+    assert!(matches!(
+        error,
+        RemoteError::Unavailable {
+            reason: RemoteUnavailability::Transient,
+            ..
+        }
+    ));
+    assert!(!format!("{error:?} {error}").contains("SYNTHETIC-SECRET"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1 + REMOTE_RETRY_MAX_TIMES);
+}
+
 #[tokio::test(start_paused = true)]
 async fn cancelling_internal_lister_releases_http_body_permit() {
     let (client, calls, requests) = client(Mode::PendingBody);
@@ -190,7 +207,8 @@ async fn queued_requests_do_not_spend_their_io_deadline() {
 }
 
 /// A request that hangs before or during its response is abandoned at its own
-/// deadline and repeated a bounded number of times.
+/// deadline and repeated a bounded number of times. The remote then counts as
+/// unreachable.
 #[tokio::test(start_paused = true)]
 async fn started_requests_time_out_and_retry_with_a_fresh_deadline() {
     let io_timeout = gat_core::settings::NetworkOptions::default()
@@ -201,7 +219,13 @@ async fn started_requests_time_out_and_retry_with_a_fresh_deadline() {
         let (client, calls, budget) = client(mode);
         let started = tokio::time::Instant::now();
         let error = client.check(100 * io_timeout).await.unwrap_err();
-        assert!(!matches!(error, RemoteError::ReadinessTimedOut { .. }));
+        assert!(matches!(
+            error,
+            RemoteError::Unavailable {
+                reason: RemoteUnavailability::Transient,
+                ..
+            }
+        ));
         assert_eq!(calls.load(Ordering::SeqCst), attempts);
         assert!(started.elapsed() >= io_timeout * u32::try_from(attempts).unwrap());
         assert_eq!(budget.http_semaphore.semaphore.available_permits(), 1);

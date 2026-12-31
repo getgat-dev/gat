@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::RemoteError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_command::RemoteError;
@@ -13,19 +13,16 @@ impl From<RemoteError> for Failure {
                 Self::new(diagnostic)
             }
             RemoteError::DefaultWouldDangle { name, chosen_in } => Self::new(
-                Diagnostic::new(
-                    ErrorCode::InvalidConfig,
-                    "Removal would leave the default remote undefined",
-                )
-                .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(super::default_removal_hint(
-                    "gat remote default --unset",
-                    chosen_in,
-                )),
+                Diagnostic::new("Removal would leave the default remote undefined")
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(super::default_removal_hint(
+                        "gat remote default --unset",
+                        chosen_in,
+                    )),
             ),
             RemoteError::Scope(source) => source.into(),
             RemoteError::ReservedName { name } => Self::new(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Reserved remote name")
+                Diagnostic::new("Reserved remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint("Choose a different name."),
             ),
@@ -33,7 +30,7 @@ impl From<RemoteError> for Failure {
                 super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
             RemoteError::DuplicateRemote { name } => Self::new(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate remote name")
+                Diagnostic::new("Duplicate remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::use_hint(
                         "gat remote update <name> --url <url>",
@@ -47,7 +44,7 @@ impl From<RemoteError> for Failure {
 
 #[cfg(test)]
 mod tests {
-    use crate::error::{ErrorCode, Failure};
+    use crate::error::Failure;
     use gat_core::endpoint::RemoteUrlTemplate;
 
     #[test]
@@ -60,7 +57,7 @@ mod tests {
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::RemoteInvalid);
+        assert_eq!(failure.diagnostic().summary(), "Unsupported remote scheme");
         assert!(failure.diagnostic().subject().is_some_and(
             |subject| subject.contains("token=") && !subject.contains("SYNTHETIC-SECRET")
         ));
@@ -77,7 +74,6 @@ mod tests {
             .unwrap_err();
         let failure: Failure = gat_command::RemoteError::ValidateUrl(source).into();
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
         assert_eq!(
             failure.diagnostic().summary(),
             "Invalid `${...}` interpolation"
@@ -96,7 +92,10 @@ mod tests {
         let error = gat_command::RemoteError::ValidateUrl(validation);
         let failure: Failure = error.into();
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::RemoteInvalid);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Invalid remote configuration"
+        );
         assert!(
             failure
                 .diagnostic()
@@ -108,7 +107,6 @@ mod tests {
 
     #[test]
     fn backend_failure_renders_original_azure_template_and_hides_source() {
-        // hygiene-ok: synthetic template for error mapping; no backend is opened.
         let template = "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net&sas_token=${SAS_TOKEN}&token=literal-secret";
         let validation = gat_engine::test_support::remote_url_validation_error_for_test(
             template,

@@ -3,8 +3,7 @@
 //! user-supplied globs: `gat mount add`'s `--include`/`--exclude`, and
 //! the shared `selections.<name>.include`/`selections.<name>.exclude` defaults.
 
-use crate::lexical_path::LexicalPathError;
-use crate::lexical_path::normalize_lexical;
+use crate::lexical_path::{GatPath, LexicalPathError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, thiserror::Error)]
 pub enum GlobError {
     /// The pattern fails Gat's lexical path rules (rooted, contains `..`,
-    /// non-UTF-8, ...), checked before glob syntax is even considered.
+    /// names the root, ...), checked before glob syntax is even considered.
     #[error("`{pattern}` is not a valid path pattern")]
     InvalidLexicalSyntax {
         pattern: String,
@@ -113,24 +112,17 @@ impl GatGlobPattern {
     /// Normalize the pattern and compile its wildcard matcher when needed.
     pub fn parse(pattern: &str) -> Result<Self> {
         let normalized =
-            normalize_lexical(pattern).map_err(|source| GlobError::InvalidLexicalSyntax {
+            GatPath::normalize(pattern).map_err(|source| GlobError::InvalidLexicalSyntax {
                 pattern: pattern.to_string(),
                 source,
             })?;
-        Self::from_normalized(normalized)
+        Self::from_path(&normalized)
     }
 
     /// Compile glob syntax from a validated canonical path without repeating
     /// lexical normalization. Wildcards in `path` are interpreted as glob syntax.
     /// Invalid glob syntax still returns an error.
-    ///
-    /// Raw strings must go through [`Self::parse`] instead:
-    ///
-    /// ```compile_fail
-    /// use gat_core::globs::GatGlobPattern;
-    /// GatGlobPattern::from_path(&"../*.bin".to_string());
-    /// ```
-    pub fn from_path(path: &crate::lexical_path::GatPath) -> Result<Self> {
+    pub(crate) fn from_path(path: &GatPath) -> Result<Self> {
         Self::from_normalized(path.to_string())
     }
 
@@ -530,6 +522,22 @@ mod tests {
 
         let traversal = GatGlobPattern::parse("../*.bin").unwrap_err();
         assert!(matches!(traversal, GlobError::InvalidLexicalSyntax { .. }));
+    }
+
+    #[test]
+    fn a_pattern_naming_the_root_is_rejected_because_it_could_match_nothing() {
+        for raw in ["", ".", "./", ".//."] {
+            assert!(
+                matches!(
+                    GatGlobPattern::parse(raw),
+                    Err(GlobError::InvalidLexicalSyntax {
+                        source: LexicalPathError::EmptyPath { .. },
+                        ..
+                    })
+                ),
+                "{raw:?}"
+            );
+        }
     }
 
     // Failure-mapping tests ensure parser-library wording never leaks into

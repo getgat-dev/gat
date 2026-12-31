@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::RemoveError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::RemoveError;
 use gat_core::lexical_path::GatPath;
@@ -13,7 +13,7 @@ impl From<RemoveError> for Failure {
     fn from(err: RemoveError) -> Self {
         match err {
             RemoveError::NoMatch { path } => Self::new(
-                Diagnostic::new(ErrorCode::InvalidArgumentValue, "No tracked files matched")
+                Diagnostic::new("No tracked files matched")
                     .with_subject(UserLine::gat_subpath(&path))
                     .with_hint(UserLine::compose([
                         UserLine::authored("Run "),
@@ -53,13 +53,10 @@ impl From<RemoveError> for Failure {
 fn local_edits(paths: &[GatPath]) -> Diagnostic {
     let listed = &paths[..paths.len().min(LISTED_EDITS)];
     let mut diagnostic = listed.iter().map(UserLine::gat_path).fold(
-        Diagnostic::new(
-            ErrorCode::Conflict,
-            UserLine::compose([
-                UserLine::authored("Local edits would be lost in "),
-                UserLine::counted(paths.len(), "file", "files"),
-            ]),
-        ),
+        Diagnostic::new(UserLine::compose([
+            UserLine::authored("Local edits would be lost in "),
+            UserLine::counted(paths.len(), "file", "files"),
+        ])),
         Diagnostic::with_detail,
     );
     let unlisted = paths.len() - listed.len();
@@ -84,16 +81,13 @@ fn cleanup_failure(error: WorktreeRemoveError) -> Failure {
         } => (path, source, "Could not delete a working-tree file"),
         WorktreeRemoveError::Changed { path } => {
             return Failure::new(
-                Diagnostic::new(
-                    ErrorCode::Conflict,
-                    "A file changed while it was being removed and was kept",
-                )
-                .with_subject(UserLine::gat_path(&path)),
+                Diagnostic::new("A file changed while it was being removed and was kept")
+                    .with_subject(UserLine::gat_path(&path)),
             );
         }
     };
-    let diagnostic = Diagnostic::new(super::super::io_code(source), summary)
-        .with_subject(UserLine::gat_path(path));
+    let diagnostic =
+        super::super::io_diagnostic(source, summary).with_subject(UserLine::gat_path(path));
     Failure::new(diagnostic)
 }
 
@@ -126,10 +120,10 @@ mod tests {
 
     const SENTINEL: &str = "SENTINEL_LOW_LEVEL_REMOVE_DETAIL";
 
-    fn assert_partial(failure: &Failure, code: ErrorCode) {
+    fn assert_partial(failure: &Failure, cause: &str) {
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), code);
-        assert!(diagnostic.detail().unwrap().contains("already published"));
+        let detail = diagnostic.detail().unwrap();
+        assert!(detail.contains(cause) && detail.contains("already published"));
         assert!(diagnostic.hints().join(" ").contains("does not resume"));
         let rendered = format!(
             "{} {:?} {:?} {:?}",
@@ -150,7 +144,7 @@ mod tests {
         }
         .into();
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
+        assert_eq!(diagnostic.summary(), "No tracked files matched");
         let subject = diagnostic.subject().unwrap();
         assert!(subject.contains("*.bin"), "{subject}");
         assert!(!subject.contains(['\n', '\u{1b}']), "{subject:?}");
@@ -176,7 +170,6 @@ mod tests {
             }
             .into();
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), ErrorCode::Conflict);
             assert_eq!(diagnostic.summary(), summary);
             let detail = diagnostic.detail().unwrap();
             assert_eq!(detail.matches(".bin").count(), count.min(LISTED_EDITS));
@@ -189,20 +182,20 @@ mod tests {
 
     #[test]
     fn cleanup_maps_io_kinds_and_sanitizes_paths_without_rendering_sources() {
-        for (kind, code) in [
+        for (kind, cause) in [
+            (std::io::ErrorKind::PermissionDenied, "Permission denied."),
             (
-                std::io::ErrorKind::PermissionDenied,
-                ErrorCode::PermissionDenied,
+                std::io::ErrorKind::StorageFull,
+                "The storage device is full.",
             ),
-            (std::io::ErrorKind::StorageFull, ErrorCode::StorageExhausted),
-            (std::io::ErrorKind::Other, ErrorCode::FilesystemUnavailable),
+            (std::io::ErrorKind::Other, ""),
         ] {
             let path =
                 gat_core::lexical_path::GatPath::parse_canonical("unsafe\n\u{1b}[31m.bin").unwrap();
             let source = std::io::Error::new(kind, SENTINEL);
             let failure: Failure =
                 RemoveError::Cleanup(Box::new(WorktreeRemoveError::Delete { path, source })).into();
-            assert_partial(&failure, code);
+            assert_partial(&failure, cause);
             assert!(!failure.diagnostic().subject().unwrap().contains('\n'));
             assert!(failure.diagnostic().summary().contains("delete"));
         }
@@ -221,10 +214,13 @@ mod tests {
             })
         };
         let failure: Failure = RemoveError::ForgetMaterialized(forget()).into();
-        assert_partial(&failure, ErrorCode::StateCorrupt);
+        assert_partial(&failure, "Gat's local state is corrupted.");
         // `--cached` relinquishes ownership before anything is published.
         let failure: Failure = RemoveError::RepositoryMutation(forget()).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat couldn't relinquish the selected working files"
+        );
         assert!(
             !failure
                 .diagnostic()
@@ -244,7 +240,7 @@ mod tests {
             },
         ))
         .into();
-        assert_partial(&failure, ErrorCode::FilesystemUnavailable);
+        assert_partial(&failure, "Could not confirm exclusive access to gat.lock");
         assert!(
             failure
                 .diagnostic()

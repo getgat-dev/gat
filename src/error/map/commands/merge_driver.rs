@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_engine::MergeDriverError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::lock::MergeConflict;
 use gat_core::oid::Oid;
@@ -19,6 +19,20 @@ fn describe(value: Option<&Oid>) -> UserLine {
     }
 }
 
+/// Names the stage in the summary and the cause in a detail.
+fn access_diagnostic(
+    kind: gat_engine::RepositoryAccessFailureKind,
+    summary: &'static str,
+) -> Diagnostic {
+    use gat_engine::RepositoryAccessFailureKind;
+    match kind {
+        RepositoryAccessFailureKind::Filesystem(kind) => {
+            super::super::filesystem_diagnostic(kind, summary)
+        }
+        kind => super::super::repository::repository_access_diagnostic(kind).reframe(summary),
+    }
+}
+
 impl From<EngineError> for Failure {
     fn from(err: EngineError) -> Self {
         match err {
@@ -27,8 +41,7 @@ impl From<EngineError> for Failure {
                 ref source,
                 ..
             } => Self::new(
-                Diagnostic::new(
-                    super::super::repository_access_code(source.kind()),
+                access_diagnostic(source.kind(),
                     "Could not read a merge input file",
                 )
                 .with_subject(UserLine::path(path)),
@@ -36,7 +49,6 @@ impl From<EngineError> for Failure {
             EngineError::Parse { source, .. } => source.into(),
             EngineError::SemanticConflict(MergeConflict::Paths(ref conflicts)) => {
                 let summary = Diagnostic::new(
-                    ErrorCode::Conflict,
                     UserLine::compose([
                         UserLine::authored("gat.lock semantic merge conflict ("),
                         UserLine::counted(conflicts.len(), "path", "paths"),
@@ -66,7 +78,6 @@ impl From<EngineError> for Failure {
                 descendant,
             }) => Self::new(
                 Diagnostic::new(
-                    ErrorCode::Conflict,
                     "Merge would track a file and its descendant",
                 )
                 .with_detail(UserLine::compose([
@@ -83,8 +94,7 @@ impl From<EngineError> for Failure {
                 ref source,
                 ..
             } => Self::new(
-                Diagnostic::new(
-                    super::super::repository_access_code(source.kind()),
+                access_diagnostic(source.kind(),
                     "Could not write the merged gat.lock",
                 )
                 .with_subject(UserLine::path(path)),
@@ -141,7 +151,10 @@ mod tests {
             descendant: "data\nINJECTED/child".to_owned(),
         })
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Merge would track a file and its descendant"
+        );
         let detail = failure.diagnostic().detail().unwrap();
         assert_eq!(detail.lines().count(), 1);
         assert!(detail.contains("INJECTED"));
@@ -157,7 +170,10 @@ mod tests {
         }
         .into();
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::StateIncompatible);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Unsupported gat.lock format"
+        );
     }
 
     /// Physical read/publish failures keep their filesystem classification
@@ -165,19 +181,16 @@ mod tests {
     #[test]
     fn physical_stage_failures_classify_and_hide_their_source() {
         const SENTINEL: &str = "SENTINEL_MERGE_STAGE_4be00be1";
-        for (kind, code) in [
+        for (kind, cause) in [
             (
                 gat_engine::FilesystemFailureKind::PermissionDenied,
-                ErrorCode::PermissionDenied,
+                Some("Permission denied."),
             ),
             (
                 gat_engine::FilesystemFailureKind::StorageExhausted,
-                ErrorCode::StorageExhausted,
+                Some("The storage device is full."),
             ),
-            (
-                gat_engine::FilesystemFailureKind::Unavailable,
-                ErrorCode::FilesystemUnavailable,
-            ),
+            (gat_engine::FilesystemFailureKind::Unavailable, None),
         ] {
             for publish in [false, true] {
                 let source = Box::new(gat_engine::RepositoryAccessError::for_test(
@@ -197,7 +210,7 @@ mod tests {
                     }
                 };
                 let failure: Failure = error.into();
-                assert_eq!(failure.diagnostic().code(), code);
+                assert_eq!(failure.diagnostic().detail().as_deref(), cause);
                 crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
             }
         }

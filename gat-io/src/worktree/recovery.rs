@@ -1193,7 +1193,7 @@ mod tests {
     fn an_empty_preview_leaves_copy_lookup_lazy_until_a_later_window() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = RepositoryLayout::at(tmp.path().to_owned());
-        let cache = repo.resolve_cache_root(None).deferred_client();
+        let cache = repo.resolve_cache_root(None).open_client();
         let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
         let lock = validated_lock(&Lock {
             entries: vec![Entry {
@@ -1220,7 +1220,7 @@ mod tests {
     fn empty_repair_counts_each_copy_and_checks_cancellation_between_objects() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = RepositoryLayout::at(tmp.path().to_owned());
-        let cache = repo.resolve_cache_root(None).deferred_client();
+        let cache = repo.resolve_cache_root(None).open_client();
         let entries = [("a", 1), ("b", 1), ("c", 2)].map(|(name, byte)| Entry {
             path: GatPath::parse_canonical(name).unwrap(),
             oid: Oid::from_bytes([byte; 32]),
@@ -1539,7 +1539,7 @@ mod tests {
             );
             let [first, second_reply] = replies;
             assert!(matches!(first, Some(Ok(Some(_)))));
-            let evidence = cache.deferred_client().prepare_checkout(sources);
+            let evidence = cache.open_client().prepare_checkout(sources);
             assert!(!evidence.is_empty());
             if fail {
                 assert!(matches!(
@@ -1808,7 +1808,7 @@ mod tests {
         )
         .unwrap();
         let repair = || {
-            root.deferred_client().repair_files(
+            root.open_client().repair_files(
                 repo.worktree_client().source(),
                 &[&[entry.as_borrowed()]],
                 Some(&store),
@@ -1836,7 +1836,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = RepositoryLayout::at(tmp.path().to_owned());
         let mut store = StateStore::open(&repo).unwrap();
-        let cache = repo.resolve_cache_root(None).deferred_client();
+        let cache = repo.resolve_cache_root(None).open_client();
         let oid = |bytes: &[u8]| Oid::from_bytes(*blake3::hash(bytes).as_bytes());
         let entries: Vec<_> = (0..=2 * PRIOR_BATCH)
             .map(|n| {
@@ -1920,7 +1920,7 @@ mod tests {
                 }
             });
         let (publication, hashes) = with_exclusive_hash_file_call_count(|| {
-            let batch = root.deferred_client().repair_files(
+            let batch = root.open_client().repair_files(
                 repo.worktree_client().source(),
                 &[&copies.each_ref().map(Entry::as_borrowed)],
                 None,

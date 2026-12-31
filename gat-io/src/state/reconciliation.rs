@@ -351,7 +351,7 @@ impl StateStore {
         }
         for (id, proof) in stat_only {
             if let Some(stored) = catalog.get_mut(&id) {
-                stored.proof = proof;
+                stored.proof = Some(proof);
             }
         }
         for changed in changed {
@@ -656,7 +656,7 @@ impl StateStore {
         &mut self,
         scope: RefreshScope,
         changed: Vec<ChangedShard<'_>>,
-        stat_only_updates: &[(LockShardId, Option<StatProof>)],
+        stat_only_updates: &[(LockShardId, StatProof)],
         removed_shards: &[RemovedShard],
     ) -> Result<Vec<ChangedShardMeta>> {
         if changed.is_empty() && stat_only_updates.is_empty() && removed_shards.is_empty() {
@@ -734,13 +734,23 @@ impl StateStore {
     /// inputs `fingerprint` identifies and now holds `count` rules. `update`
     /// is the receipt of that publication: the block it left and the file's
     /// stat proof. With both on record, the next reconciliation can prove
-    /// inputs and output unchanged instead of reconciling again.
+    /// inputs and output unchanged instead of reconciling again. A record
+    /// that already says so is not written again.
     pub(crate) fn record_gitignore_output(
         &self,
         fingerprint: [u8; 32],
         count: usize,
         update: crate::git::GitIgnoreUpdate,
     ) -> Result<()> {
+        let record = GitIgnoreRecord {
+            fingerprint,
+            count,
+            block: update.block_identity(),
+            proof: update.proof(),
+        };
+        if self.gitignore_record()?.as_ref() == Some(&record) {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE reconciliation_meta
@@ -748,11 +758,11 @@ impl StateStore {
                      gitignore_block_identity = ?3, gitignore_proof = ?4
                  WHERE id = 1",
                 (
-                    fingerprint,
-                    i64::try_from(count).unwrap_or(i64::MAX),
-                    update.block_identity().unwrap_or(NO_BLOCK),
-                    update
-                        .proof()
+                    record.fingerprint,
+                    i64::try_from(record.count).unwrap_or(i64::MAX),
+                    record.block.unwrap_or(NO_BLOCK),
+                    record
+                        .proof
                         .map(|p| crate::file_state::encode_stat_proof(&p)),
                 ),
             )
@@ -853,7 +863,7 @@ fn write_desired_identity_tx(
 pub(super) fn apply_shard_catalog_tx(
     tx: &rusqlite::Transaction<'_>,
     changed_or_new: &[ChangedShardMeta],
-    stat_only_updates: &[(LockShardId, Option<StatProof>)],
+    stat_only_updates: &[(LockShardId, StatProof)],
     removed_shards: &[RemovedShard],
 ) -> Result<()> {
     // A `stat_only`-only refresh never touches shard identities at all,
@@ -918,7 +928,7 @@ pub(super) fn apply_shard_catalog_tx(
             update_proof
                 .execute((
                     encoded.as_str(),
-                    proof.map(|p| crate::file_state::encode_stat_proof(&p)),
+                    crate::file_state::encode_stat_proof(proof),
                 ))
                 .state_context("refreshing shard stat cache")?;
         }
@@ -934,7 +944,7 @@ fn apply_shard_refresh_tx(
     tx: &rusqlite::Transaction<'_>,
     scope: RefreshScope,
     changed: Vec<ChangedShard<'_>>,
-    stat_only_updates: &[(LockShardId, Option<StatProof>)],
+    stat_only_updates: &[(LockShardId, StatProof)],
     removed_shards: &[RemovedShard],
 ) -> Result<Vec<ChangedShardMeta>> {
     let meta: Vec<_> = changed.iter().map(|shard| shard.meta).collect();

@@ -24,8 +24,8 @@ pub use layout::{OBJECT_HASH_NAMESPACE, object_key_oid, parse_object_key};
 pub use lease::{CacheClaim, CacheLease};
 pub use maintenance::{CacheDatabaseHealth, CacheMaintenance, CacheMaintenanceError};
 pub use object::{
-    CacheError, CacheIngest, CachePresence, CacheWriter, DEFAULT_INGEST_STRATEGY, ExpectedIngest,
-    IngestStrategy, Result,
+    CacheError, CacheIngest, CachePresenceChecker, CacheWriter, ExpectedIngest, IngestStrategy,
+    Result,
 };
 pub use proof::{CacheProofError, CachePublication, ObjectVerification};
 

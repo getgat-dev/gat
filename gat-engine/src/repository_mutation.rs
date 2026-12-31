@@ -18,7 +18,7 @@ use gat_io::GatIgnore;
 use gat_io::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, MaterializationPreparationError,
-    PreparedMaterialization,
+    PreparedMaterialization, WorktreeMutationError,
 };
 use std::cell::OnceCell;
 use std::sync::OnceLock;
@@ -41,11 +41,6 @@ impl MaterializedEntry {
     pub const fn entry(&self) -> &Entry {
         self.0.entry()
     }
-
-    #[must_use]
-    pub const fn reused(&self) -> bool {
-        self.0.reused()
-    }
 }
 
 impl PartialEq for MaterializedEntry {
@@ -59,6 +54,8 @@ impl Eq for MaterializedEntry {}
 /// Semantic preparation/read stages for repository mutation workflows.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryStateError {
+    #[error("repository operation cancelled")]
+    Cancelled,
     #[error("could not open repository state")]
     Open {
         #[source]
@@ -322,12 +319,18 @@ impl<'repo, 'config> AddPreparation<'repo, 'config> {
     }
 
     /// Visit selected files in order so preparation can run between subtrees.
+    ///
+    /// # Errors
+    ///
+    /// Returns discovery or visitor errors, and
+    /// [`RepositoryStateError::Cancelled`] at the first file reached after
+    /// the invocation is cancelled.
     pub fn visit_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
         exclusions: &mut Vec<crate::AddExclusion>,
-        visit: impl FnMut(GatPath) -> Result<(), RepositoryStateError>,
+        mut visit: impl FnMut(GatPath) -> Result<(), RepositoryStateError>,
     ) -> Result<(), RepositoryStateError> {
         self.session.visit_add_candidates(
             dir,
@@ -335,7 +338,12 @@ impl<'repo, 'config> AddPreparation<'repo, 'config> {
             &self.gatignore,
             &self.cache_root,
             exclusions,
-            visit,
+            |path| {
+                if self.repo.cancellation.is_cancelled() {
+                    return Err(RepositoryStateError::Cancelled);
+                }
+                visit(path)
+            },
         )
     }
 
@@ -394,8 +402,15 @@ impl MaterializationSession<'_, '_, '_> {
         self.used_strategy.get().copied()
     }
 
-    /// Prepare a window in input order. Each file contributes exactly once
-    /// to the same counter, whether reused or newly ingested.
+    /// Prepare a window in input order, leaving out the files whose record
+    /// is already complete. Each file contributes exactly once to the same
+    /// counter, whether reused or newly ingested.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure in input order, or
+    /// [`RepositoryStateError::Cancelled`] once the invocation is cancelled.
+    /// Objects already cached stay there.
     pub fn prepare(
         &mut self,
         files: Vec<GatPath>,
@@ -421,10 +436,15 @@ impl MaterializationSession<'_, '_, '_> {
                     (size > LARGE_FILE_INGEST_THRESHOLD)
                         .then(|| *self.used_strategy.get_or_init(|| strategy))
                 },
+                &|| self.desired.repo.cancellation.is_cancelled(),
                 progress,
             )
             .map(|entries| entries.into_iter().map(MaterializedEntry).collect())
             .map_err(|error| match error {
+                MaterializationPreparationError::Worktree(WorktreeMutationError::Cancelled)
+                | MaterializationPreparationError::Ingest(WorktreeMutationError::Cancelled) => {
+                    RepositoryStateError::Cancelled
+                }
                 MaterializationPreparationError::Ingest(_) => RepositoryStateError::ingest(error),
                 _ => RepositoryStateError::verify(error),
             })
@@ -542,7 +562,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     fn cache_client(&self) -> gat_io::CacheClient {
         self.repo
             .resolved_cache_root_from(self.config)
-            .deferred_client()
+            .open_client()
     }
 
     /// Stop tracking the exact paths and everything at or below each prefix.

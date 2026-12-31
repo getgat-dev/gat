@@ -1,6 +1,6 @@
 //! Read access to a complete repository lock after cross-file validation.
 
-use super::{Lock, LockShardId, merged_rows};
+use super::{Lock, LockShardId, LockShardLevels, merged_rows};
 use gat_core::lexical_path::{GatPathRef, GatSubpathRef};
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{Entry, EntryRef};
@@ -40,6 +40,13 @@ impl ValidatedLock {
     #[must_use]
     pub fn len(&self) -> usize {
         self.files.iter().map(|(_, file)| file.len()).sum()
+    }
+
+    /// The shard depth of the files that supplied the rows, or `None` if
+    /// there were no files.
+    #[must_use]
+    pub fn shard_levels(&self) -> Option<LockShardLevels> {
+        self.files.first().map(|(id, _)| id.levels())
     }
 
     #[must_use]

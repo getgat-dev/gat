@@ -2,7 +2,8 @@
 //! work in a read-only repository, and never finish a pending mount change.
 
 use crate::common::{
-    self, add_default_file_remote, assert_ok, commit_all, gat_with_env, init_repo, stderr, stdout,
+    self, HOME_ENV_VAR, add_default_file_remote, assert_ok, commit_all, gat_with_env, init_repo,
+    stderr, stdout,
 };
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -72,7 +73,7 @@ fn run_all(dir: &Path, listed: &[&str]) {
     let home = tempfile::tempdir().unwrap();
     for args in COMMANDS {
         let before = local_files(dir);
-        let output = gat_with_env(dir, args, &[("HOME", home.path().to_str())]);
+        let output = gat_with_env(dir, args, &[(HOME_ENV_VAR, home.path().to_str())]);
         assert_ok(&output, &format!("{args:?}"));
         assert_eq!(local_files(dir), before, "{args:?} changed `.gat`");
         if args[0] == "ls-files" {

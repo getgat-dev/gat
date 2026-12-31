@@ -54,7 +54,7 @@ public sealed class InstallerHttpPeer : IDisposable {
         bool truncate = mode == "reset_always" || (mode == "reset_once" && Requests == 1);
         if (mode == "headers") { stop.WaitOne(); return; }
         byte[] data = Encoding.ASCII.GetBytes("release payload");
-        int size = (mode == "body" || mode == "trickle" || truncate) ? 1000000 : data.Length;
+        int size = (mode == "body" || truncate) ? 1000000 : data.Length;
         string status = mode == "missing" ? "404 Not Found" : "200 OK";
         byte[] headers = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Length: " + size + "\r\nConnection: close\r\n\r\n");
         stream.Write(headers, 0, headers.Length);
@@ -62,11 +62,15 @@ public sealed class InstallerHttpPeer : IDisposable {
         if (truncate) { stream.WriteByte(32); continue; }
         if (mode == "body") { stop.WaitOne(); return; }
         if (mode == "trickle") {
-          while (!stop.WaitOne(10)) stream.WriteByte(32);
+          // Slower in total than the stall limit, but never idle that long.
+          foreach (byte value in data) {
+            if (stop.WaitOne(200)) return;
+            stream.WriteByte(value);
+          }
         } else {
           stream.Write(data, 0, data.Length);
-          stop.WaitOne();
         }
+        stop.WaitOne();
       }
       }
     } catch (IOException) { } catch (SocketException) { } catch (ObjectDisposedException) { }
@@ -84,15 +88,15 @@ foreach ($mode in @('resolve', 'file', 'missing', 'headers', 'body', 'trickle', 
   $peer = [InstallerHttpPeer]::new($mode)
   $outputPath = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
   try {
-    $arguments = @{ Uri = $peer.Uri; TimeoutMilliseconds = 2000 }
+    $arguments = @{ Uri = $peer.Uri; StallMilliseconds = 2000 }
     if ($mode -in @('file', 'redirect_file', 'body', 'trickle')) { $arguments.OutFile = $outputPath }
     $failure = $null
     try { $result = Invoke-ReleaseRequest @arguments } catch { $failure = $_ }
-    if ($mode -in @('headers', 'body', 'trickle')) {
+    if ($mode -in @('headers', 'body')) {
       if ($null -eq $failure -or $failure.Exception.Message -notmatch 'download timed out') {
-        throw "deadline did not stop $mode response: $failure"
+        throw "stall limit did not stop $mode response: $failure"
       }
-      if ($mode -ne 'headers' -and -not $peer.BodyStarted) { throw 'body deadline was not exercised' }
+      if ($mode -eq 'body' -and -not $peer.BodyStarted) { throw 'body stall was not exercised' }
     } elseif ($mode -eq 'redirect_loop') {
       if ($null -eq $failure -or $failure.Exception.Message -notmatch 'too many release redirects' -or
           $peer.Requests -ne 11) { throw 'redirect limit was not enforced' }
@@ -110,7 +114,7 @@ foreach ($mode in @('resolve', 'file', 'missing', 'headers', 'body', 'trickle', 
     } else {
       if ($null -ne $failure) { throw $failure }
       if ($mode -like 'redirect*' -and $peer.Requests -ne 2) { throw 'redirect was not followed' }
-      if ($mode -like '*file') {
+      if ($arguments.ContainsKey('OutFile')) {
         if ([IO.File]::ReadAllText($outputPath) -cne 'release payload') { throw 'response was not fully downloaded' }
       } else {
         $expected = if ($mode -eq 'redirect') { $peer.Uri + 'target' } else { $peer.Uri }

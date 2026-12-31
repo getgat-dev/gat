@@ -1,6 +1,6 @@
 //! `Failure` mapping for core lock-domain errors.
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::lock::{LockDomainError, MalformedRowReason};
 
@@ -42,13 +42,12 @@ fn line_detail(line: usize, problem: Option<&'static str>) -> UserLine {
 
 fn lock_domain_diagnostic(err: &LockDomainError) -> Diagnostic {
     match err {
-        LockDomainError::Empty => Diagnostic::new(ErrorCode::StateCorrupt, "gat.lock is empty")
-            .with_hint(
-                "gat.lock is missing its version header; restore it from version control \
+        LockDomainError::Empty => Diagnostic::new("gat.lock is empty").with_hint(
+            "gat.lock is missing its version header; restore it from version control \
                  before retrying.",
-            ),
+        ),
         LockDomainError::UnsupportedVersion { expected, got } => {
-            Diagnostic::new(ErrorCode::StateIncompatible, "Unsupported gat.lock format")
+            Diagnostic::new("Unsupported gat.lock format")
                 .with_detail(UserLine::compose([
                     UserLine::authored("Expected version "),
                     UserLine::identifier(expected),
@@ -61,84 +60,73 @@ fn lock_domain_diagnostic(err: &LockDomainError) -> Diagnostic {
                      or restore gat.lock from a compatible version.",
                 )
         }
-        LockDomainError::MalformedRow { line, reason } => {
-            Diagnostic::new(ErrorCode::StateCorrupt, "gat.lock is malformed")
-                .with_detail(line_detail(*line, Some(malformed_row_problem(reason))))
-                .with_hint(
-                    "gat.lock has been hand-edited or corrupted; restore it from version \
+        LockDomainError::MalformedRow { line, reason } => Diagnostic::new("gat.lock is malformed")
+            .with_detail(line_detail(*line, Some(malformed_row_problem(reason))))
+            .with_hint(
+                "gat.lock has been hand-edited or corrupted; restore it from version \
                      control before retrying.",
-                )
-        }
+            ),
         LockDomainError::InvalidRowPath { line, path, .. } => {
-            Diagnostic::new(ErrorCode::InvalidPath, "gat.lock contains an invalid path")
+            Diagnostic::new("gat.lock contains an invalid path")
                 .with_subject(UserLine::path_text(path))
                 .with_detail(line_detail(*line, Some("this path is not valid.")))
                 .with_hint(RESTORE_LOCK_ROW_HINT)
         }
-        LockDomainError::NonCanonicalPath { line, path } => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "gat.lock contains a path that is not in canonical form",
-        )
-        .with_subject(UserLine::path_text(path))
-        .with_detail(line_detail(
-            *line,
-            Some("this path is not written in canonical form."),
-        ))
-        .with_hint(RESTORE_LOCK_ROW_HINT),
-        LockDomainError::InvalidOid { line, path } => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "gat.lock contains an invalid object id",
-        )
-        .with_subject(UserLine::path_text(path))
-        .with_detail(line_detail(
-            *line,
-            Some("this object ID is not a valid hash."),
-        ))
-        .with_hint(RESTORE_LOCK_ROW_HINT),
-        LockDomainError::DuplicatePath { path, line } => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "gat.lock tracks the same path more than once",
-        )
-        .with_subject(UserLine::path_text(path))
-        .with_detail(match line {
-            Some(line) => line_detail(*line, None),
-            None => UserLine::authored("Found while cross-checking shards."),
-        })
-        .with_hint(RESTORE_DUPLICATE_ROW_HINT),
+        LockDomainError::NonCanonicalPath { line, path } => {
+            Diagnostic::new("gat.lock contains a path that is not in canonical form")
+                .with_subject(UserLine::path_text(path))
+                .with_detail(line_detail(
+                    *line,
+                    Some("this path is not written in canonical form."),
+                ))
+                .with_hint(RESTORE_LOCK_ROW_HINT)
+        }
+        LockDomainError::InvalidOid { line, path } => {
+            Diagnostic::new("gat.lock contains an invalid object id")
+                .with_subject(UserLine::path_text(path))
+                .with_detail(line_detail(
+                    *line,
+                    Some("this object ID is not a valid hash."),
+                ))
+                .with_hint(RESTORE_LOCK_ROW_HINT)
+        }
+        LockDomainError::DuplicatePath { path, line } => {
+            Diagnostic::new("gat.lock tracks the same path more than once")
+                .with_subject(UserLine::path_text(path))
+                .with_detail(match line {
+                    Some(line) => line_detail(*line, None),
+                    None => UserLine::authored("Found while cross-checking shards."),
+                })
+                .with_hint(RESTORE_DUPLICATE_ROW_HINT)
+        }
         LockDomainError::DirectoryPrefixConflict {
             ancestor,
             descendant,
-        } => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "gat.lock tracks a path both directly and as a directory",
-        )
-        .with_subject(UserLine::path_text(ancestor))
-        .with_detail(UserLine::compose([
-            UserLine::authored("It is also a parent directory of "),
-            UserLine::path_text(descendant),
-            UserLine::authored("."),
-        ]))
-        .with_hint("Restore gat.lock from version control, or remove the conflicting row."),
+        } => Diagnostic::new("gat.lock tracks a path both directly and as a directory")
+            .with_subject(UserLine::path_text(ancestor))
+            .with_detail(UserLine::compose([
+                UserLine::authored("It is also a parent directory of "),
+                UserLine::path_text(descendant),
+                UserLine::authored("."),
+            ]))
+            .with_hint("Restore gat.lock from version control, or remove the conflicting row."),
         LockDomainError::MisplacedShardRow {
             path,
             actual,
             expected,
-        } => Diagnostic::new(
-            ErrorCode::StateCorrupt,
-            "gat.lock's sharded storage is corrupt",
-        )
-        .with_subject(UserLine::path_text(path))
-        .with_detail(UserLine::compose([
-            UserLine::authored("Stored in "),
-            UserLine::path_text(actual),
-            UserLine::authored(", but belongs in "),
-            UserLine::path_text(expected),
-            UserLine::authored("."),
-        ]))
-        .with_hint(
-            "gat.lock/ has been hand-edited or corrupted; restore it from version control \
+        } => Diagnostic::new("gat.lock's sharded storage is corrupt")
+            .with_subject(UserLine::path_text(path))
+            .with_detail(UserLine::compose([
+                UserLine::authored("Stored in "),
+                UserLine::path_text(actual),
+                UserLine::authored(", but belongs in "),
+                UserLine::path_text(expected),
+                UserLine::authored("."),
+            ]))
+            .with_hint(
+                "gat.lock/ has been hand-edited or corrupted; restore it from version control \
              before retrying.",
-        ),
+            ),
     }
 }
 

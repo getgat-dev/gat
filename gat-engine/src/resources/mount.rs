@@ -310,8 +310,7 @@ fn remove_mount(
 ) -> Result<MountOutcome> {
     repo.mounts()
         .with_locked_config(scope, progress, |mount, layers, effective| {
-            let scoped = layers.scoped(scope);
-            let mut post_config = scoped.clone();
+            let mut post_config = layers.scoped(scope).clone();
             let existing = post_config
                 .mounts
                 .by_name
@@ -347,9 +346,7 @@ fn remove_mount(
                     .apply(MountTransition {
                         scope,
                         name: name.clone(),
-                        pre_config: scoped.clone(),
                         post_config,
-                        post_effective_config: post_effective,
                         change: MountChange::Remove {
                             target: existing.target.clone(),
                         },
@@ -417,7 +414,6 @@ fn add_mount(
             }
             ensure_add_not_shadowed(layers, &name, scope)?;
 
-            let pre_config = scoped.clone();
             scoped.mounts.by_name.insert(
                 name.clone(),
                 MountConfig {
@@ -432,8 +428,8 @@ fn add_mount(
             );
             let effective = layers.candidate_effective(scope, &scoped)?;
             check_no_root_owned_assets(mount, &target, None)?;
-            let (route, post_effective) = if no_setup {
-                (None, effective)
+            let route = if no_setup {
+                None
             } else {
                 bootstrap_target_route(
                     layers,
@@ -450,9 +446,7 @@ fn add_mount(
             let applied = mount.apply(MountTransition {
                 scope,
                 name: name.clone(),
-                pre_config,
                 post_config: scoped,
-                post_effective_config: post_effective,
                 change: MountChange::Add {
                     target: target.clone(),
                     source: prepared.into_rows(selection),
@@ -512,7 +506,6 @@ fn update_mount(
             request.scope,
             progress,
             |mount, layers, effective| -> Result<Option<MountOutcome>> {
-                let pre_config = layers.scoped(request.scope);
                 let existing = request.existing(layers)?;
                 effective
                     .mounts
@@ -538,7 +531,7 @@ fn update_mount(
                     .clone()
                     .unwrap_or_else(|| existing.exclude.clone());
 
-                let mut scoped = pre_config.clone();
+                let mut scoped = layers.scoped(request.scope).clone();
                 scoped.mounts.by_name.insert(
                     request.name.clone(),
                     MountConfig {
@@ -553,8 +546,8 @@ fn update_mount(
                 );
                 let effective = layers.candidate_effective(request.scope, &scoped)?;
                 check_no_root_owned_assets(mount, &target, Some(&existing.target))?;
-                let (route, post_effective) = if request.no_setup {
-                    (None, effective)
+                let route = if request.no_setup {
+                    None
                 } else {
                     bootstrap_target_route(
                         layers,
@@ -571,9 +564,7 @@ fn update_mount(
                 let applied = mount.apply(MountTransition {
                     scope: request.scope,
                     name: request.name.clone(),
-                    pre_config: pre_config.clone(),
                     post_config: scoped,
-                    post_effective_config: post_effective,
                     change: MountChange::Update {
                         old_target: existing.target.clone(),
                         new_target: target.clone(),
@@ -719,8 +710,7 @@ fn find_route_by_path<'a>(
     routes.by_name.iter().find(|(_, route)| route.path == *path)
 }
 
-/// Bootstraps the mount target's route in `scoped` and returns the bootstrap
-/// together with the post-mutation effective configuration.
+/// Bootstraps the mount target's route in `scoped`, with the remote it needs.
 #[allow(clippy::too_many_arguments)]
 fn bootstrap_target_route(
     layers: &ConfigLayers,
@@ -731,7 +721,7 @@ fn bootstrap_target_route(
     explicit: Option<&RemoteName>,
     target: &GatPath,
     mount_name: &MountName,
-) -> Result<(Option<MountRouteBootstrap>, Config)> {
+) -> Result<Option<MountRouteBootstrap>> {
     let remote = if let Some(name) = explicit {
         Some(resolve_explicit_remote(scoped, effective, source, name)?)
     } else if find_route_by_path(&effective.routes, target).is_some() {
@@ -739,7 +729,7 @@ fn bootstrap_target_route(
     } else {
         resolve_default_remote(scoped, effective, source)
     };
-    let route = match remote {
+    match remote {
         Some(remote) => write_route_if_changed(
             layers,
             write_scope,
@@ -748,12 +738,9 @@ fn bootstrap_target_route(
             target,
             &remote,
             mount_name,
-        )?,
-        None => None,
-    };
-    // A reused or imported remote may have changed `scoped` even without a
-    // route change, so the effective configuration is always recomputed.
-    Ok((route, layers.candidate_effective(write_scope, scoped)?))
+        ),
+        None => Ok(None),
+    }
 }
 
 fn resolve_explicit_remote(

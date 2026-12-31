@@ -1,8 +1,8 @@
 //! `Failure` mapping for coherent repository-snapshot acquisition.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use super::super::repository::repository_access_diagnostic;
-use super::super::{CACHE_UNAVAILABLE_SUMMARY, cancelled, config_load_summary, state_diagnostic};
+use super::super::{cancelled, config_load_summary, state_diagnostic};
 use gat_engine::{
     RepoSnapshotError, RepoSnapshotErrorKind, RepositoryAccessFailureKind, SnapshotFailureKind,
 };
@@ -13,13 +13,10 @@ impl From<RepoSnapshotError> for Failure {
     }
 }
 
-fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Diagnostic {
+pub(in crate::error::map) fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Diagnostic {
     match kind {
         RepoSnapshotErrorKind::Cancelled => cancelled("Operation cancelled"),
-        RepoSnapshotErrorKind::Repository => Diagnostic::new(
-            ErrorCode::RepositoryUnavailable,
-            "Could not prepare the repository",
-        ),
+        RepoSnapshotErrorKind::Repository => Diagnostic::new("Could not prepare the repository"),
         RepoSnapshotErrorKind::RepositoryLocked => {
             repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
         }
@@ -64,31 +61,20 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Diagnostic {
                 other_name,
                 other_target,
             ),
-            SnapshotFailureKind::RemoteConfiguration => Diagnostic::new(
-                ErrorCode::InvalidConfig,
-                "The effective remote configuration is invalid",
-            ),
-            SnapshotFailureKind::PathPolicy => Diagnostic::new(
-                ErrorCode::InvalidConfig,
-                "The effective path policy configuration is invalid",
-            ),
+            SnapshotFailureKind::RemoteConfiguration => {
+                Diagnostic::new("The effective remote configuration is invalid")
+            }
+            SnapshotFailureKind::PathPolicy => {
+                Diagnostic::new("The effective path policy configuration is invalid")
+            }
         },
-        RepoSnapshotErrorKind::Filesystem(kind) => Diagnostic::new(
-            super::super::filesystem_code(*kind),
-            "Could not access repository state files",
-        ),
-        RepoSnapshotErrorKind::Cache => {
-            Diagnostic::new(ErrorCode::CacheUnavailable, CACHE_UNAVAILABLE_SUMMARY)
+        RepoSnapshotErrorKind::Filesystem(kind) => {
+            super::super::filesystem_diagnostic(*kind, "Could not access repository state files")
         }
-        RepoSnapshotErrorKind::InvalidPath => Diagnostic::new(
-            ErrorCode::InvalidPath,
-            "Repository state contains an invalid path",
-        ),
-        RepoSnapshotErrorKind::Conflict => Diagnostic::new(
-            ErrorCode::Conflict,
-            "The desired state changed during snapshot acquisition",
-        )
-        .with_hint(super::super::desired_revision::RERUN_HINT),
+        RepoSnapshotErrorKind::Conflict => {
+            Diagnostic::new("The desired state changed during snapshot acquisition")
+                .with_hint(super::super::desired_revision::RERUN_HINT)
+        }
     }
 }
 
@@ -100,7 +86,7 @@ mod tests {
         DesiredRevisionError, LockFailureKind, MountWorkflowError, RepositoryAccessError,
         RepositoryError,
     };
-    use gat_io::{AtomicError, CacheError, FileStateError, StateStoreError, WorktreePathError};
+    use gat_io::{AtomicError, StateStoreError};
 
     const SENTINEL: &str = "SENTINEL-snapshot-technical-7c1e";
 
@@ -122,13 +108,13 @@ mod tests {
     /// constructible sources carry no dynamic text (or are engine-private).
     #[test]
     fn every_text_carrying_kind_hides_its_source_text() {
-        let cases: Vec<(RepoSnapshotError, ErrorCode)> = vec![
+        let cases: Vec<(RepoSnapshotError, &str)> = vec![
             (
                 AtomicError::LockTimedOut {
                     path: SENTINEL.into(),
                 }
                 .into(),
-                ErrorCode::RepositoryLocked,
+                "Another Gat process is modifying this repository",
             ),
             (
                 AtomicError::WriteFailed {
@@ -136,80 +122,49 @@ mod tests {
                     source: io(std::io::ErrorKind::PermissionDenied),
                 }
                 .into(),
-                ErrorCode::PermissionDenied,
+                "Could not acquire the repository lock",
             ),
             (
                 MountWorkflowError::ReadJournal {
                     source: Box::new(io(std::io::ErrorKind::Other)),
                 }
                 .into(),
-                ErrorCode::RepairRequired,
+                "Could not read the pending mount transaction journal",
             ),
             (
                 RepositoryError::ConfigLoad {
                     scope: gat_core::config::ConfigScope::Project,
-                    source: gat_io::ConfigError::Unreadable {
+                    source: Box::new(gat_io::ConfigError::Unreadable {
                         path: "repo/gat.yaml".into(),
                         source: io(std::io::ErrorKind::Other),
-                    },
+                    }),
                 }
                 .into(),
-                ErrorCode::FilesystemUnavailable,
+                "Could not load the project gat.yaml",
             ),
             (
                 StateStoreError::InvalidRow {
                     detail: SENTINEL.into(),
                 }
                 .into(),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
             (
                 RepositoryError::CurrentDirectory(io(std::io::ErrorKind::StorageFull)).into(),
-                ErrorCode::StorageExhausted,
-            ),
-            (
-                gat_engine::SyncError::from(CacheError::DirectoryUnavailable {
-                    path: SENTINEL.into(),
-                    source: io(std::io::ErrorKind::Other),
-                })
-                .into(),
-                ErrorCode::CacheUnavailable,
-            ),
-            (
-                gat_engine::SyncError::from(FileStateError::NotRegularFile {
-                    path: SENTINEL.into(),
-                })
-                .into(),
-                ErrorCode::InvalidPath,
-            ),
-            (
-                gat_engine::SyncError::from(FileStateError::Observed {
-                    path: SENTINEL.into(),
-                })
-                .into(),
-                ErrorCode::Conflict,
-            ),
-            (
-                gat_engine::SyncError::from(WorktreePathError::Io {
-                    operation: SENTINEL,
-                    path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
-                    source: io(std::io::ErrorKind::PermissionDenied),
-                })
-                .into(),
-                ErrorCode::PermissionDenied,
+                "Could not access repository state files",
             ),
             (
                 lock_error(LockFailureKind::Corrupt),
-                ErrorCode::StateCorrupt,
+                "gat.lock is corrupted",
             ),
             (
                 lock_error(LockFailureKind::RepairRequired),
-                ErrorCode::RepairRequired,
+                "gat.lock was modified while being read",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
@@ -240,11 +195,11 @@ mod tests {
             LockFailureKind::Unavailable,
             LockFailureKind::RepairRequired,
             LockFailureKind::RepositoryLocked,
+            LockFailureKind::ReshapeAcrossMounts,
         ] {
             let failure = Failure::from(lock_error(kind));
             let expected = repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind));
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), expected.code());
             assert_eq!(diagnostic.summary(), expected.summary());
             assert_eq!(diagnostic.detail(), expected.detail());
             assert_eq!(diagnostic.hints(), expected.hints());

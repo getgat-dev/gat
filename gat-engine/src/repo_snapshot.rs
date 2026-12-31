@@ -16,7 +16,7 @@ use gat_core::progress::{
     with_progress,
 };
 use gat_io::{AtomicError, RepoLock};
-use gat_io::{DesiredStateOpenError, PinnedDesired, StateStoreError};
+use gat_io::{DesiredRefreshError, DesiredStateOpenError, PinnedDesired, StateStoreError};
 
 use crate::mount::MountWorkflowError;
 use crate::operation_config::OperationConfig;
@@ -24,7 +24,7 @@ use crate::repository_access::{
     AtomicFailureKind, RepositoryAccessFailureKind, classify_atomic as classify_repository_atomic,
     classify_io,
 };
-use crate::workspace::sync::{PreviewState, SyncError, SyncOptions, SyncOutcome};
+use crate::workspace::sync::{PreviewState, SyncError, SyncOptions, SyncPreview};
 
 use crate::repository_access::classify_state;
 use crate::repository_access::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
@@ -80,8 +80,6 @@ pub enum RepoSnapshotErrorKind {
     Lock(LockFailureKind),
     Snapshot(SnapshotFailureKind),
     Filesystem(FilesystemFailureKind),
-    Cache,
-    InvalidPath,
     Conflict,
 }
 
@@ -132,8 +130,6 @@ impl std::fmt::Display for RepoSnapshotError {
             RepoSnapshotErrorKind::Lock(_) => "read gat.lock",
             RepoSnapshotErrorKind::Snapshot(_) => "compile repository configuration",
             RepoSnapshotErrorKind::Filesystem(_) => "access repository files",
-            RepoSnapshotErrorKind::Cache => "access the local object cache",
-            RepoSnapshotErrorKind::InvalidPath => "validate a repository path",
             RepoSnapshotErrorKind::Conflict => "capture a stable desired state",
         };
         write!(formatter, "could not {stage}")
@@ -153,6 +149,14 @@ fn classify_atomic(source: &AtomicError) -> RepoSnapshotErrorKind {
     }
 }
 
+/// Tells a repository lock that cannot be used from other repository files.
+fn classify_acquisition(source: &AtomicError) -> RepoSnapshotErrorKind {
+    match classify_atomic(source) {
+        RepoSnapshotErrorKind::Filesystem(kind) => RepoSnapshotErrorKind::RepositoryLock(kind),
+        kind => kind,
+    }
+}
+
 const fn classify_repository_access(kind: RepositoryAccessFailureKind) -> RepoSnapshotErrorKind {
     match kind {
         RepositoryAccessFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(kind),
@@ -165,9 +169,7 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
     match source {
         RepositoryError::Cancelled => RepoSnapshotErrorKind::Cancelled,
         RepositoryError::SettingLock { source } => classify_atomic(source),
-        RepositoryError::PendingMountRecovery(source) => {
-            RepoSnapshotErrorKind::MountRecovery(source.recovery_failure_kind())
-        }
+        RepositoryError::PendingMountRecovery(source) => source.failure_kind(),
         RepositoryError::PendingMount => RepoSnapshotErrorKind::MountPending,
         RepositoryError::CurrentDirectory(source) => {
             RepoSnapshotErrorKind::Filesystem(classify_io(source))
@@ -205,103 +207,56 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
 }
 
 impl MountWorkflowError {
-    /// Classifies the failed workflow stage independently of test instrumentation.
+    /// Classifies a failed mount change or recovery like any other failure to
+    /// acquire the repository.
     #[must_use]
-    pub const fn recovery_failure_kind(&self) -> MountRecoveryFailureKind {
-        match self {
+    pub fn failure_kind(&self) -> RepoSnapshotErrorKind {
+        RepoSnapshotErrorKind::MountRecovery(match self {
+            Self::Acquire { source } => return classify_acquisition(source),
+            Self::PublishConfig { source } => return classify_repository(source),
             Self::RecoveryConflict | Self::Path(_) => MountRecoveryFailureKind::Conflict,
             Self::ReadJournal { .. } => MountRecoveryFailureKind::InterruptedTransaction,
             Self::StageRows { .. } | Self::WriteJournal { .. } | Self::Cleanup { .. } => {
                 MountRecoveryFailureKind::Persistence
             }
-            Self::Acquire { .. }
-            | Self::OpenState { .. }
+            Self::OpenState { .. }
             | Self::ReadState { .. }
             | Self::DeleteRows { .. }
-            | Self::PublishConfig { .. }
             | Self::ReplayRows { .. }
             | Self::ReconcileGitIgnore { .. } => MountRecoveryFailureKind::RepositoryState,
             #[cfg(any(test, feature = "test-support"))]
             Self::Fault(_) => MountRecoveryFailureKind::RepositoryState,
-        }
+        })
     }
 }
 
-fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
-    use crate::gitignore::GitIgnoreFailureKind;
-    use crate::workspace::sync::{
-        CacheFailureKind, FileStateFailureKind, MutationAuthorityFailureKind, SyncErrorKind,
-        WorktreePathFailureKind,
-    };
-
-    match source.kind() {
-        SyncErrorKind::Filesystem(kind) | SyncErrorKind::WorktreeMutation { kind, .. } => {
-            RepoSnapshotErrorKind::Filesystem(*kind)
-        }
-        SyncErrorKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
-        SyncErrorKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
-        SyncErrorKind::Cache(kind) => match kind {
-            CacheFailureKind::PermissionDenied => {
-                RepoSnapshotErrorKind::Filesystem(FilesystemFailureKind::PermissionDenied)
-            }
-            CacheFailureKind::StorageExhausted => {
-                RepoSnapshotErrorKind::Filesystem(FilesystemFailureKind::StorageExhausted)
-            }
-            _ => RepoSnapshotErrorKind::Cache,
-        },
-        SyncErrorKind::WorktreePath { kind, .. } => match kind {
-            WorktreePathFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
-            _ => RepoSnapshotErrorKind::InvalidPath,
-        },
-        SyncErrorKind::FileState(kind) => match kind {
-            FileStateFailureKind::UnsupportedFileType => RepoSnapshotErrorKind::InvalidPath,
-            FileStateFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
-        },
-        SyncErrorKind::GitIgnore(kind) => match kind {
-            GitIgnoreFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
-            GitIgnoreFailureKind::Configuration(scope, kind) => {
-                RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
-            }
-            GitIgnoreFailureKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
-            GitIgnoreFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
-            GitIgnoreFailureKind::UnsupportedFileType => RepoSnapshotErrorKind::InvalidPath,
-            GitIgnoreFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
-        },
-        SyncErrorKind::MutationAuthority(kind) => match kind {
-            MutationAuthorityFailureKind::Cancelled => RepoSnapshotErrorKind::Cancelled,
-            MutationAuthorityFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
-            MutationAuthorityFailureKind::RepositoryLocked => {
-                RepoSnapshotErrorKind::RepositoryLocked
-            }
-            MutationAuthorityFailureKind::Filesystem(kind) => {
-                RepoSnapshotErrorKind::Filesystem(*kind)
-            }
-            MutationAuthorityFailureKind::Configuration(scope, kind) => {
-                RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
-            }
-            MutationAuthorityFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
-        },
-    }
-}
-
-const fn classify_desired_revision(
+fn classify_desired_revision(
     source: &crate::desired_revision::DesiredRevisionError,
 ) -> RepoSnapshotErrorKind {
     use crate::desired_revision::DesiredRevisionError;
 
     match source {
         DesiredRevisionError::Access(source) => classify_repository_access(source.kind()),
+        DesiredRevisionError::Configuration(source) => classify_repository(source),
         DesiredRevisionError::Stale(_) => RepoSnapshotErrorKind::Conflict,
     }
 }
 
 impl From<AtomicError> for RepoSnapshotError {
     fn from(source: AtomicError) -> Self {
-        let kind = match classify_atomic(&source) {
-            RepoSnapshotErrorKind::Filesystem(kind) => RepoSnapshotErrorKind::RepositoryLock(kind),
-            kind => kind,
-        };
-        Self::new(kind, source)
+        Self::new(classify_acquisition(&source), source)
+    }
+}
+
+impl From<DesiredRefreshError> for RepoSnapshotError {
+    fn from(source: DesiredRefreshError) -> Self {
+        match source {
+            DesiredRefreshError::Atomic(source) => source.into(),
+            DesiredRefreshError::Lock(source) => {
+                crate::desired_revision::DesiredRevisionError::from(source).into()
+            }
+            DesiredRefreshError::State(source) => source.into(),
+        }
     }
 }
 
@@ -345,21 +300,13 @@ impl From<crate::desired_revision::DesiredRevisionError> for RepoSnapshotError {
 
 impl From<MountWorkflowError> for RepoSnapshotError {
     fn from(source: MountWorkflowError) -> Self {
-        let kind = RepoSnapshotErrorKind::MountRecovery(source.recovery_failure_kind());
-        Self::new(kind, source)
+        Self::new(source.failure_kind(), source)
     }
 }
 
 impl From<RepositoryError> for RepoSnapshotError {
     fn from(source: RepositoryError) -> Self {
         let kind = classify_repository(&source);
-        Self::new(kind, source)
-    }
-}
-
-impl From<SyncError> for RepoSnapshotError {
-    fn from(source: SyncError) -> Self {
-        let kind = classify_sync(&source);
         Self::new(kind, source)
     }
 }
@@ -399,12 +346,14 @@ pub(crate) fn lock_after_recovery(
     }
 }
 
-fn lock_and_load_config(
+pub(crate) fn lock_and_pin_config(
     repo: &Repo,
     progress: &dyn ProgressReporter,
-) -> Result<(RepoLock, gat_core::config::Config)> {
+) -> Result<(RepoLock, crate::PinnedConfig)> {
     let guard = lock_after_recovery(repo, progress)?;
-    let config = repo.load_config()?;
+    let config = repo
+        .load_config_layers()
+        .and_then(crate::ConfigLayers::into_pinned)?;
     Ok((guard, config))
 }
 
@@ -420,7 +369,7 @@ pub(crate) fn recover_and_pin_state(
     repo: &Repo,
     progress: &dyn ProgressReporter,
 ) -> Result<(gat_core::config::Config, PinnedDesired)> {
-    let (_guard, config) = lock_and_load_config(repo, progress)?;
+    let (_guard, config) = lock_and_pin_config(repo, progress)?;
     let pinned = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
@@ -428,9 +377,9 @@ pub(crate) fn recover_and_pin_state(
     )
     .map_err(|error| match error {
         DesiredStateOpenError::Open(error) => RepoSnapshotError::from(error),
-        DesiredStateOpenError::Refresh(error) => SyncError::from(error).into(),
+        DesiredStateOpenError::Refresh(error) => error.into(),
     })?;
-    Ok((config, pinned))
+    Ok((config.effective, pinned))
 }
 
 impl Repo {
@@ -442,7 +391,7 @@ impl Repo {
         &self,
         progress: &dyn ProgressReporter,
         resolve: impl FnOnce(&gat_core::config::Config) -> std::result::Result<(SyncOptions, T), E>,
-    ) -> std::result::Result<(SyncOutcome, T), E>
+    ) -> std::result::Result<(SyncPreview, T), E>
     where
         E: From<RepoSnapshotError> + From<RepositoryError> + From<SyncError>,
     {
@@ -461,7 +410,7 @@ impl Repo {
         ));
         self.check_cancelled()?;
         let cache_root = self.resolved_cache_root_from(&config);
-        let outcome = state.plan(
+        let preview = state.plan(
             &config,
             &cache_root,
             &crate::limits::ExecutionLimits::from_network(config.network.resolve()),
@@ -470,7 +419,7 @@ impl Repo {
         )?;
         task.set_activity(ProgressActivity::Working);
         self.check_cancelled()?;
-        Ok((outcome, scope))
+        Ok((preview, scope))
     }
 
     /// Capture add's config and pinned desired state under the coherent recovery
@@ -493,11 +442,7 @@ impl Repo {
     where
         E: From<RepoSnapshotError> + From<crate::RepositoryStateError>,
     {
-        let guard = lock_after_recovery(self, progress)?;
-        let config = self
-            .load_config_layers()
-            .and_then(crate::ConfigLayers::into_pinned)
-            .map_err(RepoSnapshotError::from)?;
+        let (guard, config) = lock_and_pin_config(self, progress)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
         let desired = crate::AddPreparation::open(self, &config, force)?;
@@ -523,11 +468,7 @@ impl Repo {
     {
         // The nested mutation guard is reentrant; this outer guard owns the
         // OS lock and must remain alive until the callback returns.
-        let _guard = lock_after_recovery(self, progress)?;
-        let config = self
-            .load_config_layers()
-            .and_then(crate::ConfigLayers::into_pinned)
-            .map_err(RepoSnapshotError::from)?;
+        let (_guard, config) = lock_and_pin_config(self, progress)?;
         let desired = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::LoadingState),
@@ -543,14 +484,14 @@ pub fn acquire_operation_without_desired_state<'repo>(
     repo: &'repo Repo,
     progress: &dyn ProgressReporter,
 ) -> Result<crate::operation::Operation<'repo>> {
-    let (_guard, config) = lock_and_load_config(repo, progress)?;
+    let (_guard, config) = lock_and_pin_config(repo, progress)?;
     // A cold revision read can hash every shard, so it gets its own progress
     // task; recovery has already finished any task it opened.
     let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
     loading.set_activity(ProgressActivity::RefreshingDesiredState);
     let desired = repo.current_desired_identity()?;
     loading.finish();
-    let config = OperationConfig::compile(repo, config)?;
+    let config = OperationConfig::compile(repo, config.effective)?;
     let session = crate::session::Session::new(repo, config.config());
     Ok(crate::operation::Operation::new(
         repo, config, desired, session,
@@ -619,7 +560,7 @@ mod tests {
         let store = gat_io::StateStore::open(repo.layout()).unwrap();
         assert_eq!(
             operation.operation().desired_identity(),
-            store.desired_identity().unwrap()
+            Some(store.desired_identity().unwrap())
         );
     }
 
@@ -671,6 +612,36 @@ mod tests {
                     AtomicError::LockTimedOut { path } if path == &marker
                 ))
         );
+    }
+
+    /// A refresh reports the same classes as the steps it combines.
+    #[test]
+    fn a_failed_refresh_keeps_the_class_of_its_cause() {
+        let io = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        for (cause, kind) in [
+            (
+                DesiredRefreshError::Atomic(AtomicError::LockFileUnavailable {
+                    path: "sync.lock".into(),
+                    source: io(),
+                }),
+                RepoSnapshotErrorKind::RepositoryLock(FilesystemFailureKind::PermissionDenied),
+            ),
+            (
+                DesiredRefreshError::Lock(gat_io::LockError::GitDirectoryPath {
+                    path: ".git/config".into(),
+                }),
+                RepoSnapshotErrorKind::Lock(LockFailureKind::InvalidPath),
+            ),
+            (
+                DesiredRefreshError::State(StateStoreError::DirectoryUnavailable {
+                    path: ".gat/state".into(),
+                    source: io(),
+                }),
+                RepoSnapshotErrorKind::State(StateFailureKind::PermissionDenied),
+            ),
+        ] {
+            assert_eq!(*RepoSnapshotError::from(cause).kind(), kind);
+        }
     }
 
     #[test]

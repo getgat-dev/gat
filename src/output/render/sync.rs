@@ -314,6 +314,16 @@ mod tests {
         let preview = styled(&result, "Sync", 100, false);
         assert!(preview.contains("would remove 1 managed path, would update .gitignore (2 rules)"));
         assert!(!preview.contains("\x1b[2m"));
+
+        let mut result = report();
+        result.outcome.dry_run = true;
+        for (levels, expected) in [
+            (0, "would reshape gat.lock into a flat file"),
+            (2, "would reshape gat.lock into 2 shard levels"),
+        ] {
+            result.reshaped = Some(gat_core::lock::LockShardLevels::new(levels).unwrap());
+            assert!(text(&result, "Sync", 100, false).contains(expected));
+        }
     }
 
     #[test]

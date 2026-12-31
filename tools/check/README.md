@@ -15,8 +15,8 @@ cargo test --locked -p gat-check
 
 | Command | Checks |
 | --- | --- |
-| `architecture` | Dependency direction, shared MSRV, developer-tool isolation, one gitoxide release family in `Cargo.lock`, environment acquisition/mutation, IO ownership, remote opening, root error rendering, production debug output |
-| `test-hygiene` | Environment/working-directory mutation, unexplained sync/async sleeps, direct IO calls with shared paths or fixed/public endpoints |
+| `architecture` | Dependency direction, shared MSRV, developer-tool isolation, one gitoxide release family in `Cargo.lock`, environment acquisition, IO ownership, remote opening |
+| `test-hygiene` | Unexplained sync/async sleeps, direct IO calls with shared paths or fixed/public endpoints |
 | `all` | Both groups, parsing each source file once |
 | `release BINARY TARGET MAX_GLIBC` | Linux ELF architecture/format, GNU glibc symbol ceiling, or musl static linkage |
 
@@ -44,8 +44,6 @@ shared paths or fixed endpoints are checked; IPv4/IPv6 loopback port zero is
 allowed. Wildcard and public bind addresses are rejected, even at port zero.
 Async filesystem APIs follow the same ownership and isolation rules as sync APIs.
 Engine and command code must spawn child processes through IO capabilities.
-Process-wide working-directory mutation is forbidden; child-process
-`current_dir` configuration is allowed. Production `dbg!` output is rejected.
 Explain intentional elapsed-time tests with `// sleep-ok:` and deliberate IO
 boundary cases with `// hygiene-ok:`. A nonempty reason must appear within the
 preceding four lines. These are review aids, not a security boundary.
@@ -87,6 +85,11 @@ installer jobs need no Rust toolchain. The Unix fixture requires Bash and its
 fixture utilities; its optional argument selects the shell running the installer.
 
 ## Adding a rule
+
+Leave what a lint can express to Clippy, which resolves names. Clippy already
+rejects `dbg!`, `eprintln!` in the root crate, and changing the process working
+directory (`clippy.toml`). Changing the process environment is `unsafe`, which the
+workspace denies.
 
 Add a rule when it catches a likely regression with a useful action. Give it a
 stable ID, a positive fixture, and a false-positive fixture. Prefer operations and

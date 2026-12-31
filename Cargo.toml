@@ -101,14 +101,10 @@ gat-io = { workspace = true, features = ["test-support"] }
 gat-engine = { workspace = true, features = ["test-support"] }
 gat-command = { workspace = true, features = ["test-support"] }
 
-# Supports temporary local Criterion targets composed from
-# benches/benchmark_support.rs. The repository commits no benchmark scenarios.
-criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 tempfile.workspace = true
 
 # Direct dependencies of root tests and characterization cases.
 blake3.workspace = true
-opendal.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 
@@ -137,6 +133,8 @@ unsafe_code = "deny"
 [workspace.lints.clippy]
 # Every unsafe block states the invariants that make it sound.
 undocumented_unsafe_blocks = "deny"
+# Output goes through typed rendering.
+dbg_macro = "deny"
 all = { level = "deny", priority = -1 }
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }

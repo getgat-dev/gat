@@ -99,7 +99,7 @@ pub fn fetch_with_desired_operation(
     progress: &dyn ProgressReporter,
 ) -> Result<FetchOutcome, FetchError> {
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), desired.operation().config())?;
+        selection::resolve(&request.selection, desired.operation().config())?;
     let history = request.history.as_ref();
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
@@ -209,12 +209,18 @@ pub(crate) fn fetch_selected(
 
 /// Route a sync's outstanding objects through the same downloader as
 /// standalone fetch. The pass retains the file credits on a partial fetch.
+/// With `past_absent`, objects a remote does not hold fail the fetch only
+/// after every other object was attempted.
 pub(crate) fn fetch_objects(
     operation: &mut Operation<'_>,
     pass: &mut gat_engine::SyncPass<'_>,
     remote: Option<&RemoteName>,
+    past_absent: bool,
 ) -> Result<usize, FetchError> {
-    pass.fetch_with(operation, |downloader, files| {
+    pass.fetch_with(operation, |mut downloader, files| {
+        if past_absent {
+            downloader = downloader.past_absent_objects();
+        }
         let mut downloads = Downloads::new(downloader, remote);
         let walked = files
             .distinct_objects()

@@ -68,7 +68,7 @@ to migrate, and start with a <Tooltip tip="A checkout with no pending changes yo
   <Step title="Commit and publish">
     ```sh
     git add -u
-    git add gat.yaml gat.lock .gitignore
+    git add gat.yaml gat.lock .gitignore .gatignore
     git diff --cached --stat
     git commit -m "Migrate data from DVC to Gat"
     gat push --path .

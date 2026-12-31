@@ -47,7 +47,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git ignore rules | [gat config](/commands/config) |
+| Cache, sync, network, lock layout, and Git ignore rules | [gat config](/commands/config) |
 | Named storage locations and the default remote | [gat remote](/commands/remote) |
 | Path-to-remote mappings | [gat route](/commands/route) |
 | Imported snapshots | [gat mount](/commands/mount) |
@@ -595,7 +595,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.io_timeout_seconds" type="integer">
-  Timeout in seconds for one read, write, or body operation.
+  Timeout in seconds for one read, write, or body operation. A request that sends data gets one more second per 16 KiB.
 
   **Default:** `60`
 
@@ -610,7 +610,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.request_concurrency" type="integer">
-  Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.
+  Maximum simultaneous physical network requests per operation. Memory limits can keep transfers below it: at most 63 downloads run at once per remote and 127 overall.
 
   **Default:** `256`
 

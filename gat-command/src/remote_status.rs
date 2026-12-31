@@ -38,19 +38,20 @@ pub struct RemoteStatusOutcome {
 
 #[derive(Default)]
 struct PendingCopies {
-    missing: Vec<RemoteCopy>,
+    /// Missing copies by input index.
+    missing: Vec<(usize, RemoteCopy)>,
     mount_only: HashSet<(RemoteId, Oid)>,
 }
 
 impl PendingCopies {
-    // Checks complete in selection order. A later path may still change
-    // the mount requirement for a missing object, never for a present one.
-    fn retire(&mut self) -> impl FnMut(RemoteCopy, bool) {
-        |copy, present| {
+    // A later path may still change the mount requirement for a missing
+    // object, never for a present one.
+    fn record(&mut self) -> impl FnMut(usize, RemoteCopy, bool) {
+        |index, copy, present| {
             if present {
                 self.mount_only.remove(&(copy.remote.id(), copy.oid));
             } else {
-                self.missing.push(copy);
+                self.missing.push((index, copy));
             }
         }
     }
@@ -99,7 +100,7 @@ pub fn remote_status_with_operation(
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
     let operation = observed.operation();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), operation.config())?;
+        selection::resolve(&request.selection, operation.config())?;
     let repo = operation.repo();
     let unit = request.progress_unit(ProgressUnit::Entries);
     let checking = progress.begin(ProgressSpec::items(
@@ -151,7 +152,7 @@ pub fn remote_status_with_operation(
                 pending.mount_only.remove(&key);
             }
             let admitting = check.take().expect("a failed check ends the walk");
-            check = Some(admitting.check(request, &mut pending.retire())?);
+            check = Some(admitting.check(request, &mut pending.record())?);
             Ok(())
         };
         if let Some(history) = &request.history {
@@ -168,20 +169,25 @@ pub fn remote_status_with_operation(
     // failure takes precedence over a later walk failure.
     // Progress ends on every path once the pipeline drained.
     let finished = check
-        .map(|check| check.finish(&mut pending.retire()))
+        .map(|check| check.finish(&mut pending.record()))
         .transpose();
     checking.finish();
     finished?;
     let shallow = walked?;
 
+    // Checks complete in any order; report them in selection order.
+    pending.missing.sort_unstable_by_key(|(index, _)| *index);
     let mut missing = Vec::with_capacity(pending.missing.len());
-    for copy in pending.missing {
+    for (_, copy) in pending.missing {
         missing.push(MissingRemoteObject {
             requires_mount_scope: pending.mount_only.contains(&(copy.remote.id(), copy.oid)),
             oid: copy.oid,
             representative_path: copy.representative_path,
             remote_name: routing.remotes_catalog.remote_name(copy.remote.id())?,
-            route: routing.policy.route_name(&copy.remote)?.cloned(),
+            route: routing
+                .policy
+                .route(&copy.remote)?
+                .map(|route| route.name.clone()),
         });
     }
 

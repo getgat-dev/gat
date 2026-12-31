@@ -134,7 +134,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::LoadingTrackedState => UserLine::authored("loading tracked state"),
         ProgressActivity::ValidatingWorkingTree => UserLine::authored("validating working tree"),
         ProgressActivity::PlanningChanges => UserLine::authored("planning changes"),
-        ProgressActivity::ApplyingChanges => UserLine::authored("applying changes"),
     }
 }
 

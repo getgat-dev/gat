@@ -11,7 +11,7 @@
 use super::reshape::cleanup_completed_reshape;
 use super::{
     EvidenceRows, FullLockEvidence, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish,
-    corrupt_shard, no_follow_leaf_kind, shard,
+    clear_directory, corrupt_shard, create_private, no_follow_leaf_kind, shard,
 };
 use crate::atomic::{AtomicError, FinalizedFile, RepoLock};
 use crate::file_state::StatProof;
@@ -24,48 +24,20 @@ use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-/// The directory staging files for the live lock, outside `gat.lock/` but on
-/// its filesystem, so that publishing is a rename. It exists only during a publication, whose caller holds
-/// the repository lock, so anything found there was left by a crash.
+/// The directory staging files for the live lock, outside `gat.lock/` but where
+/// publishing is a rename. It exists only during a publication, whose caller
+/// holds the repository lock, so anything found there was left by a crash.
 struct Staging {
     dir: PathBuf,
 }
 
 impl Staging {
     fn open(root: &Path) -> Result<Self> {
-        let private = root.join(".gat");
-        let dir = if same_filesystem(root, &private) {
-            private.join("lock-staging")
-        } else {
-            root.join(".gat-lock-staging")
-        };
-        match std::fs::remove_dir_all(&dir) {
-            Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
-                return Err(LockError::io("clearing", dir, source));
-            }
-            _ => {}
-        }
-        std::fs::create_dir_all(&dir).map_err(|source| LockError::io("creating", &dir, source))?;
+        let private = root.join(".gat").join("lock-staging");
+        clear_directory(&private)?;
+        let dir = create_private(root, &private)?.unwrap_or(private);
         Ok(Self { dir })
     }
-}
-
-/// Whether files can be renamed from `private` into `root`. `.gat` can be its
-/// own volume, for example in a container. A missing `.gat` is created on the
-/// filesystem of `root`.
-#[cfg(unix)]
-fn same_filesystem(root: &Path, private: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    let device = |path| std::fs::metadata(path).ok().map(|metadata| metadata.dev());
-    let private = device(private);
-    private.is_none() || private == device(root)
-}
-
-/// A volume mounted into a directory is a reparse point, which `.gat` must
-/// not be.
-#[cfg(not(unix))]
-const fn same_filesystem(_root: &Path, _private: &Path) -> bool {
-    true
 }
 
 impl Drop for Staging {

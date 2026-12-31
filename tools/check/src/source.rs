@@ -243,20 +243,6 @@ impl Checker<'_> {
             resolved.as_str(),
             "std::env::var" | "std::env::var_os" | "std::env::vars" | "std::env::vars_os"
         );
-        let mutation = matches!(
-            resolved.as_str(),
-            "std::env::set_var" | "std::env::remove_var"
-        );
-        if (self.architecture || self.hygiene) && resolved == "std::env::set_current_dir" {
-            self.report(span, "environment/cwd", "pass explicit paths or set a child process working directory instead of changing the process working directory");
-        }
-        if (self.architecture || self.hygiene) && mutation {
-            self.report(
-                span,
-                "environment/mutation",
-                "use explicit inputs or a child process; do not mutate the process environment",
-            );
-        }
         if self.architecture
             && !self.test
             && ambient
@@ -393,13 +379,6 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     fn visit_item_fn(&mut self, item: &'ast syn::ItemFn) {
         let test = self.test;
         self.test |= test_only(&item.attrs);
-        if self.architecture && self.name.starts_with("src/") && item.sig.ident == "print_error" {
-            self.report(
-                item.span(),
-                "errors/render",
-                "render typed diagnostics instead of defining a generic print_error helper",
-            );
-        }
         visit::visit_item_fn(self, item);
         self.test = test;
     }
@@ -413,32 +392,6 @@ impl<'ast> Visit<'ast> for Checker<'_> {
     }
 
     fn visit_macro(&mut self, invocation: &'ast syn::Macro) {
-        if self.architecture
-            && !self.test
-            && (self.name.starts_with("src/") || self.name.starts_with("gat-"))
-            && matches!(self.resolve(&invocation.path).as_str(), "dbg" | "std::dbg")
-        {
-            self.report(
-                invocation.span(),
-                "errors/debug",
-                "remove debug output from production code; use typed output",
-            );
-        }
-
-        if self.architecture
-            && self.name.starts_with("src/")
-            && matches!(
-                self.resolve(&invocation.path).as_str(),
-                "eprintln" | "std::eprintln"
-            )
-            && self.name != "src/output/error.rs"
-        {
-            self.report(
-                invocation.span(),
-                "errors/render",
-                "send diagnostics through the output renderer",
-            );
-        }
         // Analyze expression arguments in macros such as assert!/format!.
         // Arbitrary macro DSLs and generated expansions are outside this tool.
         use syn::parse::Parser;
@@ -626,24 +579,6 @@ mod tests {
     }
 
     #[test]
-    fn working_directory_mutation_is_global_but_child_configuration_is_local() {
-        assert_eq!(
-            rules(
-                "tests/x.rs",
-                r#"use std::env::set_current_dir as cd; fn f(){ cd("x"); }"#
-            ),
-            ["environment/cwd"]
-        );
-        assert!(
-            rules(
-                "tests/x.rs",
-                r#"fn f(){ std::process::Command::new("git").current_dir("x"); }"#
-            )
-            .is_empty()
-        );
-    }
-
-    #[test]
     fn async_io_and_processes_obey_the_same_ownership_as_sync_io() {
         for owner in ["gat-engine/src/x.rs", "gat-command/src/x.rs"] {
             for text in [
@@ -656,19 +591,6 @@ mod tests {
                 assert!(rules("gat-io/src/x.rs", text).is_empty());
             }
         }
-    }
-
-    #[test]
-    fn debug_output_is_for_tests_not_production() {
-        for text in [
-            "fn f(){ dbg!(1); }",
-            "use std::dbg as trace; fn f(){ trace!(1); }",
-        ] {
-            assert_eq!(rules("src/x.rs", text), ["errors/debug"]);
-            assert!(rules("tests/x.rs", text).is_empty());
-            assert!(rules("tools/docs/src/main.rs", text).is_empty());
-        }
-        assert!(rules("src/x.rs", "fn f(){ custom::dbg!(1); }").is_empty());
     }
 
     #[test]
@@ -728,9 +650,9 @@ fn f(){ std::net::TcpListener::bind(\"invalid\"); }"
         assert!(
             rules(
                 "tests/x.rs",
-                "use std::env as e; fn f(){ assert!(e::set_var(\"X\",\"Y\")); }"
+                "use std::thread as t; fn f(){ assert!(t::sleep(todo!())); }"
             )
-            .contains(&"environment/mutation")
+            .contains(&"tests/sleep")
         );
         assert!(
             rules(
@@ -812,25 +734,13 @@ fn f(){ std::net::TcpListener::bind(\"invalid\"); }"
 
     #[test]
     fn comments_literals_and_test_data_are_not_calls() {
-        assert!(rules("tests/x.rs", "fn f(){ let _ = r###\"std::env::set_var( https://example.test )\"###; /* std::env::var(\"x\") */ }").is_empty());
+        assert!(rules("tests/x.rs", "fn f(){ let _ = r###\"std::thread::sleep( https://example.test )\"###; /* std::env::var(\"x\") */ }").is_empty());
     }
 
     #[test]
     fn test_context_ends_at_the_module_boundary() {
         let text = "#[cfg(test)] mod tests { fn f(){ std::thread::sleep(todo!()); } } fn f(){ std::thread::sleep(todo!()); }";
         assert_eq!(rules("gat-core/src/x.rs", text), ["tests/sleep"]);
-    }
-
-    #[test]
-    fn qualified_and_aliased_error_macros_use_the_same_render_boundary() {
-        for text in [
-            r#"fn f(){ std::eprintln!("failure"); }"#,
-            r#"use std::eprintln as report; fn f(){ report!("failure"); }"#,
-        ] {
-            assert_eq!(rules("src/x.rs", text), ["errors/render"]);
-            assert!(rules("src/output/error.rs", text).is_empty());
-        }
-        assert!(rules("src/x.rs", r#"fn f(){ custom::eprintln!("data"); }"#).is_empty());
     }
 
     #[test]

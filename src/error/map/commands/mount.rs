@@ -1,17 +1,16 @@
 //! `Failure` mapping for command and engine mount workflows.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::MountError;
 use gat_engine::{LockFailureKind, MountSourceErrorKind};
 
 fn mount_scope_diagnostic(
-    code: ErrorCode,
     name: &gat_core::name::MountName,
     scope: gat_core::config::ConfigScope,
     requested: Option<gat_core::config::ConfigScope>,
 ) -> Diagnostic {
-    Diagnostic::new(code, "Conflicting scope for mount")
+    Diagnostic::new("Conflicting scope for mount")
         .with_subject(UserLine::identifier(name.as_str()))
         .with_detail(super::definition_scope(scope, requested))
         .with_hint(UserLine::use_hint(
@@ -27,15 +26,14 @@ impl From<MountError> for Failure {
             MountError::Repository(source) => (*source).into(),
             MountError::Workflow(source) => (*source).into(),
             MountError::RootOwnedAssets { ref path } => Self::new(Diagnostic::new(
-                    ErrorCode::MountOwnedPath,
                     "The mount target conflicts with a root-owned path",
                 )
                 .with_subject(UserLine::gat_path(path))
                 .with_hint("Choose a target with no root-owned file at, above, or below it in `gat.lock`.")),
-            MountError::NotFound { ref name } => Self::new(Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")
+            MountError::NotFound { ref name } => Self::new(Diagnostic::new("Unknown mount")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint("gat mount list -o", " to check names."))),
-            MountError::AlreadyExists { ref name } => Self::new(Diagnostic::new(ErrorCode::Conflict, "Duplicate mount name")
+            MountError::AlreadyExists { ref name } => Self::new(Diagnostic::new("Duplicate mount name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint(
                         "gat mount update --help",
@@ -49,7 +47,6 @@ impl From<MountError> for Failure {
                 ref name,
                 existing_scope,
             } => Self::new(Diagnostic::new(
-                    ErrorCode::Conflict,
                     "Another scope already defines this mount",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
@@ -63,7 +60,6 @@ impl From<MountError> for Failure {
                 revealed_scope,
                 ref revealed_target,
             } => Self::new(Diagnostic::new(
-                    ErrorCode::Conflict,
                     "Removing this mount would change ownership of tracked files",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
@@ -79,7 +75,6 @@ impl From<MountError> for Failure {
                 ref name,
                 shadowing_scope,
             } => Self::new(mount_scope_diagnostic(
-                ErrorCode::Conflict,
                 name,
                 shadowing_scope,
                 None,
@@ -89,13 +84,11 @@ impl From<MountError> for Failure {
                 actual_scope,
                 requested_scope,
             } => Self::new(mount_scope_diagnostic(
-                ErrorCode::InvalidArgumentValue,
                 name,
                 actual_scope,
                 Some(requested_scope),
             )),
             MountError::ExplicitRemoteNotFound { ref name } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "Unknown remote for this mount",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
@@ -109,7 +102,6 @@ impl From<MountError> for Failure {
                 write_scope,
                 ..
             } => Self::new(Diagnostic::new(
-                    ErrorCode::Conflict,
                     "Conflicting route from a higher-priority scope",
                 )
                 .with_subject(UserLine::identifier(route.as_str()))
@@ -122,7 +114,6 @@ impl From<MountError> for Failure {
                     Self::new(super::super::cancelled("Source clone cancelled"))
                 }
                 MountSourceErrorKind::InvalidLocation => Self::new(Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
                         "Not a recognized Git repository location",
                     )
                     .with_hint(
@@ -130,17 +121,14 @@ impl From<MountError> for Failure {
                              URL, or an scp-like `[user@]host:path`.",
                     )),
                 MountSourceErrorKind::MissingRepositoryName => Self::new(Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
                         "Could not infer a mount target name from that location",
                     )
                     .with_hint("Provide the target directory after the source URL.")),
                 MountSourceErrorKind::LocalSourceMissing => Self::new(Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
                         "Local mount source does not exist",
                     )
                     .with_hint("Check the path to the source Git repository.")),
                 MountSourceErrorKind::ResolveRevision => Self::new(Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
                         "Could not resolve that revision in the source repository",
                     )),
                 MountSourceErrorKind::LoadLock(kind) => {
@@ -157,25 +145,21 @@ impl From<MountError> for Failure {
                 }
                 MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
                     Self::new(Diagnostic::new(
-                            ErrorCode::RemoteUnavailable,
                             "Could not clone the source repository",
                         )
                         .with_subject(UserLine::git_location(location)))
                 }
                 MountSourceErrorKind::UnsupportedHashKind => Self::new(Diagnostic::new(
-                        ErrorCode::GitOperationFailed,
                         "The source repository uses an unsupported Git object hash format",
                     )
                     .with_hint("Use a source repository with a supported Git object format.")),
                 MountSourceErrorKind::InferredTarget => Self::new(Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
                         "Could not infer a valid mount target from that location",
                     )),
                 MountSourceErrorKind::ResolvePath
                 | MountSourceErrorKind::CreateTemporary
                 | MountSourceErrorKind::OpenRepository
                 | MountSourceErrorKind::LoadConfig => Self::new(Diagnostic::new(
-                        ErrorCode::FilesystemUnavailable,
                         "Could not prepare the mount source repository",
                     )),
             },
@@ -203,7 +187,7 @@ mod tests {
             name: "models".into(),
             shadowing_scope: ConfigScope::Local,
         });
-        assert_eq!(update.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(update.diagnostic().summary(), "Conflicting scope for mount");
         assert!(update.diagnostic().hints()[0].contains("--local"));
         let remove = Failure::from(MountError::RemovalWouldRevealOwnershipChange {
             name: "models".into(),
@@ -285,8 +269,8 @@ mod tests {
         let fault = gat_core::fault::hit(label).unwrap_err();
         let failure = Failure::from(MountWorkflowError::Fault(fault));
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::FilesystemUnavailable
+            failure.diagnostic().summary(),
+            "Could not update repository mount state"
         );
         assert!(!failure.diagnostic().summary().contains(label));
         assert!(failure.diagnostic().subject().is_none());
@@ -299,7 +283,6 @@ mod tests {
     fn source_clone_failure_never_renders_raw_gix_text_or_credentials() {
         let sentinel = "SENTINEL_GIX_CLONE_7c21fe08";
         let secret = "s3cr3t-token-9f0a";
-        // hygiene-ok: synthetic credential-bearing test URL exercising redaction on a mount-clone failure; never dialed.
         let url = format!("https://user:{secret}@example.invalid/repo.git");
         let io_error = std::io::Error::other(format!("{sentinel}: connection reset"));
         let source =
@@ -359,39 +342,39 @@ mod tests {
         for (kind, expected) in [
             (
                 MountSourceErrorKind::ResolveRevision,
-                ErrorCode::InvalidArgumentValue,
+                "Could not resolve that revision in the source repository",
             ),
             (
                 MountSourceErrorKind::UnsupportedHashKind,
-                ErrorCode::GitOperationFailed,
+                "The source repository uses an unsupported Git object hash format",
             ),
             (
                 MountSourceErrorKind::InferredTarget,
-                ErrorCode::InvalidArgumentValue,
+                "Could not infer a valid mount target from that location",
             ),
             (
                 MountSourceErrorKind::ResolvePath,
-                ErrorCode::FilesystemUnavailable,
+                "Could not prepare the mount source repository",
             ),
             (
                 MountSourceErrorKind::CreateTemporary,
-                ErrorCode::FilesystemUnavailable,
+                "Could not prepare the mount source repository",
             ),
             (
                 MountSourceErrorKind::OpenRepository,
-                ErrorCode::FilesystemUnavailable,
+                "Could not prepare the mount source repository",
             ),
             (
                 MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Corrupt),
-                ErrorCode::StateCorrupt,
+                "gat.lock is corrupted",
             ),
             (
                 MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Unavailable),
-                ErrorCode::StateUnavailable,
+                "Could not access gat.lock",
             ),
             (
                 MountSourceErrorKind::LoadConfig,
-                ErrorCode::FilesystemUnavailable,
+                "Could not prepare the mount source repository",
             ),
         ] {
             let source =
@@ -404,7 +387,7 @@ mod tests {
                 revision: None,
                 source: Box::new(source),
             });
-            assert_eq!(failure.diagnostic().code(), expected, "{kind:?}");
+            assert_eq!(failure.diagnostic().summary(), expected, "{kind:?}");
             crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
@@ -420,7 +403,10 @@ mod tests {
                 1 => gat_engine::RepoSnapshotError::from(error).into(),
                 _ => gat_engine::RepositoryError::PendingMountRecovery(Box::new(error)).into(),
             };
-            assert_eq!(failure.diagnostic().code(), ErrorCode::RepairRequired);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "Could not read the pending mount transaction journal"
+            );
             assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
         }
     }

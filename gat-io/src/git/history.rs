@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use gat_core::git::{GitRevisionSpec, GitTimestamp};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow};
@@ -339,6 +339,8 @@ fn resolve_root(
                 "all refs",
                 &mut out,
             )?;
+            push_worktree_heads(repo, &mut out)?;
+            push_stashes(repo, &mut out)?;
             Ok(out)
         }
     }
@@ -387,6 +389,68 @@ fn push_peeled_ref(
     })?;
     if header.kind() == gix::object::Kind::Commit {
         out.push(id.detach());
+    }
+    Ok(())
+}
+
+/// Collects the `HEAD` commit of the main and every linked worktree. No ref
+/// reaches the commits made on a detached one.
+fn push_worktree_heads(
+    repo: &gix::Repository,
+    out: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let failed = |source| traversal("reading worktree heads", source);
+    for worktree in repo.worktrees_including_main().map_err(failed)? {
+        let worktree = worktree.map_err(failed)?;
+        let mut head = worktree.head().map_err(failed)?;
+        if !head.is_unborn() {
+            out.push(head.peel_to_commit().map_err(failed)?.id);
+        }
+    }
+    Ok(())
+}
+
+/// The existing directories of all worktrees but `current`, main and linked.
+/// One that cannot be inspected is listed, so that reading from it fails.
+pub(super) fn other_worktrees(
+    repo: &gix::Repository,
+    current: &Path,
+) -> Result<Vec<PathBuf>, GitHistoryError> {
+    let failed = |source| traversal("listing worktrees", source);
+    let mut directories = Vec::new();
+    for worktree in repo.worktrees_including_main().map_err(failed)? {
+        let worktree = worktree.map_err(failed)?;
+        directories.extend(worktree.workdir().map(Path::to_path_buf));
+    }
+    directories.retain(|path| path != current && !matches!(path.try_exists(), Ok(false)));
+    Ok(directories)
+}
+
+/// Collects every stash. `refs/stash` names only the latest one; its reflog
+/// holds the others.
+fn push_stashes(
+    repo: &gix::Repository,
+    out: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let operation = "reading stashes";
+    let Some(stash) = repo
+        .try_find_reference("refs/stash")
+        .map_err(|source| traversal(operation, source))?
+    else {
+        return Ok(());
+    };
+    let mut log = stash.log_iter();
+    let Some(lines) = log.all().map_err(|source| traversal(operation, source))? else {
+        return Ok(());
+    };
+    for line in lines {
+        let id = line
+            .map_err(|source| traversal(operation, source))?
+            .new_oid();
+        let stash = repo
+            .find_commit(id)
+            .map_err(|source| traversal(operation, source))?;
+        out.push(stash.id);
     }
     Ok(())
 }
@@ -1227,44 +1291,62 @@ mod ownership_tests {
         assert_eq!(ids.len(), 1);
     }
 
-    /// `HistorySelection::conservative_default()` (used as `gc`'s
-    /// no-selection-given safety default, and as `--all-history`'s
-    /// underlying root set) is built on `HistoryRoot::AllRefs`, so it
-    /// must inherit the same commit-only behavior: a ref pointing at a
-    /// non-commit object must not cause it to error, and every
-    /// commit-bearing ref -- including ones outside branches/tags --
-    /// must still be walked to its full unbounded ancestry.
     #[test]
-    fn conservative_default_skips_non_commit_refs_but_walks_every_commit_bearing_ref() {
+    fn all_refs_root_includes_every_worktree_head_and_stash() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        write_commit(dir, "b.txt", "b", "B");
-        let repo = open_repo(dir);
-        let head = repo.head_id().unwrap().detach();
-        let parent = repo
-            .find_commit(head)
-            .unwrap()
-            .parent_ids()
-            .next()
-            .unwrap()
-            .detach();
-
-        let blob_sha = write_blob(dir, b"not a commit");
-        git(dir, &["update-ref", "refs/custom/blob-ref", &blob_sha]);
+        git(dir, &["checkout", "-q", "--detach"]);
+        write_commit(dir, "a.txt", "main", "main worktree");
+        let linked_parent = tempfile::tempdir().unwrap();
+        let linked = linked_parent.path().join("linked");
         git(
             dir,
-            &["update-ref", "refs/custom/commit-ref", &head.to_string()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
         );
+        write_commit(&linked, "a.txt", "linked", "linked worktree");
+        for content in ["first", "second"] {
+            std::fs::write(dir.join("a.txt"), content).unwrap();
+            git(dir, &["stash", "-q"]);
+        }
+        let expected =
+            ["HEAD", "stash@{0}", "stash@{1}"].map(|rev| git_stdout(dir, &["rev-parse", rev]));
+        let linked_head = git_stdout(&linked, &["rev-parse", "HEAD"]);
 
+        let selection = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
+        // The directory is gone, but nobody ran `git worktree prune`.
+        let moved = linked_parent.path().join("moved");
+        for root in [Some(dir), Some(linked.as_path()), None] {
+            let root = root.unwrap_or_else(|| {
+                std::fs::rename(&linked, &moved).unwrap();
+                dir
+            });
+            let ids: Vec<_> = resolve_selection(&open_repo(root), &selection)
+                .unwrap()
+                .commits()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            for id in expected.iter().chain([&linked_head]) {
+                assert!(ids.contains(id), "{id} is missing from {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_refs_root_selects_nothing_before_the_first_commit() {
+        let tmp = test_support_git::empty_git_repo();
         let selection = HistorySelection::conservative_default();
+        let repo = open_repo(tmp.path());
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let ids = resolved.commits().unwrap();
-        // The non-commit ref didn't cause an error, and both the
-        // branch-reachable commits are present via full unbounded
-        // ancestry from the commit-bearing refs.
-        assert!(ids.contains(&head));
-        assert!(ids.contains(&parent));
+        assert!(resolved.commits().unwrap().is_empty());
     }
 
     /// A dangling ref (syntactically valid target OID, but the object
@@ -1335,31 +1417,6 @@ mod ownership_tests {
         assert!(
             format!("{err:#}").contains("dangling"),
             "expected the dangling custom ref name in the error, got: {err:#}"
-        );
-    }
-
-    /// `HistorySelection::conservative_default()` is `gc`'s
-    /// no-selection-given safety default. A dangling ref anywhere in the
-    /// repository must make it fail closed (return an error) rather
-    /// than silently compute an incomplete keep-set -- the whole point
-    /// of `conservative_default()` is to never let `gc` sweep away
-    /// content it can't fully account for.
-    #[test]
-    fn conservative_default_errors_on_a_dangling_ref() {
-        let tmp = test_repo();
-        let dir = tmp.path();
-        write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
-
-        write_dangling_ref(dir, "custom/dangling");
-
-        let selection = HistorySelection::conservative_default();
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling ref name in the error, got: {err:#}"
         );
     }
 

@@ -187,8 +187,6 @@ pub enum ProgressActivity {
     ValidatingWorkingTree,
     /// Planning the set of changes a sync will apply.
     PlanningChanges,
-    /// Applying planned changes to the working tree.
-    ApplyingChanges,
 }
 
 impl ProgressActivity {

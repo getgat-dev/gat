@@ -24,7 +24,7 @@ pub(super) fn render(
         output,
         &UserLine::compose([
             UserLine::authored("Cache: "),
-            UserLine::path(outcome.cache_location.display_path()),
+            UserLine::path(outcome.cache_location.as_path()),
         ])
         .secondary(),
     )?;

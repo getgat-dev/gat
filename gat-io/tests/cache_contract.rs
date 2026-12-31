@@ -80,7 +80,7 @@ fn resolution_is_pure_and_preserves_configured_location_semantics() {
 }
 
 #[test]
-fn presence_is_proof_free_and_client_open_is_explicit() {
+fn neither_presence_nor_proof_lookups_create_the_proof_database() {
     let repo = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(repo.path().to_path_buf());
     let root = layout.resolve_cache_root(None);
@@ -91,8 +91,12 @@ fn presence_is_proof_free_and_client_open_is_explicit() {
     assert!(!database.exists());
 
     std::fs::create_dir_all(root.display_path()).unwrap();
-    let _ = root.open_client();
-    assert!(database.exists());
+    let completed = root
+        .open_client()
+        .prepare_verification(&[oid])
+        .verify(|| false);
+    completed.unwrap();
+    assert!(!database.exists());
 }
 
 #[cfg(feature = "test-support")]
@@ -227,7 +231,7 @@ fn empty_proof_batches_do_not_initialize_a_deferred_index() {
     let database = root.display_path().join("cache.sqlite3");
 
     client.record_publications(&[]);
-    let completed = client.prepare_verification(&[]).verify().unwrap();
+    let completed = client.prepare_verification(&[]).verify(|| false).unwrap();
     assert!(
         client
             .commit_verified_objects(completed)

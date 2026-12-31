@@ -140,16 +140,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_row_constructors_require_approved_presentation_types() {
-        let _ = ListRow::new(ListStatus::Success, UserLine::identifier("path"));
-        let _ = ListRow::with_metadata(
-            ListStatus::Success,
-            UserLine::identifier("path"),
-            RowDetail::authored("detail"),
-        );
-    }
-
-    #[test]
     fn problem_details_preserve_prose_breaks_and_protected_identity_spaces() {
         let problem = UserLine::compose([
             UserLine::authored("cannot read "),

@@ -229,9 +229,9 @@ cached object, avoiding repeated storage and downloads.
     gat config --local cache.ingest_strategy hybrid
     ```
 
-    Copying and hashing run concurrently. Gat falls back to safe ingest when
-    source metadata changes, but this detection is a heuristic: a same-size
-    rewrite within the filesystem's timestamp resolution can escape detection.
+    Copying and hashing run concurrently. The add fails when source metadata
+    changes, but this detection is a heuristic: a same-size rewrite
+    within the filesystem's timestamp resolution can escape detection.
 
     Use only for completed artifacts whose producer has stopped writing, and
     benchmark against `safe` on your storage.

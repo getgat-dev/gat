@@ -56,7 +56,7 @@ pub fn sync(
     gat_command::sync(
         repo,
         gat_command::SyncRequest {
-            selection: Some(gat_core::selection::Selection::root()),
+            selection: gat_core::selection::Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,
@@ -194,7 +194,7 @@ fn run_gat_init(repo: &TestRepo) -> String {
     gat_command::init(&repo, gat_command::InitRequest::default())
         .expect("gat init in TestRepo fixture")
         .cache_location
-        .display_path()
+        .as_path()
         .display()
         .to_string()
 }

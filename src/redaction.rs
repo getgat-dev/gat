@@ -170,6 +170,8 @@ fn redacted_parsed(mut parsed: url::Url, references: &[String], azblob: bool) ->
 /// template reference, a known non-secret option or, for `azblob`, a sanitized
 /// nested endpoint. A pair without `=` may itself be a secret, such as a bare
 /// token or the rest of a value containing `&`, so only a reference survives.
+/// The same applies when nothing but `=` follows, since that is also how a
+/// padded base64 token ends.
 /// Returns `None` when the query has no non-empty pairs.
 fn redacted_query(query: &str, azblob: bool, references: &[String]) -> Option<String> {
     let pairs: Vec<_> = query
@@ -180,6 +182,9 @@ fn redacted_query(query: &str, azblob: bool, references: &[String]) -> Option<St
             let Some((key, value)) = pair.split_once('=') else {
                 return if is_reference(pair) { pair } else { "REDACTED" }.to_string();
             };
+            if value.bytes().all(|byte| byte == b'=') && !VISIBLE_QUERY_KEYS.contains(&key) {
+                return "REDACTED".to_string();
+            }
             let safe = if is_reference(value) || is_visible_query_value(key, value) {
                 value.to_string()
             } else if azblob && key == "endpoint" {
@@ -321,12 +326,9 @@ mod tests {
 
     #[test]
     fn typed_templates_preserve_only_safe_query_values() {
-        // hygiene-ok: synthetic URLs used exclusively for pure redaction tests; never dialed.
         let cases = [
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net",
             ),
             (
@@ -344,17 +346,20 @@ mod tests {
                 "s3://bucket/path?secret_access_key=REDACTED&REDACTED",
             ),
             (
+                "s3://bucket/path?U0VOVElORUw==&U0VOVElORUw=&region=",
+                "s3://bucket/path?REDACTED&REDACTED&region=REDACTED",
+            ),
+            ("git@host:repo?U0VOVElORUw==", "host:repo?REDACTED"),
+            (
                 "s3:///KEY:SENTINEL@bucket/${PREFIX}",
                 UNPARSEABLE_URL_PLACEHOLDER,
             ),
             ("s3://KEYID/SENTINEL@bucket", UNPARSEABLE_URL_PLACEHOLDER),
             (
-                // hygiene-ok: synthetic URL for pure redaction; never dialed.
                 "https://user:12/SENTINEL@host/",
                 UNPARSEABLE_URL_PLACEHOLDER,
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://user:12/SENTINEL@host",
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
@@ -379,24 +384,18 @@ mod tests {
                 "s3://bucket/path?token=REDACTED&x=REDACTED&y=REDACTED&z=REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:8443/base",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:8443/base",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://user:secret@example.com/base%3Ftoken=secret%23secret",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com/base?token=REDACTED%23REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://host:bad/secret",
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://host/%0Asecret",
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
@@ -421,11 +420,8 @@ mod tests {
                 UNPARSEABLE_URL_PLACEHOLDER,
             ),
             ("${REMOTE}", "${REMOTE}"),
-            // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:443/base",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:443/base",
             ),
             (
@@ -480,6 +476,9 @@ mod tests {
             ),
             ("host:a\nb\u{1b}c", r"host:a\nb\u{1b}c"),
             ("host:a\u{202e}b\u{2028}c", r"host:a\u{202e}b\u{2028}c"),
+            ("git@host:a\rb", r"host:a\rb"),
+            // `gix` never percent-decodes scp-like shorthand.
+            ("host:my%20models.git", "host:my%20models.git"),
             ("[::1]:repo", "[::1]:repo"),
             // `gix` rejects userinfo before a bracketed host: fails closed.
             ("git@[::1]:repo", UNPARSEABLE_URL_PLACEHOLDER),
@@ -496,12 +495,6 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(display_url(input), expected, "input {input:?}");
         }
-    }
-
-    #[test]
-    fn display_url_redacts_scp_like_userinfo() {
-        let shown = display_url("git@github.com:acme/models.git");
-        assert_eq!(shown, "github.com:acme/models.git");
     }
 
     /// Table-driven regression suite for `display_url`: each case names a
@@ -521,42 +514,35 @@ mod tests {
         }
 
         let userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@bucket.example.com/prefix",
             "ACCESSKEY", "secretvalue"
         );
         let percent_encoded_userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@bucket.example.com/prefix",
             "someuser", "p%40ssw0rd"
         );
         // An invalid bracketed (IPv6-shaped) host with userinfo fails to
         // parse, keeping the `user:pass@` shape unresolved.
         let malformed_userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@{}invalid/path?token=abc",
             "user", "supersecretpassword", "["
         );
         // A NUL control character makes the authority unparseable while a
         // credential-bearing query string sits right next to it.
         let malformed_control_char_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://host{}{}/path?token=abc",
             '\u{0}', "supersecretpassword"
         );
         // A non-numeric port is rejected by `url::Url::parse`.
         let malformed_port_url =
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             format!("https://host:notaport/path?token={}", "supersecretpassword");
         // An invalid bracketed (IPv6-shaped) host fails to parse, with a
         // custom (non-denylisted) query key carrying the secret.
         let malformed_bracket_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}invalid/path?api_key={}",
             "[", "abc123supersecret"
         );
         let malformed_percent_encoded_url =
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             format!("https://{}invalid/path?token={}", "[", "hunter%2Btwo");
         // A space inside the scheme breaks parsing entirely.
         let malformed_s3_style_url =
@@ -583,7 +569,6 @@ mod tests {
             },
             Case {
                 name: "a password starting like a port ends the authority",
-                // hygiene-ok: synthetic URL for pure redaction; never dialed.
                 input: "https://user:12/SENTINEL@host/",
                 must_not_contain: &["user", "SENTINEL"],
                 must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
@@ -596,7 +581,6 @@ mod tests {
             },
             Case {
                 name: "a bare query token is not a key",
-                // hygiene-ok: synthetic URL for pure redaction; never dialed.
                 input: "https://host/repo?ghp_SENTINEL",
                 must_not_contain: &["ghp_SENTINEL"],
                 must_contain: &["/repo?REDACTED"],
@@ -729,14 +713,12 @@ mod tests {
             },
             Case {
                 name: "fragment carrying an implicit-grant-style access token is redacted",
-                // hygiene-ok: synthetic test URL exercising fragment-token redaction; never dialed.
                 input: "https://example.com/callback#access_token=supersecrettoken&type=bearer",
                 must_not_contain: &["supersecrettoken"],
                 must_contain: &["example.com/callback", "#REDACTED"],
             },
             Case {
                 name: "fragment alongside a query value is redacted independently of the query",
-                // hygiene-ok: synthetic test URL exercising fragment+query redaction; never dialed.
                 input: "https://example.com/path?token=us-east-1#supersecretfragment",
                 must_not_contain: &["supersecretfragment", "us-east-1"],
                 must_contain: &["token=REDACTED", "#REDACTED"],
@@ -838,58 +820,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Byte/char-level regression for scp-like diagnostic rendering:
-    /// scp-like shorthand isn't URI syntax, so `gix` never
-    /// percent-decodes it -- a literal *raw* control byte typed directly
-    /// into the input (not a `%`-encoded sequence) is what can reach
-    /// `location.path`/`location.host` unsanitized. This asserts on the
-    /// actual characters present in the rendered output -- not just a
-    /// visual read of the string -- so a regression that reintroduces a
-    /// raw control byte (e.g. by formatting `location.path` directly
-    /// again) fails here even if it "looks fine" printed to a terminal.
-    #[test]
-    fn display_url_scp_like_never_emits_raw_control_bytes() {
-        let cases: &[(String, char)] = &[
-            (
-                format!("git@github.com:acme/models{}injected.git", '\n'),
-                '\n',
-            ),
-            (
-                format!("git@github.com:acme/models{}injected.git", '\r'),
-                '\r',
-            ),
-            (
-                format!("git@github.com:acme/models{}injected.git", '\u{1b}'),
-                '\u{1b}',
-            ),
-            (
-                format!("git@github.com:acme/models{}[31minjected.git", '\u{1b}'),
-                '\u{1b}',
-            ),
-        ];
-        for (input, forbidden) in cases {
-            let shown = display_url(input);
-            assert!(
-                !shown.chars().any(|c| c == *forbidden),
-                "input `{input:?}`: rendered output `{shown:?}` contains a raw {forbidden:?} byte"
-            );
-            assert!(
-                !shown.chars().any(char::is_control),
-                "input `{input:?}`: rendered output `{shown:?}` contains a raw control byte"
-            );
-            assert!(
-                shown.contains("github.com:acme/models"),
-                "input `{input:?}`: rendered output `{shown:?}` lost the location"
-            );
-        }
-
-        // An scp-like path that merely *looks* percent-encoded is left
-        // as-is: scp shorthand is never percent-decoded by `gix`, so
-        // decoding it here would misrepresent what the location actually
-        // names.
-        let shown = display_url("git@github.com:acme/my%20models.git");
-        assert_eq!(shown, "github.com:acme/my%20models.git");
     }
 }

@@ -428,13 +428,10 @@ fn apply_actions(
     Ok(outcome)
 }
 
-/// Test-only instrumentation: counts actual rematerialization
-/// executions, independent of [`SyncOutcome::rematerialized`] (which only
-/// ever reflects the single sync pass that produced it). A
-/// `--repair --rematerialize` run performs
-/// exactly `N` real rematerializations, not `2N`, even though repair
-/// orchestration may run
-/// `sync_from_snapshot` more than once.
+/// Counts rematerializations across the passes of one sync, where
+/// [`SyncOutcome::rematerialized`] reflects a single pass. A
+/// `--repair --rematerialize` run must perform `N`, not `2N`, although
+/// [`super::SyncPass`] plans the selection again after its transfers.
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_support {
     use std::cell::Cell;

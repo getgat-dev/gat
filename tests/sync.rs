@@ -28,7 +28,7 @@ fn cache_root(repo: &Repo) -> CacheRoot {
 
 fn request() -> SyncRequest {
     SyncRequest {
-        selection: Some(Selection::root()),
+        selection: Selection::root().into(),
         force: false,
         dry_run: false,
         trust_state: false,
@@ -43,7 +43,7 @@ fn push(repo: &Repo, progress: &dyn ProgressReporter) {
     gat_command::push(
         repo,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             ..gat_command::TransferRequest::default()
         },
         progress,
@@ -527,7 +527,7 @@ fn sync_progress_counts_each_visited_file_once() {
 }
 
 #[test]
-fn reshape_and_reconciliation_share_one_progress_task() {
+fn a_previewed_reshape_shares_one_progress_task_with_reconciliation() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
@@ -537,9 +537,19 @@ fn reshape_and_reconciliation_share_one_progress_task() {
     repo.write_scoped_config_fixture(&config, ConfigScope::Project)
         .unwrap();
 
+    let dry_run = SyncRequest {
+        dry_run: true,
+        ..request()
+    };
+    let preview = gat_command::sync(&repo, dry_run.clone(), &NoopProgress).unwrap();
+    assert!(tmp.path().join("gat.lock").is_file());
+
     let progress = RecordingProgress::new();
     let outcome = gat_command::sync(&repo, request(), &progress).unwrap();
+    let settled = gat_command::sync(&repo, dry_run, &NoopProgress).unwrap();
 
+    assert_eq!(preview.changes(), outcome.changes());
+    assert_eq!(settled.reshaped, None);
     assert_eq!(
         outcome.reshaped,
         Some(gat_core::lock::LockShardLevels::new(2).unwrap())
@@ -559,6 +569,26 @@ fn reshape_and_reconciliation_share_one_progress_task() {
             .contains(&gat_core::progress::ProgressActivity::ValidatingWorkingTree)
     );
     assert_eq!(progress.max_active_tasks(), 1);
+}
+
+#[test]
+fn a_local_sync_takes_the_stat_of_every_lock_file_once() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    for hook in [false, true] {
+        std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
+        let before = gat_io::lock_test_support::shard_stat_passes();
+        let outcome = if hook {
+            gat_command::hook(&repo, &NoopProgress)
+        } else {
+            gat_command::sync(&repo, request(), &NoopProgress)
+        }
+        .unwrap();
+        assert_eq!(outcome.outcome.materialized, 1);
+        assert_eq!(gat_io::lock_test_support::shard_stat_passes() - before, 1);
+    }
 }
 
 #[test]
@@ -1553,6 +1583,46 @@ fn hook_auto_fetch_ignores_a_remote_failure_beside_a_successful_download() {
             b"old",
             "{unpushed_path}"
         );
+    }
+}
+
+/// An object the remote lacks does not keep a hook from fetching the objects
+/// after it. A required fetch stops. Downloads run one at a time in path order.
+#[test]
+fn hook_auto_fetch_continues_past_an_object_the_remote_lacks() {
+    common::enter_remote_runtime!();
+    for hook in [true, false] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let (_remote, _, _) = checkout_needing_one_uncached_object(tmp.path(), &repo);
+        let unpushed = track_unpushed(&repo, tmp.path(), "a-unpushed.bin");
+        let mut config = repo.load_config().unwrap();
+        config.network.request_concurrency = Some(1.try_into().unwrap());
+        repo.write_config_fixture(&config).unwrap();
+
+        let result = if hook {
+            gat_command::hook(&repo, &NoopProgress)
+        } else {
+            let fetching = SyncRequest {
+                fetch: true,
+                ..request()
+            };
+            gat_command::sync(&repo, fetching, &NoopProgress)
+        };
+
+        let expected: &[u8] = if hook { b"old" } else { b"new" };
+        assert_eq!(
+            std::fs::read(tmp.path().join("tracked.bin")).unwrap(),
+            expected
+        );
+        if hook {
+            let hooked = result.unwrap();
+            assert_eq!(hooked.fetched, 1);
+            let path = gat_core::lexical_path::GatPath::parse_canonical("a-unpushed.bin").unwrap();
+            assert_eq!(hooked.outcome.missing, [(path, unpushed)]);
+        } else {
+            assert!(matches!(result, Err(SyncError::FetchDuringSync { .. })));
+        }
     }
 }
 

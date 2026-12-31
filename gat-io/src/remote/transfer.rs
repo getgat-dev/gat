@@ -29,6 +29,7 @@ pub const DOWNLOAD_BUFFER_BYTES: usize =
 #[derive(Clone)]
 pub struct PreparedRemoteWrite {
     options: opendal::options::WriteOptions,
+    part_bytes: usize,
     buffer_bytes: usize,
     size: u64,
 }
@@ -41,7 +42,13 @@ impl PreparedRemoteWrite {
     /// Whether the object is written in one request rather than streamed.
     #[must_use]
     pub const fn whole_object(&self) -> bool {
-        self.size <= TRANSFER_CHUNK_SIZE as u64
+        self.size <= self.part_bytes as u64
+    }
+    /// The size of every buffer passed to [`AsyncRemoteWriter::write`] but the
+    /// last, which ends the object.
+    #[must_use]
+    pub const fn part_bytes(&self) -> usize {
+        self.part_bytes
     }
 }
 
@@ -84,7 +91,7 @@ where
     }
 
     async fn next_into(&mut self, mut bytes: Vec<u8>) -> Result<Option<Vec<u8>>, RemoteError> {
-        check_transfer_buffer(bytes.capacity())?;
+        check_buffer(bytes.capacity(), TRANSFER_CHUNK_SIZE)?;
         bytes.clear();
         while !self.eof && bytes.len() < TRANSFER_CHUNK_SIZE {
             if self.pending.is_empty() {
@@ -145,27 +152,37 @@ fn retain_download_remainder(pending: &mut opendal::Buffer) {
 
 /// Uploads exactly the prepared number of bytes, or publishes nothing.
 pub struct AsyncRemoteWriter {
-    io_timeout: std::time::Duration,
-    inner: opendal::Writer,
+    client: RemoteClient,
+    oid: Oid,
+    /// Absent once a create conflict discarded the upload.
+    inner: Option<opendal::Writer>,
     conditional: bool,
+    part_bytes: usize,
     remaining: u64,
 }
 
 impl AsyncRemoteWriter {
-    /// Accept one bounded local chunk, including its retained allocation.
+    /// Send the next part, whose allocation is retained until it is stored.
     ///
     /// # Errors
-    /// [`RemoteError::SourceSizeChanged`] when the chunk exceeds the prepared
-    /// size, before any of it is sent.
+    /// [`RemoteError::SourceSizeChanged`] when `bytes` is not the next
+    /// [`PreparedRemoteWrite::part_bytes`] or the rest of the prepared size,
+    /// before any of it is sent.
+    ///
+    /// # Panics
+    /// After [`Self::close`] discarded a conflicting upload.
     pub async fn write(&mut self, bytes: Vec<u8>) -> Result<(), RemoteError> {
-        check_transfer_buffer(bytes.capacity())?;
-        // The multipart envelope uses the prepared part count. A source that
-        // grows after verification must not create unreserved retained parts.
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes.len() as u64)
-            .ok_or(RemoteError::SourceSizeChanged)?;
+        // The provider's part limit and the reservation both rely on
+        // full parts and on the prepared size.
+        let length = bytes.len() as u64;
+        if length != self.remaining.min(self.part_bytes as u64) {
+            return Err(RemoteError::SourceSizeChanged);
+        }
+        check_buffer(bytes.capacity(), self.part_bytes)?;
+        self.remaining -= length;
         self.inner
+            .as_mut()
+            .expect("a closed writer accepts no data")
             .write(bytes)
             .await
             .map_err(classify_opendal_error)
@@ -177,24 +194,42 @@ impl AsyncRemoteWriter {
     /// # Errors
     /// [`RemoteError::SourceSizeChanged`] when bytes are missing. The caller
     /// must abort after any error.
+    ///
+    /// # Panics
+    /// After an earlier call discarded a conflicting upload.
     pub async fn close(&mut self) -> Result<(), RemoteError> {
         if self.remaining > 0 {
             return Err(RemoteError::SourceSizeChanged);
         }
-        match self.inner.close().await {
-            Ok(_) => Ok(()),
-            Err(error) if self.conditional && is_create_conflict(&error) => {
+        let inner = self.inner.as_mut().expect("a writer closes once");
+        let Err(error) = inner.close().await else {
+            return Ok(());
+        };
+        match create_conflict(&error).filter(|_| self.conditional) {
+            Some(CreateConflict::Exists) => {
                 // Our multipart upload still holds storage. Failing to discard
                 // it does not make the published object unavailable.
                 let _ = self.abort().await;
                 Ok(())
             }
-            Err(error) => Err(classify_opendal_error(error)),
+            // The caller's abort reports an upload that cannot be discarded.
+            Some(CreateConflict::Undecided) if self.abort().await.is_ok() => {
+                // The writer holds an operation permit that the presence
+                // check needs too.
+                self.inner = None;
+                self.client.resolve_conflict(&self.oid, error).await
+            }
+            _ => Err(classify_opendal_error(error)),
         }
     }
 
     pub async fn abort(&mut self) -> Result<(), RemoteError> {
-        abort_with_timeout(self.io_timeout, self.inner.abort()).await
+        match &mut self.inner {
+            Some(inner) => {
+                abort_with_timeout(self.client.network().io_timeout, inner.abort()).await
+            }
+            None => Ok(()),
+        }
     }
 }
 
@@ -210,11 +245,23 @@ async fn abort_with_timeout(
         .map_err(classify_opendal_error)
 }
 
-fn is_create_conflict(error: &opendal::Error) -> bool {
-    matches!(
-        error.kind(),
-        opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch
-    )
+/// Why a remote refused to create an object.
+enum CreateConflict {
+    /// Another publisher created it.
+    Exists,
+    /// Another request for it was in progress, which may since have created or
+    /// deleted it, or failed.
+    Undecided,
+}
+
+fn create_conflict(error: &opendal::Error) -> Option<CreateConflict> {
+    match error.kind() {
+        opendal::ErrorKind::AlreadyExists | opendal::ErrorKind::ConditionNotMatch => {
+            Some(CreateConflict::Exists)
+        }
+        opendal::ErrorKind::Conflict => Some(CreateConflict::Undecided),
+        _ => None,
+    }
 }
 
 const fn buffer_limit(required_bytes: usize, limit_bytes: usize) -> RemoteError {
@@ -224,11 +271,11 @@ const fn buffer_limit(required_bytes: usize, limit_bytes: usize) -> RemoteError 
     }
 }
 
-const fn check_transfer_buffer(capacity: usize) -> Result<(), RemoteError> {
+const fn check_buffer(capacity: usize, limit: usize) -> Result<(), RemoteError> {
     // A short payload can retain a large allocation across asynchronous
     // boundaries, so checking length alone would not protect the envelope.
-    if capacity > TRANSFER_CHUNK_SIZE {
-        return Err(buffer_limit(capacity, TRANSFER_CHUNK_SIZE));
+    if capacity > limit {
+        return Err(buffer_limit(capacity, limit));
     }
     Ok(())
 }
@@ -297,31 +344,24 @@ impl RemoteClient {
             max_parts,
             ..
         } = *self.network();
-        let whole = size <= TRANSFER_CHUNK_SIZE as u64;
-        let mut options = tuning::upload_write_options(size, capability, max_parts)?;
-        options.if_not_exists = capability.write_with_if_not_exists();
-        let envelope = |options: &opendal::options::WriteOptions| {
-            if whole {
-                TRANSFER_CHUNK_SIZE
-            } else {
-                // OpenDAL 0.60's concurrent writers queue at most `concurrent` parts
-                // (zero prefetch) and a part's payload is released when its task
-                // succeeds, so only in-flight or failed parts retain payloads.
-                let chunk = options.chunk.unwrap_or(TRANSFER_CHUNK_SIZE);
-                chunk
-                    .saturating_mul(options.concurrent.saturating_add(2))
-                    .saturating_add(2 * TRANSFER_CHUNK_SIZE)
-            }
-        };
-        if envelope(&options) > buffer_limit_bytes {
-            options.concurrent = 1;
+        let part_bytes = tuning::part_size(size, capability, max_parts)?;
+        let mut concurrent = tuning::part_concurrency(size, max_parts);
+        let reservation =
+            |concurrent| tuning::upload_reservation(size, part_bytes, concurrent, max_parts);
+        if reservation(concurrent) > buffer_limit_bytes {
+            concurrent = 1;
         }
-        let buffer_bytes = envelope(&options);
-        if buffer_bytes > buffer_limit_bytes {
-            return Err(buffer_limit(buffer_bytes, buffer_limit_bytes));
-        }
+        let buffer_bytes = reservation(concurrent);
+        check_buffer(buffer_bytes, buffer_limit_bytes)?;
         Ok(PreparedRemoteWrite {
-            options,
+            // The writer passes whole parts, so `OpenDAL` must not regroup
+            // them into chunks of its own.
+            options: opendal::options::WriteOptions {
+                concurrent,
+                if_not_exists: capability.write_with_if_not_exists(),
+                ..Default::default()
+            },
+            part_bytes,
             buffer_bytes,
             size,
         })
@@ -361,20 +401,36 @@ impl RemoteClient {
         bytes: Vec<u8>,
         prepared: PreparedRemoteWrite,
     ) -> Result<(), RemoteError> {
-        check_transfer_buffer(bytes.capacity())?;
         if bytes.len() as u64 != prepared.size {
             return Err(RemoteError::SourceSizeChanged);
         }
+        check_buffer(bytes.capacity(), prepared.buffer_bytes)?;
         let conditional = prepared.options.if_not_exists;
-        match self
+        let Err(error) = self
             .network()
             .operator
             .write_options(&crate::cache::object_key_oid(oid), bytes, prepared.options)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) if conditional && is_create_conflict(&error) => Ok(()),
-            Err(error) => Err(classify_opendal_error(error)),
+        else {
+            return Ok(());
+        };
+        match create_conflict(&error).filter(|_| conditional) {
+            Some(CreateConflict::Exists) => Ok(()),
+            Some(CreateConflict::Undecided) => self.resolve_conflict(oid, error).await,
+            None => Err(classify_opendal_error(error)),
+        }
+    }
+
+    /// Succeeds if the request that conflicted with ours published `oid`, and
+    /// otherwise fails with our `conflict`.
+    async fn resolve_conflict(
+        &self,
+        oid: &Oid,
+        conflict: opendal::Error,
+    ) -> Result<(), RemoteError> {
+        match self.contains_object(oid).await {
+            Ok(true) => Ok(()),
+            Ok(false) | Err(_) => Err(classify_opendal_error(conflict)),
         }
     }
 
@@ -391,9 +447,11 @@ impl RemoteClient {
             .await
             .map_err(classify_opendal_error)?;
         Ok(AsyncRemoteWriter {
-            io_timeout: self.network().io_timeout,
+            client: self.clone(),
+            oid: *oid,
+            part_bytes: prepared.part_bytes,
             remaining: prepared.size,
-            inner,
+            inner: Some(inner),
             conditional,
         })
     }
@@ -575,6 +633,19 @@ mod tests {
         }
     }
 
+    /// Writes `size` bytes the way the uploader does.
+    async fn write_parts(
+        writer: &mut AsyncRemoteWriter,
+        mut size: usize,
+    ) -> Result<(), RemoteError> {
+        while size > 0 {
+            let part = size.min(writer.part_bytes);
+            writer.write(vec![42; part]).await?;
+            size -= part;
+        }
+        Ok(())
+    }
+
     struct HttpFixture {
         address: SocketAddr,
         requests: Arc<Mutex<Vec<String>>>,
@@ -658,7 +729,9 @@ mod tests {
                     let deleting = request.starts_with("POST ")
                         && request.lines().next().unwrap().contains("?delete");
                     let completing = request.starts_with("POST ") && !initiating;
-                    let response: &[u8] = if deleting {
+                    let response: &[u8] = if request.starts_with("DELETE ") {
+                        b""
+                    } else if deleting {
                         if payload.is_empty() || deletion_batches < successful_delete_batches {
                             b"<DeleteResult/>"
                         } else {
@@ -729,7 +802,6 @@ mod tests {
             let builder = opendal::services::S3::default()
                 .bucket("fixture")
                 .region("fixture")
-                // hygiene-ok: endpoint belongs to this fixture's ephemeral loopback listener.
                 .endpoint(&format!("http://{}", self.address))
                 .skip_signature();
             let operator = opendal::Operator::new(builder).unwrap();
@@ -810,16 +882,16 @@ mod tests {
                         .unwrap();
                     let mut writer = client.open_writer(&oid, prepared).await.unwrap();
                     if phase == "close" {
-                        for _ in 0..10 {
-                            writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
-                        }
+                        write_parts(&mut writer, 10 * TRANSFER_CHUNK_SIZE)
+                            .await
+                            .unwrap();
                     }
                     {
                         let transfer = async {
                             if phase == "write" {
-                                for _ in 0..80 {
-                                    writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
-                                }
+                                write_parts(&mut writer, 64 * TRANSFER_CHUNK_SIZE)
+                                    .await
+                                    .unwrap();
                             } else {
                                 writer.close().await.unwrap();
                             }
@@ -1234,9 +1306,9 @@ mod tests {
                     .open_writer(&Oid::from_bytes([1; 32]), prepared)
                     .await
                     .unwrap();
-                for _ in 0..10 {
-                    writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
-                }
+                write_parts(&mut writer, 10 * TRANSFER_CHUNK_SIZE)
+                    .await
+                    .unwrap();
                 writer.close().await.unwrap();
             });
             let requests = fixture.requests.lock().unwrap();
@@ -1278,9 +1350,7 @@ mod tests {
                 .open_writer(&Oid::from_bytes([1; 32]), prepared)
                 .await
                 .unwrap();
-            for _ in 0..10 {
-                writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
-            }
+            write_parts(&mut writer, size).await.unwrap();
             writer.close().await.unwrap();
             assert!(writer.abort().await.is_err(), "cleanup must have failed");
         });
@@ -1300,6 +1370,80 @@ mod tests {
                 ));
             }
             self.0.fetch(request).await
+        }
+    }
+
+    /// A conflicting request only shows that another publisher was busy with
+    /// the object, so the object itself decides. One operation permit covers
+    /// the upload and then the check.
+    #[test]
+    fn an_undecided_create_conflict_succeeds_only_if_the_object_exists() {
+        struct Presence(opendal::HttpTransporter, http::StatusCode);
+
+        impl opendal::HttpTransport for Presence {
+            async fn fetch(
+                &self,
+                request: http::Request<opendal::Buffer>,
+            ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+                if request.method() != http::Method::HEAD {
+                    return self.0.fetch(request).await;
+                }
+                Ok(http::Response::builder()
+                    .status(self.1)
+                    .header("content-length", "7")
+                    .body(opendal::HttpBody::new(futures::stream::empty(), None))
+                    .unwrap())
+            }
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let conflict = b"<Error><Code>ConditionalRequestConflict</Code></Error>";
+        for exists in [false, true] {
+            for size in [7, 10 * TRANSFER_CHUNK_SIZE] {
+                let fixture = HttpFixture::new(conflict.to_vec(), "409 Conflict");
+                let one = std::num::NonZeroUsize::MIN;
+                let budget = crate::remote::RemoteRequestBudget::new(one, one);
+                let client = fixture.client().with_test_layer(|op| {
+                    let status = if exists {
+                        http::StatusCode::OK
+                    } else {
+                        http::StatusCode::NOT_FOUND
+                    };
+                    let transport = opendal::HttpTransporter::new(Presence(
+                        op.context().http_transport().clone(),
+                        status,
+                    ));
+                    let context = op.context().with_http_transport(transport);
+                    op.with_context(context).layer(budget.layer)
+                });
+                let oid = Oid::from_bytes([1; 32]);
+                let prepared = client
+                    .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
+                    .unwrap();
+                let whole = prepared.whole_object();
+                let result = runtime.block_on(async {
+                    if whole {
+                        return client.write_object(&oid, vec![42; size], prepared).await;
+                    }
+                    let mut writer = client.open_writer(&oid, prepared).await.unwrap();
+                    write_parts(&mut writer, size).await.unwrap();
+                    let result = writer.close().await;
+                    writer.abort().await.unwrap();
+                    result
+                });
+                if exists {
+                    result.unwrap();
+                } else {
+                    // The conflict is reported, not the absence it left behind.
+                    let error = result.unwrap_err();
+                    assert!(!matches!(error, RemoteError::NotFound { .. }));
+                }
+                let requests = fixture.requests.lock().unwrap();
+                assert_eq!(
+                    requests.iter().filter(|r| r.starts_with("DELETE ")).count(),
+                    usize::from(!whole)
+                );
+            }
         }
     }
 
@@ -1324,85 +1468,108 @@ mod tests {
     }
 
     #[test]
-    fn multipart_buffer_requirement_covers_in_flight_parts_and_falls_back_before_admission() {
+    fn a_large_upload_falls_back_to_sequential_parts_before_admission() {
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client();
-        let parallel = client
-            .prepare_network_write(64 * 1024 * 1024, 128 * 1024 * 1024)
-            .unwrap();
+        let size = 64 * TRANSFER_CHUNK_SIZE as u64;
+        let prepare = |limit| client.prepare_network_write(size, limit);
+        let parallel = prepare(128 * TRANSFER_CHUNK_SIZE).unwrap();
         assert_eq!(parallel.options.concurrent, 4);
-        assert_eq!(
-            parallel.buffer_bytes(),
-            6 * parallel.options.chunk.unwrap() + 2 * TRANSFER_CHUNK_SIZE
-        );
-        let large = client
-            .prepare_network_write(1024 * 1024 * 1024, 128 * 1024 * 1024)
-            .unwrap();
-        assert_eq!(
-            (large.options.concurrent, large.buffer_bytes()),
-            (4, parallel.buffer_bytes()),
-            "the requirement does not grow with the number of parts"
-        );
-        let sequential = client
-            .prepare_network_write(64 * 1024 * 1024, 32 * 1024 * 1024)
-            .unwrap();
+        let sequential = prepare(parallel.buffer_bytes() - 1).unwrap();
         assert_eq!(sequential.options.concurrent, 1);
-        assert!(sequential.buffer_bytes() <= 32 * 1024 * 1024);
+        assert!(sequential.buffer_bytes() < parallel.buffer_bytes());
         assert!(matches!(
-            client.prepare_network_write(64 * 1024 * 1024, 1),
-            Err(RemoteError::PayloadLimitExceeded { required_bytes, limit_bytes: 1, .. })
+            prepare(1),
+            Err(RemoteError::PayloadLimitExceeded { required_bytes, limit_bytes: 1 })
                 if required_bytes == sequential.buffer_bytes()
         ));
         assert!(fixture.requests.lock().unwrap().is_empty());
     }
 
+    /// The transport copies a body made of several buffers, and the copy would
+    /// exceed the reservation.
     #[test]
-    fn growing_upload_cannot_exceed_its_prepared_part_count() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fixture = HttpFixture::new(Vec::new(), "200 OK");
-        let client = fixture.client();
-        runtime.block_on(async {
-            let prepared = client
-                .prepare_network_write(2 * TRANSFER_CHUNK_SIZE as u64, 128 * 1024 * 1024)
-                .unwrap();
-            let mut writer = client
-                .open_writer(&Oid::from_bytes([1; 32]), prepared)
-                .await
-                .unwrap();
-            for _ in 0..2 {
-                writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
+    fn every_uploaded_part_is_sent_from_the_callers_buffer() {
+        struct Contiguous(opendal::HttpTransporter, Arc<Mutex<Vec<usize>>>);
+
+        impl opendal::HttpTransport for Contiguous {
+            async fn fetch(
+                &self,
+                request: http::Request<opendal::Buffer>,
+            ) -> opendal::Result<http::Response<opendal::HttpBody>> {
+                if request.method() == http::Method::PUT {
+                    let body = request.body();
+                    assert_eq!(body.chunk().len(), body.len(), "one buffer per part");
+                    self.1.lock().unwrap().push(body.len());
+                }
+                self.0.fetch(request).await
             }
-            assert!(matches!(
-                writer.write(vec![42]).await,
-                Err(RemoteError::SourceSizeChanged)
-            ));
-            writer.abort().await.unwrap();
-        });
+        }
+
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        for size in [9 * TRANSFER_CHUNK_SIZE, 65 * TRANSFER_CHUNK_SIZE] {
+            let fixture = HttpFixture::new(Vec::new(), "200 OK");
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let client = fixture.client().with_test_layer(|op| {
+                let transport = opendal::HttpTransporter::new(Contiguous(
+                    op.context().http_transport().clone(),
+                    Arc::clone(&sent),
+                ));
+                let context = op.context().with_http_transport(transport);
+                op.with_context(context)
+            });
+            let part = runtime.block_on(async {
+                let prepared = client
+                    .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
+                    .unwrap();
+                let part = prepared.part_bytes();
+                let mut writer = client
+                    .open_writer(&Oid::from_bytes([1; 32]), prepared)
+                    .await
+                    .unwrap();
+                write_parts(&mut writer, size).await.unwrap();
+                writer.close().await.unwrap();
+                part
+            });
+            let mut sent = sent.lock().unwrap().clone();
+            sent.sort_unstable();
+            let mut expected = vec![part; size / part];
+            expected.insert(0, size % part);
+            assert_eq!(sent, expected);
+        }
     }
 
     #[test]
-    fn short_uploads_are_never_published() {
+    fn uploads_of_another_size_are_never_published() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client();
         let oid = Oid::from_bytes([1; 32]);
+        let prepare = |size: usize| {
+            client
+                .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
+                .unwrap()
+        };
         runtime.block_on(async {
-            let prepared = client
-                .prepare_network_write(2 * TRANSFER_CHUNK_SIZE as u64, 128 * 1024 * 1024)
-                .unwrap();
-            let mut writer = client.open_writer(&oid, prepared).await.unwrap();
-            writer.write(vec![42; TRANSFER_CHUNK_SIZE]).await.unwrap();
-            assert!(matches!(
-                writer.close().await,
-                Err(RemoteError::SourceSizeChanged)
-            ));
-            writer.abort().await.unwrap();
-            for length in [6, 8] {
-                let prepared = client
-                    .prepare_network_write(7, TRANSFER_CHUNK_SIZE)
-                    .unwrap();
+            let part = prepare(1).part_bytes();
+            for (sent, wrong) in [(0, 7), (0, part + 1), (part, 0), (part, 6), (part, 8)] {
+                let mut writer = client.open_writer(&oid, prepare(part + 7)).await.unwrap();
+                write_parts(&mut writer, sent).await.unwrap();
                 assert!(matches!(
-                    client.write_object(&oid, vec![42; length], prepared).await,
+                    writer.write(vec![42; wrong]).await,
+                    Err(RemoteError::SourceSizeChanged)
+                ));
+                assert!(matches!(
+                    writer.close().await,
+                    Err(RemoteError::SourceSizeChanged)
+                ));
+                writer.abort().await.unwrap();
+            }
+            for length in [6, 8] {
+                assert!(matches!(
+                    client
+                        .write_object(&oid, vec![42; length], prepare(7))
+                        .await,
                     Err(RemoteError::SourceSizeChanged)
                 ));
             }
@@ -1411,63 +1578,37 @@ mod tests {
     }
 
     #[test]
-    fn oversized_whole_write_fails_locally_with_a_typed_payload_limit() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let fixture = HttpFixture::new(Vec::new(), "200 OK");
-        let client = fixture.client();
-        let prepared = client
-            .prepare_network_write(7, TRANSFER_CHUNK_SIZE)
-            .unwrap();
-        let error = runtime
-            .block_on(client.write_object(
-                &Oid::from_bytes([1; 32]),
-                vec![42; TRANSFER_CHUNK_SIZE + 1],
-                prepared,
-            ))
-            .unwrap_err();
-        assert!(matches!(error, RemoteError::PayloadLimitExceeded {
-            required_bytes, limit_bytes: TRANSFER_CHUNK_SIZE, ..
-        } if required_bytes == TRANSFER_CHUNK_SIZE + 1));
-        assert!(fixture.requests.lock().unwrap().is_empty());
-    }
-
-    #[test]
     fn upload_limits_include_spare_capacity_before_provider_io() {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let fixture = HttpFixture::new(Vec::new(), "200 OK");
         let client = fixture.client();
+        let spacious = |length: usize| {
+            let mut bytes = Vec::with_capacity(length + 2);
+            bytes.resize(length, 42);
+            bytes
+        };
         runtime.block_on(async {
             let oid = Oid::from_bytes([1; 32]);
-            for streaming in [false, true] {
-                for length in [7, TRANSFER_CHUNK_SIZE + 1] {
-                    let mut bytes = Vec::with_capacity(TRANSFER_CHUNK_SIZE + 1);
-                    bytes.resize(length, 42);
-                    let capacity = bytes.capacity();
-                    let prepared = client
-                        .prepare_network_write(
-                            if streaming {
-                                64 * TRANSFER_CHUNK_SIZE as u64
-                            } else {
-                                7
-                            },
-                            128 * TRANSFER_CHUNK_SIZE,
-                        )
-                        .unwrap();
-                    let error = if streaming {
-                        let mut writer = client.open_writer(&oid, prepared).await.unwrap();
-                        let error = writer.write(bytes).await.unwrap_err();
-                        writer.abort().await.unwrap();
-                        error
-                    } else {
-                        client
-                            .write_object(&oid, bytes, prepared)
-                            .await
-                            .unwrap_err()
-                    };
-                    assert!(matches!(error, RemoteError::PayloadLimitExceeded {
-                        required_bytes, limit_bytes: TRANSFER_CHUNK_SIZE, ..
-                    } if required_bytes == capacity));
-                }
+            let prepare = |size: usize| {
+                client
+                    .prepare_network_write(size as u64, 128 * TRANSFER_CHUNK_SIZE)
+                    .unwrap()
+            };
+            let part = prepare(1).part_bytes();
+            let mut writer = client.open_writer(&oid, prepare(2 * part)).await.unwrap();
+            for (limit, error) in [
+                (part, writer.write(spacious(part)).await.unwrap_err()),
+                (
+                    8,
+                    client
+                        .write_object(&oid, spacious(7), prepare(7))
+                        .await
+                        .unwrap_err(),
+                ),
+            ] {
+                assert!(matches!(error, RemoteError::PayloadLimitExceeded {
+                    required_bytes, limit_bytes
+                } if required_bytes > limit && limit_bytes == limit));
             }
         });
         assert!(fixture.requests.lock().unwrap().is_empty());

@@ -1,12 +1,13 @@
 //! Root-owned presentation for engine repository-state workflow errors.
 
-use crate::error::{Diagnostic, ErrorCode, Failure};
+use crate::error::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_engine::{RepositoryMutationError, RepositoryStateError};
 
 impl From<RepositoryStateError> for Failure {
     fn from(err: RepositoryStateError) -> Self {
         let diagnostic = match &err {
+            RepositoryStateError::Cancelled => super::cancelled("Operation cancelled"),
             RepositoryStateError::Open { source } => {
                 stage_diagnostic(source, "Gat couldn't open this repository's local state")
             }
@@ -20,21 +21,20 @@ impl From<RepositoryStateError> for Failure {
             RepositoryStateError::Verify { source } => {
                 stage_diagnostic(source, "Gat couldn't verify the selected working files")
             }
-            RepositoryStateError::Discover { .. } => Diagnostic::new(
-                ErrorCode::GitOperationFailed,
-                "Gat couldn't discover files in this repository",
-            ),
-            RepositoryStateError::UnrepresentablePath { path, .. } => Diagnostic::new(
-                ErrorCode::InvalidPath,
-                "Gat cannot track a file with this name",
-            )
-            .with_subject(UserLine::path(std::path::Path::new(path)))
-            .with_detail("Tracked names must be valid UTF-8 and cannot contain a backslash.")
-            .with_hint("Rename the file, or exclude it in `.gatignore`."),
-            RepositoryStateError::GatIgnore { source } => Diagnostic::new(
-                super::io_code(source),
-                "Gat couldn't read this repository's .gatignore",
-            ),
+            RepositoryStateError::Discover { .. } => {
+                Diagnostic::new("Gat couldn't discover files in this repository")
+            }
+            RepositoryStateError::UnrepresentablePath { path, .. } => {
+                Diagnostic::new("Gat cannot track a file with this name")
+                    .with_subject(UserLine::path(std::path::Path::new(path)))
+                    .with_detail(
+                        "Tracked names must be valid UTF-8 and cannot contain a backslash.",
+                    )
+                    .with_hint("Rename the file, or exclude it in `.gatignore`.")
+            }
+            RepositoryStateError::GatIgnore { source } => {
+                super::io_diagnostic(source, "Gat couldn't read this repository's .gatignore")
+            }
             RepositoryStateError::Ingest { source } => {
                 stage_diagnostic(source, "Gat couldn't store the selected file content")
             }
@@ -47,12 +47,10 @@ impl From<RepositoryMutationError> for Failure {
     fn from(err: RepositoryMutationError) -> Self {
         let diagnostic = match &err {
             RepositoryMutationError::Stale => Diagnostic::new(
-                ErrorCode::Conflict,
                 "Repository state changed during preparation",
             )
             .with_hint(super::desired_revision::RERUN_HINT),
             RepositoryMutationError::DirectoryConflict { ancestor, descendant } => Diagnostic::new(
-                ErrorCode::Conflict,
                 "Gat cannot track a path as both a file and a directory",
             )
             .with_subject(UserLine::path_text(ancestor))
@@ -104,7 +102,10 @@ mod tests {
             ancestor: "src".into(),
             descendant: "src/child\nSENTINEL_INJECTED_LINE".into(),
         });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat cannot track a path as both a file and a directory"
+        );
         let detail = failure.diagnostic().detail().unwrap();
         assert!(detail.contains("src/child"));
         assert_eq!(detail.lines().count(), 1);
@@ -188,7 +189,7 @@ mod tests {
 
     #[test]
     fn mutation_stages_preserve_state_lock_and_filesystem_classifications() {
-        fn causes() -> Vec<(gat_engine::SyncError, ErrorCode)> {
+        fn causes() -> Vec<(gat_engine::SyncError, &'static str)> {
             vec![
                 (
                     gat_io::StateStoreError::OpenFailed {
@@ -196,14 +197,14 @@ mod tests {
                         source: gat_io::StateSqlError::for_test(gat_io::StateSqlErrorKind::Busy),
                     }
                     .into(),
-                    ErrorCode::StateBusy,
+                    "Another process is using Gat's local state.",
                 ),
                 (
                     gat_io::StateStoreError::InvalidRow {
                         detail: "SENTINEL".into(),
                     }
                     .into(),
-                    ErrorCode::StateCorrupt,
+                    "Gat's local state is corrupted.",
                 ),
                 (
                     gat_io::StateStoreError::UnsupportedSchemaVersion {
@@ -212,14 +213,14 @@ mod tests {
                         expected: 1,
                     }
                     .into(),
-                    ErrorCode::StateIncompatible,
+                    "Gat's local state uses an unsupported format version.",
                 ),
                 (
                     gat_io::AtomicError::LockTimedOut {
                         path: "SENTINEL".into(),
                     }
                     .into(),
-                    ErrorCode::RepositoryLocked,
+                    "Another Gat process is modifying this repository.",
                 ),
                 (
                     gat_io::AtomicError::PublishFailed {
@@ -230,7 +231,7 @@ mod tests {
                         ),
                     }
                     .into(),
-                    ErrorCode::PermissionDenied,
+                    "Permission denied.",
                 ),
                 (
                     gat_io::AtomicError::WriteFailed {
@@ -238,13 +239,13 @@ mod tests {
                         source: std::io::Error::new(std::io::ErrorKind::StorageFull, "SENTINEL"),
                     }
                     .into(),
-                    ErrorCode::StorageExhausted,
+                    "The storage device is full.",
                 ),
             ]
         }
         for stage in 0..5 {
-            for (cause, expected) in causes() {
-                let source = Box::new(cause);
+            for (source, cause) in causes() {
+                let source = Box::new(source);
                 let error = match stage {
                     0 => RepositoryMutationError::Acquire { source },
                     1 => RepositoryMutationError::Read { source },
@@ -254,7 +255,7 @@ mod tests {
                 };
                 let failure: Failure = error.into();
                 let diagnostic = failure.diagnostic();
-                assert_eq!(diagnostic.code(), expected);
+                assert!(diagnostic.detail().unwrap().contains(cause));
                 let rendered = format!(
                     "{} {:?} {:?} {:?}",
                     diagnostic.summary(),
@@ -265,12 +266,6 @@ mod tests {
                 assert!(!rendered.contains("SENTINEL"));
             }
         }
-        assert_eq!(
-            Failure::from(RepositoryMutationError::Stale)
-                .diagnostic()
-                .code(),
-            ErrorCode::Conflict
-        );
     }
 
     #[test]
@@ -290,7 +285,10 @@ mod tests {
                 _ => RepositoryStateError::Ingest { source },
             };
             let failure: Failure = error.into();
-            assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
+            assert_eq!(
+                failure.diagnostic().detail().as_deref(),
+                Some("Gat's local state is corrupted.")
+            );
             crate::error::map::assert_sentinel_hidden(&failure, "SENTINEL");
         }
     }

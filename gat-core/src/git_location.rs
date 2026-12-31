@@ -83,7 +83,6 @@ mod tests {
 
     #[test]
     fn debug_redacts_embedded_userinfo() {
-        // hygiene-ok: synthetic URL string used only to exercise redaction logic; never dialed.
         let spec = GitLocationSpec::from_string("https://user:hunter2@host/repo.git".to_string());
         let rendered = format!("{spec:?}");
         assert!(!rendered.contains("hunter2"), "rendered = {rendered}");

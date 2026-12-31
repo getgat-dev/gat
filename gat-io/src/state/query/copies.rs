@@ -3,7 +3,7 @@
 //! The selection and the caller's ownership policy still decide eligibility.
 
 use super::{
-    DESIRED_PATHS_FROM, DESIRED_RANGE_SQL, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
+    DESIRED_PATHS_FROM, DESIRED_RANGE, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
     descendant_range,
 };
 use crate::state::{
@@ -115,21 +115,28 @@ impl<'a> CopyQuery<'a> {
     }
 
     fn unique_in_span(&self) -> Result<bool> {
-        const MAX_ROWS: i64 = 1024;
+        const MAX_ROWS: usize = 1024;
         let (Some(first), Some(last)) = (self.ranges.first(), self.ranges.last()) else {
             return Ok(true);
         };
         // The extra row distinguishes a complete span from a truncated
         // one. Unselected rows in gaps can only force the indexed search.
+        let (unbounded, bounded) = DESIRED_RANGE;
+        let rows = if last.upper.is_some() {
+            bounded
+        } else {
+            unbounded
+        };
         let sql = format!(
-            "SELECT count(*) < ?3 AND count(*) = count(DISTINCT desired_oid)
-             FROM ({DESIRED_RANGE_SQL})"
+            "SELECT count(*) <= {MAX_ROWS} AND count(*) = count(DISTINCT desired_oid)
+             FROM ({rows} LIMIT {MAX_ROWS} + 1)"
         );
+        let bounds = std::iter::once(&first.lower).chain(&last.upper);
         Ok(self
             .store
             .conn
-            .prepare_cached(&sql)?
-            .query_row((&first.lower, &last.upper, MAX_ROWS + 1), |row| row.get(0))?)
+            .prepare(&sql)?
+            .query_row(rusqlite::params_from_iter(bounds), |row| row.get(0))?)
     }
 
     /// Match the preferred path within the selection. The replacement

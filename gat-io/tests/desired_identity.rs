@@ -216,7 +216,7 @@ fn refresh_removes_missing_shards_from_rows_catalog_and_identity() {
 fn refresh_flat_lock_across_sql_chunks_preserves_insert_update_and_removal() {
     let temp = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
-    // Exceed the 30,000-bind budget, exercising a full chunk and a tail.
+    // Exceed the bind budget of one statement, with a partial last chunk.
     let mut entries: Vec<_> = (0..15_003)
         .map(|i| entry(&format!("file-{i:05}.bin"), u8::try_from(i % 251).unwrap()))
         .collect();

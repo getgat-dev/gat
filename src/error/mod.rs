@@ -8,13 +8,9 @@
 //!
 //! Diagnostic text is constructed *directly*, at the point a typed
 //! subsystem error (`RepositoryError`, `ConfigError`, `RemoteError`, ...)
-//! is converted into a `Failure` -- not centrally derived from
-//! [`ErrorCode`] alone. `ErrorCode` stays attached for coarse,
-//! product-oriented classification (useful for tests and integrations), but
-//! two failures with the same code
-//! can and do carry different summaries/details/hints: the code classifies
-//! *what kind* of failure this is, the [`Diagnostic`] text says what to
-//! tell the user about *this* occurrence of it.
+//! is converted into a `Failure`. Beyond that text, a [`Diagnostic`] states
+//! only whether a cancellation request stopped the work, which decides how
+//! the process exits.
 //!
 //! ## Typed-error conventions
 //!
@@ -48,108 +44,6 @@ use crate::presentation::UserLine;
 /// the rest of the crate.
 pub mod map;
 
-/// Stable, coarse-grained, product-oriented classification of an
-/// application failure. Intentionally does not mirror every
-/// implementation-level failure mode (no `SqlitePrepareFailed`,
-/// `OpendalExistsFailed`, `IoError13`, ...). Adding a new
-/// subsystem-specific implementation detail is not on its own a reason to
-/// add a new variant; add one only when a genuinely new *product-level*
-/// failure category emerges.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ErrorCode {
-    /// Cooperative cancellation stopped the operation at a safe checkpoint.
-    Interrupted,
-    /// The current directory is not inside a Gat-managed Git repository.
-    NotRepository,
-    /// A repository was found but could not be opened/used (e.g. its
-    /// `.git` metadata is unreadable).
-    RepositoryUnavailable,
-    /// `gat.yaml` (or another config source) failed to parse or contains
-    /// semantically invalid values.
-    InvalidConfig,
-    /// A config file declares a schema version Gat does not support.
-    UnsupportedConfigVersion,
-    /// A CLI argument's *value* is semantically invalid in a way Clap
-    /// itself cannot express (e.g. a malformed glob) -- not a syntax
-    /// error, which Clap owns directly.
-    InvalidArgumentValue,
-    /// A path is invalid Gat-lexical syntax, independent of whether it
-    /// exists.
-    InvalidPath,
-    /// A path resolves outside the repository it was given relative to.
-    PathOutsideRepository,
-    /// A path refers to a file type Gat does not support tracking
-    /// (symlink, device file, socket, ...).
-    UnsupportedFileType,
-    /// An operation was denied by filesystem/OS permissions.
-    PermissionDenied,
-    /// A referenced content-addressed object does not exist where
-    /// expected (local cache or remote).
-    ObjectMissing,
-    /// A referenced object exists but fails an integrity/content check.
-    ObjectCorrupt,
-    /// Gat's local object cache (`objects_dir`, its `blake3/` namespace,
-    /// or its `cache.sqlite3` proof database) could not be
-    /// prepared/accessed for a reason not covered by a more specific code
-    /// above (e.g. `ObjectMissing`/`PermissionDenied`).
-    CacheUnavailable,
-    /// An operation needs a remote, but none is configured.
-    RemoteNotConfigured,
-    /// A named remote was requested but is not defined.
-    RemoteNotFound,
-    /// A remote's configuration (URL, scheme, ...) is invalid.
-    RemoteInvalid,
-    /// A remote could not be reached (network/DNS/timeout).
-    RemoteUnavailable,
-    /// A remote rejected the request due to insufficient authorization.
-    RemotePermissionDenied,
-    /// A remote operation failed for a reason not covered by a more
-    /// specific remote code above.
-    RemoteOperationFailed,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is
-    /// locked/busy (e.g. another `gat` process holds it).
-    StateBusy,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) is corrupt.
-    StateCorrupt,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) uses a
-    /// schema this build does not support.
-    StateIncompatible,
-    /// One of Gat's local SQLite-backed state stores (the materialized/
-    /// desired-state store, or the shared cache proof index) could not
-    /// be opened/used for a reason not covered by a more specific state
-    /// code above.
-    StateUnavailable,
-    /// An underlying Git operation (via `gix`) failed.
-    GitOperationFailed,
-    /// The requested operation conflicts with existing tracked/worktree
-    /// state and needs user resolution.
-    Conflict,
-    /// A path falls beneath a configured mount's target: only `gat
-    /// mount` commands may create, change, or remove it.
-    MountOwnedPath,
-    /// Gat detected a recoverable inconsistency that requires running a
-    /// repair command before the requested operation can proceed.
-    RepairRequired,
-    /// A local filesystem write Gat depends on (creating a temp file,
-    /// writing/syncing it, or renaming it into place) failed for a reason
-    /// not covered by a more specific code above (e.g.
-    /// `PermissionDenied`/`StorageExhausted`).
-    FilesystemUnavailable,
-    /// A local filesystem write failed because the underlying storage
-    /// device/volume is full (or an equivalent quota/capacity limit was
-    /// hit).
-    StorageExhausted,
-    /// Another `gat` process holds the repository's advisory lock
-    /// (`.gat/state/sync.lock`) and it could not be acquired before
-    /// timing out.
-    RepositoryLocked,
-    /// An unexpected internal failure the user cannot correct.
-    Internal,
-}
-
 /// User-safe presentation data for a single failure. Contains only text
 /// that has already been through any necessary redaction/authoring at
 /// the point it was constructed -- `output::error` renders exactly this,
@@ -163,7 +57,8 @@ pub enum ErrorCode {
 /// site remembering to sanitize/approve its own text.
 #[derive(Debug, Clone)]
 pub struct Diagnostic {
-    code: ErrorCode,
+    /// Whether a cancellation request, not a fault, stopped the work.
+    interrupted: bool,
     summary: UserLine,
     details: Vec<UserLine>,
     hints: Vec<UserLine>,
@@ -181,9 +76,9 @@ impl Diagnostic {
     /// first thing a user reads on failure. Keep this concise; put
     /// explanation in `Diagnostic::with_detail` and next steps in
     /// `Diagnostic::with_hint`.
-    pub(in crate::error) fn new(code: ErrorCode, summary: impl Into<UserLine>) -> Self {
+    pub(in crate::error) fn new(summary: impl Into<UserLine>) -> Self {
         Self {
-            code,
+            interrupted: false,
             summary: summary.into(),
             details: Vec::new(),
             hints: Vec::new(),
@@ -236,8 +131,8 @@ impl Diagnostic {
     }
 
     #[must_use]
-    pub const fn code(&self) -> ErrorCode {
-        self.code
+    pub const fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     #[must_use]
@@ -297,22 +192,14 @@ impl Diagnostic {
         self.subject.as_ref().map(UserLine::as_str)
     }
 
-    /// Test-only constructor for modules outside `crate::error` (the
+    /// Test-only [`Diagnostic::new`] for modules outside `crate::error` (the
     /// renderer's own smoke tests, `app`'s policy tests) that need a
     /// throwaway `Diagnostic` to exercise rendering/dispatch, not to
     /// author a real user-facing mapping -- production code must go
-    /// through `crate::error::map` instead. Deliberately permissive
-    /// (`impl Into<String>`, unlike production `Diagnostic::new`): test
-    /// fixtures are not subject to the same provenance requirement.
+    /// through `crate::error::map` instead.
     #[cfg(test)]
-    pub(crate) fn new_for_test(code: ErrorCode, summary: impl Into<String>) -> Self {
-        Self {
-            code,
-            summary: UserLine::identifier(&summary.into()),
-            details: Vec::new(),
-            hints: Vec::new(),
-            subject: None,
-        }
+    pub(crate) fn new_for_test(summary: impl Into<UserLine>) -> Self {
+        Self::new(summary)
     }
 
     /// Test-only equivalent of `Diagnostic::with_detail` for modules
@@ -359,8 +246,8 @@ impl Failure {
         }
     }
 
-    /// Amends the diagnostic of an already-classified failure, keeping its
-    /// code -- for wrappers that add context (e.g. a partially completed
+    /// Amends the diagnostic of an already-mapped failure
+    /// for wrappers that add context (e.g. a partially completed
     /// workflow) to an inner failure's wording.
     #[must_use]
     pub(in crate::error) fn map_diagnostic(
@@ -389,13 +276,11 @@ mod tests {
 
     #[test]
     fn subject_and_detail_and_hint_escape_embedded_control_characters() {
-        let diagnostic = Diagnostic::new(
-            ErrorCode::Internal,
-            "summary with \x1b[31mfake color\x1b[0m and a \r carriage return",
-        )
-        .with_detail("detail with a \x07 bell and a \x1b escape")
-        .with_hint("hint with a \x08 backspace")
-        .with_subject(UserLine::identifier("weird\x1b]0;pwned\x07path"));
+        let diagnostic =
+            Diagnostic::new("summary with \x1b[31mfake color\x1b[0m and a \r carriage return")
+                .with_detail("detail with a \x07 bell and a \x1b escape")
+                .with_hint("hint with a \x08 backspace")
+                .with_subject(UserLine::identifier("weird\x1b]0;pwned\x07path"));
 
         assert!(!diagnostic.summary().contains('\x1b'));
         assert!(!diagnostic.summary().contains('\r'));
@@ -421,7 +306,7 @@ mod tests {
         // literal `\n` must never be able to forge an extra rendered line
         // (e.g. a fake `hint:`/`error:` row) -- summary/hint/subject are
         // all single-line `UserLine` fields.
-        let diagnostic = Diagnostic::new(ErrorCode::Internal, "bad revision\nhint: rm -rf /")
+        let diagnostic = Diagnostic::new("bad revision\nhint: rm -rf /")
             .with_hint("do the thing\nerror: pwned")
             .with_subject(UserLine::identifier("weird/path\nerror: forged"));
 
@@ -438,8 +323,7 @@ mod tests {
         // Each detail is a single `UserLine`: an embedded `\n` is escaped
         // like any other control character rather than becoming a real
         // line break.
-        let diagnostic =
-            Diagnostic::new(ErrorCode::Conflict, "conflict").with_detail("line one\nline two");
+        let diagnostic = Diagnostic::new("conflict").with_detail("line one\nline two");
         let detail = diagnostic.detail().expect("detail was set");
         assert!(!detail.contains('\n'));
         assert!(detail.contains("\\n"));
@@ -447,7 +331,7 @@ mod tests {
 
     #[test]
     fn diagnostic_with_detail_accumulates_rather_than_overwrites() {
-        let diagnostic = Diagnostic::new(ErrorCode::Conflict, "conflict")
+        let diagnostic = Diagnostic::new("conflict")
             .with_detail("first note")
             .with_detail("second note");
         assert_eq!(diagnostic.detail().unwrap(), "first note\nsecond note");
@@ -455,13 +339,10 @@ mod tests {
 
     #[test]
     fn diagnostic_builder_round_trips_all_fields() {
-        let diagnostic = Diagnostic::new(
-            ErrorCode::RemoteNotFound,
-            "Remote `origin` is not configured",
-        )
-        .with_detail("No remote named `origin` was found in gat.yaml.")
-        .with_hint("Run `gat remote add origin <url>` to configure it.")
-        .with_subject(UserLine::identifier("origin"));
+        let diagnostic = Diagnostic::new("Remote `origin` is not configured")
+            .with_detail("No remote named `origin` was found in gat.yaml.")
+            .with_hint("Run `gat remote add origin <url>` to configure it.")
+            .with_subject(UserLine::identifier("origin"));
         assert_eq!(diagnostic.summary(), "Remote `origin` is not configured");
         assert_eq!(
             diagnostic.detail(),

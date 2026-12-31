@@ -34,6 +34,9 @@ pub enum LockFailureKind {
     Unavailable,
     RepairRequired,
     RepositoryLocked,
+    /// The lock cannot change its shard layout because `.gat` is on another
+    /// filesystem or mount.
+    ReshapeAcrossMounts,
 }
 
 /// Application-facing category for repository state access.
@@ -102,6 +105,12 @@ impl std::fmt::Display for RepositoryAccessError {
 impl std::error::Error for RepositoryAccessError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         Some(&*self.source)
+    }
+}
+
+impl From<&std::io::Error> for FilesystemFailureKind {
+    fn from(source: &std::io::Error) -> Self {
+        classify_io(source)
     }
 }
 
@@ -185,7 +194,11 @@ pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
         LockError::Domain(LockDomainError::UnsupportedVersion { .. }) => {
             LockFailureKind::Incompatible
         }
-        LockError::Domain(LockDomainError::InvalidRowPath { .. }) => LockFailureKind::InvalidPath,
+        LockError::Domain(LockDomainError::InvalidRowPath { .. })
+        | LockError::GitDirectoryPath { .. } => LockFailureKind::InvalidPath,
+        LockError::Persistence(gat_io::PersistenceError::ReshapeAcrossMounts) => {
+            LockFailureKind::ReshapeAcrossMounts
+        }
         LockError::Domain(_)
         | LockError::CorruptShard { .. }
         | LockError::MixedShardTopology { .. }

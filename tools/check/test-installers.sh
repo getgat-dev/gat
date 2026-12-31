@@ -36,14 +36,15 @@ cat > "$fixture/bin/curl" <<'MOCK'
 set -eu
 # Parse options independently of their order while enforcing the download policy.
 url='' output='' write_format='' secure=false secure_redirects=false
-connect_timeout='' request_timeout='' retries='' retry_budget='' fail_http=false
+connect_timeout='' stall_speed='' stall_time='' retries='' retry_budget='' fail_http=false
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -fsSL) fail_http=true; shift ;;
     --proto) [ "$2" = '=https' ]; secure=true; shift 2 ;;
     --proto-redir) [ "$2" = '=https' ]; secure_redirects=true; shift 2 ;;
     --connect-timeout) connect_timeout="$2"; shift 2 ;;
-    --max-time) request_timeout="$2"; shift 2 ;;
+    --speed-limit) stall_speed="$2"; shift 2 ;;
+    --speed-time) stall_time="$2"; shift 2 ;;
     --retry) retries="$2"; shift 2 ;;
     --retry-max-time) retry_budget="$2"; shift 2 ;;
     -o) output="$2"; shift 2 ;;
@@ -56,7 +57,8 @@ done
 [ "$secure" = true ]
 [ "$secure_redirects" = true ]
 [ "$connect_timeout" = 15 ]
-[ "$request_timeout" = 120 ]
+[ "$stall_speed" = 1024 ]
+[ "$stall_time" = 60 ]
 [ "$retries" = 2 ]
 [ "$retry_budget" = 360 ]
 [ -n "$url" ]
@@ -445,6 +447,12 @@ test ! -s "$fixture/output"
 grep -q 'unknown argument' "$fixture/stderr"
 grep -q '^usage: install.sh' "$fixture/stderr"
 echo 'PASS: usage errors on stderr'
+
+# Without `main` running, not even argument parsing produces output.
+sed '$d' "$repo_dir/docs/install.sh" > "$fixture/truncated.sh"
+"$installer_shell" "$fixture/truncated.sh" --help > "$fixture/output" 2>&1
+test ! -s "$fixture/output"
+echo 'PASS: a truncated installer does nothing'
 
 if (
   unset HOME GAT_INSTALL_DIR

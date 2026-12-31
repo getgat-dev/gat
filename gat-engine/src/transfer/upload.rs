@@ -18,14 +18,6 @@ pub enum UploadCacheFailureKind {
     Unavailable,
 }
 
-/// User-relevant classification of a remote upload failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadRemoteFailureKind {
-    PermissionDenied,
-    Unavailable,
-    OperationFailed,
-}
-
 /// The step of an upload to a remote that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UploadPhase {
@@ -47,13 +39,6 @@ impl std::fmt::Display for UploadPhase {
     }
 }
 
-/// User-relevant classification of a file remote's write failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadWriteFailureKind {
-    PermissionDenied,
-    OperationFailed,
-}
-
 /// Publication status of a failed file upload. Cancellation is pre-publication.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileUploadFailure {
@@ -65,8 +50,6 @@ pub enum FileUploadFailure {
 /// Everything an upload can fail with.
 #[derive(Debug, thiserror::Error)]
 pub enum UploadError {
-    #[error(transparent)]
-    Identity(crate::RemoteIdentityError),
     #[error("transfer cancelled")]
     Cancelled,
     #[error(
@@ -74,7 +57,7 @@ pub enum UploadError {
         remote_context(.remote_name, .route.as_ref())
     )]
     FileWrite {
-        kind: UploadWriteFailureKind,
+        kind: crate::FilesystemFailureKind,
         state: FileUploadFailure,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
@@ -113,7 +96,7 @@ pub enum UploadError {
     )]
     RemoteWrite {
         phase: UploadPhase,
-        kind: UploadRemoteFailureKind,
+        kind: RemoteErrorClass,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
@@ -130,30 +113,9 @@ const fn io_cache_kind(kind: std::io::ErrorKind) -> UploadCacheFailureKind {
     match kind {
         std::io::ErrorKind::PermissionDenied => UploadCacheFailureKind::PermissionDenied,
         std::io::ErrorKind::NotFound => UploadCacheFailureKind::Missing,
-        // Only `WorkerError::remote` reports this kind for a cached object.
+        // Every upload reports a cached object of another size as this kind.
         std::io::ErrorKind::InvalidData => UploadCacheFailureKind::Changed,
         _ => UploadCacheFailureKind::Unavailable,
-    }
-}
-
-impl UploadRemoteFailureKind {
-    /// An upload creates its object, so a missing location means that the
-    /// remote as a whole is unavailable.
-    const fn from_remote(source: &RemoteError) -> Self {
-        match source.class() {
-            RemoteErrorClass::PermissionDenied => Self::PermissionDenied,
-            RemoteErrorClass::NotFound | RemoteErrorClass::Unavailable => Self::Unavailable,
-            RemoteErrorClass::Failed => Self::OperationFailed,
-        }
-    }
-}
-
-impl UploadWriteFailureKind {
-    const fn from_io(kind: std::io::ErrorKind) -> Self {
-        match kind {
-            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
-            _ => Self::OperationFailed,
-        }
     }
 }
 
@@ -168,7 +130,7 @@ pub(crate) fn worker_error(
         WorkerError::FileWrite(source) => {
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::FileWrite {
-                kind: UploadWriteFailureKind::from_io(source.source.kind()),
+                kind: crate::repository_access::classify_io(&source.source),
                 state: if source.is_published() {
                     FileUploadFailure::Published
                 } else if source.phase == gat_io::FileWritePhase::Cancelled {
@@ -204,7 +166,7 @@ pub(crate) fn worker_error(
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::RemoteWrite {
                 phase,
-                kind: UploadRemoteFailureKind::from_remote(&source),
+                kind: source.class(),
                 remote_name,
                 route,
                 path: object.representative_path.clone(),
@@ -367,9 +329,7 @@ pub(crate) async fn execute_upload(
         let bytes = executor
             .local_transfer(move || {
                 let mut reader = source.open().map_err(WorkerError::CacheOpen)?;
-                reader
-                    .read_small(gat_io::TRANSFER_CHUNK_SIZE)
-                    .map_err(WorkerError::CacheRead)
+                reader.read_whole().map_err(WorkerError::CacheRead)
             })
             .await
             .map_err(WorkerError::from)??;
@@ -379,10 +339,11 @@ pub(crate) async fn execute_upload(
             .map_err(|()| WorkerError::Cancelled)?
             .map_err(WorkerError::remote(UploadPhase::Write));
     }
+    let part_bytes = options.part_bytes();
     let (mut reader, first) = executor
         .local_transfer(move || {
             let mut reader = source.open()?;
-            let first = reader.read_chunk();
+            let first = reader.read_part(part_bytes);
             Ok::<_, CacheObjectOpenError>((reader, first))
         })
         .await
@@ -415,7 +376,9 @@ pub(crate) async fn execute_upload(
                 async {
                     executor
                         .local_transfer(move || {
-                            let bytes = reader.read_chunk().map_err(WorkerError::CacheRead)?;
+                            let bytes = reader
+                                .read_part(part_bytes)
+                                .map_err(WorkerError::CacheRead)?;
                             Ok::<_, WorkerError>((reader, bytes))
                         })
                         .await
@@ -475,11 +438,8 @@ mod tests {
         };
         for phase in [UploadPhase::Open, UploadPhase::Write, UploadPhase::Finalize] {
             for (source, expected) in [
-                (outage(), UploadRemoteFailureKind::Unavailable),
-                (
-                    RemoteError::CleanupTimedOut,
-                    UploadRemoteFailureKind::OperationFailed,
-                ),
+                (outage(), RemoteErrorClass::Unavailable),
+                (RemoteError::CleanupTimedOut, RemoteErrorClass::Failed),
             ] {
                 let error = worker_error(
                     operation.remotes_catalog(),
@@ -538,7 +498,7 @@ mod tests {
             cache.verify(&ingested.oid).unwrap();
             let completed = cache
                 .prepare_verification(&[ingested.oid])
-                .verify()
+                .verify(|| false)
                 .unwrap();
             let source = cache
                 .commit_verified_objects(completed)

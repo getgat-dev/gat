@@ -47,7 +47,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git ignore rules | {{command:config}} |
+| Cache, sync, network, lock layout, and Git ignore rules | {{command:config}} |
 | Named storage locations and the default remote | {{command:remote}} |
 | Path-to-remote mappings | {{command:route}} |
 | Imported snapshots | {{command:mount}} |

@@ -54,7 +54,6 @@ fn parse_url(url: &str) -> Result<FileRemote, InvalidFileRemoteReason> {
 
 #[cfg(test)]
 mod tests {
-    // hygiene-ok: parser-only fixtures; no path in this module is opened.
     use super::*;
     use std::path::Path;
 

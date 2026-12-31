@@ -3,6 +3,9 @@
 use std::fmt;
 use std::io::{self, Write};
 
+/// Batches a full report or listing into few system calls.
+pub(super) const BUFFER_CAPACITY: usize = 64 * 1024;
+
 /// The destination whose write or flush failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
@@ -173,7 +176,7 @@ impl<'a> Output<'a> {
             Some(records) => &mut **records,
             None => self.stdout,
         };
-        let mut writer = io::BufWriter::new(destination);
+        let mut writer = io::BufWriter::with_capacity(BUFFER_CAPACITY, destination);
         let result = encode(&mut writer).and_then(|()| writer.flush());
         // Dropping a buffered writer would retry bytes after a write failure.
         drop(writer.into_parts());
@@ -189,7 +192,7 @@ impl<'a> Output<'a> {
 mod tests {
     use super::*;
     use crate::app::Outcome;
-    use crate::error::{Diagnostic, ErrorCode};
+    use crate::error::Diagnostic;
 
     struct FailingWriter {
         bytes: Vec<u8>,
@@ -393,8 +396,7 @@ mod tests {
 
     #[test]
     fn failed_error_rendering_stops_at_the_partial_prefix() {
-        let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Safe summary")
-            .with_hint_for_test("Safe hint");
+        let diagnostic = Diagnostic::new_for_test("Safe summary").with_hint_for_test("Safe hint");
         let mut expected = Vec::new();
         crate::output::error::render(
             &mut Output::new(&mut Vec::new(), &mut expected),
@@ -477,7 +479,7 @@ mod tests {
         // The process treats a closed pipe as an early reader exit. The other
         // stream remains usable even when the command has its own diagnostic.
         crate::output::render::render(&mut output, status()).unwrap();
-        let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Safe summary");
+        let diagnostic = Diagnostic::new_for_test("Safe summary");
         let failure = crate::output::error::render(&mut output, &diagnostic).unwrap_err();
         assert!(!stdout.is_empty());
         assert_eq!(failure.stream, Stream::Stderr);

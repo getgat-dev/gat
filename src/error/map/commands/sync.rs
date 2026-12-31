@@ -1,6 +1,6 @@
 //! `Failure` mapping for sync command errors.
 
-use crate::error::{Diagnostic, ErrorCode, Failure};
+use crate::error::{Diagnostic, Failure};
 use crate::output::sync_summary::{change_summary, confirmed_changes};
 use crate::presentation::UserLine;
 use gat_command::{SyncChanges, SyncError, SyncOutcome};
@@ -25,7 +25,7 @@ fn with_confirmed_changes(diagnostic: Diagnostic, effects: &SyncChanges) -> Diag
     let Some(changes) = confirmed_changes(effects) else {
         return diagnostic;
     };
-    let label = if diagnostic.code() == ErrorCode::Interrupted {
+    let label = if diagnostic.interrupted() {
         "Before interruption: "
     } else {
         "Before failure: "
@@ -38,7 +38,7 @@ fn with_confirmed_changes(diagnostic: Diagnostic, effects: &SyncChanges) -> Diag
 }
 
 fn with_sync_result(diagnostic: Diagnostic, outcome: &SyncOutcome) -> Diagnostic {
-    if diagnostic.code() == ErrorCode::Interrupted {
+    if diagnostic.interrupted() {
         return with_confirmed_changes(diagnostic, &outcome.changes());
     }
     let label = match outcome.scope {
@@ -59,8 +59,8 @@ fn with_sync_result(diagnostic: Diagnostic, outcome: &SyncOutcome) -> Diagnostic
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Failure;
     use crate::error::map::assert_sentinel_hidden;
-    use crate::error::{ErrorCode, Failure};
     use gat_command::{SyncChanges, SyncError};
 
     const SENTINEL: &str = "SENTINEL-sync-technical";
@@ -95,8 +95,8 @@ mod tests {
             },
         });
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::FilesystemUnavailable
+            failure.diagnostic().summary(),
+            "Gat could not determine the current directory"
         );
         assert!(failure.diagnostic().detail().unwrap().ends_with(
             "Before failure: removed 1 managed path, updated .gitignore (0 rules), fetched 2 objects, repaired cache content for 1 path."
@@ -113,7 +113,7 @@ mod tests {
                 ..SyncChanges::default()
             },
         });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Interrupted);
+        assert!(failure.diagnostic().interrupted());
         assert_eq!(
             failure.diagnostic().detail().as_deref(),
             Some("Before interruption: restored 1 file.")
@@ -126,26 +126,26 @@ mod tests {
         let cases = [
             (
                 SyncError::Acquisition(Box::new(state().into())),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
             (
                 SyncError::Repository(Box::new(
                     gat_engine::RepositoryError::CurrentDirectory(io()),
                 )),
-                ErrorCode::FilesystemUnavailable,
+                "Gat could not determine the current directory",
             ),
             (
                 SyncError::DesiredRevision(gat_engine::DesiredRevisionError::Access(lock_access())),
-                ErrorCode::StateCorrupt,
+                "gat.lock is corrupted",
             ),
             (
                 SyncError::Reconciliation(state().into()),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }

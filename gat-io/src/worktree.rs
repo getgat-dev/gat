@@ -17,13 +17,13 @@ mod verification;
 
 use crate::cache::{self, CacheError};
 use crate::file_state::{StatProof, observe_regular_file_no_follow};
-pub(crate) use confine::is_infrastructure_path;
 use confine::{
     Access, Ancestry, PathResult, check_ancestors, confine_mutation, confine_read,
     ensure_no_symlink_ancestors, entry_kind, inspect_literal_read_path, reject_infrastructure_path,
     resolve_worktree_path,
 };
 pub use confine::{EntryKind, WorktreePathError};
+pub(crate) use confine::{enters_git_directory, is_git_directory_name, is_infrastructure_path};
 use gat_core::config::MaterializationStrategy;
 use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::lock::Entry;
@@ -40,7 +40,7 @@ use removal::{
     prune_touched_ancestor_dirs, removal_destination, remove_and_prune, unlink_with_receipt,
 };
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 pub use verification::{
     FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeFileStatus,
     WorktreeStatusKind, WorktreeValidation,
@@ -201,7 +201,7 @@ impl<'root> WorktreeClient<'root> {
 impl WorktreeCheckout<'_> {
     /// Publish content and update this checkout's view of hard-link names.
     pub fn materialize(
-        &mut self,
+        &self,
         cache: &crate::CacheClient,
         entry: &Entry,
         strategy: &MaterializationStrategy,
@@ -226,14 +226,14 @@ impl WorktreeCheckout<'_> {
 
     /// Confirm two spellings name a single confined file, including on
     /// case-sensitive volumes with independently tracked hard links.
-    pub fn same_entry(&mut self, path: &GatPath, other: &GatPath) -> PathResult<bool> {
-        let selected = confine_read(self.root, path)?;
-        Ok(self.alias(path, &selected, other)?.is_some())
+    pub fn same_entry(&self, path: &GatPath, other: &GatPath) -> PathResult<bool> {
+        confine_read(self.root, path)?;
+        Ok(self.alias(path, other)?.is_some())
     }
 
     /// Resolve a conflicting removal or preview without touching the
     /// directory. Ordinary removals do this once, at publication.
-    pub fn delegates_retirement(&mut self, path: &GatPath) -> Result<bool, WorktreeMutationError> {
+    pub fn delegates_retirement(&self, path: &GatPath) -> Result<bool, WorktreeMutationError> {
         let Some(spellings) = self.spellings else {
             return Ok(false);
         };
@@ -247,7 +247,7 @@ impl WorktreeCheckout<'_> {
 
     /// Count the former spellings this claim would retire, leaving the
     /// working tree and ledger intact.
-    pub fn preview_retirements(&mut self, path: &GatPath) -> Result<usize, WorktreeMutationError> {
+    pub fn preview_retirements(&self, path: &GatPath) -> Result<usize, WorktreeMutationError> {
         let mut count = 0;
         if let Some(spellings) = self.spellings {
             for name in spellings.retiring_candidates(path)? {
@@ -269,7 +269,7 @@ impl WorktreeCheckout<'_> {
         let Some(new) = removal_destination(self.root, path)? else {
             return Ok(false);
         };
-        let Some(old) = self.alias(path, &new, prior)? else {
+        let Some(old) = self.alias(path, prior)? else {
             return Ok(false);
         };
         self.rename_alias(&old, &new, prior)?;
@@ -299,25 +299,6 @@ impl WorktreeCheckout<'_> {
         Ok(())
     }
 
-    /// `selected` is where `path` lives. Returns the location of `other` if
-    /// both name one entry.
-    fn alias(
-        &mut self,
-        path: &GatPath,
-        selected: &Path,
-        other: &GatPath,
-    ) -> PathResult<Option<PathBuf>> {
-        let candidate = resolve_worktree_path(self.root, other)?;
-        let same = self
-            .same_physical_entry(selected, &candidate)
-            .map_err(|source| WorktreePathError::Io {
-                operation: "comparing directory entries for",
-                path: path.clone(),
-                source,
-            })?;
-        Ok(same.then_some(candidate))
-    }
-
     /// Retire the ledger name without unlinking an entry that is still
     /// desired under another spelling. Check the filesystem even when the
     /// paths differ only in case. A volume can support two such names.
@@ -333,7 +314,7 @@ impl WorktreeCheckout<'_> {
         let mut alias = None;
         if let Some(spellings) = self.spellings {
             for spelling in spellings.desired(path)? {
-                if let Some(new) = self.alias(path, &old, &spelling)? {
+                if let Some(new) = self.alias(path, &spelling)? {
                     if spellings.delegates(path, &spelling)? {
                         return Ok(Retirement::Delegated);
                     }
@@ -531,6 +512,7 @@ pub(crate) fn stage_file(
     strategy: impl FnOnce(u64) -> Option<cache::IngestStrategy>,
     staging: cache::object::Staging,
     admit: impl FnOnce(u64) -> bool,
+    is_cancelled: impl Fn() -> bool,
 ) -> Result<
     crate::file_state::CoherentObservation<Option<cache::object::HashedObject>>,
     WorktreeMutationError,
@@ -541,9 +523,15 @@ pub(crate) fn stage_file(
             return Ok(None);
         }
         writer
-            .stage_file(&full, before.size, strategy(before.size), staging)
+            .stage_file(
+                &full,
+                before.size,
+                strategy(before.size),
+                staging,
+                is_cancelled,
+            )?
+            .ok_or(WorktreeMutationError::Cancelled)
             .map(Some)
-            .map_err(WorktreeMutationError::from)
     })
 }
 
@@ -574,15 +562,8 @@ pub enum WorktreeMutationError {
 /// A non-directory ancestor is reported as an obstruction before anything is
 /// staged; a directory at the destination is detected only when publishing
 /// fails, keeping the common case free of an extra `lstat`.
-#[cfg_attr(
-    windows,
-    expect(
-        clippy::needless_pass_by_ref_mut,
-        reason = "only Unix records link changes in the checkout"
-    )
-)]
 fn materialize(
-    checkout: &mut WorktreeCheckout<'_>,
+    checkout: &WorktreeCheckout<'_>,
     objects_dir: &Path,
     path: &GatPath,
     oid: &Oid,
@@ -609,14 +590,8 @@ fn materialize(
     let staged = stage(parent, &object, strategy, path)?;
     let publish = match guard {
         Some(WorktreeGuard(Destination::Vacant)) => {
-            let mut staged = Some(staged);
-            crate::atomic::retry_transient(&dest, || {
-                let path = staged.take().expect("a failed attempt returns the path");
-                path.persist_noclobber(&dest).map_err(|error| {
-                    staged = Some(error.path);
-                    error.error
-                })
-            })
+            let staged = tempfile::NamedTempFile::from_parts((), staged);
+            crate::atomic::persist_new(staged, &dest).map_err(|failed| failed.error)
         }
         Some(guard) if !guard.matches(&dest, objects_dir) => {
             return Ok(Err(Blocked::Changed));
@@ -788,7 +763,7 @@ mod tests {
         let oid = cached_object(cache.path(), b"payload");
 
         let proof = materialize(
-            &mut WorktreeCheckout::new(root.path()),
+            &WorktreeCheckout::new(root.path()),
             cache.path(),
             &path("nested/file.bin"),
             &oid,
@@ -827,7 +802,7 @@ mod tests {
                     Oid::from_bytes(*blake3::hash(b"missing").as_bytes())
                 };
                 let result = materialize(
-                    &mut WorktreeCheckout::new(root.path()),
+                    &WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path("file.bin"),
                     &oid,
@@ -862,7 +837,7 @@ mod tests {
             let missing = Oid::from_bytes([0; 32]);
             assert!(
                 materialize(
-                    &mut WorktreeCheckout::new(root.path()),
+                    &WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path("file.bin"),
                     &missing,
@@ -874,7 +849,7 @@ mod tests {
             assert_eq!(std::fs::read_link(&destination).unwrap(), target);
             let oid = cached_object(cache.path(), b"new content");
             materialize(
-                &mut WorktreeCheckout::new(root.path()),
+                &WorktreeCheckout::new(root.path()),
                 cache.path(),
                 &path("file.bin"),
                 &oid,
@@ -923,7 +898,7 @@ mod tests {
             assert!(
                 matches!(
                     materialize(
-                        &mut WorktreeCheckout::new(root.path()),
+                        &WorktreeCheckout::new(root.path()),
                         cache.path(),
                         &path("file.bin"),
                         &oid,
@@ -993,7 +968,7 @@ mod tests {
             std::fs::write(&destination, b"local edit").unwrap();
 
             materialize(
-                &mut WorktreeCheckout::new(root.path()),
+                &WorktreeCheckout::new(root.path()),
                 cache.path(),
                 &path("nested/file.bin"),
                 &oid,
@@ -1034,7 +1009,7 @@ mod tests {
             let oid = cached_object(cache.path(), b"payload");
             for _ in 0..3 {
                 materialize(
-                    &mut WorktreeCheckout::new(root.path()),
+                    &WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path("file.bin"),
                     &oid,
@@ -1061,7 +1036,7 @@ mod tests {
         for nested in ["a/file.bin", "a/b/file.bin"] {
             assert!(matches!(
                 materialize(
-                    &mut WorktreeCheckout::new(root.path()),
+                    &WorktreeCheckout::new(root.path()),
                     cache.path(),
                     &path(nested),
                     &oid,

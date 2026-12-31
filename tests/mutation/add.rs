@@ -1,7 +1,6 @@
 use crate::common::{RecordingProgress, managed_gitignore};
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::add;
-use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock};
 use gat_core::progress::{NoopProgress, ProgressActivity, ProgressReporter};
 use gat_engine::test_support::LARGE_FILE_INGEST_THRESHOLD;
@@ -12,7 +11,6 @@ use test_support::git_repo_with_initial_commit as test_repo;
 use test_support_git::{commit_all, run_git as git};
 
 type AddError = gat_command::AddError;
-type AddedEntries = Vec<MaterializedEntry>;
 type Result<T> = std::result::Result<T, AddError>;
 
 fn paths_and_oids(lock: &gat_core::lock::Lock) -> Vec<(String, String)> {
@@ -91,11 +89,12 @@ fn error_chain_text(error: &(dyn std::error::Error + 'static)) -> String {
     messages.join(": ")
 }
 
-fn partition_with_threads(
+/// The files whose ledger rows an add still has to write.
+fn prepare_with_threads(
     repo: &Repo,
     files: &[String],
     threads: usize,
-) -> Result<(AddedEntries, Vec<GatPath>)> {
+) -> Result<Vec<MaterializedEntry>> {
     let candidates = files.iter().map(|p| gp(p)).collect();
     rayon::ThreadPoolBuilder::new()
         .num_threads(threads)
@@ -103,18 +102,9 @@ fn partition_with_threads(
         .unwrap()
         .install(|| {
             repo.with_add_state(false, &NoopProgress, |_, desired| {
-                let entries = desired
+                Ok(desired
                     .materialization_session()
-                    .prepare(candidates, &gat_core::progress::ProgressHandle::default())?;
-                let (reused, ingested): (Vec<_>, Vec<_>) =
-                    entries.into_iter().partition(MaterializedEntry::reused);
-                Ok((
-                    reused,
-                    ingested
-                        .into_iter()
-                        .map(|entry| entry.entry().path.clone())
-                        .collect(),
-                ))
+                    .prepare(candidates, &gat_core::progress::ProgressHandle::default())?)
             })
         })
 }
@@ -589,7 +579,7 @@ fn add_glob_expansion_and_preparation_share_a_counter() {
 }
 
 #[test]
-fn add_pending_file_then_failing_glob_never_overlaps_progress_tasks() {
+fn add_rejects_an_invalid_glob_before_preparing_earlier_arguments() {
     for selector in ["data/a.bin", "data", "data/*.bin"] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
@@ -615,13 +605,8 @@ fn add_pending_file_then_failing_glob_never_overlaps_progress_tasks() {
                 || format!("{err:#}").to_lowercase().contains("glob"),
             "expected a glob-pattern error, got: {err:#}"
         );
-        assert_eq!(
-            progress.max_active_tasks(),
-            1,
-            "a failing selector must leave the same task available for earlier candidates"
-        );
         let adding = progress.only(gat_core::progress::ProgressOperation::Adding);
-        assert_eq!(adding.position, 1);
+        assert_eq!(adding.position, 0);
         assert!(progress.tasks().iter().all(|task| task.finished));
     }
 }
@@ -798,9 +783,12 @@ fn add_never_applies_a_previous_checkouts_proof_to_the_new_lock() {
     let oid = checkout.entries[0].oid;
     let cache = cache_root(&repo);
     cache.open_client().remove_proofs(&[oid]).unwrap();
-    let (reused, ingested) = partition_with_threads(&repo, &["tracked.bin".to_owned()], 1).unwrap();
-    assert!(ingested.is_empty());
-    assert_eq!(reused[0].entry(), &checkout.entries[0]);
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        gat_io::cache_reset_sync_all_call_count();
+        let prepared = prepare_with_threads(&repo, &["tracked.bin".to_owned()], 1).unwrap();
+        assert_eq!(gat_io::cache_sync_all_call_count(), 0, "no staged ingest");
+        assert_eq!(prepared[0].entry(), &checkout.entries[0]);
+    });
     gat_io::with_exclusive_hash_file_call_count(|| {
         assert_eq!(
             cache.open_client().verify(&oid).unwrap(),
@@ -1030,7 +1018,7 @@ fn a_new_source_cannot_replace_a_cache_symlink_before_its_sibling_checks_it() {
     for threads in [1, 2] {
         for order in [["new", "tracked"], ["tracked", "new"]] {
             let files = order.map(String::from);
-            assert!(partition_with_threads(&repo, &files, threads).is_err());
+            assert!(prepare_with_threads(&repo, &files, threads).is_err());
             assert_eq!(std::fs::read_link(&object).unwrap(), target);
         }
     }
@@ -1121,9 +1109,12 @@ fn shared_cache_verification_allows_siblings_to_check_their_files_in_parallel() 
             verified.send(()).unwrap();
         });
 
-    let (reused, ingested) = partition_with_threads(&repo, &files, 2).unwrap();
-    assert!(ingested.is_empty());
-    assert_eq!(reused.len(), files.len());
+    gat_io::with_exclusive_hash_file_call_count(|| {
+        gat_io::cache_reset_sync_all_call_count();
+        let prepared = prepare_with_threads(&repo, &files, 2).unwrap();
+        assert_eq!(gat_io::cache_sync_all_call_count(), 0, "no staged ingest");
+        assert_eq!(prepared.len(), files.len());
+    });
     assert_eq!(checks.try_iter().count(), 1);
 }
 
@@ -1179,8 +1170,21 @@ fn a_failed_add_keeps_the_lock_and_retires_a_disproved_sibling_stat() {
     let repo = edited_evicted_copy(tmp.path(), "b.bin");
     let lock = || gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     let original = lock();
-    let paths = ["a.bin", "b.bin", "missing"].map(PathBuf::from);
-    add(&repo, &paths, &NoopProgress).unwrap_err();
+    // Only the walk shows that the pattern matches nothing, after a window of
+    // one has prepared both files.
+    let request = gat_command::AddRequest {
+        paths: ["a.bin", "b.bin", "missing*"]
+            .map(|path| repo.pathspec_base().pathspec(Path::new(path)).unwrap())
+            .into(),
+        force: false,
+    };
+    gat_command::test_support::add_with_window(
+        &repo,
+        request,
+        std::num::NonZeroUsize::MIN,
+        &NoopProgress,
+    )
+    .unwrap_err();
     assert_eq!(lock().entries, original.entries);
     let outcome = ::test_support::sync(&repo, &NoopProgress).unwrap();
     assert_eq!(outcome.outcome.conflicts, [gp("b.bin")]);
@@ -1250,8 +1254,9 @@ fn readding_an_edited_source_still_restores_the_original_for_its_sibling() {
 
     // One worker elects a.bin before learning that its bytes have changed.
     let files = ["a.bin".to_owned(), "b.bin".to_owned()];
-    let (_, prepared) = partition_with_threads(&repo, &files, 1).unwrap();
-    assert_eq!(prepared, [gp("a.bin"), gp("b.bin")]);
+    let prepared = prepare_with_threads(&repo, &files, 1).unwrap();
+    let paths = prepared.iter().map(|entry| entry.entry().path.as_str());
+    assert!(paths.eq(["a.bin", "b.bin"]));
     for content in [b"edited", b"shared"] {
         let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(content).as_bytes());
         assert_eq!(
@@ -1273,12 +1278,11 @@ fn prepare_materializations_large_unchanged_set_matches_single_threaded_and_defa
     let args: Vec<PathBuf> = files.iter().map(PathBuf::from).collect();
     add(&repo, &args, &NoopProgress).unwrap();
 
-    let default = partition_with_threads(&repo, &files, rayon::current_num_threads()).unwrap();
-    let single = partition_with_threads(&repo, &files, 1).unwrap();
+    let default = prepare_with_threads(&repo, &files, rayon::current_num_threads()).unwrap();
+    let single = prepare_with_threads(&repo, &files, 1).unwrap();
 
-    assert_eq!(default, single);
-    assert_eq!(default.0.len(), files.len());
-    assert!(default.1.is_empty());
+    assert!(default.is_empty());
+    assert!(single.is_empty());
 }
 
 #[test]
@@ -1292,7 +1296,9 @@ fn prepare_materializations_mixed_classification_matches_single_threaded_and_def
     let tracked_args: Vec<PathBuf> = tracked.iter().map(PathBuf::from).collect();
     add(&repo, &tracked_args, &NoopProgress).unwrap();
 
-    std::fs::write(tmp.path().join("verify.bin"), b"payload:verify.bin").unwrap();
+    // Matching content still needs its new proof recorded.
+    let database = tmp.path().join(".gat/state/state.sqlite3");
+    gat_io::state_test_support::clear_materialized_proof(&database, "verify.bin");
     std::fs::write(tmp.path().join("changed.bin"), b"new payload").unwrap();
     std::fs::write(tmp.path().join("new.bin"), b"brand new").unwrap();
     let files = vec![
@@ -1302,22 +1308,12 @@ fn prepare_materializations_mixed_classification_matches_single_threaded_and_def
         "new.bin".to_string(),
     ];
 
-    let default = partition_with_threads(&repo, &files, rayon::current_num_threads()).unwrap();
-    let single = partition_with_threads(&repo, &files, 1).unwrap();
+    let default = prepare_with_threads(&repo, &files, rayon::current_num_threads()).unwrap();
+    let single = prepare_with_threads(&repo, &files, 1).unwrap();
 
     assert_eq!(default, single);
-    assert_eq!(
-        default
-            .0
-            .iter()
-            .map(|entry| entry.entry().path.as_str())
-            .collect::<Vec<_>>(),
-        vec!["stat.bin", "verify.bin"]
-    );
-    assert_eq!(
-        default.1,
-        vec!["changed.bin".to_string(), "new.bin".to_string()]
-    );
+    let paths = default.iter().map(|entry| entry.entry().path.as_str());
+    assert!(paths.eq(["changed.bin", "verify.bin", "new.bin"]));
 }
 
 #[cfg(unix)]
@@ -1353,7 +1349,7 @@ fn prepare_materializations_reports_the_first_error_in_input_order() {
     .unwrap();
 
     let files = ["bad-b/file.bin".to_string(), "bad-a/file.bin".to_string()];
-    let err = partition_with_threads(&repo, &files, rayon::current_num_threads()).unwrap_err();
+    let err = prepare_with_threads(&repo, &files, rayon::current_num_threads()).unwrap_err();
     let message = error_chain_text(&err);
     assert!(
         message.contains("bad-b"),
@@ -1892,19 +1888,8 @@ fn add_error_path_leaves_zero_active_progress_tasks() {
     );
 }
 
-/// `add` only persists
-/// `gat.lock` once, after every named path has been hashed/ingested --
-/// so a failure partway through a multi-path `add` (here, a later
-/// path that doesn't exist) means `gat.lock` is never written at all,
-/// not even for a path that was already hashed/published first. The
-/// materialized-state mirror (only ever seeded from a successfully
-/// persisted `gat.lock`, see
-/// `add_seeds_the_desired_mirror_without_a_separate_refresh`) records no
-/// rows either. The already-
-/// hashed content stays an orphaned, but harmless and content-
-/// addressed, cache object -- later reclaimable by `gat gc`.
 #[test]
-fn add_persists_neither_lock_nor_state_when_a_later_named_path_is_missing() {
+fn add_writes_nothing_when_a_later_named_path_is_missing() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("real.bin"), b"data").unwrap();
@@ -1921,10 +1906,7 @@ fn add_persists_neither_lock_nor_state_when_a_later_named_path_is_missing() {
     assert_eq!(std::fs::read(tmp.path().join("real.bin")).unwrap(), b"data");
 
     let cache_objects = std::fs::read_dir(cache_path(&repo)).map_or(0, std::fs::ReadDir::count);
-    assert!(
-        cache_objects > 0,
-        "expected an orphaned cache object for real.bin's already-hashed content"
-    );
+    assert_eq!(cache_objects, 0);
 
     let rows = gat_io::StateStore::open(&layout(tmp.path()))
         .unwrap()
@@ -2830,6 +2812,39 @@ fn add_dir_warm_unchanged_zero_hashes() {
             "warm unchanged re-add must perform zero content hashes"
         );
     });
+}
+
+#[test]
+fn a_warm_add_submits_no_rows_but_counts_every_file_and_repairs_gitignore() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    for name in ["a", "b", "c"] {
+        std::fs::write(tmp.path().join("data").join(name), name).unwrap();
+    }
+    let args = [PathBuf::from("data")];
+    let added = add(&repo, &args, &NoopProgress).unwrap();
+    let ignore = tmp.path().join(".gitignore");
+    let block = std::fs::read(&ignore).unwrap();
+    std::fs::remove_file(&ignore).unwrap();
+
+    // The trigger also fires for an upsert that would leave its row alone.
+    let database = tmp.path().join(".gat/state/state.sqlite3");
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER reject_rows BEFORE INSERT ON state
+             BEGIN SELECT RAISE(ABORT, 'unexpected row'); END;",
+        )
+        .unwrap();
+    let warm = add(&repo, &args, &NoopProgress).unwrap();
+    assert_eq!(warm.added_count, 3);
+    assert_eq!(warm.rows, added.rows);
+    assert_eq!(std::fs::read(&ignore).unwrap(), block);
+
+    // A file matched by its content gets its new proof recorded.
+    gat_io::state_test_support::clear_materialized_proof(&database, "data/b");
+    add(&repo, &args, &NoopProgress).unwrap_err();
 }
 
 /// Nested recursion is explicitly covered — deeply nested paths

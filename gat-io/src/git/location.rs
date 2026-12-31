@@ -55,7 +55,6 @@ impl std::fmt::Debug for GitLocation {
 }
 
 impl GitLocation {
-    /// Direct opens and bare clones must use the same anchored path.
     fn path(&self) -> &Path {
         // HTTP queries and fragments can contain credentials. Gix retains
         // both in `Url::path` and knows which delimiters were percent-encoded.
@@ -371,6 +370,14 @@ impl PreparedGitRepository {
         })
     }
 
+    /// The directories of every worktree. A private clone has none, and its
+    /// own directory holds no lock.
+    pub fn worktrees(&self) -> Result<Vec<PathBuf>, super::GitHistoryError> {
+        let mut directories = self.reader.other_worktrees()?;
+        directories.push(self.reader.root.clone());
+        Ok(directories)
+    }
+
     /// Lend each distinct validated lock file or shard in the selected history.
     pub fn visit_history_lock_files<E>(
         &self,
@@ -422,7 +429,7 @@ pub fn prepare_git_repository(
                 outcome => return outcome,
             }
         }
-        return prepare_bare_repository(location, interrupt, progress);
+        return clone_bare_repository(location, CloneHistory::Full, interrupt, progress);
     }
     check_interrupt(interrupt, None)?;
     let local = location.path();
@@ -442,16 +449,6 @@ pub fn prepare_git_repository(
         reader: super::GitReader::open_at_path(&root)?,
         _temporary: None,
     })
-}
-
-/// Bare-clones even local locations when an independent repository with its
-/// full history is needed.
-pub fn prepare_bare_repository(
-    location: &GitLocation,
-    interrupt: &AtomicBool,
-    progress: &ProgressHandle,
-) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
-    clone_bare_repository(location, CloneHistory::Full, interrupt, progress)
 }
 
 fn clone_bare_repository(
@@ -539,12 +536,10 @@ mod tests {
 
     #[test]
     fn classifies_local_paths_and_clone_locations() {
-        // hygiene-ok: path strings are parsed only and never touched on disk.
         for path in ["../models", "/tmp/models", "models"] {
             assert_eq!(parse(path).unwrap().kind(), GitLocationKind::LocalPath);
         }
         for url in [
-            // hygiene-ok: URL strings are parsed only and never fetched.
             "https://github.com/acme/models",
             "ssh://git@github.com/acme/models.git",
             "git@github.com:acme/models.git",
@@ -580,7 +575,6 @@ mod tests {
 
         for input in [
             parent.path().to_str().unwrap(),
-            // hygiene-ok: these clone locations are parsed without fetching.
             "https://example.test/team/models.git",
             "git@example.test:models.git",
             "file:///tmp/models.git",
@@ -625,15 +619,11 @@ mod tests {
     #[test]
     fn infers_repository_names_from_supported_forms() {
         for (raw, expected) in [
-            // hygiene-ok: URL strings are parsed only and never fetched.
             ("https://github.com/acme/models.git", "models"),
             ("git@github.com:acme/models.git", "models"),
             ("../my_models_repo", "my_models_repo"),
-            // hygiene-ok: path strings are parsed only and never touched on disk.
             ("/tmp/my-repo/.git", "my-repo"),
-            // hygiene-ok: URL strings are parsed only and never fetched.
             ("https://github.com/acme/my%20models.git", "my models"),
-            // hygiene-ok: synthetic HTTP suffixes are parsed without fetching.
             (
                 "https://example.test/models.git?token=private#section",
                 "models",
@@ -647,7 +637,6 @@ mod tests {
 
     #[test]
     fn invalid_location_error_never_contains_raw_input() {
-        // hygiene-ok: malformed URL text is parsed only to test redaction.
         let raw = "https://exa mple.com/path?token=marker-xyz-should-not-leak";
         let message = parse(raw).unwrap_err().to_string();
         assert!(!message.contains("marker-xyz-should-not-leak"));
@@ -892,19 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn an_independent_clone_keeps_full_history() {
-        let (_source, location) = source_with_two_locks();
-        let prepared = prepare_bare_repository(
-            &location,
-            &AtomicBool::new(false),
-            &ProgressHandle::default(),
-        )
-        .unwrap();
-        assert_eq!(commits(&prepared), 2);
-        assert!(!prepared.reader.repo.is_shallow().unwrap());
-    }
-
-    #[test]
     fn temporary_clone_reads_head_without_checking_out_files() {
         let source = test_support_git::empty_git_repo();
         std::fs::write(source.path().join("tracked"), b"content").unwrap();
@@ -938,15 +914,12 @@ mod tests {
     }
 
     #[test]
-    fn temporary_bare_clone_uses_the_mount_anchor_and_is_removed_on_drop() {
+    fn temporary_bare_clone_is_opened_once_and_removed_on_drop() {
         let source = test_support_git::empty_git_repo();
         std::fs::write(source.path().join("tracked"), b"content").unwrap();
         git(source.path(), &["add", "-A"]);
         git(source.path(), &["commit", "-q", "-m", "initial"]);
-        let layout = crate::RepositoryLayout::at(source.path().parent().unwrap().to_path_buf());
-        let spec = GitLocationSpec::from(source.path().file_name().unwrap().to_str().unwrap());
-        let (_, location) =
-            GitLocation::for_mount(&layout, &spec, Some(&GatSubpath::Root)).unwrap();
+        let location = parse(&file_url(source.path())).unwrap();
         let parent = tempfile::tempdir().unwrap();
         let opens_before = super::super::test_support::repository_opens();
 

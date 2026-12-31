@@ -83,6 +83,7 @@ does not check out those versions: Git chooses the revision to restore.
   - gat.yaml
   - gat.lock
   - .gitignore
+  - .gatignore
   - data/
     - model.bin
   - .gat/
@@ -92,14 +93,13 @@ does not check out those versions: Git chooses the revision to restore.
   - .git/
 </FileTree>
 
-Commit `gat.lock`, `.gitignore`, and project `gat.yaml`. The cache, managed working files, and
+Commit `gat.lock`, `.gitignore`, `.gatignore`, and project `gat.yaml`. The cache, managed working files, and
 local bookkeeping stay out of Git.
 
 <Accordion title="How Gat keeps local storage out of Git">
   Gat maintains `.gat/.gitignore` before writing local storage, recreating it
-  if missing. Opening an existing state database also ensures this protection:
-  database reads can create coordination files. Reading an absent database
-  leaves local storage absent.
+  if missing. Commands that only read leave local storage as it is, even if it
+  does not exist yet.
 
   Managed working files are hidden by rules in the root `.gitignore`. See
   [ignore rules](/guides/improving-performance#keep-ignore-rules-broad) to
@@ -262,8 +262,10 @@ Press **Ctrl+C** once to request cancellation. Gat stops admitting new transfer
 work, interrupts Git fetch/checkout at its checkpoints, and waits for owned work
 and cleanup to finish. A filesystem publication or journaled mount update that
 has already started finishes its consistency-critical sequence before returning.
-Cancellation is cooperative: work without an interruption checkpoint may need to
-finish or reach its I/O timeout.
+`gat add`, `gat rm` and `gat mv` change nothing when cancelled before they
+publish to `gat.lock`. Objects that an add has already cached stay in the cache,
+so repeating it does not store them again. Cancellation is cooperative: work
+without an interruption checkpoint may need to finish or reach its I/O timeout.
 
 A cancelled CLI invocation exits with status **130**, without a success summary.
 On Unix, **SIGTERM** requests the same cleanup and exits with **143**. On Windows,

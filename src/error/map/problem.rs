@@ -189,7 +189,7 @@ mod tests {
         const SENTINEL: &str = "SENTINEL-repair-backend-text";
         let problem = repair_problem(&RepairError::DataPlane(
             gat_engine::ReceiveError::RemoteRead {
-                kind: gat_engine::ReceiveRemoteFailureKind::Unavailable,
+                kind: gat_engine::RemoteErrorClass::Unavailable,
                 remote_name: "origin".into(),
                 route: None,
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),

@@ -374,7 +374,7 @@ impl PreparedFileWrite {
         drop(source);
         if !matches!(writer.state, CopyState::Copying(0)) {
             return Err(FileUploadError::CacheRead {
-                source: io::Error::new(io::ErrorKind::UnexpectedEof, "cache source shrank"),
+                source: io::Error::new(io::ErrorKind::InvalidData, "cache source shrank"),
                 cleanup: writer.abort().err(),
             });
         }
@@ -856,7 +856,7 @@ mod tests {
             .verified_object(&valid.oid)
             .open()
             .unwrap();
-        assert_eq!(cached.read_small(32).unwrap(), b"valid");
+        assert_eq!(cached.read_whole().unwrap(), b"valid");
         assert!(!cache.presence().contains(&wrong));
     }
 
@@ -966,11 +966,11 @@ mod tests {
         let remote = tempfile::tempdir().unwrap();
         let source = cached(cache.path(), b"data");
         for size in [3, 5] {
-            assert!(
-                prepare(remote.path(), size)
-                    .upload(source.clone(), || false)
-                    .is_err()
-            );
+            assert!(matches!(
+                prepare(remote.path(), size).upload(source.clone(), || false),
+                Err(FileUploadError::CacheRead { source, cleanup: None })
+                    if source.kind() == io::ErrorKind::InvalidData
+            ));
             assert_eq!(std::fs::read_dir(remote.path()).unwrap().count(), 0);
         }
         assert!(matches!(

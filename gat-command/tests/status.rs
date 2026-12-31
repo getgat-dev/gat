@@ -3,7 +3,9 @@ mod common;
 #[cfg(unix)]
 use common::commit_all;
 use common::{RecordingProgress, add_paths, git, repository};
-use gat_command::{LsFilesError, StatusError, StatusOutcome, status, visit_ls_files};
+use gat_command::{
+    LsFilesError, RequestedSelection, StatusError, StatusOutcome, status, visit_ls_files,
+};
 use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::progress::{
     ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
@@ -23,7 +25,7 @@ fn run_status(
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<StatusOutcome, StatusError> {
-    status(repo, Some(&selection), progress)
+    status(repo, &selection.into(), progress)
 }
 
 fn run_ls_files(
@@ -32,7 +34,7 @@ fn run_ls_files(
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<Vec<GatPath>, LsFilesError> {
     let mut paths = Vec::new();
-    visit_ls_files(repo, Some(&selection), progress, |entry| {
+    visit_ls_files(repo, &selection.into(), progress, |entry| {
         paths.push(entry.into_owned().path);
     })?;
     Ok(paths)
@@ -73,7 +75,10 @@ fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
 
     let (repo, progress) = cancellable();
     let mut listed = 0;
-    let error = visit_ls_files(&repo, None, &progress, |_| listed += 1).unwrap_err();
+    let error = visit_ls_files(&repo, &RequestedSelection::Configured, &progress, |_| {
+        listed += 1;
+    })
+    .unwrap_err();
     assert!(matches!(
         error,
         LsFilesError::Repository(gat_engine::RepositoryError::Cancelled)
@@ -82,9 +87,39 @@ fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
 
     let (repo, progress) = cancellable();
     assert!(matches!(
-        status(&repo, None, &progress).unwrap_err(),
+        status(&repo, &RequestedSelection::Configured, &progress).unwrap_err(),
         StatusError::Repository(gat_engine::RepositoryError::Cancelled)
     ));
+}
+
+#[test]
+fn a_named_selection_is_read_from_the_configuration_the_command_uses() {
+    let (temp, repo) = repository();
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(temp.path().join(path), path).unwrap();
+    }
+    add_paths(&repo, &[PathBuf::from("a.bin"), PathBuf::from("b.bin")]);
+    std::fs::write(
+        temp.path().join("gat.yaml"),
+        "selections:\n  one:\n    path: a.bin\n",
+    )
+    .unwrap();
+    let one = RequestedSelection::Named("one".into());
+    let loads = gat_engine::test_support::config_loads;
+
+    let before = loads();
+    let StatusOutcome::WorkingTree { rows, .. } = status(&repo, &one, &NoopProgress).unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(rows.len(), 1);
+    assert_eq!(loads() - before, 1);
+
+    let before = loads();
+    let mut listed = 0;
+    visit_ls_files(&repo, &one, &NoopProgress, |_| listed += 1).unwrap();
+    assert_eq!(listed, 1);
+    assert_eq!(loads() - before, 1);
 }
 
 #[cfg(unix)]

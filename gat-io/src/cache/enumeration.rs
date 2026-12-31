@@ -38,6 +38,11 @@ impl CacheEnumerationError {
             source,
         }
     }
+
+    #[must_use]
+    pub fn io_kind(&self) -> std::io::ErrorKind {
+        self.source.kind()
+    }
 }
 
 fn directory_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CacheEnumerationError> {
@@ -250,8 +255,13 @@ impl ProofRemovals {
         let directory = root
             .prepare_directory()
             .map_err(|error| CacheEnumerationError::io("prepare", error.path, error.source))?;
+        let state = if CacheState::exists(directory.path()) {
+            CacheState::open_prepared(&directory)
+        } else {
+            CacheState::disabled()
+        };
         Ok(Self {
-            state: CacheState::open_prepared(&directory),
+            state,
             pending: Vec::with_capacity(PROOF_REMOVAL_BATCH),
         })
     }

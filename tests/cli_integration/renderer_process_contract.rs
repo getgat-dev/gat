@@ -91,6 +91,14 @@ fn one_blank_line_separates_the_lifecycle_notice_from_the_final_error() {
     );
 }
 
+/// The failure when stdout is [`full_output`].
+#[cfg(target_os = "linux")]
+const STDOUT_FULL: &str = "\
+✗ error: Could not write command output to stdout
+
+  The storage device is full.
+";
+
 #[cfg(target_os = "linux")]
 fn full_output() -> std::fs::File {
     std::fs::OpenOptions::new()
@@ -126,10 +134,7 @@ fn stdout_failure_after_add_keeps_the_completed_mutation() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        out.stderr,
-        "✗ error: Could not write command output to stdout\n".as_bytes()
-    );
+    assert_eq!(out.stderr, STDOUT_FULL.as_bytes());
     let listed = output_command(repo.path(), &["ls-files"]).output().unwrap();
     assert_ok(&listed, "ls-files after failed output");
     assert_eq!(
@@ -314,10 +319,7 @@ fn help_output_failure_is_reported_and_usage_failure_keeps_exit_two() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        out.stderr,
-        "✗ error: Could not write command output to stdout\n".as_bytes()
-    );
+    assert_eq!(out.stderr, STDOUT_FULL.as_bytes());
     let out = output_command(outside.path(), &["add"])
         .stderr(full_output())
         .output()
@@ -363,10 +365,7 @@ fn config_sequence_write_failure_uses_the_output_error_contract() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert_eq!(
-        out.stderr,
-        "✗ error: Could not write command output to stdout\n".as_bytes()
-    );
+    assert_eq!(out.stderr, STDOUT_FULL.as_bytes());
 }
 
 #[test]

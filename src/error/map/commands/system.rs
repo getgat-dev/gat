@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::SystemError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::output::cleanup;
 use crate::presentation::UserLine;
 use gat_command::SystemError;
@@ -10,16 +10,15 @@ impl From<SystemError> for Failure {
     fn from(err: SystemError) -> Self {
         let diagnostic = match err.source.kind() {
             MaintenanceErrorKind::Cancelled => super::super::cancelled("Operation cancelled"),
-            MaintenanceErrorKind::UnsupportedCacheSchema { version } => Diagnostic::new(
-                ErrorCode::StateIncompatible,
-                "Gat's local cache uses an unsupported format version",
-            )
-            .with_detail(UserLine::compose([
-                UserLine::authored("Found format version "),
-                UserLine::number(*version),
-                UserLine::authored(". Gat left cached objects and metadata unchanged."),
-            ]))
-            .with_hint("Use a compatible version of Gat to repair the cache first."),
+            MaintenanceErrorKind::UnsupportedCacheSchema { version } => {
+                Diagnostic::new("Gat's local cache uses an unsupported format version")
+                    .with_detail(UserLine::compose([
+                        UserLine::authored("Found format version "),
+                        UserLine::number(*version),
+                        UserLine::authored(". Gat left cached objects and metadata unchanged."),
+                    ]))
+                    .with_hint("Use a compatible version of Gat to repair the cache first.")
+            }
             MaintenanceErrorKind::Configuration(scope, kind) => {
                 super::super::config::configuration_diagnostic(
                     kind,
@@ -27,22 +26,15 @@ impl From<SystemError> for Failure {
                 )
             }
             MaintenanceErrorKind::GitIgnore(kind) => super::super::sync::classify_gitignore(kind),
-            MaintenanceErrorKind::Lock => {
-                Diagnostic::new(ErrorCode::StateUnavailable, "Could not maintain gat.lock")
+            MaintenanceErrorKind::Lock => Diagnostic::new("Could not maintain gat.lock"),
+            MaintenanceErrorKind::State => {
+                Diagnostic::new("Could not maintain repository state metadata")
             }
-            MaintenanceErrorKind::State => Diagnostic::new(
-                ErrorCode::StateUnavailable,
-                "Could not maintain repository state metadata",
-            ),
-            MaintenanceErrorKind::Cache => Diagnostic::new(
-                ErrorCode::CacheUnavailable,
-                "Could not maintain local cache state",
-            ),
+            MaintenanceErrorKind::Cache => Diagnostic::new("Could not maintain local cache state"),
             MaintenanceErrorKind::CacheInUse => super::super::cache_in_use_diagnostic(),
-            MaintenanceErrorKind::Git => Diagnostic::new(
-                ErrorCode::GitOperationFailed,
-                "Could not maintain Git integration",
-            ),
+            MaintenanceErrorKind::RepositoryAccess(kind) => {
+                super::super::repository::repository_access_diagnostic(*kind)
+            }
         };
         let diagnostic = err.completed.iter().fold(diagnostic, completed_changes);
         Self::new(diagnostic)
@@ -124,7 +116,7 @@ mod tests {
             source,
             completed: Vec::new(),
         });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Interrupted);
+        assert!(failure.diagnostic().interrupted());
         assert_sentinel_hidden(&failure, "maintenance cancelled");
     }
 
@@ -146,7 +138,10 @@ mod tests {
             source: error,
             completed: Vec::new(),
         });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::UnsupportedFileType);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            ".gitignore is not a regular file"
+        );
         assert!(!failure.diagnostic().hints().is_empty());
         assert_sentinel_hidden(&failure, SENTINEL);
     }
@@ -181,7 +176,6 @@ mod tests {
             completed: Vec::new(),
         });
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::StateIncompatible);
         assert_eq!(
             diagnostic.summary(),
             "Gat's local cache uses an unsupported format version"

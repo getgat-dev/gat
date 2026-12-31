@@ -322,6 +322,7 @@ fn failed_cache_repair_reports_metadata_and_objects_already_restored() {
     let object = |index: usize| cache.object_path_for_test(&lock.entries[index].oid);
     std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
     std::fs::create_dir_all(object(1)).unwrap();
+    std::fs::write(dir.join(".gat/objects/cache.sqlite3"), b"damaged").unwrap();
 
     let result = gat(dir, &["system", "repair", "cache"]);
     let text = stderr(&result);

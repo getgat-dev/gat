@@ -10,15 +10,8 @@ pub mod test_support {
     use std::cell::Cell;
 
     thread_local! {
-        static POLICY_COMPARISONS: Cell<usize> = const { Cell::new(0) };
         static POLICY_COMPILATIONS: Cell<usize> = const { Cell::new(0) };
         static REMOTE_ROUTE_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// One prefix comparison performed by an indexed policy lookup. Bounded by
-    /// the query path's depth, independent of the configured mount/route count.
-    pub fn record_policy_comparison() {
-        POLICY_COMPARISONS.with(|c| c.set(c.get() + 1));
     }
 
     /// One [`super::EffectivePathPolicy::from_config`] compilation. A
@@ -32,10 +25,6 @@ pub mod test_support {
     /// remote-operator initialization.
     pub fn record_remote_route_resolution() {
         REMOTE_ROUTE_RESOLUTIONS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn policy_comparisons() -> usize {
-        POLICY_COMPARISONS.with(Cell::get)
     }
 
     pub fn policy_compilations() -> usize {
@@ -53,7 +42,6 @@ use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::validated::exceeds_directory_upper_bound;
 use std::collections::HashMap;
 
-/// This module's own `Result` alias.
 type Result<T> = std::result::Result<T, PathPolicyError>;
 
 /// Failures validating ownership/routing and resolving configured remotes
@@ -95,27 +83,22 @@ pub struct UnknownRemoteOverrideError {
 /// This is the key difference from a linear `find`/`filter` over every
 /// configured mount or route.
 struct PathPrefixMap<T> {
-    entries: HashMap<gat_core::lexical_path::GatPath, T>,
+    entries: HashMap<GatPath, T>,
 }
 
 impl<T> PathPrefixMap<T> {
-    const fn from_entries(entries: HashMap<gat_core::lexical_path::GatPath, T>) -> Self {
+    const fn from_entries(entries: HashMap<GatPath, T>) -> Self {
         Self { entries }
     }
 
     /// The most-specific (longest) configured prefix that is equal to, or a
     /// segment-wise ancestor of, `path`, together with its value. `None` when
     /// no configured prefix matches.
-    fn longest_prefix(
-        &self,
-        path: GatPathRef<'_>,
-    ) -> Option<(&gat_core::lexical_path::GatPath, &T)> {
+    fn longest_prefix(&self, path: GatPathRef<'_>) -> Option<(&GatPath, &T)> {
         if self.entries.is_empty() {
             return None;
         }
         for prefix in path.ancestors() {
-            #[cfg(any(test, feature = "test-support"))]
-            test_support::record_policy_comparison();
             if let Some((key, value)) = self.entries.get_key_value(prefix.as_str()) {
                 return Some((key, value));
             }
@@ -230,69 +213,45 @@ impl MountOwnership {
     }
 }
 
-/// Compiled, operation-scoped path policy: mount ownership and path-based
-/// remote routing, both derived once from a [`Config`] snapshot and resolved
-/// cheaply via `PathPrefixMap`. The two policies are semantically
-/// independent -- ownership decides mutation authority, routing decides object
-/// storage -- and neither result is written back into any desired-state row.
+/// Mount ownership and path-based remote routing for one operation. The two
+/// are independent: ownership decides who may change a path, routing decides
+/// where its object is stored.
 pub struct EffectivePathPolicy {
     route_identities: super::remote_catalog::IdentityRange,
     mounts: MountOwnership,
-    /// Keyed by route path, valued by the route's compact identity
-    /// ([`RouteId`]) and the remote already compiled to a [`RemoteId`]
-    /// against the operation's [`RemoteCatalog`], never re-resolved by name
-    /// per row.
+    /// Keyed by route path.
     routes: PathPrefixMap<CompiledRoute>,
-    /// Every configured route's diagnostic-only name/path, indexed directly
-    /// by [`RouteId`]. Route identity is compact in the hot resolution path;
-    /// this
-    /// vector is the sole place a `RouteId` is turned back into a name/
-    /// path, and only ever for diagnostics/output, never for resolution
-    /// itself).
-    route_descriptors: Vec<RouteDescriptor>,
+    /// Every configured route, in [`RouteId`] order, for diagnostics.
+    route_descriptors: Vec<TransferRoute>,
     default_remote_id: Option<RemoteId>,
 }
 
-/// A compact, `Copy` route identity, valid for the lifetime of the
-/// [`EffectivePathPolicy`] that assigned it: every configured route is
-/// assigned one `RouteId` at
-/// [`EffectivePathPolicy::from_config`] time, in the same order as
-/// the policy's private route descriptor table, so `id.0` is always a
-/// valid index into that vector. Mirrors [`RemoteId`]'s existing shape.
+/// Identifies a route within the [`EffectivePathPolicy`] that assigned it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub(crate) struct RouteId(usize);
+struct RouteId(usize);
 
-/// One configured route's diagnostic-only identity: its stable name and
-/// configured path. Never consulted during resolution itself -- only
-/// [`EffectivePathPolicy::route_descriptor`] turns a [`RouteId`] back
-/// into one of these, and only when constructing a diagnostic/output
-/// value, never on the [`EffectivePathPolicy::resolved_remote_for_path`]
-/// success path.
-pub(crate) struct RouteDescriptor {
+/// The complete route context attached to a transfer failure.
+/// A route always has both its configured name and its canonical path.
+///
+/// ```compile_fail
+/// use gat_engine::TransferRoute;
+/// let route = TransferRoute { name: "assets".into() };
+/// ```
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TransferRoute {
     pub name: gat_core::name::RouteName,
-    pub path: gat_core::lexical_path::GatPath,
+    pub path: GatPath,
 }
 
-/// One compiled route: only the compact [`RouteId`]/[`RemoteId`] pair
-/// transfer planning's hot path actually uses, resolved once at
-/// [`EffectivePathPolicy::from_config`] time against the operation's
-/// [`RemoteCatalog`] rather than by string lookup on every selected row.
-/// Mandatory: a route naming a remote absent
-/// from the catalog fails policy compilation itself (see
-/// [`EffectivePathPolicy::from_config`]), so every compiled route already
-/// carries a valid id and never needs its configured remote name again.
+/// What a path under a route resolves to.
 struct CompiledRoute {
     id: RouteId,
     remote_id: RemoteId,
 }
 
-/// The remote a path's object bytes resolve to, plus the route that
-/// selected it (if any), as a compact `Copy` value: no name/path text is
-/// carried on the resolution success path at all; a caller that needs the
-/// remote name or the route's name for a diagnostic resolves it lazily
-/// through [`RemoteCatalog::remote_name`]/[`EffectivePathPolicy::route_name`].
-/// `route` is `None` for an explicit `--remote` override or a
-/// fall-through to the repository default remote.
+/// The remote a path's object resolves to, and the route that selected it.
+/// There is no route for an explicit `--remote` or the default remote.
+/// [`EffectivePathPolicy::route`] names the route.
 ///
 /// `id` is always backed by the catalog: `RemoteCatalog::from_config` rejects
 /// an unknown `remotes.default`, `EffectivePathPolicy::from_config` a route
@@ -327,13 +286,6 @@ impl ResolvedRemote {
         self.id
     }
 
-    /// The route that selected the remote, if any.
-    #[must_use]
-    #[inline]
-    pub(crate) const fn route(&self) -> Option<RouteId> {
-        self.route
-    }
-
     #[cfg(test)]
     pub(crate) const fn for_test(id: RemoteId) -> Self {
         Self::from_compiled(id, None)
@@ -352,11 +304,6 @@ impl ResolvedRemote {
         Ok(Self::from_compiled(catalog.override_id(name)?, None))
     }
 
-    /// Builds a `ResolvedRemote` from an already-compiled route/default
-    /// entry: `remote_id` was resolved once
-    /// against the catalog at policy-compilation time (and already
-    /// validated -- see [`EffectivePathPolicy::from_config`]), so this
-    /// performs no catalog lookup, no allocation, and cannot fail.
     const fn from_compiled(remote_id: RemoteId, route: Option<RouteId>) -> Self {
         Self {
             id: remote_id,
@@ -366,17 +313,12 @@ impl ResolvedRemote {
 }
 
 impl EffectivePathPolicy {
-    /// Compile the ownership + routing policies from one effective-config
-    /// snapshot. `catalog` is the same operation-scoped [`RemoteCatalog`]
-    /// `OperationConfig` compiles first: every configured route's and the
-    /// repository default's
-    /// remote name is resolved to a [`RemoteId`] right here, once, rather
-    /// than deferring that lookup to every selected row's
-    /// [`Self::resolved_remote_for_path`] call. Rejects a route naming a
-    /// remote absent from `catalog`, the same
-    /// way `RemoteCatalog::from_config` already rejects an invalid
-    /// `remotes.default` -- a stale/typo'd route target must fail
-    /// operation setup, not silently resolve to no id at selection time.
+    /// Compile `config`, resolving every route's remote name in `catalog`.
+    ///
+    /// # Errors
+    ///
+    /// Fails on invalid routes or mounts, or on a route naming a remote that
+    /// is not configured.
     pub fn from_config(config: &Config, catalog: &RemoteCatalog) -> Result<Self> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_policy_compilation();
@@ -395,7 +337,7 @@ impl EffectivePathPolicy {
                 }
             })?;
             let id = RouteId(route_identities.id(route_descriptors.len()));
-            route_descriptors.push(RouteDescriptor {
+            route_descriptors.push(TransferRoute {
                 name: name.clone(),
                 path: route.path.clone(),
             });
@@ -410,37 +352,22 @@ impl EffectivePathPolicy {
         })
     }
 
-    /// The diagnostic-only name/path a compiled route's [`RouteId`] stands
-    /// for. Never consulted by [`Self::resolved_remote_for_path`]'s
-    /// success path itself -- only a caller building a diagnostic/output
-    /// value from an already-resolved [`ResolvedRemote::route`] calls
-    /// this.
-    #[must_use]
-    pub(crate) fn route_descriptor(&self, id: RouteId) -> &RouteDescriptor {
-        &self.route_descriptors[self
-            .route_identities
-            .index(id.0)
-            .expect("route identity checked before use")]
-    }
-
-    /// The route that selected this remote, borrowed from the same policy
-    /// that resolved it. Explicit overrides and default remotes have no route.
-    /// The lookup does not clone the name or repeat route resolution.
-    /// A route from another policy is rejected even when its name is identical.
-    #[inline]
-    pub fn route_name(
+    /// The route that selected `remote`, if any.
+    ///
+    /// # Errors
+    ///
+    /// Fails if another policy resolved `remote`, even where both name the
+    /// route alike.
+    pub fn route(
         &self,
         remote: &ResolvedRemote,
-    ) -> std::result::Result<
-        Option<&gat_core::name::RouteName>,
-        super::remote_catalog::RemoteIdentityError,
-    > {
+    ) -> std::result::Result<Option<&TransferRoute>, super::remote_catalog::RemoteIdentityError>
+    {
         remote
             .route
             .map(|id| {
-                self.route_identities
-                    .index(id.0)
-                    .map(|index| &self.route_descriptors[index].name)
+                let index = self.route_identities.index(id.0)?;
+                Ok(&self.route_descriptors[index])
             })
             .transpose()
     }
@@ -449,26 +376,7 @@ impl EffectivePathPolicy {
         &self,
         remote: &ResolvedRemote,
     ) -> std::result::Result<(), super::remote_catalog::RemoteIdentityError> {
-        if let Some(id) = remote.route {
-            self.route_identities.index(id.0)?;
-        }
-        Ok(())
-    }
-
-    /// Whether resolution without an explicit `--remote` override can select
-    /// more than one distinct remote: some configured route or the default
-    /// remote resolves to a remote different from another.
-    #[must_use]
-    pub fn may_route_to_multiple_remotes(&self) -> bool {
-        let mut remotes = self
-            .routes
-            .entries
-            .values()
-            .map(|route| route.remote_id)
-            .chain(self.default_remote_id);
-        remotes
-            .next()
-            .is_some_and(|first| remotes.any(|remote| remote != first))
+        self.route(remote).map(drop)
     }
 
     /// The mount that owns `path` (equal to, or nested beneath, its target),
@@ -520,7 +428,6 @@ mod tests {
 
     fn mount(target: &str) -> MountConfig {
         MountConfig {
-            // hygiene-ok: pure config-value string for a fixture MountConfig; never dialed as a real URL.
             url: "https://example.invalid/repo.git".to_string().into(),
             target: gp(target),
             path: gat_core::lexical_path::GatSubpath::Root,
@@ -594,30 +501,10 @@ mod tests {
         );
         let second = EffectivePathPolicy::from_config(&config, &catalog).unwrap();
         assert_eq!(
-            second.route_name(&remote),
+            second.route(&remote),
             Err(super::super::remote_catalog::RemoteIdentityError::ForeignOwner)
         );
-        assert_eq!(first.route_name(&remote).unwrap().unwrap().as_str(), "data");
-        assert_eq!(std::mem::size_of::<RouteId>(), std::mem::size_of::<usize>());
-    }
-
-    #[test]
-    fn multiple_remote_routing_counts_distinct_route_and_default_remotes() {
-        for (routes, default, expected) in [
-            (&[][..], None, false),
-            (&[][..], Some("origin"), false),
-            (&[("data", "origin")][..], Some("origin"), false),
-            (&[("data", "bulk"), ("models", "bulk")][..], None, false),
-            (&[("data", "bulk")][..], Some("origin"), true),
-            (&[("data", "bulk"), ("models", "secure")][..], None, true),
-        ] {
-            let (policy, _) = policy_with_routes(routes, default);
-            assert_eq!(
-                policy.may_route_to_multiple_remotes(),
-                expected,
-                "routes={routes:?}, default={default:?}"
-            );
-        }
+        assert_eq!(first.route(&remote).unwrap().unwrap().name.as_str(), "data");
     }
 
     #[test]
@@ -669,20 +556,19 @@ mod tests {
             .unwrap();
         assert_eq!(routed.id, catalog.id_of(&rn("bulk")).unwrap());
         assert_eq!(&*catalog.name(routed.id), "bulk");
-        let route_name = policy.route_name(&routed).unwrap().unwrap();
-        assert_eq!(route_name.as_str(), "vendor");
-        assert!(std::ptr::eq(
-            route_name,
-            &raw const policy.route_descriptors[0].name
-        ));
+        let route = policy.route(&routed).unwrap().unwrap();
+        assert_eq!(
+            (&route.name, &route.path),
+            (&"vendor".into(), &gp("vendor"))
+        );
 
         let defaulted = policy.resolved_remote_for_path(&gp("other/a.bin")).unwrap();
         assert_eq!(defaulted.id, catalog.id_of(&rn("origin")).unwrap());
-        assert_eq!(policy.route_name(&defaulted).unwrap(), None);
+        assert_eq!(policy.route(&defaulted).unwrap(), None);
 
         let overridden = ResolvedRemote::for_override(&catalog, &rn("origin")).unwrap();
         assert_eq!(overridden.id, defaulted.id);
-        assert_eq!(policy.route_name(&overridden).unwrap(), None);
+        assert_eq!(policy.route(&overridden).unwrap(), None);
     }
 
     /// An explicit `--remote` override naming a
@@ -830,13 +716,8 @@ mod tests {
         assert!(ownership.owner_for_path(&gp("a")).is_none());
     }
 
-    /// `owner_for_path` (used by `add`/`mv`/`rm`/push
-    /// ownership filtering) must resolve in a number of comparisons bounded
-    /// by the query path's depth, not the number of configured mounts --
-    /// the whole point of compiling mounts into the indexed policy instead
-    /// of a per-row linear scan.
     #[test]
-    fn owner_for_path_lookup_is_bounded_by_path_depth_not_mount_count() {
+    fn indexed_ownership_agrees_with_a_scan_of_every_mount() {
         let mounts: BTreeMap<MountName, MountConfig> = (0..200)
             .map(|i| {
                 (
@@ -858,9 +739,7 @@ mod tests {
             "unowned/a/b/c.bin",
         ] {
             let path = gp(raw);
-            let before = test_support::policy_comparisons();
             let owner = ownership.owner_for_path(&path);
-            assert!(test_support::policy_comparisons() - before <= raw.split('/').count());
             let scanned = cfg
                 .mounts
                 .by_name
@@ -872,104 +751,5 @@ mod tests {
                 });
             assert_eq!(owner, scanned);
         }
-        let catalog = RemoteCatalog::from_config(&cfg.remotes).unwrap();
-        let policy = EffectivePathPolicy::from_config(&cfg, &catalog).unwrap();
-
-        // A depth-3 hit resolves in at most 3 comparisons (its own ancestor
-        // prefixes), not 200 (one per configured mount).
-        let before = test_support::policy_comparisons();
-        let owner = policy.owner_for_path(&gp("vendor/target-150/weights.bin"));
-        let after = test_support::policy_comparisons();
-        assert_eq!(
-            owner.map(|o| o.name.to_string()),
-            Some("mount150".to_string())
-        );
-        let comparisons = after - before;
-        assert!(
-            comparisons <= 3,
-            "expected <= 3 comparisons for a depth-3 path, got {comparisons}"
-        );
-
-        // A miss walks only the query path's depth too, never the mount count.
-        let before = test_support::policy_comparisons();
-        let owner = policy.owner_for_path(&gp("unowned/a/b/c.bin"));
-        let after = test_support::policy_comparisons();
-        assert_eq!(owner, None);
-        let comparisons = after - before;
-        assert!(
-            comparisons <= 4,
-            "expected <= 4 comparisons for a depth-4 miss, got {comparisons}"
-        );
-    }
-
-    /// The whole point of the indexed policy: comparisons per lookup stay
-    /// bounded by the query path's depth regardless of how many routes are
-    /// configured, instead of scanning every route per row.
-    #[test]
-    fn indexed_lookup_is_bounded_by_path_depth_not_route_count() {
-        let routes: Vec<(String, String)> = (0..200)
-            .map(|i| (format!("route/{i}"), format!("remote{i}")))
-            .collect();
-        let by_name: BTreeMap<RemoteName, gat_core::endpoint::RemoteUrlTemplate> = routes
-            .iter()
-            .map(|(_, r)| r.clone())
-            .chain(std::iter::once("origin".to_string()))
-            .map(|name| {
-                (
-                    RemoteName::from_string(name.clone()),
-                    gat_core::endpoint::RemoteUrlTemplate::from_string(format!(
-                        "file:///tmp/{name}"
-                    )),
-                )
-            })
-            .collect();
-        let cfg = Config {
-            routes: RoutesConfig {
-                by_name: routes
-                    .iter()
-                    .map(|(p, r)| {
-                        (
-                            RouteName::from_string(p.clone()),
-                            RouteConfig {
-                                path: gp(p),
-                                remote: RemoteName::from_string(r.clone()),
-                            },
-                        )
-                    })
-                    .collect(),
-            },
-            remotes: RemotesConfig {
-                by_name: by_name
-                    .into_iter()
-                    .map(|(name, url)| (name, url.into()))
-                    .collect(),
-                default: Some(RemoteName::from_string("origin".to_string())),
-            },
-            ..Config::default()
-        };
-        let catalog = RemoteCatalog::from_config(&cfg.remotes).unwrap();
-        let policy = EffectivePathPolicy::from_config(&cfg, &catalog).unwrap();
-        // A depth-3 hit resolves in at most 3 comparisons, not 200.
-        let before = test_support::policy_comparisons();
-        let remote = policy
-            .resolved_remote_for_path(&gp("route/42/file.bin"))
-            .map(|r| catalog.name(r.id).to_string());
-        let after = test_support::policy_comparisons();
-        assert_eq!(remote, Some("remote42".to_string()));
-        let comparisons = after - before;
-        assert!(
-            comparisons <= 3,
-            "expected <= 3 comparisons for a depth-3 path, got {comparisons}"
-        );
-
-        // A miss walks only the query path's depth too, never the route count.
-        let before = test_support::policy_comparisons();
-        let _ = policy.resolved_remote_for_path(&gp("unrouted/a/b/c.bin"));
-        let after = test_support::policy_comparisons();
-        let comparisons = after - before;
-        assert!(
-            comparisons <= 4,
-            "expected <= 4 comparisons for a depth-4 miss, got {comparisons}"
-        );
     }
 }

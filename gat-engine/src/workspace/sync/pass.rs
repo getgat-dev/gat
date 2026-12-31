@@ -261,6 +261,8 @@ mod tests {
     use super::*;
     use crate::limits::ExecutionLimits;
     use crate::workspace::sync::ReconciliationPolicy;
+    #[cfg(unix)]
+    use crate::workspace::sync::test_fixtures::untrack;
     use crate::workspace::sync::test_fixtures::{
         edit_preserving_stat, preview, preview_with_limits, set_strategy, sync,
         sync_or_preview_with_limits, sync_with_limits, test_operation, track,
@@ -410,8 +412,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_published_link_can_precede_its_ledger_write_in_every_pass() {
-        use crate::workspace::sync::test_fixtures::untrack;
-
         let tmp = crate::test_harness::git_repo();
         let repo = crate::test_harness::repository(tmp.path());
         set_strategy(&repo, "symlink");

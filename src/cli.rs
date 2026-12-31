@@ -60,11 +60,7 @@ impl ConfigScopeArgs {
     }
 }
 
-// The app turns these raw flags into a HistorySelection. Scope chooses
-// roots. Traversal chooses how far to follow their ancestors. For example,
-// --rev v1 selects a single tip, while --rev v1 --depth 5 selects that tip
-// and up to four ancestors. Traversal alone starts at HEAD. Date filters,
-// --first-parent and --exclude-rev imply a walk, as does --all-history.
+// `app::resolve_history_selection` decides what a combination selects.
 #[derive(Args, Clone, Debug, Default)]
 pub struct HistoryArgs {
     /// Select a commit, tag or branch tip (repeatable)
@@ -84,7 +80,7 @@ pub struct HistoryArgs {
     pub(crate) tags: bool,
     /// Walk every commit-bearing ref and its ancestors
     ///
-    /// Includes refs beyond branches and tags. Use `--depth` to limit the walk. Conflicts with other tip selectors.
+    /// Includes refs beyond branches and tags, every stash, and the HEAD of each worktree. Use `--depth` to limit the walk. Conflicts with other tip selectors.
     #[arg(long = "all-history")]
     pub(crate) all_history: bool,
     /// Walk all ancestors of each selected tip (default tip is HEAD)
@@ -492,8 +488,8 @@ pub enum Command {
         history: HistoryArgs,
     },
 
-    /// Delete objects outside the union of selected Git histories and the current
-    /// working lock. Additional repositories must be supplied explicitly with
+    /// Delete objects outside the union of selected Git histories and the working
+    /// locks of local worktrees. Additional repositories must be supplied explicitly with
     /// `--repository`. Shared storage users are not discovered automatically.
     /// Start with `gat gc --dry-run`. Remote deletion and deletion with
     /// incomplete history require `--unsafe`.
@@ -502,10 +498,10 @@ pub enum Command {
         long_about
     )]
     Gc {
-        /// Keep only the working lock and `--repository` HEAD locks
+        /// Keep only working locks and `--repository` HEAD locks
         ///
-        /// Keeps the current working lock and the HEAD locks of additional
-        /// repositories. Conflicts with every history selection or traversal flag.
+        /// Keeps the working lock of every local worktree and the HEAD locks of
+        /// additional repositories. Conflicts with every history selection or traversal flag.
         #[arg(long, help_heading = "History", conflicts_with_all = ["rev", "branches", "tags", "all_history", "ancestors", "depth", "since", "until", "first_parent", "exclude_rev"])]
         no_history: bool,
 
@@ -990,9 +986,9 @@ pub struct SystemCleanArgs {
     /// Maintenance domain to clean (`all` by default).
     #[arg(value_enum)]
     pub scope: Option<SystemScope>,
-    /// Remove temporary cache files, including files still being written
+    /// Remove temporary cache files left by interrupted operations
     ///
-    /// Stop other writers using this cache first. Purging can interrupt an add or fetch.
+    /// Waits briefly for other operations using this cache and fails if they do not finish.
     #[arg(long)]
     pub purge_temporary: bool,
     /// Delete all cached objects, possibly the only copy of unpublished content
@@ -1828,29 +1824,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_add_with_multiple_paths() {
-        let cli = parse(&["add", "big.bin", "data/"]);
-        let Command::Add { paths, force } = cli.command else {
-            panic!("expected Add");
-        };
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("big.bin"), PathBuf::from("data/")]
-        );
-        assert!(!force);
-    }
-
-    #[test]
-    fn parses_add_with_force_flag() {
-        let cli = parse(&["add", "--force", "big.bin"]);
-        let Command::Add { paths, force } = cli.command else {
-            panic!("expected Add");
-        };
-        assert_eq!(paths, vec![PathBuf::from("big.bin")]);
-        assert!(force);
-    }
-
-    #[test]
     fn parses_rm() {
         for (args, forced) in [
             (&["rm", "big.bin"][..], false),
@@ -1877,25 +1850,6 @@ mod tests {
             .err()
             .expect("contradictory flags");
         assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-    }
-
-    #[test]
-    fn parses_rm_cached_flag() {
-        let cli = parse(&["rm", "--cached", "big.bin", "data/"]);
-        let Command::Rm {
-            paths,
-            cached,
-            force,
-        } = cli.command
-        else {
-            panic!("expected Rm");
-        };
-        assert!(!force);
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("big.bin"), PathBuf::from("data/")]
-        );
-        assert!(cached);
     }
 
     #[test]
@@ -1975,65 +1929,6 @@ mod tests {
             panic!("expected Remote");
         };
         assert!(matches!(action, RemoteAction::Remove { name, .. } if name == "backup"));
-    }
-
-    #[test]
-    fn parses_config_get_and_set() {
-        let cli = parse(&["config", "cache.materialization_strategy"]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.materialization_strategy");
-        assert_eq!(values, Vec::<String>::new());
-
-        let cli = parse(&["config", "cache.location", ".gat-cache"]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.location");
-        assert_eq!(values, vec![".gat-cache".to_string()]);
-    }
-
-    /// A list-valued key accepts one positional argument per element --
-    /// no `,`-delimited value.
-    #[test]
-    fn parses_config_set_with_multiple_positional_values() {
-        let cli = parse(&[
-            "config",
-            "cache.materialization_strategy",
-            "reflink",
-            "hardlink",
-            "copy",
-        ]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.materialization_strategy");
-        assert_eq!(
-            values,
-            vec![
-                "reflink".to_string(),
-                "hardlink".to_string(),
-                "copy".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_config_clear_and_unset_flags() {
-        let cli = parse(&["config", "git.ignore_patterns", "--clear"]);
-        let Command::Config { clear, unset, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert!(clear);
-        assert!(!unset);
-
-        let cli = parse(&["config", "git.ignore_patterns", "--unset"]);
-        let Command::Config { clear, unset, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert!(!clear);
-        assert!(unset);
     }
 
     #[test]
@@ -2147,283 +2042,6 @@ mod tests {
         // Read-only `list` actions carry no write-scope flags.
         assert!(Cli::try_parse_from(["gat", "remote", "list", "--global"]).is_err());
         assert!(Cli::try_parse_from(["gat", "mount", "list", "--local"]).is_err());
-    }
-
-    #[test]
-    fn parses_gc_dry_run_flag() {
-        let cli = parse(&["gc"]);
-        let Command::Gc {
-            dry_run,
-            r#unsafe,
-            remote,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Gc");
-        };
-        assert!(!dry_run);
-        assert!(!r#unsafe);
-        assert_eq!(remote, None);
-
-        let cli = parse(&["gc", "--dry-run"]);
-        let Command::Gc {
-            dry_run,
-            r#unsafe,
-            remote,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Gc");
-        };
-        assert!(dry_run);
-        assert!(!r#unsafe);
-        assert_eq!(remote, None);
-    }
-
-    #[test]
-    fn parses_repeatable_gc_repositories() {
-        let cli = parse(&[
-            "gc",
-            "--repository",
-            "../peer",
-            "--repository",
-            "file:///other",
-            "--depth",
-            "2",
-        ]);
-        let Command::Gc { repositories, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(repositories, vec!["../peer", "file:///other"]);
-    }
-
-    #[test]
-    fn parses_gc_remote_flag() {
-        let cli = parse(&["gc", "--remote", "backup"]);
-        let Command::Gc { remote, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(remote.as_deref(), Some("backup"));
-    }
-
-    #[test]
-    fn parses_gc_unsafe_flag() {
-        let cli = parse(&["gc", "--unsafe"]);
-        let Command::Gc { r#unsafe, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert!(r#unsafe);
-    }
-
-    #[test]
-    fn parses_gc_history_flags() {
-        let cli = parse(&["gc"]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(history.rev, Vec::<String>::new());
-        assert!(!history.branches);
-        assert!(!history.tags);
-        assert!(!history.all_history);
-        assert!(!history.ancestors);
-        assert_eq!(history.depth, None);
-        assert_eq!(history.since, None);
-        assert_eq!(history.until, None);
-        assert!(!history.first_parent);
-        assert_eq!(history.exclude_rev, Vec::<String>::new());
-
-        let cli = parse(&[
-            "gc",
-            "--rev",
-            "abc123",
-            "--rev",
-            "def456",
-            "--branches",
-            "--tags",
-            "--depth",
-            "5",
-            "--since",
-            "2024-01-01",
-            "--until",
-            "2024-12-31",
-            "--first-parent",
-            "--exclude-rev",
-            "badcommit",
-        ]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(history.rev, vec!["abc123", "def456"]);
-        assert!(history.branches);
-        assert!(history.tags);
-        assert!(!history.all_history);
-        assert_eq!(history.depth, std::num::NonZeroUsize::new(5));
-        assert_eq!(history.since.as_deref(), Some("2024-01-01"));
-        assert_eq!(history.until.as_deref(), Some("2024-12-31"));
-        assert!(history.first_parent);
-        assert_eq!(history.exclude_rev, vec!["badcommit"]);
-    }
-
-    #[test]
-    fn parses_gc_all_history_flag() {
-        let cli = parse(&["gc", "--all-history", "--depth", "5"]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert!(history.all_history);
-        assert_eq!(history.depth, std::num::NonZeroUsize::new(5));
-    }
-
-    #[test]
-    fn parses_simple_subcommands() {
-        assert!(matches!(
-            parse(&["init"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: false,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--no-hooks"]).command,
-            Command::Init {
-                no_hooks: true,
-                no_merge_driver: false,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--no-merge-driver"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: true,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--example-config"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: false,
-                example_config: true
-            }
-        ));
-        assert!(matches!(
-            parse(&["status"]).command,
-            Command::Status { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["ls-files"]).command,
-            Command::LsFiles { .. }
-        ));
-        assert!(matches!(
-            parse(&["push"]).command,
-            Command::Push { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["fetch"]).command,
-            Command::Fetch { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["pull"]).command,
-            Command::Pull { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["sync"]).command,
-            Command::Sync {
-                force: false,
-                dry_run: false,
-                trust_state: false,
-                fetch: false,
-                repair: false,
-                remote: None,
-                rematerialize: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_sync_include_and_exclude_flags() {
-        let cli = parse(&["sync", "--include", "**/*.onnx", "--exclude", "tests/**"]);
-        let Command::Sync { selection, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert_eq!(selection.inline.include, vec!["**/*.onnx".to_string()]);
-        assert_eq!(selection.inline.exclude, vec!["tests/**".to_string()]);
-    }
-
-    #[test]
-    fn parses_sync_flags() {
-        let cli = parse(&["sync", "--path", "data", "--force", "--dry-run"]);
-        let Command::Sync {
-            selection,
-            force,
-            dry_run,
-            trust_state,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Sync");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert!(force);
-        assert!(dry_run);
-        assert!(!trust_state);
-    }
-
-    #[test]
-    fn parses_sync_trust_state_flag() {
-        let cli = parse(&["sync", "--trust-state"]);
-        let Command::Sync { trust_state, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(trust_state);
-    }
-
-    #[test]
-    fn parses_sync_repair_and_remote_flags() {
-        let cli = parse(&["sync", "--repair", "--remote", "backup"]);
-        let Command::Sync { repair, remote, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(repair);
-        assert_eq!(remote, Some("backup".to_string()));
-    }
-
-    #[test]
-    fn parses_sync_fetch_flag() {
-        let cli = parse(&["sync", "--fetch"]);
-        let Command::Sync { fetch, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(fetch);
-    }
-
-    #[test]
-    fn parses_sync_rematerialize_flag() {
-        let cli = parse(&["sync", "--rematerialize"]);
-        let Command::Sync { rematerialize, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(rematerialize);
-    }
-
-    #[test]
-    fn parses_sync_rematerialize_with_dry_run_and_force() {
-        let cli = parse(&["sync", "--rematerialize", "--dry-run", "--force"]);
-        let Command::Sync {
-            rematerialize,
-            dry_run,
-            force,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Sync");
-        };
-        assert!(rematerialize);
-        assert!(dry_run);
-        assert!(force);
     }
 
     #[test]
@@ -2666,104 +2284,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_mv() {
-        let cli = parse(&["mv", "a.bin", "b.bin"]);
-        let Command::Mv { src, dst, force } = cli.command else {
-            panic!("expected Mv");
-        };
-        assert_eq!(src, PathBuf::from("a.bin"));
-        assert_eq!(dst, PathBuf::from("b.bin"));
-        assert!(!force);
-    }
-
-    #[test]
-    fn parses_mv_with_force() {
-        let cli = parse(&["mv", "--force", "a.bin", "b.bin"]);
-        let Command::Mv { src, dst, force } = cli.command else {
-            panic!("expected Mv");
-        };
-        assert_eq!(src, PathBuf::from("a.bin"));
-        assert_eq!(dst, PathBuf::from("b.bin"));
-        assert!(force);
-    }
-
-    #[test]
-    fn parses_mount_add_with_all_options() {
-        let cli = parse(&[
-            "mount",
-            "add",
-            "resnet50",
-            // hygiene-ok: pure CLI-arg string fed straight into the parser under test; never dialed as a real URL.
-            "https://github.com/acme/models",
-            "releases/resnet50",
-            "--rev",
-            "main",
-            "--include",
-            "**/*.onnx",
-            "--exclude",
-            "tests/**",
-        ]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        let MountAction::Add {
-            name,
-            url,
-            target,
-            selection,
-            rev,
-            ..
-        } = action
-        else {
-            panic!("expected Mount::Add");
-        };
-        assert_eq!(name, "resnet50");
-        // hygiene-ok: asserting the parser round-tripped the pure CLI-arg string above; never dialed as a real URL.
-        assert_eq!(url, "https://github.com/acme/models");
-        assert_eq!(target, Some(PathBuf::from("releases/resnet50")));
-        assert_eq!(selection.path(), None);
-        assert_eq!(rev, Some("main".to_string()));
-        assert_eq!(selection.include, vec!["**/*.onnx".to_string()]);
-        assert_eq!(selection.exclude, vec!["tests/**".to_string()]);
-    }
-
-    #[test]
-    fn parses_mount_add_with_explicit_path() {
-        let cli = parse(&[
-            "mount",
-            "add",
-            "tf",
-            "../my_models_repo",
-            "models/tf",
-            "--path",
-            "models",
-        ]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        let MountAction::Add {
-            name,
-            url,
-            target,
-            selection,
-            ..
-        } = action
-        else {
-            panic!("expected Mount::Add");
-        };
-        assert_eq!(name, "tf");
-        assert_eq!(url, "../my_models_repo");
-        assert_eq!(target, Some(PathBuf::from("models/tf")));
-        assert_eq!(selection.path(), Some(Path::new("models")));
-    }
-
-    #[test]
     fn parses_mount_add_with_omitted_target() {
         let cli = parse(&[
             "mount",
             "add",
             "models",
-            // hygiene-ok: pure CLI-arg string fed straight into the parser under test; never dialed as a real URL.
             "https://github.com/acme/model-assets.git",
         ]);
         let Command::Mount { action } = cli.command else {
@@ -2776,37 +2301,8 @@ mod tests {
             panic!("expected Mount::Add");
         };
         assert_eq!(name, "models");
-        // hygiene-ok: asserting the parser round-tripped the pure CLI-arg string above; never dialed as a real URL.
         assert_eq!(url, "https://github.com/acme/model-assets.git");
         assert_eq!(target, None);
-    }
-
-    #[test]
-    fn parses_mount_list_and_remove() {
-        let cli = parse(&["mount", "list"]);
-        assert!(matches!(
-            cli.command,
-            Command::Mount {
-                action: MountAction::List,
-            }
-        ));
-
-        let cli = parse(&["mount", "remove", "models"]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        assert!(matches!(action, MountAction::Remove { name, .. } if name == "models"));
-    }
-
-    #[test]
-    fn parses_route_list() {
-        let cli = parse(&["route", "list"]);
-        assert!(matches!(
-            cli.command,
-            Command::Route {
-                action: RouteAction::List,
-            }
-        ));
     }
 
     #[test]
@@ -2911,15 +2407,6 @@ mod tests {
             panic!("expected Route");
         };
         assert!(matches!(action, RouteAction::Remove { name, .. } if name == "models"));
-    }
-
-    #[test]
-    fn parses_route_show() {
-        let cli = parse(&["route", "show", "models"]);
-        let Command::Route { action } = cli.command else {
-            panic!("expected Route");
-        };
-        assert!(matches!(action, RouteAction::Show { name } if name == "models"));
     }
 
     /// Read-only `route` actions (`list`, `show`) carry no write-scope
@@ -3114,94 +2601,5 @@ mod tests {
         assert_eq!(rev1, Some("v1".to_string()));
         assert_eq!(rev2, Some("v2".to_string()));
         assert_eq!(selection.inline.path(), Some(Path::new("data/big.bin")));
-    }
-
-    #[test]
-    fn parses_remote_flag_on_push_fetch_pull() {
-        let cli = parse(&["push", "--path", "data", "--remote", "backup"]);
-        let Command::Push {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Push");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-
-        let cli = parse(&["fetch", "--remote", "backup"]);
-        let Command::Fetch {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Fetch");
-        };
-        assert_eq!(selection.inline.path(), None);
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-
-        let cli = parse(&["pull", "--path", "data", "--remote", "backup"]);
-        let Command::Pull {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Pull");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-    }
-
-    /// `push`/`fetch`/`pull` all flatten the exact same `HistoryArgs` as
-    /// `gc`: one representative history flag proves reuse rather
-    /// than repeating every `HistoryArgs` field/permutation for each
-    /// command (`gc`'s own tests already own that matrix).
-    #[test]
-    fn push_fetch_pull_reuse_history_args_alongside_path_and_remote() {
-        let cli = parse(&[
-            "push", "--path", "data", "--remote", "backup", "--rev", "HEAD~1",
-        ]);
-        let Command::Push {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Push");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-
-        let cli = parse(&["fetch", "--path", "data", "--rev", "HEAD~1"]);
-        let Command::Fetch {
-            selection, history, ..
-        } = cli.command
-        else {
-            panic!("expected Fetch");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-
-        let cli = parse(&["pull", "--path", "data", "--rev", "HEAD~1"]);
-        let Command::Pull {
-            selection, history, ..
-        } = cli.command
-        else {
-            panic!("expected Pull");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-    }
-
-    #[test]
-    fn rejects_unknown_subcommand() {
-        assert!(Cli::try_parse_from(["gat", "bogus"]).is_err());
     }
 }

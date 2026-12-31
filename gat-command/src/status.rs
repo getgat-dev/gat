@@ -1,12 +1,11 @@
 //! Local status and tracked-file listing orchestration.
 
-use super::selection::{self, ResolvedSelection};
+use super::selection::{self, RequestedSelection, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
-use gat_core::selection::Selection;
 use gat_engine::{ChangedRow, CompareError, CompareErrorKind, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
@@ -121,11 +120,10 @@ pub enum StatusError {
     Compare(#[from] CompareError),
 }
 
-/// Compare the working lock with the Git index. An omitted `selection` uses the
-/// configured default; an explicit one replaces it completely.
+/// Compare the working lock with the Git index.
 pub fn status(
     repo: &Repository,
-    selection: Option<&Selection>,
+    selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
 ) -> Result<StatusOutcome, StatusError> {
     super::retry_changed(
@@ -136,7 +134,7 @@ pub fn status(
 
 fn status_once(
     repo: &Repository,
-    selection: Option<&Selection>,
+    selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
 ) -> Result<StatusOutcome, StatusError> {
     let current = repo.compare_current(progress)?;
@@ -214,18 +212,19 @@ pub enum LsFilesError {
     Snapshot(#[from] gat_engine::RepoSnapshotError),
 }
 
-/// Visit selected tracked entries in repository order. `selection` works as in
-/// [`status`].
+/// Visit selected tracked entries in repository order.
 pub fn visit_ls_files(
     repo: &Repository,
-    selection: Option<&Selection>,
+    selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
     mut visit: impl FnMut(gat_core::lock::LockEntry<'_>),
 ) -> Result<super::SelectionScope, LsFilesError> {
-    // An explicit selection needs no configuration, not even a valid one.
+    // An inline selection needs no configuration, not even a valid one.
     let config = match selection {
-        Some(_) => None,
-        None => Some(repo.observe_config()?),
+        RequestedSelection::Inline(_) => None,
+        RequestedSelection::Named(_) | RequestedSelection::Configured => {
+            Some(repo.observe_config()?)
+        }
     };
     let defaults = gat_core::config::Config::default();
     let ResolvedSelection { selection, scope } = selection::resolve(

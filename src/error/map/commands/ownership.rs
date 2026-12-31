@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::OwnershipError`, shared by
 //! `add`/`rm`/`mv`'s mount-ownership guard.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::OwnershipError;
 
@@ -19,7 +19,7 @@ impl From<OwnershipError> for Failure {
             )
         };
         Self::new(
-            Diagnostic::new(ErrorCode::MountOwnedPath, summary)
+            Diagnostic::new(summary)
                 .with_subject(UserLine::gat_path(&err.path))
                 .with_detail(UserLine::compose([
                     UserLine::authored("Mount "),

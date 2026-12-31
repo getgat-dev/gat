@@ -40,7 +40,7 @@ pub use gat_engine::{
     RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind, ResourceScopeError, RouteError,
     RouteOutcome, RouteRecord, RouteRequest, SavedSelectionError, SelectionDefault,
     SelectionOutcome, SelectionRecord, SelectionRequest, UndefinedDefault, merge_driver, mount,
-    named_selection, remote, route, saved_selection,
+    remote, route, saved_selection,
 };
 pub use gc::{
     GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind, GcRepositoryIssue,
@@ -60,7 +60,7 @@ pub use remote_status::{
 };
 pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, RemovedFiles, remove};
 pub use repair::{RepairError, RepairFailure};
-pub use selection::SelectionScope;
+pub use selection::{RequestedSelection, SelectionScope};
 pub use status::{
     CachePresence, LsFilesError, StatusChange, StatusError, StatusOutcome, StatusRow, status,
     visit_ls_files,

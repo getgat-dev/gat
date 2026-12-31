@@ -25,8 +25,8 @@ impl From<LsFilesError> for Failure {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Failure;
     use crate::error::map::assert_sentinel_hidden;
-    use crate::error::{ErrorCode, Failure};
 
     const SENTINEL: &str = "SENTINEL-status-technical";
 
@@ -46,16 +46,16 @@ mod tests {
         let cases = [
             (
                 StatusError::Snapshot(state().into()),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
             (
                 StatusError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
-                ErrorCode::FilesystemUnavailable,
+                "Gat could not determine the current directory",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
@@ -66,16 +66,16 @@ mod tests {
         let cases = [
             (
                 LsFilesError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
-                ErrorCode::FilesystemUnavailable,
+                "Gat could not determine the current directory",
             ),
             (
                 LsFilesError::Snapshot(state().into()),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }

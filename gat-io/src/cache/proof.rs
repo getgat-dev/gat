@@ -357,6 +357,11 @@ impl CacheState {
         Self { conn: None }
     }
 
+    /// Whether there is a database to read or remove proofs from.
+    pub(super) fn exists(objects_dir: &Path) -> bool {
+        objects_dir.join(CACHE_DB_FILENAME).is_file()
+    }
+
     /// Open the shared proof cache using evidence of prepared storage.
     /// Database errors disable the accelerator without failing the operation.
     /// If the object directory is absent, no database can be opened and the
@@ -444,13 +449,10 @@ impl CacheState {
     pub fn exact_many(&self, oids: &[Oid]) -> Result<HashMap<Oid, StatProof>> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_proof_lookup_request();
-        let mut found = HashMap::new();
-        if oids.is_empty() {
-            return Ok(found);
-        }
-        let Some(conn) = &self.conn else {
-            return Ok(found);
+        let Some(conn) = self.conn.as_ref().filter(|_| !oids.is_empty()) else {
+            return Ok(HashMap::new());
         };
+        let mut found = HashMap::with_capacity(oids.len());
         for chunk in oids.chunks(sql_chunk_size(1)) {
             let placeholders = sql_placeholders("?", chunk.len());
             let sql = format!("SELECT oid, proof FROM objects WHERE oid IN ({placeholders})");
@@ -465,26 +467,23 @@ impl CacheState {
             let params = params_from_iter(chunk.iter().map(|oid| oid.as_bytes().as_slice()));
             let rows = stmt
                 .query_map(params, |row| {
-                    Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?))
+                    let oid = row.get_ref(0)?.as_blob().unwrap_or_default();
+                    let proof = row.get_ref(1)?.as_blob().unwrap_or_default();
+                    let oid = <[u8; 32]>::try_from(oid).ok().map(Oid::from_bytes);
+                    Ok(oid.zip(decode_stat_proof(proof)))
                 })
                 .map_err(|source| CacheStateError::QueryFailed {
                     operation: "querying set-based cache proofs",
                     source,
                 })?;
             for row in rows {
-                let (oid_bytes, proof_bytes) =
-                    row.map_err(|source| CacheStateError::QueryFailed {
-                        operation: "reading cache proof row",
-                        source,
-                    })?;
+                let row = row.map_err(|source| CacheStateError::QueryFailed {
+                    operation: "reading cache proof row",
+                    source,
+                })?;
                 #[cfg(any(test, feature = "test-support"))]
                 test_support::record_proof_lookup_row();
-                let Ok(oid_arr) = <[u8; 32]>::try_from(oid_bytes.as_slice()) else {
-                    continue;
-                };
-                if let Some(proof) = decode_stat_proof(&proof_bytes) {
-                    found.insert(Oid::from_bytes(oid_arr), proof);
-                }
+                found.extend(row);
             }
         }
         Ok(found)

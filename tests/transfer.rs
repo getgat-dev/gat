@@ -49,7 +49,7 @@ fn push(
     gat_command::push(
         repo,
         gat_command::TransferRequest {
-            selection: selection.cloned(),
+            selection: selection.cloned().map(Into::into).unwrap_or_default(),
             remote: remote.cloned(),
             history: None,
         },
@@ -67,7 +67,7 @@ fn push_with_history(
     gat_command::push(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: Some(history.clone()),
         },
@@ -83,7 +83,7 @@ fn push_selected(
     gat_command::test_support::push_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -114,7 +114,7 @@ fn fetch_current(
     gat_command::fetch(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -132,7 +132,7 @@ fn fetch_history(
     gat_command::fetch(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: Some(history.clone()),
         },
@@ -149,7 +149,7 @@ fn fetch_selected(
     gat_command::test_support::fetch_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -166,7 +166,7 @@ fn pull_current(
     gat_command::pull(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection),
+            selection: selection.into(),
             remote,
             history: None,
         },
@@ -184,7 +184,7 @@ fn pull_selected(
     gat_command::test_support::pull_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(selection),
+            selection: selection.into(),
             remote,
             history,
         },
@@ -198,7 +198,6 @@ fn gp(path: &str) -> gat_core::lexical_path::GatPath {
 
 fn mount_config(target: &str) -> MountConfig {
     MountConfig {
-        // hygiene-ok: pure config-value string for a fixture MountConfig; never dialed as a real URL.
         url: "https://example.com/source.git".to_string().into(),
         target: gp(target),
         path: gat_core::lexical_path::GatSubpath::Root,
@@ -1045,6 +1044,41 @@ fn push_discards_disproved_stats_even_when_recovery_is_cancelled() {
     }
 }
 
+/// The desired state changes during an interrupted transfer, so committing
+/// its recovery evidence fails too. The interruption is what gets reported.
+#[test]
+fn an_interrupted_transfer_is_reported_over_a_conflicting_recovery_commit() {
+    common::enter_remote_runtime!();
+    for push in [true, false] {
+        check_recovery_evidence(true, |repo, root| {
+            let desired = DesiredOperation::acquire(repo, &NoopProgress).unwrap();
+            std::fs::write(root.join("unrelated"), b"other").unwrap();
+            add(repo, &[PathBuf::from("unrelated")], &NoopProgress).unwrap();
+            let token = desired.operation().transfer_cancellation();
+            let _hook = gat_io::cache_race_test_hooks::install(root.join("b.bin"), move |_| {
+                token.cancel();
+            });
+            if push {
+                let error = push_selected(desired, None, &NoopProgress).unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        gat_command::PushError::Upload(gat_engine::UploadError::Cancelled)
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                let error = pull_selected(desired, Selection::root(), None, None, &NoopProgress)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, gat_command::SyncError::Fetch(_)),
+                    "{error:?}"
+                );
+            }
+        });
+    }
+}
+
 #[test]
 fn trusted_pull_discards_disproved_stats_without_checkout_validation() {
     common::enter_remote_runtime!();
@@ -1452,7 +1486,7 @@ fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_an
     let err = gat_command::test_support::sync_with_operation(
         &mut operation,
         gat_command::SyncRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,
@@ -2104,7 +2138,10 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     );
 
     let selection = scoped_selection(Path::new("vendor/models"));
-    for (scope, requires_mount_scope) in [(None, true), (Some(selection.clone()), false)] {
+    for (scope, requires_mount_scope) in [
+        (gat_command::RequestedSelection::Configured, true),
+        (selection.clone().into(), false),
+    ] {
         let status = gat_command::remote_status(
             &repo,
             gat_command::TransferRequest {
@@ -3156,7 +3193,7 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
         assert!(matches!(
             outcome.failures[0].error.as_ref(),
             gat_command::RepairError::DataPlane(gat_engine::ReceiveError::RemoteRead {
-                kind: gat_engine::ReceiveRemoteFailureKind::NotFound,
+                kind: gat_engine::RemoteErrorClass::NotFound,
                 ..
             })
         ));
@@ -4037,7 +4074,7 @@ fn batch_cache_failures_are_attributed_identically_for_every_in_flight_limit() {
             gat_command::test_support::fetch_with_desired_operation(
                 &mut desired,
                 gat_command::TransferRequest {
-                    selection: Some(Selection::root()),
+                    selection: Selection::root().into(),
                     ..gat_command::TransferRequest::default()
                 },
                 &NoopProgress,
@@ -4521,14 +4558,11 @@ fn warm_fetch_opens_zero_remote_operators() {
     );
 }
 
-/// When the cache verifier's own chunk (`gat_io::VERIFY_WINDOW`, overridden
-/// here via the test-only injection point) is smaller than the downloader's
-/// verification batch, one batch spans several cache chunks, each reported
-/// separately. Fetch must associate every status with the object it belongs
-/// to, so a mixed valid/missing fetch spanning several chunks still
-/// downloads exactly the intended objects.
+/// Fetch must associate every status of a verification batch with the object
+/// it belongs to, so a mixed valid/missing batch downloads exactly the intended
+/// objects.
 #[test]
-fn fetch_aligns_verification_statuses_across_cache_chunks() {
+fn fetch_aligns_verification_statuses_within_a_mixed_batch() {
     use gat_engine::ExecutionLimits;
 
     common::enter_remote_runtime!();
@@ -4542,16 +4576,12 @@ fn fetch_aligns_verification_statuses_across_cache_chunks() {
     )
     .unwrap();
 
-    // A small cache chunk (3) under an in-flight limit (20) that lets one
-    // verification batch hold every object, so the batch spans several
-    // cache chunks.
-    let _verify_guard = gat_io::cache_object_test_support::with_verify_window(3);
+    // An in-flight limit that lets one verification batch hold every object.
     let mut limits = ExecutionLimits::tiny();
     limits.transfer.in_flight = std::num::NonZeroUsize::new(20).unwrap();
 
     // 10 objects: every 3rd object (by selection order) will be "missing"
-    // locally after removal below, straddling several cache chunks of
-    // size 3.
+    // locally after removal below.
     let count = 10;
     let mut paths = Vec::with_capacity(count);
     for i in 0..count {
@@ -4589,8 +4619,7 @@ fn fetch_aligns_verification_statuses_across_cache_chunks() {
         fetched,
         removed_oids.len(),
         "exactly the objects removed from the local cache must be \
-         redownloaded, regardless of how verification batches and \
-         cache chunks relate"
+         redownloaded"
     );
     assert_eq!(
         gat_engine::test_support::remote_open_count_for("origin") - opens,
@@ -4721,7 +4750,7 @@ fn status_remote_streams_bounded_presence_checks_instead_of_materializing_the_wh
     let outcome = gat_command::test_support::remote_status_with_operation(
         &mut desired_op,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             ..gat_command::TransferRequest::default()
         },
         &NoopProgress,
@@ -5235,7 +5264,7 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     let outcome = gat_command::remote_status(
         &repo,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             remote: None,
             history: Some(selection),
         },
@@ -5622,7 +5651,7 @@ fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
     let result = gat_command::remote_status(
         &repo,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             remote: None,
             history: Some(selection),
         },

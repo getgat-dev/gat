@@ -21,6 +21,15 @@ mod upload;
 
 pub(crate) use crate::operation::TransferServices;
 
+/// Objects one worker verifies against the cache together, so cache misses
+/// reach the remote work they need soon.
+const VERIFICATION_BATCH: usize = 128;
+
+/// A batch hashes its objects in parallel but completes only with its slowest
+/// object. A few concurrent batches keep later misses moving behind one large
+/// object while bounding queued hashing work and coordinator commits.
+const MAX_ACTIVE_VERIFICATIONS: usize = 4;
+
 /// How a coordinator's objects resolve to remotes: the path policy and
 /// remote catalog of the operation it borrows.
 #[derive(Clone, Copy)]
@@ -28,6 +37,7 @@ pub struct Routing<'op> {
     pub policy: &'op crate::EffectivePathPolicy,
     pub remotes_catalog: &'op crate::RemoteCatalog,
 }
+pub use crate::path_policy::TransferRoute;
 pub use cache_error::{TransferCacheError, TransferCacheOperation};
 pub use download::{DownloadFailure, DownloadOutcome, Downloader};
 pub use presence::RemotePresenceError;
@@ -38,58 +48,23 @@ pub use repair::{RepairResult, repair};
 pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
 pub use selection::{visit_history_entries, visit_transfer_entries};
-pub use upload::{
-    FileUploadFailure, UploadCacheFailureKind, UploadError, UploadPhase, UploadRemoteFailureKind,
-    UploadWriteFailureKind,
-};
+pub use upload::{FileUploadFailure, UploadCacheFailureKind, UploadError, UploadPhase};
 
-/// User-relevant classification of a remote object-read failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
-}
-
-impl ReceiveRemoteFailureKind {
-    const fn from_remote(source: &gat_io::RemoteError) -> Self {
-        use gat_io::RemoteErrorClass;
-        match source.class() {
-            RemoteErrorClass::PermissionDenied => Self::PermissionDenied,
-            RemoteErrorClass::NotFound => Self::NotFound,
-            RemoteErrorClass::Unavailable => Self::Unavailable,
-            RemoteErrorClass::Failed => Self::OperationFailed,
-        }
+/// Classifies a failed local file operation that stands for a remote one.
+const fn remote_io_class(kind: std::io::ErrorKind) -> gat_io::RemoteErrorClass {
+    use gat_io::RemoteErrorClass;
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::PermissionDenied => RemoteErrorClass::PermissionDenied,
+        ErrorKind::NotFound => RemoteErrorClass::NotFound,
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected
+        | ErrorKind::TimedOut
+        | ErrorKind::UnexpectedEof => RemoteErrorClass::Unavailable,
+        _ => RemoteErrorClass::Failed,
     }
-
-    const fn from_io(kind: std::io::ErrorKind) -> Self {
-        use std::io::ErrorKind;
-        match kind {
-            ErrorKind::PermissionDenied => Self::PermissionDenied,
-            ErrorKind::NotFound => Self::NotFound,
-            ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::TimedOut
-            | ErrorKind::UnexpectedEof => Self::Unavailable,
-            _ => Self::OperationFailed,
-        }
-    }
-}
-
-/// The complete route context attached to a transfer failure.
-/// A route always has both its configured name and its canonical path.
-///
-/// ```compile_fail
-/// use gat_engine::TransferRoute;
-/// let route = TransferRoute { name: "assets".into() };
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferRoute {
-    pub name: gat_core::name::RouteName,
-    pub path: gat_core::lexical_path::GatPath,
 }
 
 fn remote_context(remote_name: &str, route: Option<&TransferRoute>) -> impl std::fmt::Display {
@@ -107,13 +82,10 @@ fn diagnostic_remote(
     policy: &crate::path_policy::EffectivePathPolicy,
     remote: &crate::path_policy::ResolvedRemote,
 ) -> (std::sync::Arc<str>, Option<TransferRoute>) {
-    let route = remote.route().map(|id| {
-        let descriptor = policy.route_descriptor(id);
-        TransferRoute {
-            name: descriptor.name.clone(),
-            path: descriptor.path.clone(),
-        }
-    });
+    let route = policy
+        .route(remote)
+        .expect("route identity checked before use")
+        .cloned();
     (catalog.name(remote.id()), route)
 }
 
@@ -300,7 +272,7 @@ mod tests {
         let object = RemoteCopy::new(oid, path.clone(), remote);
         assert!(matches!(
             PresenceCheck::new(operation.transfer_services(), ProgressHandle::default())
-                .check(CopyRequest::First(object.clone()), &mut |_, _| panic!(
+                .check(CopyRequest::First(object.clone()), &mut |_, _, _| panic!(
                     "foreign object reported"
                 )),
             Err(RemotePresenceError::Identity(
@@ -310,8 +282,8 @@ mod tests {
 
         assert!(matches!(
             Publisher::new(operation.transfer_services(), ProgressHandle::default())
-                .publish(CopyRequest::First(object), &mut |_, _| panic!(
-                    "foreign object retired"
+                .publish(CopyRequest::First(object), &mut |_, _, _| panic!(
+                    "foreign object published"
                 )),
             Err(PublishError::Presence(RemotePresenceError::Identity(
                 RemoteIdentityError::ForeignOwner

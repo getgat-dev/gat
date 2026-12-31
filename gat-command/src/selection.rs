@@ -1,9 +1,28 @@
 //! Command-only policy. Engine reads always receive a resolved predicate.
-use gat_core::config::{Config, MountOwner};
+use gat_core::config::{Config, ConfigError, MountOwner};
 use gat_core::lexical_path::GatPathRef;
+use gat_core::name::SelectionName;
 use gat_core::selection::Selection;
-use gat_engine::EffectivePathPolicy;
+use gat_engine::{EffectivePathPolicy, RepositoryError};
 use std::borrow::Cow;
+
+/// The paths a command is asked to act on. A named or inline selection replaces
+/// the configured default completely, even if it is unrestricted.
+#[derive(Clone, Debug, Default)]
+pub enum RequestedSelection {
+    /// The default selection, or every path without one.
+    #[default]
+    Configured,
+    /// A saved selection.
+    Named(SelectionName),
+    Inline(Selection),
+}
+
+impl From<Selection> for RequestedSelection {
+    fn from(selection: Selection) -> Self {
+        Self::Inline(selection)
+    }
+}
 
 /// Keep the effective predicate and its coverage metadata consistent.
 pub(crate) struct ResolvedSelection<'a> {
@@ -49,48 +68,43 @@ impl<'a> PushScope<'a> {
     }
 }
 
-impl<'a> ResolvedSelection<'a> {
-    fn explicit(selection: &'a Selection) -> Self {
-        Self::new(Cow::Borrowed(selection), SelectionScope::Explicit)
-    }
-
-    fn new(selection: Cow<'a, Selection>, origin: SelectionScope) -> Self {
-        let scope = if selection.is_unrestricted() {
-            SelectionScope::Unrestricted
-        } else {
-            origin
-        };
-        Self { selection, scope }
-    }
-}
-
-/// Omission uses the complete configured selection. Any explicit selection
-/// replaces it, including an unrestricted root selection.
+/// Resolves against the configuration the command acts on, so the selection
+/// and the routes and mounts it is combined with belong together.
 pub(crate) fn resolve<'a>(
-    selection: Option<&'a Selection>,
+    requested: &'a RequestedSelection,
     config: &Config,
-) -> Result<ResolvedSelection<'a>, gat_engine::RepositoryError> {
-    if let Some(selection) = selection {
-        Ok(ResolvedSelection::explicit(selection))
-    } else {
-        let defaults = match &config.selections.default {
-            Some(name) => config
-                .selections
-                .by_name
-                .get(name)
-                .cloned()
-                .ok_or_else(|| {
-                    gat_engine::RepositoryError::InvalidEffectiveSelections(
-                        gat_core::config::ConfigError::UnknownSelection { name: name.clone() },
-                    )
+) -> Result<ResolvedSelection<'a>, RepositoryError> {
+    let definition = |name| {
+        let definition = config.selections.by_name.get(name)?;
+        Some(Cow::Owned(definition.clone().into()))
+    };
+    let (selection, scope) = match requested {
+        RequestedSelection::Inline(selection) => {
+            (Cow::Borrowed(selection), SelectionScope::Explicit)
+        }
+        RequestedSelection::Named(name) => (
+            definition(name)
+                .ok_or_else(|| RepositoryError::UnknownSelection { name: name.clone() })?,
+            SelectionScope::Explicit,
+        ),
+        RequestedSelection::Configured => (
+            match &config.selections.default {
+                Some(name) => definition(name).ok_or_else(|| {
+                    RepositoryError::InvalidEffectiveSelections(ConfigError::UnknownSelection {
+                        name: name.clone(),
+                    })
                 })?,
-            None => Default::default(),
-        };
-        Ok(ResolvedSelection::new(
-            Cow::Owned(defaults.into()),
+                None => Cow::Owned(Selection::root()),
+            },
             SelectionScope::Configured,
-        ))
-    }
+        ),
+    };
+    let scope = if selection.is_unrestricted() {
+        SelectionScope::Unrestricted
+    } else {
+        scope
+    };
+    Ok(ResolvedSelection { selection, scope })
 }
 
 /// Coverage of a command result. A scoped result makes no claim about paths
@@ -129,16 +143,25 @@ mod tests {
             "archive/c.onnx",
             "models/d.bin",
         ];
-        let configured = resolve(None, &config).unwrap();
+        let configured = resolve(&RequestedSelection::Configured, &config).unwrap();
         assert_eq!(
             paths.map(|path| configured.selection.matches_str(path)),
             [true, false, false, true]
         );
         assert_eq!(configured.scope, SelectionScope::Configured);
         assert_eq!(
-            resolve(None, &Config::default()).unwrap().scope,
+            resolve(&RequestedSelection::Configured, &Config::default())
+                .unwrap()
+                .scope,
             SelectionScope::Unrestricted
         );
+        let requested = RequestedSelection::Named("runtime".into());
+        let named = resolve(&requested, &config).unwrap();
+        assert_eq!(
+            paths.map(|path| named.selection.matches_str(path)),
+            [true, false, false, true]
+        );
+        assert_eq!(named.scope, SelectionScope::Explicit);
         for (path, include, exclude, expected) in [
             (".", vec![], vec![], [true, true, true, true]),
             ("models", vec![], vec![], [true, true, false, true]),
@@ -162,7 +185,8 @@ mod tests {
                     .map(|p| GatGlobPattern::parse(p).unwrap())
                     .collect(),
             );
-            let resolved = resolve(Some(&cli), &config).unwrap();
+            let requested = cli.clone().into();
+            let resolved = resolve(&requested, &config).unwrap();
             assert_eq!(paths.map(|p| resolved.selection.matches_str(p)), expected);
             assert_eq!(
                 resolved.scope,
@@ -173,5 +197,24 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn an_unknown_name_is_told_from_an_unknown_default() {
+        let error = |requested, config| resolve(&requested, &config).err().unwrap();
+        assert!(matches!(
+            error(
+                RequestedSelection::Named("missing".into()),
+                Config::default()
+            ),
+            RepositoryError::UnknownSelection { name } if name.as_str() == "missing"
+        ));
+        let mut config = Config::default();
+        config.selections.default = Some("missing".into());
+        assert!(matches!(
+            error(RequestedSelection::Configured, config),
+            RepositoryError::InvalidEffectiveSelections(ConfigError::UnknownSelection { name })
+                if name.as_str() == "missing"
+        ));
     }
 }

@@ -7,7 +7,7 @@ use gat_core::managed_block::{self, Edit};
 
 use crate::RepositoryLayout;
 use crate::atomic::AtomicError;
-use crate::file_state::{FileStateError, StatProof};
+use crate::file_state::{CoherentObservation, FileStateError, StatProof};
 use crate::state::GitIgnoreRecord;
 
 const CONCURRENT_MODIFICATION_RETRIES: u32 = 3;
@@ -90,14 +90,20 @@ pub enum GitIgnoreFileError {
         path.display()
     )]
     ConcurrentModification { path: PathBuf, attempts: u32 },
+}
 
-    #[error(transparent)]
-    FileState(#[from] FileStateError),
+impl GitIgnoreFileError {
+    fn concurrent_modification(path: &Path) -> Self {
+        Self::ConcurrentModification {
+            path: path.to_path_buf(),
+            attempts: CONCURRENT_MODIFICATION_RETRIES,
+        }
+    }
 }
 
 enum Source {
     Missing,
-    Present(crate::file_state::CoherentObservation<String>),
+    Present(CoherentObservation<String>),
 }
 
 impl Source {
@@ -124,8 +130,18 @@ impl Source {
 }
 
 fn acquire(path: &Path) -> Result<Source, GitIgnoreFileError> {
+    for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
+        if let Some(source) = try_acquire(path)? {
+            return Ok(source);
+        }
+    }
+    Err(GitIgnoreFileError::concurrent_modification(path))
+}
+
+/// Reads the file once, returning `None` when it changed during the read.
+fn try_acquire(path: &Path) -> Result<Option<Source>, GitIgnoreFileError> {
     match std::fs::symlink_metadata(path) {
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Source::Missing),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Some(Source::Missing)),
         Err(source) => Err(GitIgnoreFileError::Read {
             path: path.to_path_buf(),
             source,
@@ -134,18 +150,23 @@ fn acquire(path: &Path) -> Result<Source, GitIgnoreFileError> {
             path: path.to_path_buf(),
         }),
         Ok(_) => {
-            let observation = crate::file_state::coherent_observation(path, |_| {
+            let observed = crate::file_state::coherent_observation(path, |_| {
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     test_support::record_content_read();
                     test_support::fire_before_read(path);
                 }
-                std::fs::read_to_string(path).map_err(|source| GitIgnoreFileError::Read {
-                    path: path.to_path_buf(),
-                    source,
-                })
+                Ok::<_, FileStateError>(std::fs::read_to_string(path))
+            });
+            // Whatever replaced the file, the next attempt inspects it anew.
+            let Ok(CoherentObservation { value, proof }) = observed else {
+                return Ok(None);
+            };
+            let value = value.map_err(|source| GitIgnoreFileError::Read {
+                path: path.to_path_buf(),
+                source,
             })?;
-            Ok(Source::Present(observation))
+            Ok(Some(Source::Present(CoherentObservation { value, proof })))
         }
     }
 }
@@ -166,7 +187,7 @@ fn source_is_current(path: &Path, source: &Source) -> bool {
 /// # Errors
 ///
 /// Returns [`GitIgnoreFileError`] when the path is not a regular file or the
-/// file changes while it is read.
+/// file keeps changing while it is read.
 pub fn read_gitignore(layout: &RepositoryLayout) -> Result<Option<String>, GitIgnoreFileError> {
     Ok(acquire(&layout.gitignore_path())?.into_contents())
 }
@@ -237,7 +258,10 @@ pub fn mutate_gitignore<T, E: From<GitIgnoreFileError>>(
     for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
         let source = match observed.take() {
             Some(source) => source,
-            None => acquire(&path)?,
+            None => match try_acquire(&path)? {
+                Some(source) => source,
+                None => continue,
+            },
         };
         let (edit, derived) = derive(source.contents())?;
         let replacement = match edit {
@@ -280,11 +304,7 @@ pub fn mutate_gitignore<T, E: From<GitIgnoreFileError>>(
         };
         return Ok((update, derived));
     }
-    Err(GitIgnoreFileError::ConcurrentModification {
-        path,
-        attempts: CONCURRENT_MODIFICATION_RETRIES,
-    }
-    .into())
+    Err(GitIgnoreFileError::concurrent_modification(&path).into())
 }
 
 #[cfg(any(test, feature = "test-support"))]

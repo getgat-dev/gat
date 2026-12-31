@@ -26,8 +26,6 @@ mod validated;
 
 pub use gat_core::lock::{LockShardId, LockShardLevels, ShardContentIdentity};
 #[cfg(any(test, feature = "test-support"))]
-pub use identity::desired_identity_from_shards;
-#[cfg(any(test, feature = "test-support"))]
 pub use identity::hash_shard_bytes;
 #[cfg(any(test, feature = "test-support"))]
 pub use identity::race_test_hooks;
@@ -166,6 +164,15 @@ impl LockStore {
         visit: impl FnMut(gat_core::oid::Oid),
     ) -> Result<()> {
         persistence::visit_oids(layout.root_path(), visit)
+    }
+
+    /// Make the last publication survive a power loss. Publishing syncs only
+    /// file contents, so a caller that durably records it must do this first.
+    ///
+    /// # Errors
+    /// Fails if a directory of the live lock cannot be read or synced.
+    pub fn sync_repository(layout: &crate::RepositoryLayout) -> Result<()> {
+        persistence::sync_live(layout.root_path())
     }
 
     /// Publish the complete logical lock at the configured shard depth,
@@ -352,6 +359,7 @@ pub mod test_support {
         static RENDER_ENTRIES_CALLS: Cell<usize> = const { Cell::new(0) };
         static FULL_LOCK_EVIDENCE_SHARD_READS: Cell<usize> = const { Cell::new(0) };
         static RESHAPE_FULL_LOADS: Cell<usize> = const { Cell::new(0) };
+        static SHARD_STAT_PASSES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn record_render_entries_call() {
@@ -376,6 +384,15 @@ pub mod test_support {
 
     pub fn reshape_full_loads() -> usize {
         RESHAPE_FULL_LOADS.with(Cell::get)
+    }
+
+    pub fn record_shard_stat_pass() {
+        SHARD_STAT_PASSES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Passes on this thread that took the stat of every live lock file.
+    pub fn shard_stat_passes() -> usize {
+        SHARD_STAT_PASSES.with(Cell::get)
     }
 
     #[must_use]

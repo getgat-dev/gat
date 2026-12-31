@@ -426,9 +426,13 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
             set_child(path, parent_len, &name);
             let path = path.as_bstr();
             let text = path.to_str_lossy();
-            // Below the root the only reserved component is .git, which
-            // already pruned the entire directory during enumeration.
-            if parent_len == 0 && crate::worktree::is_infrastructure_path(&text) {
+            let reserved = if parent_len == 0 {
+                crate::worktree::is_infrastructure_path(&text)
+            } else {
+                name.to_str()
+                    .is_some_and(crate::worktree::is_git_directory_name)
+            };
+            if reserved {
                 continue;
             }
             if name.to_str().is_some_and(crate::worktree::is_staged_name) {
@@ -830,6 +834,23 @@ mod tests {
         for dir in ["vendor", "vendor/lib"] {
             assert!(discover(&layout, Some(dir), true).0.is_empty(), "{dir}");
         }
+    }
+
+    #[test]
+    fn discovery_skips_filesystem_aliases_of_a_git_directory_at_any_depth() {
+        let (_temp, layout) = worktree(&[
+            "git~1/config",
+            "data/a.bin",
+            "data/git~1/config",
+            "data/nested/git~1",
+        ]);
+        let (files, excluded) = discover(&layout, None, false);
+        assert_eq!(files, ["data/a.bin"]);
+        assert!(excluded.is_empty());
+        assert!(
+            discover(&layout, Some("data/git~1"), false).0.is_empty(),
+            "a walk cannot start there either"
+        );
     }
 
     #[cfg(unix)]

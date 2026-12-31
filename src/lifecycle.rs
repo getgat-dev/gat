@@ -5,22 +5,18 @@
 //! `command_page`/`config_key`) used by lifecycle consumers.
 //!
 //! This module does not construct [`crate::presentation::UserLine`]
-//! values or perform terminal rendering. `output::notices` owns the
-//! lifecycle-policy sentence (`lifecycle_reason`) shared by runtime notices
-//! and the documentation warning text built here (`doc_warning_text`,
-//! [`DocWarning`]), so those product surfaces cannot drift independently,
-//! and turns a [`Notice`] into an approved [`crate::presentation::UserLine`]
-//! (see that module's `notice_line`).
+//! values or perform terminal rendering. It owns the lifecycle-policy
+//! sentence ([`Notice::reason`]) shared by runtime notices and documentation
+//! warnings ([`DocWarning`]); `output::notices` turns a [`Notice`] into
+//! approved text.
 //! It also never parses, persists, or gates anything, and
 //! [`REGISTRY`]/[`FeatureSpec`] never decide *when* a surface was
 //! actually used -- only [`Lifecycle::observe`]'s call sites (CLI
 //! dispatch, config decode/read/write, or actual consumption of a
 //! persisted value) decide that.
 
-use crate::output::notices::lifecycle_reason;
 pub use gat_core::lifecycle::Surface;
 use std::cell::RefCell;
-use std::collections::HashSet;
 
 /// One of the three lifecycle states a product surface can be in. Keep
 /// the vocabulary to exactly these three words everywhere (no Alpha/Beta/
@@ -95,6 +91,19 @@ pub struct Notice {
     pub surface: Surface<'static>,
     pub subject: &'static str,
     pub note: Option<&'static str>,
+}
+
+impl Notice {
+    /// The factual sentence stating what this status means. The registry
+    /// `note` applies only to deprecations.
+    #[must_use]
+    pub const fn reason(&self) -> &'static str {
+        match (self.kind, self.note) {
+            (NoticeKind::Experimental, _) => "its interface or behavior may change.",
+            (NoticeKind::Deprecated, Some(note)) => note,
+            (NoticeKind::Deprecated, None) => "retained for compatibility.",
+        }
+    }
 }
 
 /// Builds the [`Notice`] a [`FeatureSpec`] produces at runtime, or `None`
@@ -270,20 +279,16 @@ pub struct DocWarning {
 
 /// Renders the plain warning text for a non-Stable [`FeatureSpec`], or
 /// `None` for [`Status::Stable`] (nothing to warn about). Shares the same
-/// `lifecycle_reason` wording decision tree as the runtime notice path
+/// [`Notice::reason`] wording as the runtime notice path
 /// -- only the Markdown bold status word and the doc link wrapped around
 /// it are specific to this renderer.
 fn doc_warning_text(spec: &FeatureSpec) -> Option<String> {
-    let kind = match spec.status {
-        Status::Stable => return None,
-        Status::Experimental => NoticeKind::Experimental,
-        Status::Deprecated => NoticeKind::Deprecated,
-    };
+    let notice = notice_for(spec)?;
     Some(format!(
         "{} is **{}**: {} See [Feature lifecycle](/references/feature-lifecycle).",
         spec.subject,
         spec.status.label(),
-        lifecycle_reason(kind, spec.note)
+        notice.reason()
     ))
 }
 
@@ -363,7 +368,6 @@ pub fn config_key(key: &str) -> DocPage {
 #[derive(Default)]
 pub struct Lifecycle {
     notices: RefCell<Vec<Notice>>,
-    seen: RefCell<HashSet<Surface<'static>>>,
 }
 
 impl Lifecycle {
@@ -377,13 +381,13 @@ impl Lifecycle {
     /// written, or an already-persisted config value was consumed by
     /// behavior. Callers state only *which* surface they observed. A no-op
     /// if `surface` has no [`REGISTRY`] entry, if its status is
-    /// [`Status::Stable`], or if it has already been observed this
-    /// invocation.
+    /// [`Status::Stable`], or if its notice is already recorded.
     pub fn observe(&self, surface: Surface<'_>) {
+        let mut notices = self.notices.borrow_mut();
         if let Some(notice) = find(surface).and_then(notice_for)
-            && self.seen.borrow_mut().insert(notice.surface)
+            && !notices.contains(&notice)
         {
-            self.notices.borrow_mut().push(notice);
+            notices.push(notice);
         }
     }
 
@@ -408,8 +412,28 @@ mod tests {
         .unwrap();
         let notice = notice_for(mmap).unwrap();
         assert_eq!(notice.kind, NoticeKind::Deprecated);
-        let reason = lifecycle_reason(notice.kind, notice.note);
-        assert_eq!(reason, "`safe` is the stable default.");
+        assert_eq!(notice.reason(), "`safe` is the stable default.");
+    }
+
+    #[test]
+    fn notice_reasons_state_each_policy_factually() {
+        let reason = |kind, note| {
+            Notice {
+                kind,
+                surface: Surface::Command("test"),
+                subject: "test",
+                note,
+            }
+            .reason()
+        };
+        assert_eq!(
+            reason(NoticeKind::Experimental, Some("Ignored.")),
+            "its interface or behavior may change."
+        );
+        assert_eq!(
+            reason(NoticeKind::Deprecated, None),
+            "retained for compatibility."
+        );
     }
 
     #[test]

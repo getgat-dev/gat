@@ -27,7 +27,7 @@ content, review [garbage-collection protection rules](/commands/gc).
     | `--rev REV` | One revision: a branch, tag, commit hash, or expression such as `HEAD~2`. |
     | `--branches` | Every local and <Tooltip tip="The latest commit recorded locally for a remote branch, such as origin/main. Gat reads this local Git reference; fetch Git updates first if you need the latest remote history.">remote-tracking branch tip</Tooltip>. |
     | `--tags` | The commits referenced by all tags. |
-    | `--all-history` | Every ref that resolves to a commit, including custom refs, **plus its ancestry**. |
+    | `--all-history` | Every ref that resolves to a commit, including custom refs, every stash, and the `HEAD` of each worktree, **plus their ancestry**. |
 
     Repeat `--rev` or combine it with `--branches` and `--tags` to include more
     starting points. Overlapping commits are counted once.

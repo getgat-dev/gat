@@ -136,14 +136,14 @@ fn peer_problems(
     for problem in problems {
         match problem {
             GcRepositoryFailureKind::InvalidLocation => invalid += 1,
-            GcRepositoryFailureKind::CloneFailed => failed += 1,
+            GcRepositoryFailureKind::Unavailable => failed += 1,
             GcRepositoryFailureKind::ShallowHistory => shallow += 1,
             GcRepositoryFailureKind::Inspection => inspection += 1,
         }
     }
     for (count, reason) in [
         (invalid, " had an invalid location."),
-        (failed, " could not be cloned."),
+        (failed, " could not be opened or cloned."),
         (shallow, " had shallow history."),
         (inspection, " could not be inspected."),
     ] {
@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn a_zero_candidate_preview_still_reports_every_missing_history_once() {
-        use GcRepositoryFailureKind::{CloneFailed, Inspection, InvalidLocation, ShallowHistory};
+        use GcRepositoryFailureKind::{Inspection, InvalidLocation, ShallowHistory, Unavailable};
         let outcome = GcOutcome {
             dry_run: true,
             remote: None,
@@ -189,7 +189,7 @@ mod tests {
                 incomplete_repositories: vec![
                     Inspection,
                     InvalidLocation,
-                    CloneFailed,
+                    Unavailable,
                     Inspection,
                     ShallowHistory,
                 ],
@@ -199,7 +199,7 @@ mod tests {
         let text = displayed(&outcome, 30);
         assert!(text.starts_with("! GC preview for local cache: 0 deletions, 0 uncertain objects"));
         assert!(text.contains("1 additional repository had an invalid location."));
-        assert!(text.contains("1 additional repository could not be cloned."));
+        assert!(text.contains("1 additional repository could not be opened or cloned."));
         assert!(text.contains("1 additional repository had shallow history."));
         assert!(text.contains("2 additional repositories could not be inspected."));
         assert!(text.contains("repeat the same preview"));
@@ -247,7 +247,7 @@ mod tests {
         assert!(text.contains("shallow clone"));
         assert!(!text.contains("--unsafe"));
 
-        outcome.report.incomplete_repositories = vec![GcRepositoryFailureKind::CloneFailed; 2];
+        outcome.report.incomplete_repositories = vec![GcRepositoryFailureKind::Unavailable; 2];
         outcome.report.unsafe_override = true;
         for dry_run in [false, true] {
             outcome.dry_run = dry_run;
@@ -258,7 +258,7 @@ mod tests {
                 "! GC for remote `origin`: deleted 1 uncertain object"
             }));
             assert!(text.contains("shallow clone"));
-            assert!(text.contains("2 additional repositories could not be cloned."));
+            assert!(text.contains("2 additional repositories could not be opened or cloned."));
             assert!(text.contains("could not use any locks from those repositories"));
             assert!(text.contains("`--unsafe`"));
             assert!(!text.contains("unreferenced"));

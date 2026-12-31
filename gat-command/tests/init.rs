@@ -285,9 +285,7 @@ fn explicit_cache_override_wins_over_the_global_config_without_ambient_environme
         .unwrap()
         .repository_at(tmp.path().to_path_buf());
     assert_eq!(
-        converge(&global_only, request)
-            .cache_location
-            .display_path(),
+        converge(&global_only, request).cache_location.as_path(),
         global_cache
     );
 
@@ -297,10 +295,12 @@ fn explicit_cache_override_wins_over_the_global_config_without_ambient_environme
     ])
     .unwrap()
     .repository_at(tmp.path().to_path_buf());
+    let loads = gat_engine::test_support::config_loads();
     assert_eq!(
-        converge(&overridden, request).cache_location.display_path(),
+        converge(&overridden, request).cache_location.as_path(),
         tmp.path().join("explicit-cache")
     );
+    assert_eq!(gat_engine::test_support::config_loads() - loads, 1);
 }
 
 #[test]

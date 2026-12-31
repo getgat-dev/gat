@@ -8,8 +8,8 @@
 //!
 //! `gat_io::ConfigStore` adds the I/O-owned failure modes (unreadable file,
 //! invalid UTF-8, invalid YAML syntax, unsupported version, ...) and owns
-//! the raw wire DTOs, document version, filesystem reads/writes, and
-//! route-name/path normalization performed at config-load time.
+//! the document version, filesystem reads/writes, and the reserved route-name
+//! check performed at config-load time.
 
 mod named_section;
 
@@ -63,8 +63,7 @@ pub enum ConfigError {
     #[error(transparent)]
     GitIgnorePattern(#[from] crate::git_ignore::GitIgnorePatternError),
 
-    /// A named mount's `include`/`exclude` (loaded from a `gat.yaml`) has
-    /// an invalid glob pattern.
+    /// An `include`/`exclude` pattern given for a named mount is invalid.
     #[error("mount `{name}` has an invalid {field} pattern `{pattern}`")]
     InvalidMountGlobPattern {
         name: String,
@@ -464,7 +463,7 @@ macro_rules! spellings {
 }
 
 /// Valid materialization mode spellings, in [`MaterializationMode::ALL`] order.
-pub const MATERIALIZATION_MODES: &[&str] = spellings!(MaterializationMode);
+pub(crate) const MATERIALIZATION_MODES: &[&str] = spellings!(MaterializationMode);
 
 impl std::fmt::Display for MaterializationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -561,12 +560,9 @@ pub enum IngestStrategy {
     /// ingestion -- but it pays for copy and hash sequentially instead of
     /// overlapping them.
     Safe,
-    /// Explicit opt-in; not the default. Optimistically copy and hash the
-    /// source concurrently, but fingerprint
-    /// the source's size+mtime before and after and fall back to safely
-    /// re-hashing the copy if either changed mid-operation. This keeps the
-    /// common-case speed advantage of overlapping copy and hash, but the
-    /// size+mtime fingerprint is only a heuristic: a
+    /// Explicit opt-in; not the default. Copy and hash the source
+    /// concurrently, and fail if its size or mtime changed mid-operation.
+    /// That check is only a heuristic: a
     /// same-size rewrite within the filesystem's timestamp granularity can
     /// evade it, so unlike `Safe` this cannot guarantee the published
     /// bytes match their own oid under concurrent source modification.
@@ -586,7 +582,7 @@ pub enum IngestStrategy {
 
 /// Valid `cache.ingest_strategy` values, in the order `gat config` should
 /// list them.
-pub const INGEST_STRATEGIES: &[&str] = spellings!(IngestStrategy);
+pub(crate) const INGEST_STRATEGIES: &[&str] = spellings!(IngestStrategy);
 
 /// `cache.ingest_strategy`'s default when unset: the only strategy whose
 /// published bytes always match their oid, even if the source changes
@@ -655,6 +651,7 @@ pub struct SelectionConfig {
     /// Literal repository-root-relative file or directory; defaults to root.
     #[serde(
         default,
+        deserialize_with = "deserialize_subpath",
         skip_serializing_if = "crate::lexical_path::GatSubpath::is_root"
     )]
     pub path: crate::lexical_path::GatSubpath,
@@ -770,6 +767,25 @@ fn deserialize_shard_levels<'de, D: serde::Deserializer<'de>>(
         .map(validate_shard_levels)
         .transpose()
         .map_err(serde::de::Error::custom)
+}
+
+/// People write `gat.yaml` paths by hand, so spellings such as `./models/`
+/// are normalized.
+fn deserialize_path<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<crate::lexical_path::GatPath, D::Error> {
+    crate::serde_text::parse(deserializer, |raw| {
+        crate::lexical_path::GatPath::normalize(raw)
+    })
+}
+
+/// [`deserialize_path`] for a path that may name the root.
+fn deserialize_subpath<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<crate::lexical_path::GatSubpath, D::Error> {
+    crate::serde_text::parse(deserializer, |raw| {
+        crate::lexical_path::GatSubpath::normalize(raw)
+    })
 }
 
 /// How Gat keeps its tracked paths out of Git, nested under `git:` in
@@ -939,6 +955,7 @@ impl MountsConfig {
 pub struct RouteConfig {
     /// Root-relative, `/`-separated tracked-path prefix this route
     /// applies to.
+    #[serde(deserialize_with = "deserialize_path")]
     pub path: crate::lexical_path::GatPath,
     /// Named remote (`remotes:` in `gat.yaml`) that serves `path`.
     pub remote: crate::name::RemoteName,
@@ -1059,6 +1076,7 @@ pub struct MountConfig {
     /// Destination target this mount owns in this repository. Every
     /// Gat-managed path beneath it belongs to this mount. Cannot be `.`,
     /// and cannot overlap another mount's target.
+    #[serde(deserialize_with = "deserialize_path")]
     pub target: crate::lexical_path::GatPath,
     /// Path within the upstream repository this mount pulls from --
     /// `include`/`exclude` are matched against paths relative to this,
@@ -1066,6 +1084,7 @@ pub struct MountConfig {
     /// under `target`). `"."` (the default) means the upstream root.
     #[serde(
         default,
+        deserialize_with = "deserialize_subpath",
         skip_serializing_if = "crate::lexical_path::GatSubpath::is_root"
     )]
     pub path: crate::lexical_path::GatSubpath,
@@ -1109,8 +1128,8 @@ impl Config {
     /// Folds `layers` (lowest precedence first) into one effective
     /// `Config`, each subsequent layer overriding the ones before it. This
     /// is how `gat.yaml`'s three possible locations -- global, project,
-    /// local -- combine: the root `gat` crate's config loader calls this
-    /// with `[global, project, local]` so local wins over project wins
+    /// local -- combine: `gat-engine` calls this with
+    /// `[global, project, local]` so local wins over project wins
     /// over global. Named definitions replace as a
     /// whole; other settings inherit field by field.
     pub fn merge_layers(layers: impl IntoIterator<Item = Self>) -> Self {
@@ -1341,6 +1360,22 @@ mod tests {
         ] {
             assert!(yaml_serde::from_str::<Config>(yaml).is_err(), "{yaml}");
         }
+    }
+
+    #[test]
+    fn every_hand_written_path_is_normalized() {
+        let config: Config = yaml_serde::from_str(
+            "selections:\n  a: {path: ./models//}\n  b: {path: ./}\n\
+             routes:\n  a: {path: 'vendor\\models', remote: r}\n\
+             mounts:\n  a: {url: x, target: ./data/, path: exports/.}\n",
+        )
+        .unwrap();
+        assert_eq!(config.selections.by_name["a"].path.to_string(), "models");
+        assert!(config.selections.by_name["b"].path.is_root());
+        assert_eq!(config.routes.by_name["a"].path, "vendor/models");
+        let mount = &config.mounts.by_name["a"];
+        assert_eq!(mount.target, "data");
+        assert_eq!(mount.path.to_string(), "exports");
     }
 
     #[test]

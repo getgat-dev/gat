@@ -1,7 +1,7 @@
-//! Every checkout is a path-ordered scan of all rows or of the dirty
-//! ones alone. Callers can suspend it without keeping a SQLite statement or row alive.
+//! Path-ordered scans that callers can suspend without keeping a SQLite
+//! statement or row alive. A checkout reads all rows or the dirty ones alone.
 
-use super::{DesiredQuery, ExcludedRanges, LexicalRange};
+use super::{DesiredQuery, ExcludedRanges, LexicalRange, PAGE_ROWS};
 use crate::state::{
     Connection, MaterializedRow, Result, StateResultExt, StateStore, decode_oid, decode_path,
     materialized::prior_identity, optional_blob_column, text_column,
@@ -30,9 +30,12 @@ impl<'a> SelectedRow<'a> {
     }
 }
 
-const CHECKOUT_ROWS: (&str, &str) =
-    ordered_range_sql!("path, desired_oid, materialized_oid, materialized_proof");
+const CHECKOUT_ROWS: (&str, &str) = ordered_range_sql!(
+    "state",
+    "path, desired_oid, materialized_oid, materialized_proof"
+);
 const DIRTY_ROWS: (&str, &str) = ordered_range_sql!(
+    "state",
     "path, desired_oid, materialized_oid, materialized_proof",
     "dirty = 1"
 );
@@ -61,7 +64,7 @@ impl CheckoutRow {
 pub struct CheckoutRows<'a> {
     conn: &'a Connection,
     sql: (&'static str, &'static str),
-    scan: CheckoutScan<'a>,
+    scan: RangeScan<'a>,
     _snapshot: Option<rusqlite::Transaction<'a>>,
 }
 
@@ -87,7 +90,7 @@ impl StateStore {
         Ok(CheckoutRows {
             conn: &self.conn,
             sql,
-            scan: CheckoutScan::new(DesiredQuery::for_selection(selection)),
+            scan: RangeScan::for_selection(selection),
             _snapshot: self.read_snapshot()?,
         })
     }
@@ -110,19 +113,25 @@ impl CheckoutRows<'_> {
     }
 }
 
-pub(in crate::state) struct CheckoutScan<'a> {
+pub(in crate::state) struct RangeScan<'a> {
     ranges: VecDeque<LexicalRange>,
     excluded: ExcludedRanges,
     residual: Option<&'a Selection>,
 }
 
-impl<'a> CheckoutScan<'a> {
-    pub(in crate::state) fn new(query: DesiredQuery<'a>) -> Self {
+impl<'a> RangeScan<'a> {
+    /// Scan `ranges`, which must be disjoint and in path order.
+    pub(super) fn new(ranges: Vec<LexicalRange>, residual: Option<&'a Selection>) -> Self {
         Self {
-            ranges: query.span.into_ranges().into(),
-            excluded: query.residual.map(ExcludedRanges::new).unwrap_or_default(),
-            residual: query.residual,
+            ranges: ranges.into(),
+            excluded: residual.map(ExcludedRanges::new).unwrap_or_default(),
+            residual,
         }
+    }
+
+    pub(in crate::state) fn for_selection(selection: &'a Selection) -> Self {
+        let query = DesiredQuery::for_selection(selection);
+        Self::new(query.span.into_ranges(), query.residual)
     }
 
     fn read_rows(
@@ -158,73 +167,92 @@ impl<'a> CheckoutScan<'a> {
         })
     }
 
-    /// The caller can safely change the dirty index between pages.
-    pub(in crate::state) fn read<T>(
+    /// No remaining row sorts before this, and none remain without it.
+    pub(in crate::state) fn lower_bound(&self) -> Option<&str> {
+        self.ranges.front().map(|range| range.lower.as_str())
+    }
+
+    /// Read at most one page of selected rows from the next range alone,
+    /// which can leave the page empty. The caller can safely change the
+    /// scanned index between pages.
+    pub(in crate::state) fn read_page<T>(
         &mut self,
         conn: &Connection,
         sql: (&str, &str),
-        limit: usize,
         decode: impl Fn(&rusqlite::Row<'_>) -> Result<T>,
-    ) -> Result<Vec<T>> {
+    ) -> Result<std::vec::IntoIter<T>> {
         let mut page = Vec::new();
-        self.visit(conn, sql, |item| -> Result<_> {
+        let _ = self.visit_range(conn, sql, &mut |item| {
             page.push(decode(item.row)?);
-            Ok(if page.len() == limit {
+            Ok(if page.len() == PAGE_ROWS {
                 ControlFlow::Break(())
             } else {
                 ControlFlow::Continue(())
             })
         })?;
-        Ok(page)
+        Ok(page.into_iter())
     }
 
     fn visit(
         &mut self,
         conn: &Connection,
-        (unbounded, bounded): (&str, &str),
+        sql: (&str, &str),
         mut visit: impl FnMut(&mut SelectedRow<'_>) -> Result<ControlFlow<()>>,
     ) -> Result<()> {
-        while let Some(range) = self.ranges.front_mut() {
-            let mut statement = conn
-                .prepare_cached(if range.upper.is_some() {
-                    bounded
-                } else {
-                    unbounded
-                })
-                .state_context("preparing checkout scan")?;
-            'seek: loop {
-                let mut rows = match &range.upper {
-                    Some(end) => statement.query((&range.lower, end)),
-                    None => statement.query([&range.lower]),
-                }
-                .state_context("starting checkout scan")?;
-                while let Some(row) = rows.next().state_context("reading checkout row")? {
-                    #[cfg(any(test, feature = "test-support"))]
-                    crate::state::test_support::record_candidate_row_visited();
-                    let mut item = SelectedRow { row, name: None };
-                    if self.residual.is_some()
-                        && let Some(end) = self.excluded.skip(item.name()?)
-                    {
-                        end.clone_into(&mut range.lower);
-                        continue 'seek;
-                    }
-                    if let Some(filter) = self.residual
-                        && !filter.matches_str(item.name()?)
-                    {
-                        continue;
-                    }
-                    if visit(&mut item)?.is_break() {
-                        range.resume_after(item.name()?);
-                        if range.upper.as_ref() == Some(&range.lower) {
-                            self.ranges.pop_front();
-                        }
-                        return Ok(());
-                    }
-                }
-                break;
-            }
-            self.ranges.pop_front();
-        }
+        while !self.ranges.is_empty() && self.visit_range(conn, sql, &mut visit)?.is_continue() {}
         Ok(())
+    }
+
+    /// Visit the next range until it ends or the visitor breaks off after a
+    /// row, where the next scan resumes.
+    fn visit_range(
+        &mut self,
+        conn: &Connection,
+        (unbounded, bounded): (&str, &str),
+        visit: &mut impl FnMut(&mut SelectedRow<'_>) -> Result<ControlFlow<()>>,
+    ) -> Result<ControlFlow<()>> {
+        let Some(range) = self.ranges.front_mut() else {
+            return Ok(ControlFlow::Continue(()));
+        };
+        let mut statement = conn
+            .prepare_cached(if range.upper.is_some() {
+                bounded
+            } else {
+                unbounded
+            })
+            .state_context("preparing range scan")?;
+        'seek: loop {
+            let mut rows = match &range.upper {
+                Some(end) => statement.query((&range.lower, end)),
+                None => statement.query([&range.lower]),
+            }
+            .state_context("starting range scan")?;
+            while let Some(row) = rows.next().state_context("reading range scan")? {
+                #[cfg(any(test, feature = "test-support"))]
+                crate::state::test_support::record_candidate_row_visited();
+                let mut item = SelectedRow { row, name: None };
+                if self.residual.is_some()
+                    && let Some(end) = self.excluded.skip(item.name()?)
+                {
+                    end.clone_into(&mut range.lower);
+                    continue 'seek;
+                }
+                if let Some(filter) = self.residual
+                    && !filter.matches_str(item.name()?)
+                {
+                    continue;
+                }
+                if visit(&mut item)?.is_break() {
+                    range.resume_after(item.name()?);
+                    if range.upper.as_ref() == Some(&range.lower) {
+                        self.ranges.pop_front();
+                    }
+                    return Ok(ControlFlow::Break(()));
+                }
+            }
+            break;
+        }
+        self.ranges.pop_front();
+        Ok(ControlFlow::Continue(()))
     }
 }

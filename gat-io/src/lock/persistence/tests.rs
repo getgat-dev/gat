@@ -149,13 +149,65 @@ fn publication_stages_on_the_filesystem_of_the_lock() {
         return;
     }
     std::os::unix::fs::symlink(other.path(), tmp.path().join(".gat")).unwrap();
+    assert_publishes_beside_a_separate_private_directory(tmp.path());
+}
+
+/// Two mounts of one filesystem have the same device but refuse renames.
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_stages_on_the_mount_of_the_lock() {
+    const ROOT: &str = "GAT_TEST_SEPARATE_MOUNT_ROOT";
+    const MOUNT_AND_RUN: &str = r#"mount --bind "$1" "$2" || exit 1; exec "$3" --exact "$4""#;
+    if let Some(root) = std::env::var_os(ROOT) {
+        return assert_publishes_beside_a_separate_private_directory(Path::new(&root));
+    }
+    let volume = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let private = tmp.path().join(".gat");
+    std::fs::create_dir(&private).unwrap();
+    let Ok(output) = std::process::Command::new("unshare")
+        .args(["-rm", "sh", "-c", MOUNT_AND_RUN, "sh"])
+        .args([volume.path(), &private])
+        .arg(std::env::current_exe().unwrap())
+        .arg("lock::persistence::tests::publication_stages_on_the_mount_of_the_lock")
+        .env(ROOT, tmp.path())
+        .output()
+    else {
+        return;
+    };
+    // Any other failure means that this system denies private mounts.
+    let failed_test = 101;
+    assert_ne!(output.status.code(), Some(failed_test), "{output:?}");
+    if output.status.success() {
+        assert!(
+            tmp.path().join("gat.lock").is_file(),
+            "the test did not run"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn assert_publishes_beside_a_separate_private_directory(root: &Path) {
     let mut lock = Lock::default();
     insert(&mut lock, "a.bin", "a".repeat(64));
 
-    save(&lock, tmp.path(), LockShardLevels::FLAT).unwrap();
+    save(&lock, root, LockShardLevels::FLAT).unwrap();
+    let reshaped = reshape_transactional(
+        root,
+        &lock.ordered_entries(),
+        OnDiskShape::Flat,
+        LockShardLevels::new(1).unwrap(),
+    );
 
-    assert_eq!(load(tmp.path()).unwrap(), lock);
-    assert!(!tmp.path().join(".gat-lock-staging").exists());
+    assert!(matches!(
+        reshaped,
+        Err(LockError::Persistence(
+            PersistenceError::ReshapeAcrossMounts
+        ))
+    ));
+    assert_eq!(load(root).unwrap(), lock);
+    assert!(root.join("gat.lock").is_file());
+    assert!(!root.join(".gat-lock-staging").exists());
 }
 
 fn save_sparse_shards_with_threads(
@@ -825,8 +877,8 @@ fn reads_follow_a_reshape_that_changes_the_lock_between_file_and_directory() {
             std::fs::rename(&live, &backup).unwrap();
             std::fs::rename(staged.join("gat.lock"), &live).unwrap();
         });
-        let (found, view) = read_with_levels(root).unwrap();
-        assert_eq!(found, Some(to));
+        let view = read(root).unwrap();
+        assert_eq!(view.shard_levels(), Some(to));
         assert_eq!(view.len(), lock.entries.len());
         assert_eq!(load_sorted(root), lock);
     }
@@ -1407,7 +1459,6 @@ fn flat_save_writes_the_canonical_lock_file() {
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("gat.lock")).unwrap(),
         format!(
-            // hygiene-ok: fixed, human-readable spec-URL header compared byte-for-byte; never dereferenced as a network address.
             "version https://getgat.dev/spec/lock-v1\n{0}\ta.bin\n",
             "d".repeat(64)
         )

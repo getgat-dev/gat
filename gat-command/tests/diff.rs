@@ -31,7 +31,7 @@ fn run_diff(
         DiffRequest {
             from,
             to,
-            selection: Some(selection),
+            selection: selection.into(),
         },
         progress,
     )

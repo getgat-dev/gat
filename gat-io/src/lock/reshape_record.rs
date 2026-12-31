@@ -14,16 +14,21 @@ pub(super) struct TransactionDir(PathBuf);
 
 impl TransactionDir {
     /// Create an empty transaction directory.
+    ///
+    /// # Errors
+    ///
+    /// Fails before anything is staged if `.gat` is a mount that the live lock
+    /// cannot be renamed into.
     pub(super) fn create(root: &Path) -> Result<Self> {
-        let namespace = reshape_root(root);
-        std::fs::create_dir_all(&namespace)
-            .map_err(|source| LockError::io("creating", &namespace, source))?;
         let since_epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default();
         let id = format!("{}-{}", std::process::id(), since_epoch.as_nanos());
-        let path = namespace.join(id);
-        std::fs::create_dir(&path).map_err(|source| LockError::io("creating", &path, source))?;
+        let path = reshape_root(root).join(id);
+        if let Some(beside) = super::persistence::create_private(root, &path)? {
+            let _ = std::fs::remove_dir(beside);
+            return Err(PersistenceError::ReshapeAcrossMounts.into());
+        }
         Ok(Self(path))
     }
 

@@ -239,27 +239,20 @@ impl GatPath {
         relative_path(self.as_str(), prefix.as_str()).map(GatSubpathRef::from_relative)
     }
 
-    /// Rewrites the leading `old_prefix` component of `self` to
-    /// `new_prefix`. Only valid where the caller has already established
-    /// `self.is_or_under(old_prefix)` (debug-asserted, and re-checked in
-    /// release builds by requiring the stripped remainder to land exactly
-    /// on a `self == old_prefix` or `/`-separated boundary, so a release
-    /// build can never silently slice an unrelated path) -- e.g. `gat mv`
-    /// remapping every desired/materialized row under a moved directory.
-    /// This is a narrow semantic rebase primitive for state owners that have
-    /// already established the prefix relationship, not a general-purpose
-    /// path-editing API.
+    /// Rewrites the leading `old_prefix` of `self` to `new_prefix`, as when
+    /// `gat mv` remaps every row under a moved directory.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless `self` is `old_prefix` or lies below it.
     #[must_use]
     pub fn with_replaced_prefix(&self, old_prefix: &Self, new_prefix: &Self) -> Self {
-        let relative = self.strip_prefix(old_prefix);
-        debug_assert!(
-            relative.is_some(),
-            "with_replaced_prefix requires self to be old_prefix or nested under it"
-        );
-        match relative {
-            Some(GatSubpathRef::Root) => new_prefix.clone(),
-            Some(GatSubpathRef::Path(relative)) => new_prefix.join_rel(relative),
-            None => self.clone(),
+        match self
+            .strip_prefix(old_prefix)
+            .expect("the path must be the replaced prefix or lie below it")
+        {
+            GatSubpathRef::Root => new_prefix.clone(),
+            GatSubpathRef::Path(relative) => new_prefix.join_rel(relative),
         }
     }
 
@@ -501,10 +494,9 @@ impl serde::Serialize for GatPath {
 /// machine-owned-text constructor), retaining the deserialized `String`'s
 /// own allocation rather than reparsing/renormalizing it -- generic
 /// `GatPath` deserialization is for internal/persisted call sites that
-/// already produce canonical text (e.g. the mount-transaction journal),
-/// not hand-authored `gat.yaml`, which normalizes its lenient path
-/// spellings explicitly (see `gat_io::ConfigStore`'s input conversion)
-/// before a `GatPath` is ever constructed.
+/// already produce canonical text (e.g. the mount-transaction journal).
+/// Fields of the hand-authored `gat.yaml` normalize instead (see
+/// [`crate::config`]).
 impl<'de> serde::Deserialize<'de> for GatPath {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
     where
@@ -715,7 +707,6 @@ mod tests {
         for (input, expected) in [
             ("C:foo", "C:foo"),
             ("C:/foo", "C:/foo"),
-            // hygiene-ok: pure string literal exercising backslash normalization; no real Windows path is touched.
             ("C:\\foo", "C:/foo"),
             ("dir/C:foo", "dir/C:foo"),
             ("dir/a:b.txt", "dir/a:b.txt"),

@@ -26,6 +26,7 @@ struct AddBatch<'a, S> {
     objects: ReuseChecks<'a>,
     writer: CacheWriter,
     strategy: S,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
     disproved: DisprovedStats,
     checkpoint: bool,
     progress: &'a ProgressHandle,
@@ -58,17 +59,25 @@ struct Deferred {
 impl DesiredStateSession<'_> {
     /// One set-based lookup. Reuse and ingestion share a work queue, so
     /// one slow verification cannot delay ingestion of unrelated files.
+    /// The result leaves out every file the ledger already describes in full.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure in input order. Once `is_cancelled`, every
+    /// file not yet prepared fails with [`WorktreeMutationError::Cancelled`].
     pub fn prepare_materializations(
         &self,
         cache: &CacheClient,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
         self.prepare_with_limit(
             cache,
             files,
             strategy,
+            is_cancelled,
             progress,
             StagingWindow::DEFAULT_LIMIT,
         )
@@ -79,6 +88,7 @@ impl DesiredStateSession<'_> {
         cache: &CacheClient,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &ProgressHandle,
         limit: u64,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
@@ -97,6 +107,7 @@ impl DesiredStateSession<'_> {
             objects,
             writer: cache.writer(),
             strategy,
+            is_cancelled,
             disproved: DisprovedStats::default(),
             checkpoint,
             progress,
@@ -168,7 +179,18 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             .map(|entry| entry.expect("all inputs prepared"))
             .collect();
         self.complete_shared(session, &mut entries, output)?;
+        entries.retain(|entry| !self.recorded(entry));
         Ok(entries)
+    }
+
+    /// Whether the row this window looked up holds exactly this result.
+    fn recorded(&self, file: &PreparedMaterialization) -> bool {
+        file.unchanged_desired()
+            && self.candidates[&file.entry.path].prior
+                == Some(FileIdentity {
+                    oid: file.entry.oid,
+                    proof: file.proof,
+                })
     }
 
     /// Deferred work keeps its original index. Only jobs that could
@@ -182,7 +204,11 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             if index > self.first_failure.load(Ordering::Relaxed) {
                 return None;
             }
-            let result = prepare(input);
+            let result = if (self.is_cancelled)() {
+                Err(WorktreeMutationError::Cancelled.into())
+            } else {
+                prepare(input)
+            };
             match result {
                 Ok(Step::Prepared(..)) => self.progress.inc(1),
                 Ok(Step::Deferred(_)) => {}
@@ -240,23 +266,29 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         // A previous window may have supplied the very object whose
         // absence would have forced this file to prove its bytes.
         let trusted = prior.filter(|prior| prior.oid != oid || !history.may_contain(&oid));
-        let staging =
-            match worktree::check_regular_file(self.root, &path, oid, trusted, &self.objects)? {
-                FileReuse::Match(proof, reuse) => {
-                    return Ok(Step::Prepared(
-                        PreparedMaterialization::matched(Entry { path, oid }, proof, reuse),
-                        None,
-                    ));
+        let staging = match worktree::check_regular_file(
+            self.root,
+            &path,
+            oid,
+            trusted,
+            &self.objects,
+            self.is_cancelled,
+        )? {
+            FileReuse::Match(proof, reuse) => {
+                return Ok(Step::Prepared(
+                    PreparedMaterialization::matched(Entry { path, oid }, proof, reuse),
+                    None,
+                ));
+            }
+            FileReuse::Changed(actual, proof) => {
+                if self.disproved.record(prior, &path, actual, proof) {
+                    prior = None;
                 }
-                FileReuse::Changed(actual, proof) => {
-                    if self.disproved.record(prior, &path, actual, proof) {
-                        prior = None;
-                    }
-                    Staging::Required
-                }
-                FileReuse::Ingest => Staging::Required,
-                FileReuse::CheckStaged => Staging::Speculative,
-            };
+                Staging::Required
+            }
+            FileReuse::Ingest => Staging::Required,
+            FileReuse::CheckStaged => Staging::Speculative,
+        };
         self.ingest(
             Ingest {
                 path,
@@ -283,6 +315,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             &self.strategy,
             job.staging,
             |size| !reserved || window.admit(size),
+            self.is_cancelled,
         )
         .map_err(Error::Ingest)?;
         let size = staged.proof.size;
@@ -471,6 +504,7 @@ mod tests {
                             reads.fetch_add(1, Ordering::Relaxed);
                             None
                         },
+                        &|| false,
                         &progress.handle(),
                         8,
                     )
@@ -527,6 +561,7 @@ mod tests {
                 &CacheClient::open(objects.clone()),
                 vec![path("a"), path("b")],
                 |_| None,
+                &|| false,
                 &progress.handle(),
                 3,
             )
@@ -577,6 +612,7 @@ mod tests {
                                 }
                                 None
                             },
+                            &|| false,
                             &ProgressHandle::default(),
                             5,
                         )
@@ -590,5 +626,53 @@ mod tests {
                 b"one"
             );
         }
+    }
+
+    #[test]
+    fn cancellation_stops_a_read_that_has_begun_and_every_later_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_owned());
+        let objects = temp.path().join("objects");
+        let files = ["first", "second", "third"].map(path);
+        for file in &files {
+            fs::write(temp.path().join(file.as_str()), file.as_str()).unwrap();
+        }
+        let count = Arc::new(Files::default());
+        let progress = ProgressTask::from_backend(count.clone());
+        // The strategy is chosen once a file is open for staging.
+        let staged = AtomicUsize::new(0);
+        let error = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                DesiredStateSession::open(&layout)
+                    .unwrap()
+                    .prepare_materializations(
+                        &CacheClient::open(objects.clone()),
+                        files.into(),
+                        |_| {
+                            staged.fetch_add(1, Ordering::Relaxed);
+                            None
+                        },
+                        &|| staged.load(Ordering::Relaxed) == 2,
+                        &progress.handle(),
+                    )
+                    .unwrap_err()
+            });
+        assert!(matches!(
+            error,
+            Error::Ingest(WorktreeMutationError::Cancelled)
+        ));
+        assert_eq!(staged.load(Ordering::Relaxed), 2);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        let cached = |name: &str| {
+            let oid = Oid::from_bytes(*blake3::hash(name.as_bytes()).as_bytes());
+            crate::cache::object::cache_path_oid(&objects, &oid).exists()
+        };
+        assert_eq!(
+            ["first", "second", "third"].map(cached),
+            [true, false, false]
+        );
     }
 }

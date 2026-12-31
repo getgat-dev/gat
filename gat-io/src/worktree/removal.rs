@@ -2,7 +2,7 @@
 
 use super::{
     Access, Ancestry, EntryKind, PathResult, WorktreeGuard, WorktreeMutationError,
-    WorktreePathError, check_ancestors, resolve_worktree_path,
+    WorktreePathError, check_ancestors, resolve_worktree_path, spelling_key,
 };
 use gat_core::lexical_path::GatPath;
 use std::collections::HashSet;
@@ -84,10 +84,10 @@ pub(super) fn remove_and_prune(
 /// first, below `root`. A directory that cannot be removed, because it is
 /// not empty, in use, a mount point or write-protected, blocks its own
 /// ancestors and is no failure: leaving an empty directory is harmless.
-/// `working_directory` is never removed and blocks them as well. The working
-/// directory is matched without regard to letter case: on a case-insensitive
-/// filesystem its spelling may differ from the tracked path's, and on a
-/// case-sensitive one the worst outcome is an empty directory left behind.
+/// `working_directory` is never removed and blocks them as well. It is matched
+/// by [`spelling_key`]: the filesystem may accept a spelling that differs from
+/// the tracked path's in case or normalization. Where the two spellings name
+/// distinct directories, the worst outcome is an empty one left behind.
 pub(super) fn prune_touched_ancestor_dirs<'path>(
     root: &Path,
     working_directory: Option<&GatPath>,
@@ -106,14 +106,10 @@ pub(super) fn prune_touched_ancestor_dirs<'path>(
     let mut ordered: Vec<&str> = candidates.into_iter().collect();
     ordered.sort_by_cached_key(|dir| std::cmp::Reverse(dir.matches('/').count()));
 
-    let kept = working_directory.map(|kept| kept.as_str().to_lowercase());
+    let kept = working_directory.map(|kept| spelling_key(kept.as_str()));
     let mut blocked = HashSet::new();
     for dir in ordered {
-        if blocked.contains(dir)
-            || kept
-                .as_ref()
-                .is_some_and(|kept| dir.chars().flat_map(char::to_lowercase).eq(kept.chars()))
-        {
+        if blocked.contains(dir) || kept.as_ref().is_some_and(|kept| *kept == spelling_key(dir)) {
             blocked.extend(canonical_parent(dir));
             continue;
         }
@@ -196,6 +192,8 @@ fn unlink(dest: &Path) -> std::io::Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::super::test_fixture::names;
     use super::super::test_fixture::path;
     use super::super::{EntryKind, Retirement, WorktreeCheckout, WorktreeClient};
     use super::*;
@@ -280,7 +278,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_directory_that_cannot_be_pruned_stays_behind_without_failing() {
-        use super::super::test_fixture::names;
         use std::os::unix::fs::PermissionsExt;
 
         if !test_support_git::permission_denial_is_enforced() {
@@ -386,19 +383,25 @@ mod tests {
         assert!(!root.path().join("data/gone").exists());
     }
 
-    /// A case-insensitive filesystem lets the invocation spell its directory
-    /// differently from the tracked path.
+    /// A filesystem that ignores case or normalization lets the invocation
+    /// spell its directory differently from the tracked path.
     #[test]
-    fn pruning_keeps_a_current_directory_spelled_in_another_case() {
-        let root = tempfile::tempdir().unwrap();
-        let working_directory = GatSubpath::Path(path("Data/Here"));
-        let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
-        std::fs::create_dir_all(root.path().join("data/here")).unwrap();
-        std::fs::write(root.path().join("data/here/file"), b"managed").unwrap();
+    fn pruning_keeps_a_current_directory_under_an_equivalent_spelling() {
+        for (current, tracked) in [
+            ("Data/Here", "data/here"),
+            ("donne\u{301}es", "donn\u{e9}es"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let working_directory = GatSubpath::Path(path(current));
+            let client = WorktreeClient::new(root.path()).in_directory(&working_directory);
+            let file = format!("{tracked}/file");
+            std::fs::create_dir_all(root.path().join(tracked)).unwrap();
+            std::fs::write(root.path().join(&file), b"managed").unwrap();
 
-        remove(client, &["data/here/file"]).unwrap();
+            remove(client, &[&file]).unwrap();
 
-        assert!(root.path().join("data/here").is_dir());
+            assert!(root.path().join(tracked).is_dir(), "{current:?}");
+        }
     }
 
     #[test]

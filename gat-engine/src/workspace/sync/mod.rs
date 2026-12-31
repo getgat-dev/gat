@@ -43,6 +43,7 @@ use execute::execute_plan;
 pub use outcome::{Obstruction, SyncOutcome};
 pub use pass::{SyncPass, SyncTransfers};
 pub(crate) use preview::PreviewState;
+pub use preview::SyncPreview;
 use progress::{FileCredits, PathDisposition, SyncProgress, set_phase};
 #[cfg(test)]
 pub(crate) use test_fixtures::sync;
@@ -175,13 +176,11 @@ enum Unresolved {
     /// Desired object isn't in the local cache; the working-tree file (if
     /// any) is left exactly as-is.
     MissingObject { path: GatPath, oid: Oid },
-    /// The working file differs from what was last materialized *and* the
-    /// cache object Gat would replace it with does not match its own
-    /// oid -- the cache object itself is corrupted (common with hardlink/
-    /// symlink modes, where a write "through" the working file actually
-    /// lands on the shared cache object). Neither `--force` nor a plain
-    /// conflict resolution can fix this: the correct bytes have to come
-    /// from a remote (`gat sync --repair`).
+    /// The desired cache object does not match its own oid, common with
+    /// hardlink and symlink modes, where a write "through" the working file
+    /// lands on the shared object. This outranks a local conflict: neither
+    /// `--force` nor resolving the conflict helps, because the correct bytes
+    /// have to come from a remote (`gat sync --repair`).
     Corrupted { path: GatPath, oid: Oid },
     /// Reconciliation would discard a local edit without force.
     Conflict(GatPath),

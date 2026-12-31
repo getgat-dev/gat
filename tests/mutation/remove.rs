@@ -1717,21 +1717,22 @@ fn rm_reports_the_first_confinement_failure_in_path_order_regardless_of_thread_c
         symlink(outside.path(), tmp.path().join("bad-b")).unwrap();
         symlink(outside.path(), tmp.path().join("bad-c")).unwrap();
 
-        let mut lock = Lock::default();
-        lock.upsert_many([
-            gat_core::lock::Entry {
-                path: gp("bad-a/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
-            },
-            gat_core::lock::Entry {
-                path: gp("bad-b/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
-            },
-            gat_core::lock::Entry {
-                path: gp("bad-c/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
-            },
-        ]);
+        let lock = Lock {
+            entries: vec![
+                gat_core::lock::Entry {
+                    path: gp("bad-a/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
+                },
+                gat_core::lock::Entry {
+                    path: gp("bad-b/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
+                },
+                gat_core::lock::Entry {
+                    path: gp("bad-c/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
+                },
+            ],
+        };
         repo.publish_lock_fixture(&lock).unwrap();
 
         let paths = [

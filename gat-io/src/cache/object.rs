@@ -12,7 +12,7 @@
 #[cfg(test)]
 use super::stream_buffer::STREAM_BUFFER_SIZE;
 use crate::cache::proof::CachePublication;
-use crate::file_state::{StatProof, observe_regular_file_no_follow, stat_proof_from_metadata};
+use crate::file_state::{StatProof, stat_proof_from_metadata};
 use gat_core::config::{MaterializationMode, MaterializationStrategy};
 use gat_core::oid::Oid;
 use rayon::prelude::*;
@@ -146,12 +146,10 @@ impl CacheError {
 /// own exclusive-creation/auto-cleanup-on-drop guarantees, with no extra
 /// filesystem work (a lock, a host/pid-tagged name, ...) on the hot path.
 ///
-/// Because a live ingest's temp file is indistinguishable from an
-/// abandoned one by name alone, `gat system clean cache` never removes a
-/// `tmp-*` file by default -- see `Maintenance::clean_cache`, which
-/// requires the explicit `--purge-temporary` opt-in (with a clear warning
-/// that doing so can disrupt another process's in-progress ingest) before
-/// removing any of them.
+/// A live ingest's temp file is indistinguishable from an abandoned one by
+/// name. Ingesting requires a [`CacheLease`](crate::CacheLease), so only the
+/// holder of the exclusive [`CacheClaim`](crate::CacheClaim) knows that every
+/// one of them is abandoned.
 pub const TEMP_PREFIX: &str = "tmp-";
 
 /// This module's own typed `Result` alias -- every fallible function here
@@ -226,7 +224,7 @@ fn object_checker(objects_dir: &Path) -> impl FnMut(&Oid) -> bool + '_ {
 }
 
 /// Proof-free local object-presence capability.
-pub struct CachePresence {
+pub struct CachePresenceChecker {
     root: Arc<crate::cache::root::CacheRootInner>,
 }
 
@@ -238,7 +236,7 @@ pub(crate) enum CacheProbe {
     Unknown,
 }
 
-impl CachePresence {
+impl CachePresenceChecker {
     pub(crate) const fn new(root: Arc<crate::cache::root::CacheRootInner>) -> Self {
         Self { root }
     }
@@ -353,14 +351,21 @@ impl CacheWriter {
     /// Add may reuse a verified object after learning the actual digest.
     /// Keep the staged bytes private until that choice and the final source
     /// stat are both known. Large files retain the configured copy strategy.
+    ///
+    /// Returns `None` once `is_cancelled`. A stream checks between chunks, but
+    /// a copy strategy that has started runs to completion.
     pub(crate) fn stage_file(
         &self,
         path: &Path,
         size: u64,
         strategy: Option<IngestStrategy>,
         staging: Staging,
-    ) -> Result<HashedObject> {
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<HashedObject>> {
         if let Some(strategy) = strategy {
+            if is_cancelled() {
+                return Ok(None);
+            }
             let file = LocalFile {
                 path,
                 size,
@@ -370,22 +375,21 @@ impl CacheWriter {
                 .prepare_write()
                 .and_then(|root| file.stage(root, strategy));
             return match staged {
-                Ok((tmp, oid)) => Ok(HashedObject { tmp: Ok(tmp), oid }),
+                Ok((tmp, oid)) => Ok(Some(HashedObject { tmp: Ok(tmp), oid })),
                 // Only an actual change requires writable staging.
                 Err(error) if matches!(staging, Staging::Speculative) => {
                     let oid = hash_live_file_oid(path, size)?;
-                    Ok(HashedObject {
+                    Ok(Some(HashedObject {
                         tmp: Err(error),
                         oid,
-                    })
+                    }))
                 }
                 Err(error) => Err(error),
             };
         }
         Ok(self
-            .stage_stream(path, size, staging, || false)?
-            .expect("unconditional ingestion cannot be cancelled")
-            .finish())
+            .stage_stream(path, size, staging, is_cancelled)?
+            .map(StagedObject::finish))
     }
 
     pub(crate) const fn new(root: Arc<crate::cache::root::CacheRootInner>) -> Self {
@@ -658,10 +662,14 @@ fn sync_staged(tmp: &NamedTempFile) -> Result<()> {
 /// Which large-file `ingest_file` implementation to use. The canonical
 /// definition lives with the persisted config schema because
 /// `cache.ingest_strategy` parses directly into it.
-pub use gat_core::config::{DEFAULT_INGEST_STRATEGY, IngestStrategy};
+pub use gat_core::config::IngestStrategy;
 
 /// Store a local file per `strategy`, as add does, and record its proof.
 #[cfg(any(test, feature = "test-support"))]
+#[allow(
+    clippy::missing_panics_doc,
+    reason = "Unconditional ingestion cannot be cancelled"
+)]
 pub fn ingest_file(objects_dir: &Path, path: &Path, strategy: IngestStrategy) -> Result<Ingested> {
     let root = crate::CacheRoot::for_test(objects_dir);
     let size = path
@@ -670,7 +678,8 @@ pub fn ingest_file(objects_dir: &Path, path: &Path, strategy: IngestStrategy) ->
         .len();
     let object = root
         .writer()
-        .stage_file(path, size, Some(strategy), Staging::Required)?
+        .stage_file(path, size, Some(strategy), Staging::Required, || false)?
+        .expect("unconditional ingestion cannot be cancelled")
         .finalize(objects_dir)?;
     let (ingested, publication) = Ingested::publish(object)?;
     root.open_client().record_publications(&[publication]);
@@ -711,42 +720,31 @@ impl LocalFile<'_> {
     fn copy(&self, tmp: &NamedTempFile) -> Result<u64> {
         let _permit = self.budget.acquire(self.size);
         std::fs::copy(self.path, tmp.path())
+            .and_then(|size| {
+                // `fcopyfile` and `CopyFileExW` also copy the modification
+                // time. Two versions of a source can share it, and then the
+                // stat proofs of their objects could not tell them apart.
+                tmp.as_file().set_modified(std::time::SystemTime::now())?;
+                Ok(size)
+            })
             .map_err(|source| copy_failed(self.path, tmp.path(), source))
     }
 
-    /// Copies and hashes the source concurrently, then checks whether the
-    /// source's size/mtime changed during the operation. Unchanged means the
-    /// concurrent hash-of-source is trusted; changed (or unreadable) means the
-    /// copy is re-hashed instead, as `Safe` does.
+    /// Copies and hashes the source concurrently.
     ///
-    /// The mtime/size check is a heuristic, not a proof: a source rewritten
-    /// with identical size within one mtime tick can slip past it, in which
-    /// case the trusted hash and the published copy can disagree. Choosing
+    /// The two reads are independent, so a source that changes in between
+    /// yields a hash of other bytes than the copy. The caller must reject the
+    /// result unless the source's stat stayed the same throughout. A rewrite
+    /// that preserves size and modification time escapes that check. Choosing
     /// `Hybrid` over `Safe` is an explicit trade of that narrow correctness
     /// gap for speed.
     fn hybrid(&self, tmp: &NamedTempFile) -> Result<Oid> {
-        let path = self.path;
-        // A no-follow size + mtime observation before and after the concurrent
-        // copy+hash; a missing or non-regular observation counts as changed.
-        let before = observe_regular_file_no_follow(path);
-        let (copy_result, hash_result) = rayon::join(
+        let (copied, oid) = rayon::join(
             || self.copy(tmp),
-            || -> std::io::Result<blake3::Hash> {
-                let mut hasher = blake3::Hasher::new();
-                update_from_blocks(&mut hasher, File::open(path)?)?;
-                Ok(hasher.finalize())
-            },
+            || hash_live_file_oid(self.path, self.size),
         );
-        let size = copy_result?;
-        let unchanged = before
-            .zip(observe_regular_file_no_follow(path))
-            .is_some_and(|(before, after)| after.matches(&before));
-        if unchanged {
-            let hash = hash_result.map_err(|source| source_unreadable(path, source))?;
-            Ok(Oid::from_bytes(*hash.as_bytes()))
-        } else {
-            hash_file_oid(tmp.path(), size)
-        }
+        copied?;
+        oid
     }
 
     /// [`IngestStrategy::Mmap`] (explicit opt-in): map the source once and have
@@ -1045,8 +1043,26 @@ pub(super) fn hash_file_oid(path: &Path, size_hint: u64) -> Result<Oid> {
 /// guarantees that it gets to.
 pub(crate) fn hash_live_file_oid(path: &Path, size_hint: u64) -> Result<Oid> {
     hash_file(path, size_hint, |hasher| {
-        update_from_blocks(hasher, File::open(path)?)
+        update_from_blocks(hasher, File::open(path)?, || false).map(drop)
     })
+}
+
+/// Like [`hash_live_file_oid`], but `None` once `cancelled`, which is checked
+/// between blocks.
+pub(crate) fn hash_live_file_unless_cancelled(
+    path: &Path,
+    size_hint: u64,
+    cancelled: impl Fn() -> bool,
+) -> Result<Option<Oid>> {
+    if size_hint <= PARALLEL_HASH_THRESHOLD {
+        return hash_candidate(path, size_hint, cancelled);
+    }
+    let mut complete = false;
+    let oid = hash_file(path, size_hint, |hasher| {
+        complete = update_from_blocks(hasher, File::open(path)?, cancelled)?;
+        Ok(())
+    })?;
+    Ok(complete.then_some(oid))
 }
 
 fn hash_file(
@@ -1066,12 +1082,16 @@ fn hash_file(
     Ok(Oid::from_bytes(*hasher.finalize().as_bytes()))
 }
 
-/// Hash everything `reader` yields on the current Rayon pool. The buffer is
-/// not the worker-local one: while a block is hashed, this thread can pick up
-/// another job that needs that buffer.
-fn update_from_blocks(hasher: &mut blake3::Hasher, mut reader: impl Read) -> std::io::Result<()> {
+/// Hash everything `reader` yields on the current Rayon pool, or return
+/// `false` once `cancelled`. The buffer is not the worker-local one: while a
+/// block is hashed, this thread can pick up another job that needs that buffer.
+fn update_from_blocks(
+    hasher: &mut blake3::Hasher,
+    mut reader: impl Read,
+    cancelled: impl Fn() -> bool,
+) -> std::io::Result<bool> {
     let mut block = vec![0; PARALLEL_HASH_BLOCK];
-    loop {
+    while !cancelled() {
         let mut filled = 0;
         while filled < block.len() {
             match read_uninterrupted(&mut reader, &mut block[filled..])? {
@@ -1081,9 +1101,10 @@ fn update_from_blocks(hasher: &mut blake3::Hasher, mut reader: impl Read) -> std
         }
         hasher.update_rayon(&block[..filled]);
         if filled < block.len() {
-            return Ok(());
+            return Ok(true);
         }
     }
+    Ok(false)
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1342,6 +1363,7 @@ fn symlink(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_state::observe_regular_file_no_follow;
     use std::io::Cursor;
 
     #[test]
@@ -1354,6 +1376,26 @@ mod tests {
         for size in [0, PARALLEL_HASH_THRESHOLD, PARALLEL_HASH_THRESHOLD + 1] {
             assert_eq!(hash_file_oid(&path, size).unwrap(), expected);
             assert_eq!(hash_live_file_oid(&path, size).unwrap(), expected);
+            assert_eq!(
+                hash_live_file_unless_cancelled(&path, size, || false).unwrap(),
+                Some(expected)
+            );
+        }
+    }
+
+    #[test]
+    fn hashing_a_live_file_stops_between_blocks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("payload");
+        std::fs::write(&path, vec![37; PARALLEL_HASH_BLOCK * 2]).unwrap();
+        for size in [PARALLEL_HASH_THRESHOLD, PARALLEL_HASH_THRESHOLD + 1] {
+            let checks = std::cell::Cell::new(0);
+            let hash = hash_live_file_unless_cancelled(&path, size, || {
+                checks.set(checks.get() + 1);
+                checks.get() == 2
+            });
+            assert_eq!(hash.unwrap(), None);
+            assert_eq!(checks.get(), 2);
         }
     }
 
@@ -1469,7 +1511,6 @@ mod tests {
 
     #[test]
     fn cache_path_is_objects_dir_joined_with_the_blake3_namespaced_fan_out() {
-        // hygiene-ok: pure path-joining logic exercised with a stand-in string; no filesystem access happens at this path.
         let dir = Path::new("/tmp/objects");
         let hex = "0123456789abcdef".repeat(4);
         let oid = Oid::from_hex(&hex).unwrap();
@@ -1485,7 +1526,6 @@ mod tests {
 
     #[test]
     fn object_namespace_dir_is_objects_dir_joined_with_blake3() {
-        // hygiene-ok: pure path-joining logic exercised with a stand-in string; no filesystem access happens at this path.
         let dir = Path::new("/tmp/objects");
         assert_eq!(object_namespace_dir(dir), dir.join("blake3"));
     }
@@ -1660,7 +1700,7 @@ mod tests {
         );
         assert!(!staging.exists());
         let mut existing = root.open_client().verified_object(&oid).open().unwrap();
-        assert_eq!(existing.read_small(32).unwrap(), b"valid");
+        assert_eq!(existing.read_whole().unwrap(), b"valid");
     }
 
     #[test]
@@ -2264,26 +2304,36 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn ingest_file_hybrid_rehashes_the_copy_when_the_source_is_a_symlink() {
-        // A symlinked source carries no no-follow observation, so the
-        // concurrent hash-of-source is never trusted.
+    fn copy_strategies_never_inherit_the_modification_time_of_the_source() {
         let tmp = tempfile::tempdir().unwrap();
-        let objects_dir = tmp.path().join("objects");
-        let target = tmp.path().join("target.bin");
-        std::fs::write(&target, b"linked content").unwrap();
         let src = tmp.path().join("src.bin");
-        std::os::unix::fs::symlink(&target, &src).unwrap();
+        let old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        for strategy in IngestStrategy::ALL {
+            std::fs::write(&src, strategy.as_str()).unwrap();
+            let file = File::options().write(true).open(&src).unwrap();
+            file.set_modified(old).unwrap();
+            drop(file);
+            let ingested = ingest_file(tmp.path(), &src, strategy).unwrap();
+            let object = cache_path_oid(tmp.path(), &ingested.oid);
+            assert_ne!(object.metadata().unwrap().modified().unwrap(), old);
+        }
+    }
 
-        let (ingested, hashes) = with_exclusive_hash_file_call_count(|| {
-            let ingested = ingest_file(&objects_dir, &src, IngestStrategy::Hybrid).unwrap();
-            (ingested, hash_file_call_count())
-        });
-        assert_eq!(hashes, 1);
-        assert_eq!(
-            ingested.oid,
-            Oid::from_bytes(*blake3::hash(b"linked content").as_bytes())
-        );
+    #[test]
+    fn cancelled_staging_leaves_no_temporary_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src.bin");
+        std::fs::write(&src, b"source").unwrap();
+        let objects = tmp.path().join("objects");
+        std::fs::create_dir(&objects).unwrap();
+        let writer = crate::CacheRoot::for_test(&objects).writer();
+        for strategy in [None, Some(IngestStrategy::Safe)] {
+            let staged = writer
+                .stage_file(&src, 6, strategy, Staging::Required, || true)
+                .unwrap();
+            assert!(staged.is_none());
+        }
+        assert_eq!(std::fs::read_dir(objects).unwrap().count(), 0);
     }
 
     #[test]
@@ -2580,7 +2630,7 @@ mod tests {
             read: Vec::new(),
         };
         let mut hasher = blake3::Hasher::new();
-        update_from_blocks(&mut hasher, &mut reader).unwrap();
+        assert!(update_from_blocks(&mut hasher, &mut reader, || false).unwrap());
         assert!(reader.read.len() <= PARALLEL_HASH_BLOCK);
         assert_eq!(hasher.finalize(), blake3::hash(&reader.read));
     }

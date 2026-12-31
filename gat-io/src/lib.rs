@@ -119,16 +119,15 @@ mod sql;
 mod state;
 mod worktree;
 
-pub use atomic::{AtomicError, ConfigurationLock, RepoLock, write_atomic, write_atomic_if_absent};
+pub use atomic::{AtomicError, ConfigurationLock, RepoLock};
 pub use cache::{
     CacheClaim, CacheClient, CacheDatabaseHealth, CacheEnumerationError, CacheError, CacheIngest,
     CacheLease, CacheMaintenance, CacheMaintenanceError, CacheObjectOpenError, CacheObjectReader,
-    CachePresence, CacheProofError, CachePublication, CacheRoot, CacheSweepDecision,
+    CachePresenceChecker, CacheProofError, CachePublication, CacheRoot, CacheSweepDecision,
     CacheSweepStats, CacheVerificationFailure, CacheWriter, CompletedCacheVerification,
-    DEFAULT_INGEST_STRATEGY, ExpectedIngest, FreshVerification, IngestStrategy,
-    OBJECT_HASH_NAMESPACE, ObjectVerification, PreparedCacheVerification,
-    PreparedFreshVerification, VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject,
-    object_key_oid, parse_object_key,
+    ExpectedIngest, FreshVerification, IngestStrategy, OBJECT_HASH_NAMESPACE, ObjectVerification,
+    PreparedCacheVerification, PreparedFreshVerification, VERIFY_WINDOW, VerifiedCacheEntry,
+    VerifiedCacheObject, object_key_oid, parse_object_key,
 };
 pub use config::{
     CONFIG_VERSION, ConfigDecodeError, ConfigError, ConfigFiles, ConfigRevision, ConfigStore,
@@ -148,8 +147,8 @@ pub use git::{
     GitLocationError, GitLocationKind, GitOpenError, GitProject, GitProjectError, GitReader,
     HistoryCoverage, LockSnapshot, LockSnapshotError, MergeAttributes, PrepareGitRepositoryError,
     PreparedGitRepository, ResolveCommitError, ResolveCommitErrorKind, SnapshotComparisonError,
-    SnapshotShard, mutate_gitignore, parse_cli_date, parse_location, prepare_bare_repository,
-    prepare_git_repository, read_gitignore,
+    SnapshotShard, mutate_gitignore, parse_cli_date, parse_location, prepare_git_repository,
+    read_gitignore,
 };
 pub use journal::mount::{
     MountJournal, MountJournalError, MountJournalValidationError, MountTxnChange, MountTxnPhase,
@@ -187,7 +186,8 @@ pub use state::{
     MountReplayResult, ObservedDesired, PinnedDesired, PreparedMaterialization,
     PreparedRepositoryMove, RemovalCheck, StateDatabaseHealth, StateMaintenanceError,
     StateMutation, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
-    count_stale_sidecars, inspect_database, rebuild_atomically, remove_stale_sidecars,
+    count_stale_sidecars, inspect_database, inspect_database_for_repair, rebuild_atomically,
+    remove_stale_sidecars,
 };
 pub use worktree::{
     CacheRepairBatch, EntryKind as WorktreeEntryKind, FileIdentity, FileRemoval,
@@ -203,8 +203,6 @@ pub use worktree::{
 #[doc(hidden)]
 pub use worktree::test_support as worktree_test_support;
 
-#[cfg(any(test, feature = "test-support"))]
-#[doc(hidden)]
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use remote::test_support as remote_test_support;
@@ -232,7 +230,6 @@ pub type CacheResult<T> = cache::Result<T>;
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use lock::{
-    desired_identity_from_shards as lock_desired_identity_from_shards,
     flat_publish_test_support as lock_flat_publish_test_support,
     hash_shard_bytes as lock_hash_shard_bytes, identity_test_support as lock_identity_test_support,
     race_test_hooks as lock_race_test_hooks,
@@ -267,5 +264,4 @@ pub mod file_state_test_support {
 #[doc(hidden)]
 pub mod atomic_test_support {
     pub use crate::atomic::test_support::*;
-    pub use crate::atomic::{RepoLock, write_atomic};
 }

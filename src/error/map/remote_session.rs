@@ -27,10 +27,7 @@ mod tests {
         let failure = Failure::from(gat_engine::test_support::remote_session_error_for_test(
             &format!("unsupported://host/path?token={SECRET}"),
         ));
-        assert_eq!(
-            failure.diagnostic().code(),
-            crate::error::ErrorCode::RemoteInvalid
-        );
+        assert_eq!(failure.diagnostic().summary(), "Unsupported remote scheme");
         assert!(
             failure
                 .diagnostic()

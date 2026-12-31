@@ -5,7 +5,14 @@ use crate::remote_catalog::RemoteId;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 
+/// Payload all of an operation's transfers may reserve together.
+///
+/// These budgets cap concurrency below `network.request_concurrency`. A
+/// network download reserves [`gat_io::DOWNLOAD_BUFFER_BYTES`] whatever its
+/// object's size, which is unknown before the request, so at most 63 run per
+/// remote and 127 overall.
 pub(super) const GLOBAL_BYTES: usize = 256 * 1024 * 1024;
+/// Payload the transfers of one remote may reserve; see [`GLOBAL_BYTES`].
 pub(super) const REMOTE_BYTES: usize = 128 * 1024 * 1024;
 
 #[derive(Default)]
@@ -161,6 +168,13 @@ impl Admission {
 mod tests {
     use super::*;
     use std::num::NonZeroUsize;
+
+    /// The documentation of `network.request_concurrency` states these caps.
+    #[test]
+    fn the_byte_budgets_cap_concurrent_downloads() {
+        assert_eq!(REMOTE_BYTES / gat_io::DOWNLOAD_BUFFER_BYTES, 63);
+        assert_eq!(GLOBAL_BYTES / gat_io::DOWNLOAD_BUFFER_BYTES, 127);
+    }
 
     #[test]
     fn last_lease_removes_idle_accounting_without_losing_a_waiter() {

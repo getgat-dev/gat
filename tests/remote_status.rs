@@ -36,7 +36,7 @@ fn request(
     history: Option<&HistorySelection>,
 ) -> gat_command::TransferRequest {
     gat_command::TransferRequest {
-        selection: Some(selection.clone()),
+        selection: selection.clone().into(),
         remote: remote.cloned(),
         history: history.cloned(),
     }
@@ -51,7 +51,7 @@ fn push(
     gat_command::push(
         repo,
         gat_command::TransferRequest {
-            selection: selection.cloned(),
+            selection: selection.cloned().map(Into::into).unwrap_or_default(),
             remote: remote.cloned(),
             history: None,
         },

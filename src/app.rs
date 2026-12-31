@@ -20,8 +20,8 @@ use crate::error::Failure;
 use crate::lifecycle::Lifecycle;
 use gat_command::{
     AddRequest, DiffRequest, DiffTarget, GcRequest, MountAddRequest, MountRequest,
-    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RemovedFiles, RouteRequest,
-    SyncRequest, TransferRequest,
+    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RemovedFiles,
+    RequestedSelection, RouteRequest, SyncRequest, TransferRequest,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
@@ -44,8 +44,6 @@ type Result<T> = std::result::Result<T, Failure>;
 
 /// Resolve an explicit repository selection: `--path` against the current
 /// directory (the root when omitted), with patterns relative to it.
-/// Repository commands preserve omission through `resolve_default_selection`
-/// until their configuration is available.
 fn resolve_selection(args: &SelectionArgs, base: &PathspecBase) -> Result<Selection> {
     let scope = resolve_scope(args, base)?;
     let include = selection_globs(args.include_globs())?;
@@ -70,29 +68,28 @@ fn resolve_scope(args: &SelectionArgs, base: &PathspecBase) -> Result<GatSubpath
         .unwrap_or_default())
 }
 
-/// Preserve omission until the command's effective configuration is available.
-fn resolve_default_selection(
-    repo: &Repository,
+fn resolve_requested_selection(
     args: RepositorySelectionArgs,
-) -> Result<Option<Selection>> {
+    base: &PathspecBase,
+) -> Result<RequestedSelection> {
     if let Some(name) = args.name {
-        return Ok(Some(gat_command::named_selection(repo, &name.into())?));
+        return Ok(RequestedSelection::Named(name.into()));
     }
-    args.inline
-        .is_explicit()
-        .then(|| resolve_selection(&args.inline, repo.pathspec_base()))
-        .transpose()
+    if args.inline.is_explicit() {
+        return Ok(resolve_selection(&args.inline, base)?.into());
+    }
+    Ok(RequestedSelection::Configured)
 }
 
 /// The objects and remote a `push`/`fetch`/`pull` invocation selects.
 fn resolve_transfer_request(
-    repo: &Repository,
     selection: RepositorySelectionArgs,
+    base: &PathspecBase,
     remote: Option<String>,
     history: HistoryArgs,
 ) -> Result<TransferRequest> {
     Ok(TransferRequest {
-        selection: resolve_default_selection(repo, selection)?,
+        selection: resolve_requested_selection(selection, base)?,
         remote: remote.map(RemoteName::from_string),
         history: resolve_history_selection(history)?,
     })
@@ -379,13 +376,6 @@ const fn history_requires_ancestry(args: &HistoryArgs) -> bool {
 /// (`gat_core::history`), so the conversion lives here rather than
 /// as an inherent method on either type.
 ///
-/// An explicit scope selector (`--rev`, `--branches`, `--tags`) on its own
-/// selects only those commits ([`HistoryTraversal::Tips`]): naming a revision
-/// does not mean all of its ancestors too. Ancestors are walked when the user
-/// asks for them (`--ancestors`, `--depth`, `--all-history`) or a flag needs
-/// history to act on (`--since`/`--until`, `--first-parent`,
-/// `--exclude-rev`).
-///
 /// Scope mutual exclusivity (`--all-history` vs. `--rev`/`--branches`/
 /// `--tags`) and traversal mutual exclusivity (`--ancestors` vs.
 /// `--depth`) are enforced by `clap` itself (`conflicts_with` on the
@@ -634,12 +624,10 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             remote,
             history,
         } => {
-            let selection = resolve_default_selection(repo, selection)?;
+            let selection = resolve_requested_selection(selection, repo.pathspec_base())?;
             match remote {
                 None => Ok(Outcome::Status(gat_command::status(
-                    repo,
-                    selection.as_ref(),
-                    progress,
+                    repo, &selection, progress,
                 )?)),
                 Some(remote) => Ok(Outcome::RemoteStatus(gat_command::remote_status(
                     repo,
@@ -667,14 +655,14 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             let request = DiffRequest {
                 from,
                 to,
-                selection: resolve_default_selection(repo, selection)?,
+                selection: resolve_requested_selection(selection, repo.pathspec_base())?,
             };
             Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
         }
         Command::LsFiles { format, selection } => {
-            let selection = resolve_default_selection(repo, selection)?;
+            let selection = resolve_requested_selection(selection, repo.pathspec_base())?;
             let mut listing = format.listing(cli.full_output);
-            let scope = gat_command::visit_ls_files(repo, selection.as_ref(), progress, |entry| {
+            let scope = gat_command::visit_ls_files(repo, &selection, progress, |entry| {
                 listing.push(entry);
             })?;
             Ok(Outcome::ListedFiles { scope, listing })
@@ -685,7 +673,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             history,
         } => Ok(Outcome::Pushed(gat_command::push(
             repo,
-            resolve_transfer_request(repo, selection, remote, history)?,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
             progress,
         )?)),
         Command::Fetch {
@@ -694,7 +682,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             history,
         } => Ok(Outcome::Fetched(gat_command::fetch(
             repo,
-            resolve_transfer_request(repo, selection, remote, history)?,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
             progress,
         )?)),
         Command::Pull {
@@ -703,7 +691,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             history,
         } => Ok(Outcome::Pulled(gat_command::pull(
             repo,
-            resolve_transfer_request(repo, selection, remote, history)?,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
             progress,
         )?)),
         Command::Sync {
@@ -718,7 +706,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         } => Ok(Outcome::Synced(gat_command::sync(
             repo,
             SyncRequest {
-                selection: resolve_default_selection(repo, selection)?,
+                selection: resolve_requested_selection(selection, repo.pathspec_base())?,
                 force,
                 dry_run,
                 trust_state,
@@ -812,7 +800,6 @@ pub fn exit_code(outcome: &Outcome) -> u8 {
 mod tests {
     use super::*;
     use crate::cli::Cli;
-    use crate::error::ErrorCode;
     use clap::Parser;
     use gat_core::progress::NoopProgress;
     use test_support::{git_repo_with_initial_commit as test_repo, remote_add_with_default};
@@ -894,10 +881,11 @@ mod tests {
                         unreachable!()
                     };
                     assert_eq!(
-                        resolve_default_selection(&repo(), selection)
-                            .unwrap()
-                            .is_some(),
-                        !selectors.is_empty(),
+                        matches!(
+                            resolve_requested_selection(selection, &root()).unwrap(),
+                            RequestedSelection::Configured
+                        ),
+                        selectors.is_empty(),
                         "{command} {selectors:?}"
                     );
                 }
@@ -906,11 +894,10 @@ mod tests {
             let Command::Fetch { selection, .. } = parsed.command else {
                 unreachable!()
             };
-            assert!(
-                resolve_default_selection(&repo(), selection)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(matches!(
+                resolve_requested_selection(selection, &root()).unwrap(),
+                RequestedSelection::Configured
+            ));
         }
 
         #[test]
@@ -936,10 +923,6 @@ mod tests {
             PathspecBase::at_root(PathBuf::from("repo"))
         }
 
-        fn repo() -> Repository {
-            ::test_support::repository(&std::env::temp_dir())
-        }
-
         #[test]
         fn explicit_paths_resolve_against_the_current_directory_but_omission_is_the_root() {
             let repo = PathBuf::from(if cfg!(windows) { r"C:\repo" } else { "/repo" });
@@ -963,8 +946,8 @@ mod tests {
 
             let failure = resolve_selection(&args("../..", &[], &[]), &base).unwrap_err();
             assert_eq!(
-                failure.diagnostic().code(),
-                ErrorCode::PathOutsideRepository
+                failure.diagnostic().summary(),
+                "This path is outside the repository"
             );
             assert_eq!(failure.diagnostic().subject(), Some("../.."));
         }
@@ -974,8 +957,8 @@ mod tests {
             let failure = resolve_selection(&args("../escape", &["["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("../escape"));
             assert_eq!(
-                failure.diagnostic().code(),
-                ErrorCode::PathOutsideRepository
+                failure.diagnostic().summary(),
+                "This path is outside the repository"
             );
         }
 
@@ -999,358 +982,118 @@ mod tests {
                 &root(),
             )
             .unwrap_err();
-            assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidPath);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "This path contains non-UTF-8 characters"
+            );
         }
     }
 
     mod history_selection {
         use super::*;
-        use crate::cli::HistoryArgs;
-        use gat_core::history::{HistoryRoot, HistoryTraversal, ParentMode};
-        use std::num::NonZeroUsize;
+        use gat_core::history::HistoryRoot::{AllRefs, Branches, Head, Revision, Tags};
+        use gat_core::history::HistoryTraversal::Tips;
 
-        fn args() -> HistoryArgs {
-            HistoryArgs::default()
+        fn resolve(command: &str, flags: &str) -> Result<Option<HistorySelection>> {
+            let args: Vec<_> = std::iter::once(command)
+                .chain(flags.split_whitespace())
+                .collect();
+            let (Command::Push { history, .. }
+            | Command::Fetch { history, .. }
+            | Command::Pull { history, .. }
+            | Command::Gc { history, .. }) = parse(&args).command
+            else {
+                unreachable!()
+            };
+            resolve_history_selection(history)
+        }
+
+        /// A tip alone selects just that commit. Every other flag walks, from
+        /// HEAD unless a tip is named.
+        #[test]
+        fn flags_choose_the_roots_and_how_far_to_walk() {
+            let walk = |per_root| HistoryTraversal::Ancestors {
+                per_root: std::num::NonZeroUsize::new(per_root),
+            };
+            for (flags, roots, traversal) in [
+                ("--rev v1", vec![Revision("v1".into())], Tips),
+                (
+                    "--rev v1 --rev v2",
+                    vec![Revision("v1".into()), Revision("v2".into())],
+                    Tips,
+                ),
+                ("--branches", vec![Branches], Tips),
+                ("--tags", vec![Tags], Tips),
+                (
+                    "--rev v1 --branches --tags",
+                    vec![Branches, Tags, Revision("v1".into())],
+                    Tips,
+                ),
+                ("--rev v1 --ancestors", vec![Revision("v1".into())], walk(0)),
+                ("--rev v1 --depth 3", vec![Revision("v1".into())], walk(3)),
+                ("--branches --depth 5", vec![Branches], walk(5)),
+                ("--tags --depth 2", vec![Tags], walk(2)),
+                ("--all-history", vec![AllRefs], walk(0)),
+                // A depth limits every ref here rather than conflicting.
+                ("--all-history --depth 5", vec![AllRefs], walk(5)),
+                ("--ancestors", vec![Head], walk(0)),
+                ("--depth 5", vec![Head], walk(5)),
+                ("--since 2020-01-01", vec![Head], walk(0)),
+                ("--until 2030-01-01", vec![Head], walk(0)),
+                ("--first-parent", vec![Head], walk(0)),
+                ("--exclude-rev v1", vec![Head], walk(0)),
+                (
+                    "--rev v1 --since 2020-01-01",
+                    vec![Revision("v1".into())],
+                    walk(0),
+                ),
+            ] {
+                let selection = resolve("fetch", flags).unwrap().unwrap();
+                assert_eq!(selection.roots, roots, "{flags}");
+                assert_eq!(selection.traversal, traversal, "{flags}");
+                assert_eq!(selection.time.since().is_some(), flags.contains("--since"));
+                assert_eq!(selection.time.until().is_some(), flags.contains("--until"));
+                assert_eq!(
+                    selection.parents == ParentMode::First,
+                    flags.contains("--first-parent")
+                );
+                let excluded: &[GitRevisionSpec] = if flags.contains("--exclude-rev") {
+                    &["v1".into()]
+                } else {
+                    &[]
+                };
+                assert_eq!(selection.excluded, excluded);
+            }
         }
 
         #[test]
-        fn no_history_flags_returns_none() {
-            assert!(resolve_history_selection(args()).unwrap().is_none());
-        }
-
-        #[test]
-        fn rev_alone_selects_exactly_that_revision_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD~1".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![HistoryRoot::Revision("HEAD~1".into())]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn repeated_rev_selects_both_roots_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD~1".to_string(), "HEAD~2".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![
-                    HistoryRoot::Revision("HEAD~1".into()),
-                    HistoryRoot::Revision("HEAD~2".into())
-                ]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn branches_alone_selects_branch_tips_only() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Branches]);
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn tags_alone_selects_tagged_commits_only() {
-            let selection = resolve_history_selection(HistoryArgs {
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Tags]);
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn branches_and_tags_selects_both_root_kinds_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![HistoryRoot::Branches, HistoryRoot::Tags]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn rev_with_depth_walks_ancestors_limited_to_depth() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                depth: NonZeroUsize::new(3),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(3)
-                }
-            );
-        }
-
-        #[test]
-        fn branches_with_depth_walks_ancestors_limited_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Branches]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
-        }
-
-        #[test]
-        fn tags_with_depth_walks_ancestors_limited_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                tags: true,
-                depth: NonZeroUsize::new(2),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Tags]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(2)
-                }
-            );
-        }
-
-        #[test]
-        fn rev_with_ancestors_walks_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                ancestors: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        #[test]
-        fn all_history_selects_every_ref_with_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                all_history: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::AllRefs]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        /// Deliberately preserved combination: `--all-history --depth N`
-        /// means "up to N ancestors from every ref", not a conflict --
-        /// `--depth` still narrows whatever roots were selected, exactly
-        /// like `--branches --depth N` does.
-        #[test]
-        fn all_history_with_depth_narrows_ancestry_to_depth_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                all_history: true,
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::AllRefs]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
+        fn every_history_command_accepts_the_flags_and_may_omit_them() {
+            for command in ["push", "fetch", "pull", "gc"] {
+                assert!(resolve(command, "").unwrap().is_none(), "{command}");
+                let selection = resolve(command, "--rev v1").unwrap().unwrap();
+                assert_eq!(selection.roots, [Revision("v1".into())], "{command}");
+            }
         }
 
         #[test]
         fn history_dates_reject_reversed_bounds_and_accept_equal_instants() {
-            let error = resolve_history_selection(HistoryArgs {
-                since: Some("2025-01-01T00:00:00Z".to_string()),
-                until: Some("2024-01-01T00:00:00Z".to_string()),
-                ..args()
-            })
+            let error = resolve(
+                "fetch",
+                "--since 2025-01-01T00:00:00Z --until 2024-01-01T00:00:00Z",
+            )
             .unwrap_err();
             assert_eq!(
-                error.diagnostic().code(),
-                crate::error::ErrorCode::InvalidArgumentValue
+                error.diagnostic().summary(),
+                "The history start date must not be later than the end date"
             );
-            let selection = resolve_history_selection(HistoryArgs {
-                since: Some("2025-01-01T00:00:00Z".to_string()),
-                until: Some("2025-01-01T01:00:00+01:00".to_string()),
-                ..args()
-            })
+            let selection = resolve(
+                "fetch",
+                "--since 2025-01-01T00:00:00Z --until 2025-01-01T01:00:00+01:00",
+            )
             .unwrap()
             .unwrap();
             assert_eq!(selection.time.since(), selection.time.until());
             assert!(selection.time.contains(selection.time.since().unwrap()));
-        }
-
-        #[test]
-        fn since_alone_defaults_to_head_and_walks_ancestors() {
-            let selection = resolve_history_selection(HistoryArgs {
-                since: Some("2020-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.since().is_some());
-        }
-
-        #[test]
-        fn until_alone_defaults_to_head_and_walks_ancestors() {
-            let selection = resolve_history_selection(HistoryArgs {
-                until: Some("2030-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.until().is_some());
-        }
-
-        /// `--depth` alone (no scope selector) must default its root to
-        /// `HEAD`, not to every ref -- only `--all-history` implies that
-        /// broader root set.
-        #[test]
-        fn depth_alone_defaults_to_head_and_bounds_its_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
-        }
-
-        /// `--ancestors` alone (no scope selector) must default its root
-        /// to `HEAD`, not to every ref.
-        #[test]
-        fn ancestors_alone_defaults_to_head_and_walks_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                ancestors: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        #[test]
-        fn rev_with_since_walks_ancestors_from_that_root_with_the_time_filter() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                since: Some("2020-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Revision("HEAD".into())]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.since().is_some());
-        }
-
-        #[test]
-        fn first_parent_alone_defaults_to_head_ancestors_and_first_parent_mode() {
-            let selection = resolve_history_selection(HistoryArgs {
-                first_parent: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert_eq!(selection.parents, ParentMode::First);
-        }
-
-        #[test]
-        fn exclude_rev_alone_defaults_to_head_ancestors_and_hides_the_excluded_revision() {
-            let selection = resolve_history_selection(HistoryArgs {
-                exclude_rev: vec!["HEAD~1".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert_eq!(selection.excluded, vec!["HEAD~1".into()]);
-        }
-
-        /// A pure scope selection (`--rev`/`--branches`/`--tags` alone or
-        /// combined) must never accidentally become ancestor traversal
-        /// just because more than one scope selector was given.
-        #[test]
-        fn combined_scope_only_selectors_stay_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                branches: true,
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
         }
     }
 
@@ -1459,7 +1202,7 @@ mod tests {
         gat_command::push(
             &repo,
             TransferRequest {
-                selection: Some(Selection::root()),
+                selection: Selection::root().into(),
                 ..TransferRequest::default()
             },
             &NoopProgress,

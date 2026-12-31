@@ -6,6 +6,7 @@
 
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
+use std::path::PathBuf;
 
 use gat_core::git_location::GitLocationSpec;
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
@@ -16,9 +17,10 @@ use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressUnit, with_progress,
 };
-use gat_io::CacheSweepDecision;
+use gat_io::{CacheSweepDecision, RemoteErrorClass};
 use rayon::prelude::*;
 
+use crate::FilesystemFailureKind;
 use crate::history::HistoryError;
 use crate::remote_catalog::RemoteCatalog;
 use crate::repository::Repository;
@@ -29,19 +31,20 @@ type Result<T> = std::result::Result<T, GcError>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcFailureKind {
-    CachePreview,
-    CacheSweep,
+    CachePreview(FilesystemFailureKind),
+    CacheSweep(FilesystemFailureKind),
     /// Another process kept using the cache. Nothing was deleted.
     CacheInUse,
     /// The cache could not be locked against other processes. Nothing was
     /// deleted.
-    CacheLock,
-    RemoteListing,
+    CacheLock(FilesystemFailureKind),
+    RemoteListing(RemoteErrorClass),
     /// File deletion stops at the first failed unlink. A failed native
     /// storage batch can have performed additional, unconfirmed deletions.
     RemoteSweep {
         confirmed: usize,
         unconfirmed_batch: bool,
+        class: RemoteErrorClass,
     },
 }
 
@@ -49,6 +52,7 @@ pub enum GcFailureKind {
 #[error("garbage collection failed while accessing {kind:?}")]
 pub struct GcFailure {
     kind: GcFailureKind,
+    remote: Option<RemoteName>,
     #[source]
     source: BoxedSource,
 }
@@ -57,6 +61,7 @@ impl GcFailure {
     fn new(kind: GcFailureKind, source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self {
             kind,
+            remote: None,
             source: Box::new(source),
         }
     }
@@ -65,12 +70,18 @@ impl GcFailure {
     pub const fn kind(&self) -> GcFailureKind {
         self.kind
     }
+
+    /// The remote being collected, unless it is the local cache.
+    #[must_use]
+    pub const fn remote(&self) -> Option<&RemoteName> {
+        self.remote.as_ref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GcRepositoryFailureKind {
     InvalidLocation,
-    CloneFailed,
+    Unavailable,
     ShallowHistory,
     Inspection,
 }
@@ -112,6 +123,14 @@ impl GcRepositoryIssue {
     }
 }
 
+/// The working lock of a worktree other than the current one could not be read.
+#[derive(Debug, thiserror::Error)]
+#[error("could not read the lock of the worktree `{}`", root.display())]
+pub struct WorktreeLockError {
+    pub root: PathBuf,
+    pub source: Box<crate::repo_snapshot::RepoSnapshotError>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum GcError {
     #[error("garbage collection cancelled")]
@@ -124,6 +143,8 @@ pub enum GcError {
     Config(#[from] Box<crate::RepositoryError>),
     #[error(transparent)]
     Snapshot(#[from] crate::repo_snapshot::RepoSnapshotError),
+    #[error(transparent)]
+    WorktreeLock(#[from] WorktreeLockError),
     #[error(transparent)]
     RemoteCatalog(#[from] crate::RemoteCatalogError),
     #[error(transparent)]
@@ -151,7 +172,7 @@ pub struct GcOptions<'a> {
     pub unsafe_override: bool,
     pub remote: Option<&'a RemoteName>,
     pub repositories: &'a [GitLocationSpec],
-    /// Applied to every repository; None keeps the working lock and peer HEAD locks.
+    /// Applied to every repository; None keeps the working locks and peer HEAD locks.
     pub history: Option<&'a HistorySelection>,
 }
 
@@ -210,33 +231,62 @@ enum PeerMarkError {
     IoHistory(#[from] gat_io::GitHistoryError),
     #[error(transparent)]
     Lock(#[from] gat_core::lock::LockDomainError),
+    #[error(transparent)]
+    Worktree(#[from] WorktreeLockError),
 }
 
 fn failure(kind: GcFailureKind, source: impl std::error::Error + Send + Sync + 'static) -> GcError {
     GcFailure::new(kind, source).into()
 }
 
+fn listing_failure(source: gat_io::RemoteError) -> GcError {
+    failure(GcFailureKind::RemoteListing(source.class()), source)
+}
+
 fn local_remote_failure(source: crate::remote_executor::LocalTransferError) -> GcError {
     match source {
         crate::remote_executor::LocalTransferError::Cancelled => GcError::Cancelled,
-        source @ crate::remote_executor::LocalTransferError::Task(_) => {
-            failure(GcFailureKind::RemoteListing, source)
-        }
+        source @ crate::remote_executor::LocalTransferError::Task(_) => failure(
+            GcFailureKind::RemoteListing(RemoteErrorClass::Failed),
+            source,
+        ),
     }
 }
 
 /// A sweep that never ran its task, after `confirmed` deletions.
 fn sweep_task_failure(
     source: crate::remote_executor::LocalTransferError,
-    kind: GcFailureKind,
     confirmed: usize,
+    unconfirmed_batch: bool,
 ) -> GcError {
     match source {
         crate::remote_executor::LocalTransferError::Cancelled => {
             GcError::RemoteSweepCancelled { confirmed }
         }
-        source @ crate::remote_executor::LocalTransferError::Task(_) => failure(kind, source),
+        source @ crate::remote_executor::LocalTransferError::Task(_) => failure(
+            GcFailureKind::RemoteSweep {
+                confirmed,
+                unconfirmed_batch,
+                class: RemoteErrorClass::Failed,
+            },
+            source,
+        ),
     }
+}
+
+fn sweep_failure(
+    source: gat_io::RemoteError,
+    confirmed: usize,
+    unconfirmed_batch: bool,
+) -> GcError {
+    failure(
+        GcFailureKind::RemoteSweep {
+            confirmed,
+            unconfirmed_batch,
+            class: source.class(),
+        },
+        source,
+    )
 }
 
 /// Reuse the larger table and avoid reserving space for already-shared OIDs.
@@ -257,6 +307,26 @@ fn mark_file(keep: &mut HashSet<Oid>, file: &ValidatedLockFile<'_>) {
     }
 }
 
+/// Keep what the working locks of `worktrees` track. A worktree without a
+/// lock contributes nothing.
+fn mark_worktrees(
+    repo: &Repository,
+    worktrees: Vec<PathBuf>,
+    keep: &mut HashSet<Oid>,
+) -> std::result::Result<(), WorktreeLockError> {
+    for root in worktrees {
+        let worktree = repo.at_worktree(root.clone());
+        crate::observation::visit_tracked_oids(&worktree, |oid| {
+            keep.insert(oid);
+        })
+        .map_err(|source| WorktreeLockError {
+            root,
+            source: Box::new(source),
+        })?;
+    }
+    Ok(())
+}
+
 fn mark_repository(
     repo: &Repository,
     selection: Option<&HistorySelection>,
@@ -274,6 +344,7 @@ fn mark_repository(
     crate::observation::visit_tracked_oids(repo, |oid| {
         keep.insert(oid);
     })?;
+    mark_worktrees(repo, repo.other_worktrees()?, &mut keep)?;
     Ok((keep, shallow))
 }
 
@@ -295,9 +366,9 @@ fn complete_repository_inspection(
 }
 
 fn inspect_additional_repository(
+    repo: &Repository,
     location: &GitLocationSpec,
     selection: &HistorySelection,
-    cancellation: &crate::TransferCancellation,
 ) -> std::result::Result<HashSet<Oid>, GcRepositoryIssue> {
     let parsed = gat_io::parse_location(location).map_err(|error| {
         GcRepositoryIssue::new(
@@ -306,19 +377,23 @@ fn inspect_additional_repository(
             error,
         )
     })?;
-    let prepared = gat_io::prepare_bare_repository(
+    let prepared = gat_io::prepare_git_repository(
         &parsed,
-        cancellation.git_interrupt(),
+        gat_io::CloneHistory::Full,
+        repo.cancellation.git_interrupt(),
         &ProgressHandle::default(),
     )
     .map_err(|error| {
         GcRepositoryIssue::new(
             location.clone(),
-            GcRepositoryFailureKind::CloneFailed,
+            GcRepositoryFailureKind::Unavailable,
             error,
         )
     })?;
-    complete_repository_inspection(location.clone(), mark_bare_repository(&prepared, selection))
+    complete_repository_inspection(
+        location.clone(),
+        mark_prepared_repository(repo, &prepared, selection),
+    )
 }
 
 /// Run `inspect` on at most `concurrency` Rayon workers, handing each result
@@ -355,15 +430,17 @@ fn inspect_concurrently<T, R>(
     });
 }
 
-fn mark_bare_repository(
-    repo: &gat_io::PreparedGitRepository,
+fn mark_prepared_repository(
+    repo: &Repository,
+    prepared: &gat_io::PreparedGitRepository,
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
-    let coverage = repo.visit_history_lock_files::<PeerMarkError>(selection, |file| {
+    let coverage = prepared.visit_history_lock_files::<PeerMarkError>(selection, |file| {
         mark_file(&mut keep, file);
         Ok(())
     })?;
+    mark_worktrees(repo, prepared.worktrees()?, &mut keep)?;
     Ok((keep, coverage.is_shallow()))
 }
 
@@ -371,9 +448,9 @@ fn mark_bare_repository(
 const REPOSITORY_CONCURRENCY: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4).unwrap();
 
 fn additional_repositories(
+    repo: &Repository,
     options: &GcOptions<'_>,
     keep: &mut HashSet<Oid>,
-    cancellation: &crate::TransferCancellation,
 ) -> Vec<GcRepositoryIssue> {
     let mut issues = Vec::new();
     let tips = HistorySelection::new(vec![HistoryRoot::Head], HistoryTraversal::Tips);
@@ -382,12 +459,12 @@ fn additional_repositories(
     let candidates = options
         .repositories
         .iter()
-        .take_while(|_| !cancellation.is_cancelled())
+        .take_while(|_| !repo.cancellation.is_cancelled())
         .filter(|location| seen.insert(location.as_location_str()));
     inspect_concurrently(
         candidates,
         REPOSITORY_CONCURRENCY,
-        |location| inspect_additional_repository(location, selection, cancellation),
+        |location| inspect_additional_repository(repo, location, selection),
         |index, result| match result {
             Ok(marked) => merge_keep_set(keep, marked),
             Err(issue) => issues.push((index, issue)),
@@ -409,7 +486,7 @@ fn compute_keep_set(
     if shallow && !options.dry_run && !options.unsafe_override {
         return Err(GcError::ShallowHistory { scope });
     }
-    let issues = additional_repositories(options, &mut keep, &repo.cancellation);
+    let issues = additional_repositories(repo, options, &mut keep);
     // Even an unsafe override must never sweep from an interrupted keep set.
     if repo.cancellation.is_cancelled() {
         return Err(GcError::Cancelled);
@@ -444,7 +521,9 @@ fn gc_local(
             let kind = if matches!(source, gat_io::CacheError::InUse { .. }) {
                 GcFailureKind::CacheInUse
             } else {
-                GcFailureKind::CacheLock
+                GcFailureKind::CacheLock(crate::repository_access::classify_cache_filesystem(
+                    &source,
+                ))
             };
             failure(kind, source)
         })?
@@ -464,11 +543,6 @@ fn gc_local(
         None,
     ));
     let decision = report.decision();
-    let failure_kind = if options.dry_run {
-        GcFailureKind::CachePreview
-    } else {
-        GcFailureKind::CacheSweep
-    };
     let stats = cache
         .sweep(claim.as_ref(), |oid| -> Result<CacheSweepDecision> {
             if repo.cancellation.is_cancelled() {
@@ -487,7 +561,15 @@ fn gc_local(
             }
             Ok(CacheSweepDecision::Delete)
         })
-        .map_err(|source| failure(failure_kind, source))??;
+        .map_err(|source| {
+            let kind = crate::repository_access::classify_io_kind(source.io_kind());
+            let kind = if options.dry_run {
+                GcFailureKind::CachePreview(kind)
+            } else {
+                GcFailureKind::CacheSweep(kind)
+            };
+            failure(kind, source)
+        })??;
     report.candidates = stats.deleted + stats.uncertain;
     Ok(report)
 }
@@ -534,9 +616,7 @@ fn visit_remote_oids(
                     .await
                     .map_err(local_remote_failure)?;
                 scan = returned;
-                let Some(batch) =
-                    batch.map_err(|source| failure(GcFailureKind::RemoteListing, source))?
-                else {
+                let Some(batch) = batch.map_err(listing_failure)? else {
                     return Ok(scan.into_abandoned_uploads());
                 };
                 for oid in batch {
@@ -548,13 +628,13 @@ fn visit_remote_oids(
             .cancellable(remote.enumerate_objects())
             .await
             .map_err(|()| GcError::Cancelled)?
-            .map_err(|source| failure(GcFailureKind::RemoteListing, source))?;
+            .map_err(listing_failure)?;
         while let Some(entry) = executor
             .cancellable(lister.next())
             .await
             .map_err(|()| GcError::Cancelled)?
         {
-            record(entry.map_err(|source| failure(GcFailureKind::RemoteListing, source))?);
+            record(entry.map_err(listing_failure)?);
         }
         Ok(gat_io::AbandonedUploads::default())
     })
@@ -627,16 +707,12 @@ fn delete_abandoned_uploads(
     uploads: gat_io::AbandonedUploads,
     confirmed: usize,
 ) -> Result<()> {
-    let kind = GcFailureKind::RemoteSweep {
-        confirmed,
-        unconfirmed_batch: false,
-    };
     let outcome = tokio::runtime::Handle::current()
         .block_on(executor.local_transfer(move || uploads.delete()))
-        .map_err(|error| sweep_task_failure(error, kind, confirmed))?;
-    outcome
-        .error
-        .map_or(Ok(()), |source| Err(failure(kind, source)))
+        .map_err(|error| sweep_task_failure(error, confirmed, false))?;
+    outcome.error.map_or(Ok(()), |source| {
+        Err(sweep_failure(source, confirmed, false))
+    })
 }
 
 /// Delete candidates from a completed inventory one backend batch at a time.
@@ -659,10 +735,6 @@ fn delete_remote_candidates(
             if executor.is_cancelled() {
                 return Err(GcError::RemoteSweepCancelled { confirmed });
             }
-            let uncertain = GcFailureKind::RemoteSweep {
-                confirmed,
-                unconfirmed_batch: true,
-            };
             if let Some(file_gc) = &file_gc {
                 let prepared = file_gc
                     .prepare_delete_batch(&mut candidates)
@@ -670,23 +742,17 @@ fn delete_remote_candidates(
                 let outcome = executor
                     .local_transfer(move || prepared.delete())
                     .await
-                    .map_err(|error| sweep_task_failure(error, uncertain, confirmed))?;
+                    .map_err(|error| sweep_task_failure(error, confirmed, true))?;
                 confirmed += outcome.confirmed;
                 progress.inc(outcome.confirmed as u64);
                 if let Some(source) = outcome.error {
-                    return Err(failure(
-                        GcFailureKind::RemoteSweep {
-                            confirmed,
-                            unconfirmed_batch: false,
-                        },
-                        source,
-                    ));
+                    return Err(sweep_failure(source, confirmed, false));
                 }
             } else {
                 let count = remote
                     .delete_batch(&mut candidates)
                     .await
-                    .map_err(|source| failure(uncertain, source))?;
+                    .map_err(|source| sweep_failure(source, confirmed, true))?;
                 confirmed += count;
                 progress.inc(count as u64);
             }
@@ -708,7 +774,13 @@ impl Repository {
         }
         .map_err(Box::new)?;
         if let Some(name) = options.remote {
-            gc_remote(self, &config, name, options, progress)
+            gc_remote(self, &config, name, options, progress).map_err(|error| match error {
+                GcError::Failure(failure) => GcError::Failure(GcFailure {
+                    remote: Some(name.clone()),
+                    ..failure
+                }),
+                error => error,
+            })
         } else {
             gc_local(self, &config, options, progress)
         }
@@ -732,6 +804,7 @@ pub mod test_support {
             GcFailureKind::RemoteSweep {
                 confirmed,
                 unconfirmed_batch,
+                class: gat_io::RemoteErrorClass::PermissionDenied,
             },
             source,
         )
@@ -836,7 +909,7 @@ mod tests {
                     record(oid(value));
                 }
                 Err(failure(
-                    GcFailureKind::RemoteListing,
+                    GcFailureKind::RemoteListing(RemoteErrorClass::Failed),
                     std::io::Error::other("listing failed"),
                 ))
             },
@@ -844,7 +917,10 @@ mod tests {
         let Err(GcError::Failure(error)) = result else {
             panic!("an incomplete inventory must not yield deletion candidates");
         };
-        assert_eq!(error.kind(), GcFailureKind::RemoteListing);
+        assert_eq!(
+            error.kind(),
+            GcFailureKind::RemoteListing(RemoteErrorClass::Failed)
+        );
     }
 
     #[test]
@@ -1092,7 +1168,8 @@ mod tests {
             error.kind(),
             GcFailureKind::RemoteSweep {
                 confirmed: 1,
-                unconfirmed_batch: false
+                unconfirmed_batch: false,
+                class: RemoteErrorClass::Failed,
             }
         );
         assert_eq!(progress.0.load(Ordering::Relaxed), 1);
@@ -1284,12 +1361,16 @@ mod tests {
         let cache = crate::test_support::cache_root(&repo);
         let lease = cache.lease().unwrap();
         gat_io::cache_lease_test_support::without_waiting(|| {
+            for (temporary, objects) in [(true, false), (false, true)] {
+                let error = repo
+                    .maintenance()
+                    .clean_cache(crate::CachePurge { temporary, objects })
+                    .unwrap_err();
+                assert_eq!(*error.kind(), crate::MaintenanceErrorKind::CacheInUse);
+            }
             let error = repo
                 .maintenance()
-                .clean_cache(crate::CachePurge {
-                    objects: true,
-                    ..crate::CachePurge::default()
-                })
+                .repair_cache(&ProgressHandle::default())
                 .unwrap_err();
             assert_eq!(*error.kind(), crate::MaintenanceErrorKind::CacheInUse);
             repo.maintenance()
@@ -1391,18 +1472,19 @@ mod tests {
 
     #[test]
     fn remote_clone_failure_retains_the_complete_io_source_chain() {
+        let current = crate::test_harness::test_repo();
         let missing = tempfile::tempdir().unwrap().path().join("missing.git");
         let location = GitLocationSpec::from_string(test_support_git::file_remote_url(&missing));
 
         let Err(issue) = inspect_additional_repository(
+            &crate::test_harness::repository(current.path()),
             &location,
             &HistorySelection::conservative_default(),
-            &crate::TransferCancellation::default(),
         ) else {
             panic!("missing remote clone should fail")
         };
 
-        assert_eq!(issue.kind(), GcRepositoryFailureKind::CloneFailed);
+        assert_eq!(issue.kind(), GcRepositoryFailureKind::Unavailable);
         let prepare = issue
             .source()
             .and_then(|source| source.downcast_ref::<gat_io::PrepareGitRepositoryError>())
@@ -1418,14 +1500,15 @@ mod tests {
 
     #[test]
     fn remote_repository_is_inspected_through_the_prepared_bare_owner() {
+        let current = crate::test_harness::test_repo();
         let source = crate::test_harness::test_repo();
         let location =
             GitLocationSpec::from_string(test_support_git::file_remote_url(source.path()));
 
         let keep = inspect_additional_repository(
+            &crate::test_harness::repository(current.path()),
             &location,
             &HistorySelection::conservative_default(),
-            &crate::TransferCancellation::default(),
         )
         .unwrap();
 

@@ -18,14 +18,15 @@ struct MovedRow {
 }
 
 pub(super) struct RepositoryMoveRows {
-    pub(super) src: GatPath,
-    pub(super) dst: GatPath,
+    src: GatPath,
+    dst: GatPath,
     moved: Vec<MovedRow>,
     touched: BTreeSet<LockShardId>,
 }
 
 impl RepositoryMoveRows {
-    pub(super) fn read(conn: &Connection, src: &GatPath, dst: &GatPath) -> Result<Self> {
+    /// The rows at or below `src`, or none if the lock tracks nothing there.
+    pub(super) fn read(conn: &Connection, src: &GatPath, dst: &GatPath) -> Result<Option<Self>> {
         let (lower, upper) = descendant_range(src.as_str());
         let mut statement = conn
             .prepare(
@@ -62,12 +63,13 @@ impl RepositoryMoveRows {
                 proof,
             });
         }
-        Ok(Self {
+        // Exactly the tracked rows have a shard.
+        Ok((!touched.is_empty()).then(|| Self {
             src: src.clone(),
             dst: dst.clone(),
             moved,
             touched,
-        })
+        }))
     }
 
     pub(super) fn source_paths(&self) -> impl Iterator<Item = &GatPath> {
@@ -77,18 +79,11 @@ impl RepositoryMoveRows {
             .map(|row| &row.path)
     }
 
-    pub(super) fn has_tracked_source(&self) -> bool {
-        self.source_paths().next().is_some()
-    }
-
     pub(super) fn apply(
         self,
         write: &DesiredStateWrite<'_>,
         levels: LockShardLevels,
     ) -> Result<BTreeSet<LockShardId>> {
-        if !self.has_tracked_source() {
-            return Ok(BTreeSet::new());
-        }
         let Self {
             src,
             dst,
@@ -183,7 +178,9 @@ mod tests {
         levels: LockShardLevels,
     ) -> Result<BTreeSet<LockShardId>> {
         store.desired_write(|write| {
-            RepositoryMoveRows::read(&write.tx, &path(src), &path(dst))?.apply(write, levels)
+            RepositoryMoveRows::read(&write.tx, &path(src), &path(dst))?
+                .expect("the source is tracked")
+                .apply(write, levels)
         })
     }
 
@@ -244,7 +241,7 @@ mod tests {
     }
 
     #[test]
-    fn untracked_source_observations_are_not_removed() {
+    fn an_untracked_source_has_no_rows_to_move() {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
@@ -254,9 +251,8 @@ mod tests {
             proof: Some(StatProof::for_test(42, -7, 123)),
         }];
         store.upsert_rows(&rows).unwrap();
-        let touched = move_rows(&mut store, "source", "target", LockShardLevels::FLAT).unwrap();
-        assert!(touched.is_empty());
-        assert_eq!(store.load_all_raw().unwrap(), rows);
+        let read = RepositoryMoveRows::read(&store.conn, &path("source"), &path("target"));
+        assert!(read.unwrap().is_none());
     }
 
     #[test]
@@ -325,11 +321,6 @@ mod tests {
                     "移動\u{1}先/sub/b",
                     "移動\u{1}先/sub/deep/c",
                 ],
-            ),
-            (
-                "missing",
-                "tree",
-                vec!["outside", "tree/a", "tree/sub/b", "tree/sub/deep/c"],
             ),
             (
                 "tree",

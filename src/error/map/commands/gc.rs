@@ -1,7 +1,7 @@
 //! `Failure` mapping for `gat_command::GcError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
-use super::super::remote::remote_open_diagnostic;
+use super::super::super::{Diagnostic, Failure};
+use super::super::remote::{remote_open_diagnostic, with_remote_cause};
 use crate::presentation::UserLine;
 use gat_command::{GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue};
 
@@ -13,7 +13,7 @@ use gat_command::{GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryI
 const fn repository_problem(kind: GcRepositoryFailureKind) -> &'static str {
     match kind {
         GcRepositoryFailureKind::InvalidLocation => "it is not a valid Git location",
-        GcRepositoryFailureKind::CloneFailed => "it could not be cloned",
+        GcRepositoryFailureKind::Unavailable => "it could not be opened or cloned",
         GcRepositoryFailureKind::ShallowHistory => {
             "its shallow history could not provide a complete keep set"
         }
@@ -51,6 +51,13 @@ impl From<GcError> for Failure {
         match err {
             GcError::Config(source) => (*source).into(),
             GcError::Snapshot(source) => source.into(),
+            GcError::WorktreeLock(error) => Self::from(*error.source).map_diagnostic(|diagnostic| {
+                diagnostic.with_detail(UserLine::compose([
+                    UserLine::authored("Found in the worktree "),
+                    UserLine::path(&error.root),
+                    UserLine::authored("."),
+                ]))
+            }),
             GcError::RemoteCatalog(source) => source.into(),
             GcError::History(source) => source.into(),
             GcError::Lock(source) => source.into(),
@@ -69,7 +76,6 @@ impl From<GcError> for Failure {
                 }
             },
             GcError::RemoteDeletionRequiresUnsafe { name } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "Deleting remote objects requires `--unsafe`",
                 )
                 .with_subject(UserLine::identifier(name.as_str()))
@@ -79,30 +85,32 @@ impl From<GcError> for Failure {
                 )),
             GcError::Failure(ref failure) => {
                 let diagnostic = match failure.kind() {
-                    GcFailureKind::CachePreview => Diagnostic::new(
-                        ErrorCode::CacheUnavailable,
+                    GcFailureKind::CachePreview(kind) => super::super::filesystem_diagnostic(
+                        kind,
                         "Could not inspect the local object cache during garbage collection",
                     ),
-                    GcFailureKind::CacheSweep => Diagnostic::new(
-                        ErrorCode::CacheUnavailable,
+                    GcFailureKind::CacheSweep(kind) => super::super::filesystem_diagnostic(
+                        kind,
                         "Could not update the local object cache during garbage collection",
                     ).with_detail(LOCAL_SWEEP_WARNING),
                     GcFailureKind::CacheInUse => super::super::cache_in_use_diagnostic(),
-                    GcFailureKind::CacheLock => Diagnostic::new(
-                        ErrorCode::CacheUnavailable,
+                    GcFailureKind::CacheLock(kind) => super::super::filesystem_diagnostic(
+                        kind,
                         "Could not lock the local object cache for garbage collection",
                     )
                     .with_detail("No cached objects were deleted.")
-                    .with_hint(super::super::problem::cache_write_hint(
-                        gat_engine::FilesystemFailureKind::Unavailable,
-                    )),
-                    GcFailureKind::RemoteListing => Diagnostic::new(
-                        ErrorCode::RemoteUnavailable,
-                        "Could not list remote objects during garbage collection",
+                    .with_hint(super::super::problem::cache_write_hint(kind)),
+                    GcFailureKind::RemoteListing(class) => with_remote_cause(
+                        Diagnostic::new(
+                            "Could not list remote objects during garbage collection",
+                        ),
+                        class,
                     ),
-                    GcFailureKind::RemoteSweep { confirmed, unconfirmed_batch } => Diagnostic::new(
-                        ErrorCode::RemoteUnavailable,
-                        "Could not finish deleting remote objects",
+                    GcFailureKind::RemoteSweep { confirmed, unconfirmed_batch, class } => with_remote_cause(
+                        Diagnostic::new(
+                            "Could not finish deleting remote objects",
+                        ),
+                        class,
                     )
                     .with_detail(confirmed_deletions(confirmed))
                     .with_detail(if unconfirmed_batch {
@@ -111,11 +119,13 @@ impl From<GcError> for Failure {
                         "Gat stopped at the first failed deletion. Later objects were left untouched."
                     }),
                 };
-                Self::new(diagnostic)
+                Self::new(match failure.remote() {
+                    Some(name) => diagnostic.with_subject(UserLine::identifier(name.as_str())),
+                    None => diagnostic,
+                })
             }
             GcError::IncompleteKeepSet { scope, ref issues } => {
                 let diagnostic = Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
                         UserLine::authored("Cannot delete objects from the "),
                         UserLine::authored(scope),
@@ -139,7 +149,6 @@ impl From<GcError> for Failure {
                 Self::new(diagnostic)
             }
             GcError::ShallowHistory { scope } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
                         UserLine::authored("Cannot delete objects from the "),
                         UserLine::authored(scope),
@@ -165,15 +174,40 @@ mod tests {
     use std::io;
 
     #[test]
+    fn a_malformed_lock_in_another_worktree_names_that_worktree() {
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("linked");
+        tmp.git(&["worktree", "add", "-q", linked.to_str().unwrap()]);
+        std::fs::write(linked.join("gat.lock"), "invalid\n").unwrap();
+        let repo = ::test_support::repository(tmp.path());
+        let error = repo
+            .garbage_collect(
+                &gat_engine::GcOptions {
+                    dry_run: true,
+                    unsafe_override: false,
+                    remote: None,
+                    repositories: &[],
+                    history: None,
+                },
+                &gat_core::progress::NoopProgress,
+            )
+            .unwrap_err();
+        let failure = Failure::from(error);
+        assert_eq!(failure.diagnostic().summary(), "gat.lock is corrupted");
+        assert!(failure.diagnostic().detail().unwrap().contains("linked"));
+    }
+
+    #[test]
     fn gc_identifies_unresolved_remote_and_revision_in_dry_runs() {
         use gat_core::history::{HistoryRequest, HistoryRoot, HistorySelection};
         let tmp = ::test_support::git_repo_with_initial_commit();
         let repo = ::test_support::repository(tmp.path());
-        for (remote, history, code, name) in [
+        for (remote, history, summary, name) in [
             (
                 Some("absent-remote".into()),
                 HistoryRequest::CommandDefault,
-                ErrorCode::RemoteNotFound,
+                "Unknown remote",
                 "absent-remote",
             ),
             (
@@ -182,7 +216,7 @@ mod tests {
                     vec![HistoryRoot::Revision("absent-revision".into())],
                     gat_core::history::HistoryTraversal::Ancestors { per_root: None },
                 )),
-                ErrorCode::InvalidArgumentValue,
+                "Could not resolve that revision",
                 "absent-revision",
             ),
         ] {
@@ -196,7 +230,7 @@ mod tests {
             let error =
                 gat_command::gc(&repo, request, &gat_core::progress::NoopProgress).unwrap_err();
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), code);
+            assert_eq!(failure.diagnostic().summary(), summary);
             assert_eq!(failure.diagnostic().subject(), Some(name));
             assert!(!failure.diagnostic().hints().is_empty());
         }
@@ -213,6 +247,7 @@ mod tests {
             let failure: Failure = error.into();
             let diagnostic = failure.diagnostic();
             let detail = diagnostic.detail().unwrap();
+            assert!(detail.contains("The remote denied access."));
             assert!(detail.contains("17 remote object deletions confirmed"));
             assert_eq!(
                 detail.contains("Additional deletions may have completed"),
@@ -228,6 +263,33 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_collection_of_a_remote_names_it() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let tmp = ::test_support::git_repo_with_initial_commit();
+        let repo = ::test_support::repository(tmp.path());
+        let storage = ::test_support::git_repo_with_initial_commit();
+        ::test_support::remote_add_with_default(&repo, "origin", storage.file_remote_url())
+            .unwrap();
+        // The directory that holds the objects cannot be listed.
+        std::fs::write(storage.path().join("blake3"), "").unwrap();
+        let request = gat_command::GcRequest {
+            dry_run: true,
+            unsafe_override: false,
+            remote: Some("origin".into()),
+            repositories: Vec::new(),
+            history: gat_core::history::HistoryRequest::CommandDefault,
+        };
+        let error = gat_command::gc(&repo, request, &gat_core::progress::NoopProgress).unwrap_err();
+        assert!(matches!(
+            &error,
+            GcError::Failure(failure)
+                if matches!(failure.kind(), GcFailureKind::RemoteListing(_))
+        ));
+        assert_eq!(Failure::from(error).diagnostic().subject(), Some("origin"));
+    }
+
+    #[test]
     fn only_a_destructive_local_sweep_warns_about_possible_deletions() {
         for (error, warning) in [
             (GcError::Cancelled, None),
@@ -235,7 +297,7 @@ mod tests {
         ] {
             let failure = Failure::from(error);
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
+            assert!(diagnostic.interrupted());
             assert_eq!(diagnostic.detail().as_deref(), warning);
         }
     }
@@ -244,7 +306,7 @@ mod tests {
     fn cancelled_remote_sweep_keeps_confirmed_deletions_and_interruption_status() {
         let failure = Failure::from(GcError::RemoteSweepCancelled { confirmed: 1 });
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
+        assert!(diagnostic.interrupted());
         assert_eq!(
             diagnostic.detail().unwrap(),
             "1 remote object deletion confirmed."

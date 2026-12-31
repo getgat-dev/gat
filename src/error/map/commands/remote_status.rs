@@ -14,8 +14,8 @@ impl From<RemoteStatusError> for Failure {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Failure;
     use crate::error::map::assert_sentinel_hidden;
-    use crate::error::{ErrorCode, Failure};
 
     const SENTINEL: &str = "SENTINEL-remote-status-technical";
 
@@ -35,22 +35,22 @@ mod tests {
         let cases = [
             (
                 RemoteStatusError::from(gat_engine::RepositoryError::CurrentDirectory(io())),
-                ErrorCode::FilesystemUnavailable,
+                "Gat could not determine the current directory",
             ),
             (
                 RemoteStatusError::from(gat_engine::RepoSnapshotError::from(state())),
-                ErrorCode::StateCorrupt,
+                "Gat's local state is corrupted",
             ),
             (
                 RemoteStatusError::from(gat_engine::RepositoryStateError::Open {
                     source: Box::new(state().into()),
                 }),
-                ErrorCode::StateCorrupt,
+                "Gat couldn't open this repository's local state",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }

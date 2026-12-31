@@ -120,13 +120,13 @@ tasks:
         done
 
   rust:msrv:
-    desc: Check and test the workspace with the minimum supported Rust version from Cargo.toml
+    desc: Build and test the workspace with the minimum supported Rust version from Cargo.toml
     vars:
       MSRV:
         sh: sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml
     cmds:
       - rustup toolchain install {{.MSRV}} --profile minimal --no-self-update
-      - cargo +{{.MSRV}} check --workspace --all-targets --all-features --locked
+      - cargo +{{.MSRV}} test --workspace --benches --no-run --all-features --locked
       - cargo +{{.MSRV}} test --workspace --all-features --locked
 
   coverage:

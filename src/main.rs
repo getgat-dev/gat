@@ -1,3 +1,8 @@
+#![deny(
+    clippy::print_stderr,
+    reason = "diagnostics go through the output renderer"
+)]
+
 mod process_interrupts;
 
 use clap::{CommandFactory, FromArgMatches};
@@ -9,18 +14,14 @@ use gat_engine::Invocation;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
-    // Output flushes stderr after each line. Batch its formatting fragments
-    // into the same write, including the status marker and column padding.
-    let mut stderr = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stderr()));
+    let mut stdout = output::StandardStream::new(std::io::stdout());
+    let mut stderr = output::StandardStream::new(std::io::stderr());
     // Records are data: they bypass the ANSI-stripping presentation stream.
     let mut records = std::io::stdout();
     let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
     let code = report(&mut output);
-    // `Output` flushed every completed rendering pass; bytes still buffered
-    // belong to a failed write, which dropping the buffer would retry.
-    drop(stdout.into_parts());
-    drop(stderr.into_parts());
+    stdout.abandon();
+    stderr.abandon();
     code
 }
 
@@ -156,7 +157,7 @@ fn run(
         let details: &[_] = match &result {
             Err(ProcessFailure::Command(failure)) => {
                 let diagnostic = failure.diagnostic();
-                if diagnostic.code() == gat::error::ErrorCode::Interrupted {
+                if diagnostic.interrupted() {
                     diagnostic.detail_lines()
                 } else {
                     let _ = error_output::render(output, diagnostic);

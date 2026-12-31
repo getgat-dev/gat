@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_engine::CompareError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use super::super::history;
 use gat_engine::{CompareError, CompareErrorKind};
 
@@ -8,22 +8,17 @@ impl From<CompareError> for Failure {
     fn from(err: CompareError) -> Self {
         match err.kind() {
             CompareErrorKind::Repository => Self::new(history::open_repository_diagnostic()),
-            CompareErrorKind::GitIndex => Self::new(Diagnostic::new(
-                ErrorCode::GitOperationFailed,
-                "Could not read the Git index",
-            )),
+            CompareErrorKind::GitIndex => {
+                Self::new(Diagnostic::new("Could not read the Git index"))
+            }
             CompareErrorKind::UnmergedIndex => Self::new(
-                Diagnostic::new(
-                    ErrorCode::Conflict,
-                    "gat.lock has unresolved merge conflicts",
-                )
-                .with_hint("Resolve the conflicts and stage the result in Git."),
+                Diagnostic::new("gat.lock has unresolved merge conflicts")
+                    .with_hint("Resolve the conflicts and stage the result in Git."),
             ),
             CompareErrorKind::Revision(revision) => {
                 Self::new(history::unresolved_revision_diagnostic(revision.as_str()))
             }
             CompareErrorKind::GitObject => Self::new(Diagnostic::new(
-                ErrorCode::GitOperationFailed,
                 "Could not read a committed gat.lock from Git",
             )),
             CompareErrorKind::InvalidSnapshot { label } => {
@@ -56,10 +51,6 @@ mod tests {
             )
             .expect_err("a directory without Git has no revisions");
         let failure = Failure::from(open);
-        assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::RepositoryUnavailable
-        );
         crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
 
         let repo = ::test_support::git_repo_with_initial_commit();
@@ -71,7 +62,6 @@ mod tests {
             .expect("an unknown revision does not resolve")
             .into();
         let failure = Failure::from(revision);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
         assert_eq!(
             failure.diagnostic().summary(),
             "Could not resolve that revision"
@@ -112,7 +102,6 @@ mod tests {
             .into();
         assert_eq!(error.kind(), &CompareErrorKind::UnmergedIndex);
         let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
         assert_eq!(
             failure.diagnostic().summary(),
             "gat.lock has unresolved merge conflicts"
@@ -140,7 +129,6 @@ mod tests {
             .into();
         assert_eq!(error.kind(), &CompareErrorKind::GitIndex);
         let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_eq!(
             failure.diagnostic().summary(),
             "Could not read the Git index"
@@ -178,7 +166,6 @@ mod tests {
         let error: CompareError = snapshot.read_lock().unwrap_err().into();
         assert_eq!(error.kind(), &CompareErrorKind::GitObject);
         let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_eq!(
             failure.diagnostic().summary(),
             "Could not read a committed gat.lock from Git"
@@ -224,7 +211,6 @@ mod tests {
                 error.kind()
             );
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
             assert_eq!(
                 failure.diagnostic().summary(),
                 "A persisted gat.lock is not valid"

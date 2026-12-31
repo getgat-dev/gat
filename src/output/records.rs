@@ -165,8 +165,9 @@ mod tests {
 
     #[test]
     fn raw_records_are_the_rows_of_a_canonical_lock() {
-        let mut lock = gat_core::lock::Lock::default();
-        lock.upsert_many(hostile_entries());
+        let lock = gat_core::lock::Lock {
+            entries: hostile_entries(),
+        };
         let mut header = Vec::new();
         gat_core::lock::encoding::write_header(&mut header).unwrap();
         let rows = rendered(RecordFormat::Raw, &lock.entries);

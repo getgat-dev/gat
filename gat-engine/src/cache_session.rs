@@ -148,13 +148,14 @@ impl CacheSession {
         cache_root: &CacheRoot,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
         state.prepare_materializations(
-            self.cache
-                .get_or_insert_with(|| cache_root.deferred_client()),
+            self.cache(cache_root),
             files,
             strategy,
+            is_cancelled,
             progress,
         )
     }
@@ -181,16 +182,17 @@ mod tests {
         let mut session = CacheSession::default();
         let before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
 
-        for _ in 0..5 {
-            session.cache(&cache_root);
-        }
+        let opens = || gat_io::cache_proof_test_support::snapshot().cache_db_opens - before;
+        let absent = Oid::from_bytes([1; 32]);
+        drop(session.prepare_verification(&cache_root, &[absent]));
+        assert_eq!(opens(), 0, "a lookup must not create the database");
 
-        let after = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
-        assert_eq!(
-            after - before,
-            1,
-            "one session must open cache.sqlite3 exactly once regardless of how many phases use it"
-        );
+        for content in [&b"first"[..], b"second"] {
+            let (_, receipt) = cache_root.writer().ingest(content).unwrap();
+            session.record_publications(&cache_root, &mut vec![receipt]);
+        }
+        drop(session.prepare_verification(&cache_root, &[absent]));
+        assert_eq!(opens(), 1);
     }
 }
 

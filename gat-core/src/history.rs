@@ -42,7 +42,8 @@ pub enum HistoryRoot {
     /// implementation.
     Tags,
     /// Every commit-bearing ref of any kind: branches, tags, and anything
-    /// else (e.g. notes/CI refs). A ref that *validly* resolves to a
+    /// else (e.g. notes/CI refs), plus what no ref reaches: the `HEAD` of
+    /// every worktree and the older stashes. A ref that *validly* resolves to a
     /// non-commit object is skipped, not an error -- unlike an explicit
     /// `Revision`, which stays strict on that point -- but a ref that *fails*
     /// to resolve/peel at all (dangling, corrupt, unreadable) makes
@@ -154,7 +155,7 @@ impl HistorySelection {
         }
     }
 
-    /// Every ref and its unbounded ancestry: the garbage-collection keep set
+    /// [`HistoryRoot::AllRefs`] and its unbounded ancestry: the garbage-collection keep set
     /// when the user selects no history, which must never miss a commit.
     #[must_use]
     pub fn conservative_default() -> Self {

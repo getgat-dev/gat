@@ -151,11 +151,6 @@ impl PreparedMaterialization {
         }
     }
 
-    #[must_use]
-    pub const fn reused(&self) -> bool {
-        matches!(self.preparation, Preparation::Reused)
-    }
-
     pub(super) const fn unchanged_desired(&self) -> bool {
         !matches!(self.preparation, Preparation::Changed | Preparation::New)
     }
@@ -412,10 +407,10 @@ impl<'repo> DesiredMutationSession<'repo> {
         src: &GatPath,
         dst: &GatPath,
     ) -> Result<Option<PreparedRepositoryMove<'session, 'repo>>, DesiredPublicationError> {
-        let movement = super::movement::RepositoryMoveRows::read(&self.store.conn, src, dst)?;
-        if !movement.has_tracked_source() {
+        let Some(movement) = super::movement::RepositoryMoveRows::read(&self.store.conn, src, dst)?
+        else {
             return Ok(None);
-        }
+        };
         let mut collisions = Vec::new();
         self.store
             .with_desired_rows(DesiredQuery::scope(dst), |rows| {
@@ -599,6 +594,11 @@ impl GitIgnoreState<'_> {
             .record_gitignore_output(fingerprint, count, update)
     }
 
+    /// How many paths `gat.lock` tracks.
+    pub fn desired_count(&self) -> Result<u64, StateStoreError> {
+        self.store.desired_total()
+    }
+
     /// See [`StateStore::walk_desired_paths`].
     pub fn walk_desired_paths<E>(
         &self,
@@ -662,7 +662,7 @@ impl<'repo> MountMutationSession<'repo> {
     }
 
     pub fn desired_count_subtree(&self, path: &GatPath) -> Result<u64, StateStoreError> {
-        self.store.desired_count(DesiredQuery::scope(path))
+        self.store.desired_count(path)
     }
 
     /// Look for files that survive removal of the old mount and would
@@ -850,7 +850,9 @@ mod tests {
                 .unwrap();
             // These sibling names sort between the file and its child.
             let mut entries = vec![prepared("a/child")];
-            entries.extend((0..crate::sql::sql_chunk_size(4)).map(|i| prepared(&format!("a-{i}"))));
+            entries.extend(
+                (0..crate::state::desired::BULK_ADD_ROWS).map(|i| prepared(&format!("a-{i}"))),
+            );
             entries.push(prepared("a"));
             assert!(conflict(session.publish_upserts(entries).unwrap_err()));
             assert!(!LockStore::repository_lock_present(&layout).unwrap());
@@ -917,6 +919,7 @@ mod tests {
                 &cache,
                 files.to_vec(),
                 |_| None,
+                &|| false,
                 &gat_core::progress::ProgressHandle::default(),
             )
     }
@@ -1038,6 +1041,7 @@ mod tests {
                                 }
                                 None
                             },
+                            &|| false,
                             &gat_core::progress::ProgressHandle::default(),
                         )
                         .unwrap();
@@ -1094,6 +1098,7 @@ mod tests {
                             }
                             None
                         },
+                        &|| false,
                         &gat_core::progress::ProgressHandle::default(),
                     )
             });
@@ -1443,6 +1448,7 @@ mod tests {
                 &cache,
                 vec![gp("looked-up"), gp("new"), gp("known"), gp("changed")],
                 |_| None,
+                &|| false,
                 &gat_core::progress::ProgressHandle::default(),
             )
             .unwrap();
@@ -2124,11 +2130,12 @@ mod tests {
     #[test]
     fn complete_publication_holds_the_repository_lock_through_mirror_update() {
         let (_temp, layout) = layout();
-        let mut lock = Lock::default();
-        lock.upsert_many([Entry {
-            path: gp("a.bin"),
-            oid: oid('a'),
-        }]);
+        let lock = Lock {
+            entries: vec![Entry {
+                path: gp("a.bin"),
+                oid: oid('a'),
+            }],
+        };
 
         let (holder_acquired_tx, holder_acquired_rx) = std::sync::mpsc::channel::<()>();
         let (release_holder_tx, release_holder_rx) = std::sync::mpsc::channel::<()>();
@@ -2227,6 +2234,7 @@ mod tests {
                     &CacheClient::open(temp.path().join("objects")),
                     vec![gp("tracked"), gp("new")],
                     |_| None,
+                    &|| false,
                     &gat_core::progress::ProgressHandle::default(),
                 )
                 .unwrap();
@@ -2248,13 +2256,14 @@ mod tests {
     #[test]
     fn sparse_upsert_queries_and_touches_only_the_affected_shards() {
         let (_temp, layout) = layout();
-        let mut lock = Lock::default();
-        for i in 0..200 {
-            lock.upsert_many([Entry {
-                path: gp(&format!("file-{i:04}.bin")),
-                oid: oid('a'),
-            }]);
-        }
+        let lock = Lock {
+            entries: (0..200)
+                .map(|i| Entry {
+                    path: gp(&format!("file-{i:04}.bin")),
+                    oid: oid('a'),
+                })
+                .collect(),
+        };
         let target = LockShardLevels::new(4).unwrap();
         StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
 
@@ -2306,13 +2315,14 @@ mod tests {
     #[test]
     fn flat_complete_publication_renders_hashes_and_publishes_once() {
         let (_temp, layout) = layout();
-        let mut lock = Lock::default();
-        for i in 0..16 {
-            lock.upsert_many([Entry {
-                path: gp(&format!("file-{i}.bin")),
-                oid: oid('a'),
-            }]);
-        }
+        let lock = Lock {
+            entries: (0..16)
+                .map(|i| Entry {
+                    path: gp(&format!("file-{i}.bin")),
+                    oid: oid('a'),
+                })
+                .collect(),
+        };
         let target = LockShardLevels::new(0).unwrap();
         StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
 
@@ -2337,13 +2347,14 @@ mod tests {
     #[test]
     fn sharded_complete_publication_buckets_renders_and_hashes_once() {
         let (_temp, layout) = layout();
-        let mut lock = Lock::default();
-        for i in 0..40 {
-            lock.upsert_many([Entry {
-                path: gp(&format!("file-{i:04}.bin")),
-                oid: oid('a'),
-            }]);
-        }
+        let lock = Lock {
+            entries: (0..40)
+                .map(|i| Entry {
+                    path: gp(&format!("file-{i:04}.bin")),
+                    oid: oid('a'),
+                })
+                .collect(),
+        };
         let target = LockShardLevels::new(2).unwrap();
         StateStore::publish_repository_for_test(&layout, &lock, target).unwrap();
         let bucket_count = (0..40)

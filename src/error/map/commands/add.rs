@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::AddError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::AddError;
 
@@ -8,7 +8,7 @@ impl From<AddError> for Failure {
     fn from(err: AddError) -> Self {
         match err {
             AddError::Snapshot(source) => (*source).into(),
-            AddError::AlreadyGitTracked { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is already tracked by Git")
+            AddError::AlreadyGitTracked { ref path } => Self::new(Diagnostic::new("This path is already tracked by Git")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::compose([
                         UserLine::authored("To stop tracking it in Git, run "),
@@ -18,7 +18,7 @@ impl From<AddError> for Failure {
                              path as one shell-quoted argument.",
                         ),
                     ]))),
-            AddError::IgnoredByGatignore { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
+            AddError::IgnoredByGatignore { ref path } => Self::new(Diagnostic::new("This path is ignored by .gatignore")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(
                         "Edit `.gatignore` or pass `--force` to track this path.",
@@ -27,13 +27,11 @@ impl From<AddError> for Failure {
             AddError::Path(source) => source.into(),
             AddError::Lexical(source) => source.into(),
             AddError::UnsupportedFileType { ref path } => Self::new(Diagnostic::new(
-                    ErrorCode::UnsupportedFileType,
                     "This file type is not supported",
                 )
                 .with_subject(UserLine::gat_path(path))
                 .with_hint("Gat tracks regular files and directories containing regular files.")),
             AddError::NoMatch { ref pattern } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "No files matched",
                 )
                 .with_subject(UserLine::identifier(pattern.as_str()))
@@ -75,7 +73,10 @@ mod tests {
             },
         ))
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat couldn't reconcile .gitignore"
+        );
         assert!(
             failure
                 .diagnostic()

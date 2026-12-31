@@ -39,7 +39,7 @@ pub use integration::{
 pub use location::{
     CloneHistory, GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind,
     GitProject, GitProjectError, PrepareGitRepositoryError, PreparedGitRepository, parse_location,
-    prepare_bare_repository, prepare_git_repository,
+    prepare_git_repository,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
@@ -157,6 +157,16 @@ impl GitReader {
         let before = trees.at_rev(from)?;
         let after = trees.at_rev(to)?;
         Ok((before, after))
+    }
+
+    /// The directories of the repository's other worktrees, main and linked.
+    /// A registered worktree whose directory is gone is left out.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GitHistoryError`] when a worktree registration cannot be read.
+    pub fn other_worktrees(&self) -> Result<Vec<PathBuf>, GitHistoryError> {
+        history::other_worktrees(&self.repo, &self.root)
     }
 
     /// Lend each validated lock file or shard reachable from the selected commits.

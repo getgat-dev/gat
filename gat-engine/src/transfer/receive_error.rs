@@ -3,15 +3,15 @@
 
 use super::receive::{ReceiveObject, WorkerError};
 use super::{
-    ReceiveRemoteFailureKind, TransferCacheError, TransferCacheOperation, TransferRoute,
-    diagnostic_remote, remote_context,
+    TransferCacheError, TransferCacheOperation, TransferRoute, diagnostic_remote, remote_context,
+    remote_io_class,
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_session::{OpenError, RemoteSessionError};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::CacheError;
+use gat_io::{CacheError, RemoteErrorClass};
 use std::error::Error;
 use std::sync::Arc;
 
@@ -27,7 +27,7 @@ pub enum ReceiveError {
         source: RemoteSessionError,
     },
     RemoteRead {
-        kind: ReceiveRemoteFailureKind,
+        kind: RemoteErrorClass,
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
@@ -56,6 +56,17 @@ impl ReceiveError {
             Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
             Self::Identity(_) | Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
         }
+    }
+
+    /// Whether the remote was read and does not hold the object.
+    pub(super) const fn is_absent_object(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteRead {
+                kind: RemoteErrorClass::NotFound,
+                ..
+            }
+        )
     }
 
     /// A failure to open the remote `object` is routed to.
@@ -110,14 +121,11 @@ impl ReceiveError {
         };
         match source {
             WorkerError::Cancelled => Self::Cancelled,
-            WorkerError::Remote(source) => remote_read(
-                ReceiveRemoteFailureKind::from_remote(&source),
-                Box::new(source),
-            ),
+            WorkerError::Remote(source) => remote_read(source.class(), Box::new(source)),
             // Reading a file remote's source file is a remote read even though
             // the cache ingest performs it.
             WorkerError::Cache(CacheError::SourceUnreadable { source }) => remote_read(
-                ReceiveRemoteFailureKind::from_io(source.kind()),
+                remote_io_class(source.kind()),
                 Box::new(CacheError::SourceUnreadable { source }),
             ),
             WorkerError::Cache(source) => {

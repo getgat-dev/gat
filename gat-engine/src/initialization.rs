@@ -23,26 +23,6 @@ pub enum HookInstallation {
     Foreign { path: PathBuf },
 }
 
-/// A resolved cache location retained as a typed engine result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedCacheLocation(PathBuf);
-
-impl ResolvedCacheLocation {
-    pub(crate) const fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-
-    /// The resolved host path for user-facing command output.
-    ///
-    /// Operational cache access remains inside the engine and I/O layers;
-    /// this accessor exists only because `gat init` and `gat config get
-    /// cache.location` deliberately display the resolved location.
-    #[must_use]
-    pub fn display_path(&self) -> &Path {
-        &self.0
-    }
-}
-
 /// Semantic initialization failure with its required diagnostic context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitializationErrorKind<'a> {
@@ -282,13 +262,6 @@ impl InitializationService<'_> {
     pub fn create_gatignore_if_absent(&self, contents: &str) -> Result<bool, InitializationError> {
         gat_io::GatIgnore::create_if_absent(self.repo.layout(), contents)
             .map_err(|source| InitializationError(InitializationFailure::GatIgnoreScaffold(source)))
-    }
-
-    pub fn initialize_cache(&self) -> Result<ResolvedCacheLocation, crate::RepositoryError> {
-        let root = self.repo.resolved_cache_root()?;
-        Ok(ResolvedCacheLocation::new(
-            root.display_path().to_path_buf(),
-        ))
     }
 }
 

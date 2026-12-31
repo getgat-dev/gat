@@ -61,11 +61,7 @@ fn local_storage_writers_ignore_their_first_files_without_a_managed_rule() {
                     .ingest(&b"content"[..])
                     .unwrap();
             }
-            "cache-repair" => layout
-                .resolve_cache_root(None)
-                .maintenance()
-                .rebuild_database()
-                .unwrap(),
+            "cache-repair" => rebuild_cache_database(&layout),
             "state-repair" => gat_io::rebuild_atomically(&layout).unwrap(),
             "cache-sweep" => {
                 seed_unprotected_cache_object(temp.path());
@@ -78,11 +74,13 @@ fn local_storage_writers_ignore_their_first_files_without_a_managed_rule() {
                     })
                     .unwrap()
                     .unwrap();
-                assert!(temp.path().join(".gat/objects/cache.sqlite3").is_file());
             }
             "cache-proof" => {
-                std::fs::create_dir_all(temp.path().join(".gat/objects")).unwrap();
-                let _client = layout.resolve_cache_root(None).open_client();
+                seed_unprotected_cache_object(temp.path());
+                let client = layout.resolve_cache_root(None).open_client();
+                let oid = Oid::from_hex(&"aa".repeat(32)).unwrap();
+                let completed = client.prepare_verification(&[oid]).verify(|| false);
+                client.commit_verified_objects(completed.unwrap()).unwrap();
                 assert!(temp.path().join(".gat/objects/cache.sqlite3").is_file());
             }
             _ => unreachable!(),
@@ -216,81 +214,79 @@ fn cache_sweep_prepares_only_existing_storage_and_never_writes_in_dry_run() {
     assert!(!temp.path().join(".gat/objects/cache.sqlite3").exists());
 }
 
-#[test]
-fn database_readers_fail_before_creating_sidecars_when_protection_is_invalid() {
-    let temp = repository();
-    let initial = layout(temp.path());
-    drop(gat_io::StateStore::open(&initial).unwrap());
-    initial
-        .resolve_cache_root(None)
-        .maintenance()
-        .rebuild_database()
-        .unwrap();
-    let ignore = temp.path().join(".gat/.gitignore");
-    std::fs::write(&ignore, b"!keep\n").unwrap();
-    let layout = layout(temp.path());
-    assert!(gat_io::inspect_database(&layout).is_err());
-    assert!(
-        layout
-            .resolve_cache_root(None)
-            .maintenance()
-            .inspect_database()
-            .is_err()
-    );
-    for database in ["state/state.sqlite3", "objects/cache.sqlite3"] {
-        for suffix in ["-wal", "-shm"] {
-            assert!(
-                !temp
-                    .path()
-                    .join(".gat")
-                    .join(format!("{database}{suffix}"))
-                    .exists()
-            );
-        }
-    }
-    assert_eq!(std::fs::read(ignore).unwrap(), b"!keep\n");
+fn rebuild_cache_database(layout: &gat_io::RepositoryLayout) {
+    let cache = layout.resolve_cache_root(None);
+    drop(cache.lease().unwrap());
+    let claim = cache.claim().unwrap().unwrap();
+    cache.maintenance().rebuild_database(&claim).unwrap();
 }
 
+/// Every file below `.gat` with its content.
+fn stored_files(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    let mut files = Vec::new();
+    let mut directories = vec![root.join(".gat")];
+    while let Some(directory) = directories.pop() {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                directories.push(path);
+            } else {
+                files.push((path.clone(), std::fs::read(path).unwrap()));
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+/// Neither missing nor invalid protection matters to a reader that creates
+/// nothing for Git to pick up.
 #[test]
-fn existing_database_readers_protect_sqlite_sidecars_before_opening() {
-    for reader in ["state-health", "cache-health"] {
+fn database_inspection_changes_no_file() {
+    for protection in [None, Some(&b"!keep\n"[..])] {
         let temp = repository();
         let initial = layout(temp.path());
         drop(gat_io::StateStore::open(&initial).unwrap());
-        initial
-            .resolve_cache_root(None)
-            .maintenance()
-            .rebuild_database()
-            .unwrap();
-        // Model existing storage that lacks the self-ignore file.
-        std::fs::remove_file(temp.path().join(".gat/.gitignore")).unwrap();
-        let layout = layout(temp.path());
-        match reader {
-            "state-health" => assert!(matches!(
-                gat_io::inspect_database(&layout).unwrap(),
-                gat_io::StateDatabaseHealth::Healthy { .. }
-            )),
-            "cache-health" => assert!(matches!(
-                layout
-                    .resolve_cache_root(None)
-                    .maintenance()
-                    .inspect_database()
-                    .unwrap(),
-                gat_io::CacheDatabaseHealth::Healthy
-            )),
-            _ => unreachable!(),
+        rebuild_cache_database(&initial);
+        let ignore = temp.path().join(".gat/.gitignore");
+        match protection {
+            None => std::fs::remove_file(&ignore).unwrap(),
+            Some(content) => std::fs::write(&ignore, content).unwrap(),
         }
-        assert_eq!(
-            std::fs::read(temp.path().join(".gat/.gitignore")).unwrap(),
-            b"*\n",
-            "{reader}"
-        );
-        let status = test_support_git::run_git(
-            temp.path(),
-            &["status", "--porcelain", "--untracked-files=all"],
-        );
-        assert!(status.stdout.is_empty(), "{reader}");
+        let before = stored_files(temp.path());
+        let layout = layout(temp.path());
+        assert!(matches!(
+            gat_io::inspect_database(&layout).unwrap(),
+            gat_io::StateDatabaseHealth::Healthy { .. }
+        ));
+        assert!(matches!(
+            layout
+                .resolve_cache_root(None)
+                .maintenance()
+                .inspect_database()
+                .unwrap(),
+            gat_io::CacheDatabaseHealth::Healthy
+        ));
+        assert_eq!(stored_files(temp.path()), before);
     }
+}
+
+#[test]
+fn state_repair_protects_sqlite_sidecars_before_opening() {
+    let temp = repository();
+    drop(gat_io::StateStore::open(&layout(temp.path())).unwrap());
+    let ignore = temp.path().join(".gat/.gitignore");
+    std::fs::write(&ignore, b"!keep\n").unwrap();
+    let before = stored_files(temp.path());
+    assert!(gat_io::inspect_database_for_repair(&layout(temp.path())).is_err());
+    assert_eq!(stored_files(temp.path()), before);
+
+    std::fs::remove_file(&ignore).unwrap();
+    assert!(matches!(
+        gat_io::inspect_database_for_repair(&layout(temp.path())).unwrap(),
+        gat_io::StateDatabaseHealth::Healthy { .. }
+    ));
+    assert_eq!(std::fs::read(ignore).unwrap(), b"*\n");
 }
 
 #[test]

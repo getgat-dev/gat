@@ -130,7 +130,7 @@ fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
     // Discovery rechecks the live path after scanning for pending reshapes.
     // A preliminary existence check could mistake the gap between renames
     // for an empty lock if the writer finishes and cleans up its record.
-    let (levels, lock) = match super::persistence::read_with_levels(root) {
+    let lock = match super::persistence::read(root) {
         Ok(read) => read,
         Err(error) => {
             if !super::persistence::is_present(&root.join("gat.lock"))? {
@@ -143,7 +143,7 @@ fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
             return Ok((LiveLockState::Invalid { reason }, None));
         }
     };
-    let state = match levels {
+    let state = match lock.shard_levels() {
         Some(shard_levels) => LiveLockState::Valid {
             shard_levels,
             entries: lock.len(),

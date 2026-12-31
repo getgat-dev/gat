@@ -94,11 +94,11 @@ use std::path::Path;
 
 // Keep both constraints indexable when the range has an upper bound.
 macro_rules! ordered_range_sql {
-    ($columns:literal $(, $predicate:literal)?) => {
+    ($source:literal, $columns:literal $(, $predicate:literal)?) => {
         (
-            concat!("SELECT ",$columns," FROM state WHERE path >= ?1",
+            concat!("SELECT ",$columns," FROM ",$source," WHERE path >= ?1",
                     $(" AND ", $predicate,)? " ORDER BY path"),
-            concat!("SELECT ",$columns," FROM state WHERE path >= ?1 AND path < ?2",
+            concat!("SELECT ",$columns," FROM ",$source," WHERE path >= ?1 AND path < ?2",
                     $(" AND ", $predicate,)? " ORDER BY path"),
         )
     };
@@ -124,7 +124,7 @@ use self::error::{Result, StateResultExt};
 pub use self::error::{StateSqlError, StateSqlErrorKind, StateStoreError};
 pub use self::maintenance::{
     StateDatabaseHealth, StateMaintenanceError, count_stale_sidecars, inspect_database,
-    rebuild_atomically, remove_stale_sidecars,
+    inspect_database_for_repair, rebuild_atomically, remove_stale_sidecars,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::maintenance::{
@@ -574,11 +574,9 @@ fn load_materialized_rows<P: rusqlite::Params>(
     Ok(entries)
 }
 
-/// One explicit desired-state write transaction, used by sharded `gat rm` and
-/// `gat mv` to keep `SQLite`'s desired mirror and the touched on-disk shard files
-/// in lockstep: mutate/query the desired rows, publish exactly the touched
-/// shard files from that post-mutation view, then commit the mirror/catalog
-/// only if the filesystem publish succeeded.
+/// One explicit desired-state write transaction. A refresh mirrors lock files
+/// that already exist. Every other writer stages its rows, publishes the lock
+/// files from that view, and commits only if the publication succeeded.
 pub(crate) struct DesiredStateWrite<'a> {
     tx: rusqlite::Transaction<'a>,
 }
@@ -727,13 +725,9 @@ impl StateStore {
     /// database. Only a store from [`Self::open_if_exists`] can answer no.
     #[must_use]
     pub fn is_unchanged(&self) -> bool {
-        self.unlocked.as_ref().is_none_or(|(path, opened)| {
-            std::fs::metadata(path)
-                .ok()
-                .as_ref()
-                .and_then(crate::file_state::stat_proof_from_metadata)
-                .is_some_and(|now| now.matches(opened))
-        })
+        self.unlocked
+            .as_ref()
+            .is_none_or(|(path, opened)| crate::sql::is_unchanged(path, opened))
     }
 
     /// Pin an existing, read-only ledger to the generation visible under the
@@ -975,7 +969,7 @@ mod tests {
         }];
         std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
         let root = repo.resolve_cache_root(None);
-        let batch = root.deferred_client().repair_files(
+        let batch = root.open_client().repair_files(
             repo.worktree_client().source(),
             &[&entries.each_ref().map(Entry::as_borrowed)],
             Some(&store),
@@ -1091,8 +1085,7 @@ mod tests {
         entries: Vec<Entry>,
         levels: LockShardLevels,
     ) {
-        let mut lock = Lock::default();
-        lock.upsert_many(entries);
+        let lock = Lock { entries };
         let evidence =
             crate::lock::LockStore::publish_complete_with_evidence(repo, &lock, levels).unwrap();
         store.apply_full_lock_evidence(evidence).unwrap();
@@ -2316,7 +2309,7 @@ mod tests {
         // (empty) state.
         assert_eq!(empty, CanonicalDesiredIdentity::empty());
 
-        let stat = Some(crate::file_state::StatProof::for_test(10, 1, 0));
+        let stat = crate::file_state::StatProof::for_test(10, 1, 0);
         store
             .apply_shard_refresh(
                 RefreshScope::Incremental,
@@ -2325,7 +2318,7 @@ mod tests {
                         shard_id: sid("gat.lock/aa.tsv"),
                         prior_identity: None,
                         identity: ShardContentIdentity::from_bytes([1u8; 32]),
-                        proof: stat,
+                        proof: Some(stat),
                     },
                     entries: fixture_rows(vec![entry("a.bin", 1, 1)]),
                 }],
@@ -2357,7 +2350,7 @@ mod tests {
                         shard_id: sid("gat.lock/aa.tsv"),
                         prior_identity: Some(ShardContentIdentity::from_bytes([1u8; 32])),
                         identity: ShardContentIdentity::from_bytes([2u8; 32]),
-                        proof: stat,
+                        proof: Some(stat),
                     },
                     entries: fixture_rows(vec![entry("a.bin", 2, 1)]),
                 }],
@@ -2397,7 +2390,7 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
+        let stat = crate::file_state::StatProof::for_test(1, 1, 0);
 
         // Seed three shards.
         let seed: Vec<ChangedShard<'_>> = (0..3u8)
@@ -2406,7 +2399,7 @@ mod tests {
                     shard_id: nsid(u32::from(i)),
                     prior_identity: None,
                     identity: ShardContentIdentity::from_bytes([i; 32]),
-                    proof: stat,
+                    proof: Some(stat),
                 },
                 entries: fixture_rows(vec![entry(&format!("path-{i}.bin"), i, u64::from(i))]),
             })
@@ -2424,7 +2417,7 @@ mod tests {
                     shard_id: nsid(0),
                     prior_identity: Some(ShardContentIdentity::from_bytes([0u8; 32])),
                     identity: ShardContentIdentity::from_bytes([9u8; 32]),
-                    proof: stat,
+                    proof: Some(stat),
                 },
                 entries: fixture_rows(vec![entry("path-0.bin", 9, 0)]),
             },
@@ -2433,7 +2426,7 @@ mod tests {
                     shard_id: nsid(3),
                     prior_identity: None,
                     identity: ShardContentIdentity::from_bytes([3u8; 32]),
-                    proof: stat,
+                    proof: Some(stat),
                 },
                 entries: fixture_rows(vec![entry("path-3.bin", 3, 3)]),
             },
@@ -2454,11 +2447,11 @@ mod tests {
 
         let persisted = store.desired_identity().unwrap();
         let final_catalog = store.all_shard_identities().unwrap();
-        let from_scratch = crate::lock::desired_identity_from_shards(
-            final_catalog
-                .iter()
-                .map(|(id, stored)| (*id, &stored.identity)),
-        );
+        let from_scratch = final_catalog
+            .iter()
+            .fold(CanonicalDesiredIdentity::empty(), |all, (id, stored)| {
+                all.toggle_shard(*id, &stored.identity)
+            });
         assert_eq!(persisted, from_scratch);
     }
 

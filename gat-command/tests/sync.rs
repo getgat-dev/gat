@@ -11,7 +11,7 @@ fn dry_run_stays_desired_free_and_does_not_create_state() {
     let outcome = gat_command::sync(
         &repo,
         SyncRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             force: false,
             dry_run: true,
             trust_state: false,

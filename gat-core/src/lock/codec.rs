@@ -406,12 +406,8 @@ impl Lock {
         })
     }
 
-    /// Insert or update one row in place. Use [`Lock::upsert_many`] for a
-    /// batch: each call scans every entry.
-    ///
-    /// Paths are expected to be unique, as [`Lock::validated_entries`]
-    /// requires. If the lock nevertheless holds duplicates, the first row for
-    /// `path` is updated, just as [`Lock::upsert_many`] does.
+    /// Insert or update one row of a fixture in place, scanning every entry.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert(&mut self, path: crate::lexical_path::GatPath, oid: crate::oid::Oid) {
         match self.entries.iter_mut().find(|e| e.path == path) {
             Some(e) => {
@@ -419,56 +415,6 @@ impl Lock {
             }
             None => self.entries.push(Entry { path, oid }),
         }
-    }
-
-    /// Insert or update rows in input order, each exactly as
-    /// [`Lock::upsert`] would (including which row a duplicate path
-    /// updates). Temporary storage is proportional to the batch size,
-    /// independent of the number of paths already tracked.
-    pub fn upsert_many(&mut self, new_entries: impl IntoIterator<Item = Entry>) {
-        use std::collections::{HashMap, hash_map::Entry as Slot};
-
-        let mut batch: Vec<_> = new_entries.into_iter().collect();
-        if batch.len() <= 1 {
-            if let Some(entry) = batch.pop() {
-                self.upsert(entry.path, entry.oid);
-            }
-            return;
-        }
-
-        // Borrow keys from the batch. The first occurrence determines insertion
-        // order, but the last occurrence supplies the value.
-        let mut append = vec![true; batch.len()];
-        let mut pending = HashMap::with_capacity(batch.len());
-        for (entry, keep) in batch.iter_mut().zip(&mut append) {
-            match pending.entry(&entry.path) {
-                Slot::Vacant(slot) => {
-                    slot.insert((&mut entry.oid, keep));
-                }
-                Slot::Occupied(mut slot) => {
-                    *slot.get_mut().0 = entry.oid;
-                    *keep = false;
-                }
-            }
-        }
-        for existing in &mut self.entries {
-            if let Some((oid, keep)) = pending.remove(&existing.path) {
-                existing.oid = *oid;
-                *keep = false;
-                if pending.is_empty() {
-                    return;
-                }
-            }
-        }
-        let additions = pending.len();
-        drop(pending);
-        self.entries.reserve(additions);
-        self.entries.extend(
-            batch
-                .into_iter()
-                .zip(append)
-                .filter_map(|(entry, keep)| keep.then_some(entry)),
-        );
     }
 }
 
@@ -521,21 +467,5 @@ mod tests {
             path: crate::lexical_path::GatPath::parse_canonical(path).unwrap(),
             oid: crate::oid::Oid::from_bytes([byte; 32]),
         }
-    }
-
-    #[test]
-    fn single_and_batched_upserts_update_the_same_duplicate_row() {
-        let duplicated = Lock {
-            entries: vec![entry("a.bin", 1), entry("b.bin", 2), entry("a.bin", 3)],
-        };
-        let mut single = duplicated.clone();
-        single.upsert_many([entry("a.bin", 9)]);
-        let mut batched = duplicated;
-        batched.upsert_many([entry("a.bin", 9), entry("c.bin", 4)]);
-
-        assert_eq!(single.entries[0], entry("a.bin", 9));
-        assert_eq!(single.entries[2], entry("a.bin", 3));
-        assert_eq!(batched.entries[..3], single.entries[..]);
-        assert_eq!(batched.entries[3], entry("c.bin", 4));
     }
 }

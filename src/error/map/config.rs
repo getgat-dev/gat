@@ -1,17 +1,17 @@
 //! `Failure` mapping for configuration errors.
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::config_keys::{ConfigFieldSpec, ConfigPath, ConfigValueSpec, SettingKey};
 
 pub(super) fn reserved_route_name() -> Diagnostic {
-    Diagnostic::new(ErrorCode::InvalidConfig, "Reserved route name")
+    Diagnostic::new("Reserved route name")
         .with_subject("*")
         .with_detail("Gat uses `*` for the default remote.")
 }
 
 pub(super) fn unknown_selection(name: &str) -> Diagnostic {
-    Diagnostic::new(ErrorCode::InvalidConfig, "Unknown selection")
+    Diagnostic::new("Unknown selection")
         .with_subject(UserLine::identifier(name))
         .with_hint(UserLine::run_hint(
             "gat selection list -o",
@@ -27,7 +27,7 @@ pub(super) fn overlapping_mounts(
     other_name: &str,
     other_target: &str,
 ) -> Diagnostic {
-    let diagnostic = Diagnostic::new(ErrorCode::InvalidConfig, "Mount targets overlap")
+    let diagnostic = Diagnostic::new("Mount targets overlap")
         .with_detail(UserLine::compose([
             UserLine::authored("Target "),
             UserLine::path_text(target).inline(),
@@ -57,16 +57,15 @@ pub(super) fn configuration_diagnostic(
 ) -> Diagnostic {
     use gat_engine::{ConfigAccessFailureKind, ConfigLoadCause};
     match kind {
-        ConfigAccessFailureKind::Invalid => Diagnostic::new(ErrorCode::InvalidConfig, summary)
+        ConfigAccessFailureKind::Invalid => Diagnostic::new(summary)
             .with_hint("Check the global, project and local `gat.yaml` files for conflicting definitions or missing references."),
         ConfigAccessFailureKind::Filesystem(kind) => {
-            Diagnostic::new(super::filesystem_code(*kind), summary)
+            super::filesystem_diagnostic(*kind, summary)
         }
         ConfigAccessFailureKind::Load(failure) => {
             let diagnostic = match &failure.cause {
                 ConfigLoadCause::Unreadable(kind) => {
-                    Diagnostic::new(super::filesystem_code(*kind), summary)
-                        .with_detail(unreadable_detail(*kind))
+                    super::filesystem_diagnostic(*kind, summary)
                         .with_hint("Check that the file exists and is readable.")
                 }
                 ConfigLoadCause::Invalid { problem, location } => {
@@ -78,18 +77,6 @@ pub(super) fn configuration_diagnostic(
     }
 }
 
-const fn unreadable_detail(kind: gat_engine::FilesystemFailureKind) -> &'static str {
-    match kind {
-        gat_engine::FilesystemFailureKind::PermissionDenied => {
-            "Could not read the file: permission denied."
-        }
-        gat_engine::FilesystemFailureKind::StorageExhausted => {
-            "Could not read the file: the storage device is full."
-        }
-        gat_engine::FilesystemFailureKind::Unavailable => "Could not read the file.",
-    }
-}
-
 fn document_problem_diagnostic(
     problem: &gat_core::config::ConfigDocumentProblem,
     location: Option<gat_core::config::ConfigDocumentLocation>,
@@ -97,17 +84,15 @@ fn document_problem_diagnostic(
 ) -> Diagnostic {
     use gat_core::config::ConfigDocumentProblem;
     let invalid = |detail: UserLine| {
-        Diagnostic::new(ErrorCode::InvalidConfig, summary.clone())
+        Diagnostic::new(summary.clone())
             .with_detail(detail)
             .with_hint(CONFIGURATION_REFERENCE_HINT)
     };
     let at = || located(location);
     match problem {
-        ConfigDocumentProblem::InvalidUtf8 => {
-            Diagnostic::new(ErrorCode::InvalidConfig, summary.clone())
-                .with_detail("The file is not valid UTF-8 text.")
-                .with_hint("Save the file with UTF-8 encoding.")
-        }
+        ConfigDocumentProblem::InvalidUtf8 => Diagnostic::new(summary.clone())
+            .with_detail("The file is not valid UTF-8 text.")
+            .with_hint("Save the file with UTF-8 encoding."),
         ConfigDocumentProblem::InvalidYaml => invalid(UserLine::compose([
             UserLine::authored("Invalid YAML syntax"),
             at(),
@@ -165,7 +150,7 @@ fn document_problem_diagnostic(
             ))
         }
         ConfigDocumentProblem::UnsupportedVersion { found, expected } => {
-            Diagnostic::new(ErrorCode::UnsupportedConfigVersion, summary.clone())
+            Diagnostic::new(summary.clone())
                 .with_detail(UserLine::compose([
                     UserLine::authored("Found configuration version "),
                     UserLine::number(i64::from(*found)),
@@ -303,12 +288,9 @@ impl From<gat_core::config::ConfigError> for Failure {
         use gat_core::config::ConfigError as DomainError;
         match &err {
             DomainError::InvalidSettingValue { key, reason } => Self::new(
-                Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
-                    "Invalid value for this setting",
-                )
-                .with_subject(UserLine::config_key(key.as_str()))
-                .with_detail(setting_reason(*key, *reason)),
+                Diagnostic::new("Invalid value for this setting")
+                    .with_subject(UserLine::config_key(key.as_str()))
+                    .with_detail(setting_reason(*key, *reason)),
             ),
             DomainError::ReservedRouteName => Self::new(
                 reserved_route_name().with_hint("Rename or remove this route from gat.yaml."),
@@ -348,10 +330,7 @@ impl From<gat_core::config::ConfigError> for Failure {
                         pattern,
                     ),
                 };
-                Self::new(
-                    Diagnostic::new(ErrorCode::InvalidArgumentValue, message)
-                        .with_subject(UserLine::identifier(pattern)),
-                )
+                Self::new(Diagnostic::new(message).with_subject(UserLine::identifier(pattern)))
             }
             DomainError::InvalidMountGlobPattern {
                 name,
@@ -361,14 +340,11 @@ impl From<gat_core::config::ConfigError> for Failure {
             } => {
                 let field = *field;
                 Self::new(
-                    Diagnostic::new(
-                        ErrorCode::InvalidArgumentValue,
-                        UserLine::compose([
-                            UserLine::authored("This mount has an invalid "),
-                            UserLine::authored(field),
-                            UserLine::authored(" pattern"),
-                        ]),
-                    )
+                    Diagnostic::new(UserLine::compose([
+                        UserLine::authored("This mount has an invalid "),
+                        UserLine::authored(field),
+                        UserLine::authored(" pattern"),
+                    ]))
                     .with_subject(named_value(name, pattern)),
                 )
             }
@@ -409,21 +385,20 @@ impl From<gat_engine::InvocationInputError> for Failure {
     fn from(error: gat_engine::InvocationInputError) -> Self {
         use gat_engine::{InputValueReason, InvocationInputError};
         Self::new(match error {
-            InvocationInputError::Setting { key, reason } => Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "Invalid environment setting",
-            )
-            .with_subject(UserLine::identifier(&key.environment_name()))
-            .with_detail(match reason {
-                InputValueReason::NonUnicode => {
-                    UserLine::authored("This setting requires Unicode text.")
-                }
-                InputValueReason::InvalidJsonList => {
-                    UserLine::authored("Supply a JSON array of strings.")
-                }
-                InputValueReason::InvalidValue => setting_requirement(key),
-            })
-            .with_hint("Unset the variable to inherit this setting."),
+            InvocationInputError::Setting { key, reason } => {
+                Diagnostic::new("Invalid environment setting")
+                    .with_subject(UserLine::identifier(&key.environment_name()))
+                    .with_detail(match reason {
+                        InputValueReason::NonUnicode => {
+                            UserLine::authored("This setting requires Unicode text.")
+                        }
+                        InputValueReason::InvalidJsonList => {
+                            UserLine::authored("Supply a JSON array of strings.")
+                        }
+                        InputValueReason::InvalidValue => setting_requirement(key),
+                    })
+                    .with_hint("Unset the variable to inherit this setting.")
+            }
             InvocationInputError::AmbiguousName { name } => {
                 super::interpolate::ambiguous_variable_diagnostic(&name)
             }
@@ -453,7 +428,10 @@ mod tests {
             pattern: "data/[".to_owned(),
             source: Box::new(glob),
         });
-        assert_eq!(mount.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+        assert_eq!(
+            mount.diagnostic().summary(),
+            "This mount has an invalid include pattern"
+        );
         assert!(mount.diagnostic().subject().unwrap().contains("models"));
         assert_sentinel_hidden(&mount, &glob_text);
     }
@@ -465,7 +443,6 @@ mod tests {
                 gat_core::config::validate_ignore_patterns(vec![pattern.to_owned()]).unwrap_err();
             let failure = Failure::from(error);
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
             assert!(!diagnostic.subject().unwrap().contains(['\n', '\r', '\0']));
         }
     }
@@ -551,7 +528,6 @@ mod tests {
         };
         for (failure, summary, subject, detail) in cases {
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), ErrorCode::InvalidArgumentValue);
             assert_eq!(diagnostic.summary(), summary);
             assert_eq!(diagnostic.subject(), Some(subject));
             assert_eq!(diagnostic.detail().as_deref(), detail);

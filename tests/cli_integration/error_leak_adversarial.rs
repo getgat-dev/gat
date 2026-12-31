@@ -248,7 +248,10 @@ fn gc_repository_clone_failure_redacts_secrets() {
     let combined = format!("{}{}", stdout(&out), stderr(&out));
     // Long temporary paths can wrap the authored explanation on macOS.
     let words = combined.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains("could not be cloned"), "{combined}");
+    assert!(
+        words.contains("could not be opened or cloned"),
+        "{combined}"
+    );
     assert!(combined.contains("REDACTED"), "{combined}");
     assert_no_secret_leak(&out, &["SUPER-SECRET-VALUE"]);
     assert_no_low_level_error_leak(&out, &[]);
@@ -309,7 +312,7 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
         "expected the usual fail-closed refusal wording, got: {combined}"
     );
     assert!(
-        combined.contains("could not be cloned"),
+        combined.contains("could not be opened or cloned"),
         "expected the authored repository problem phrase, got: {combined}"
     );
     assert_no_low_level_error_leak(&out, &[]);
@@ -319,10 +322,8 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
 #[test]
 fn gc_repository_invalid_location_is_redacted() {
     let repo = init_repo();
-    // hygiene-ok: synthetic malformed URL; never dialed.
     let out = gat(
         repo.path(),
-        // hygiene-ok: malformed parser input, never dialed.
         &["gc", "--repository", "https://SENTINEL bogus host/repo.git"],
     );
     assert_eq!(out.status.code(), Some(1));
@@ -535,7 +536,6 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
 
     let remote_root = tempfile::tempdir().unwrap();
     let base_url = file_remote_url(remote_root.path());
-    // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token = "s3cr3t-token-b91cf2";
     let mut configured = url::Url::parse(&base_url).unwrap();
     configured.query_pairs_mut().append_pair(
@@ -570,7 +570,6 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
 
     let other_root = tempfile::tempdir().unwrap();
     let other_base_url = file_remote_url(other_root.path());
-    // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token_2 = "h4x0r-token-7ad310";
     let mut configured = url::Url::parse(&other_base_url).unwrap();
     configured.query_pairs_mut().append_pair(

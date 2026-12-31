@@ -6,7 +6,9 @@ use super::{
     certify_shards, decode_resident_shard, list_shard_files, read_shard_bytes,
 };
 use crate::file_state::StatProof;
-use crate::lock::{ShardContentIdentity, ShardIdentityResolution, ValidatedLock, identity};
+use crate::lock::{
+    LockError, ShardContentIdentity, ShardIdentityResolution, ValidatedLock, identity,
+};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
@@ -14,7 +16,7 @@ use std::path::Path;
 pub(crate) struct ObservedShards {
     pub current_ids: HashSet<LockShardId>,
     pub changed: Vec<FullShardEvidence<'static>>,
-    pub stat_only: Vec<(LockShardId, Option<StatProof>)>,
+    pub stat_only: Vec<(LockShardId, StatProof)>,
 }
 
 impl ObservedShards {
@@ -42,6 +44,8 @@ pub(crate) fn observe_shards(
     root: &Path,
     prior_for: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
 ) -> Result<ObservedShards> {
+    #[cfg(any(test, feature = "test-support"))]
+    super::super::test_support::record_shard_stat_pass();
     let files = list_shard_files(root)?;
     // Preserve discovery order for deterministic error selection. Unchanged
     // files need only their catalog entry, never a row buffer.
@@ -55,7 +59,7 @@ pub(crate) fn observe_shards(
     let mut changed = Vec::new();
     for result in results {
         match result? {
-            Change::StatOnly(id, proof) => stat_only.push((id, Some(proof))),
+            Change::StatOnly(id, proof) => stat_only.push((id, proof)),
             Change::Content(shard) => changed.push(shard),
         }
     }
@@ -95,7 +99,16 @@ fn observe(
         identity,
         proof,
     };
-    decode_resident_shard(file, bytes, evidence)
-        .map(Change::Content)
-        .map(Some)
+    let shard = decode_resident_shard(file, bytes, evidence)?;
+    // Refuse the whole refresh, before an operation can act on the other rows.
+    if let Some((path, _)) = shard
+        .view
+        .rows()
+        .find(|(path, _)| crate::worktree::enters_git_directory(path.as_str()))
+    {
+        return Err(LockError::GitDirectoryPath {
+            path: path.as_str().to_owned(),
+        });
+    }
+    Ok(Some(Change::Content(shard)))
 }

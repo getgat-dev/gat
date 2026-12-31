@@ -171,7 +171,7 @@ The boundary policy also requires that engine code avoid buffered file I/O
 and ambient environment lookup, remote clients be opened by the
 operation-scoped session, and command code avoid physical filesystem work.
 These boundaries also cover async filesystem APIs and process spawning.
-Keep production output free of `dbg!` calls.
+Clippy rejects `dbg!` everywhere and `eprintln!` in the root crate.
 
 ## Errors and user-visible output
 
@@ -275,8 +275,8 @@ Run `task release:bump` (requires Bash) for a patch release. For a minor or
 major release, use `task release:bump -- minor` or `task release:bump -- major`.
 Review and commit the changes to `Cargo.toml` and `Cargo.lock` together.
 
-The [release workflow](.github/workflows/release.yml) defines validation,
-packaging, and publishing. Push a `vX.Y.Z` tag matching the package version
+The [release workflow](.github/workflows/release.yml) publishes what the
+[release build](.github/workflows/release-build.yml) validates and packages. Push a `vX.Y.Z` tag matching the package version
 in `Cargo.toml` to trigger a release. Leave the release-drafter draft unpublished;
 the workflow publishes it only after validation and asset uploads succeed.
 
@@ -284,8 +284,8 @@ Local development, CI, and release builds use the exact stable Rust toolchain
 in [`rust-toolchain.toml`](rust-toolchain.toml). The MSRV job checks and tests the
 workspace on the minimum compiler declared in `Cargo.toml`. Linux packaging
 tools are pinned in [the release requirements](.github/release-toolchain/requirements.txt).
-Dependabot checks both pins weekly, and changes exercise the complete release
-packaging and acceptance matrix. Include any formatting or lint fixes with the
+Dependabot checks both pins weekly. A change to either must pass the complete
+release packaging and acceptance matrix in CI before it merges. Include any formatting or lint fixes with the
 toolchain bump. Preserve the runtime platform baselines when updating release tools.
 
 ## Issues

@@ -16,7 +16,7 @@ fn remove(layout: &RepositoryLayout, paths: &[&str]) -> Result<(), gat_io::Remov
         .map(|value| gat_io::FileRemoval::unchecked(path(value)))
         .collect();
     layout.worktree_client().remove_and_prune(
-        &layout.resolve_cache_root(None).deferred_client(),
+        &layout.resolve_cache_root(None).open_client(),
         &files,
         &gat_core::progress::ProgressHandle::default(),
     )

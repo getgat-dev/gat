@@ -3,15 +3,13 @@
 use super::selection::{self, ResolvedSelection};
 use gat_core::git::GitRevisionSpec;
 use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
-use gat_core::selection::Selection;
 use gat_engine::{CompareError, CompareErrorKind, Repository, Unchanged};
 
 #[derive(Clone, Debug)]
 pub struct DiffRequest {
     pub from: GitRevisionSpec,
     pub to: DiffTarget,
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
+    pub selection: super::RequestedSelection,
 }
 
 /// The right side of a lock comparison. Diff compares `gat.lock` rows, never
@@ -104,7 +102,7 @@ fn diff_once(
         DiffTarget::WorkingLock => {
             let current = repo.compare_current(progress)?;
             let ResolvedSelection { selection, scope } =
-                selection::resolve(selection.as_ref(), current.config())?;
+                selection::resolve(&selection, current.config())?;
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
@@ -118,8 +116,7 @@ fn diff_once(
         DiffTarget::Revision(revision) => {
             let config = repo.observe_config()?;
             let config = config.config();
-            let ResolvedSelection { selection, scope } =
-                selection::resolve(selection.as_ref(), config)?;
+            let ResolvedSelection { selection, scope } = selection::resolve(&selection, config)?;
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),

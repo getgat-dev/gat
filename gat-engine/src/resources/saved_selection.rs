@@ -12,7 +12,6 @@ use gat_core::{
     globs::GatGlobPattern,
     lexical_path::GatSubpath,
     name::SelectionName,
-    selection::Selection,
 };
 
 #[derive(Clone, Debug)]
@@ -150,16 +149,6 @@ impl DefaultedResource for SelectionConfig {
     fn default_would_dangle(name: Self::Name, chosen_in: ConfigScope) -> Self::Error {
         SavedSelectionError::DefaultWouldDangle { name, chosen_in }
     }
-}
-
-pub fn named_selection(
-    repo: &Repository,
-    name: &SelectionName,
-) -> Result<Selection, SavedSelectionError> {
-    let layers = repo.load_config_layers()?;
-    let (definition, _) = definition::<SelectionConfig>(&layers, name)
-        .ok_or_else(|| SavedSelectionError::NotFound { name: name.clone() })?;
-    Ok(definition.clone().into())
 }
 
 pub fn saved_selection(

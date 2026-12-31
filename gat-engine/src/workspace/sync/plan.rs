@@ -323,7 +323,7 @@ impl<'a> MergeBuffer<'a> {
     fn parent_will_clear(
         &mut self,
         repo: &Repo,
-        checkout: &mut gat_io::WorktreeCheckout<'_>,
+        checkout: &gat_io::WorktreeCheckout<'_>,
         parent: &GatPath,
         child: &GatPath,
     ) -> Result<bool> {
@@ -446,7 +446,7 @@ const fn worktree_check(row: &CheckoutRow) -> WorktreeCheck<'_> {
 
 fn classify(
     row: CheckoutRow,
-    checkout: &mut gat_io::WorktreeCheckout<'_>,
+    checkout: &gat_io::WorktreeCheckout<'_>,
     mut file: WorktreeFileStatus,
     buffer: &mut MergeBuffer<'_>,
     recovered: &HashSet<Oid>,
@@ -566,7 +566,7 @@ fn process_window(
         }
         let file = match &row {
             CheckoutRow::Desired { .. } => worktree.after_parent_removals(file, |parent| {
-                buffer.parent_will_clear(repo, &mut checkout, parent, path)
+                buffer.parent_will_clear(repo, &checkout, parent, path)
             })?,
             CheckoutRow::Removed(_) => match file {
                 Err(error)
@@ -583,7 +583,7 @@ fn process_window(
                 other => other?,
             },
         };
-        classify(row, &mut checkout, file, buffer, &batch.recovered)?;
+        classify(row, &checkout, file, buffer, &batch.recovered)?;
     }
     // A read failure belongs to the next window. Earlier actions and
     // errors take precedence regardless of when the workers finished.
@@ -1039,9 +1039,9 @@ mod tests {
         assert_eq!(path.as_str().as_ptr(), allocation);
     }
 
-    /// One buffer drains two merge windows, each verified across several
-    /// verification windows with repeated OIDs; every row resolves from its
-    /// own deduplicated slot, in merge order, memoized or not.
+    /// One buffer drains two merge windows with repeated OIDs; every row
+    /// resolves from its own deduplicated slot, in merge order, memoized or
+    /// not.
     #[test]
     fn verification_slots_preserve_mixed_results_across_reused_windows() {
         let tmp = git_repo();
@@ -1052,7 +1052,6 @@ mod tests {
         let root = repo.resolved_cache_root().unwrap();
         root.make_object_writable_for_test(&corrupt).unwrap();
         std::fs::write(root.object_path_for_test(&corrupt), b"changed").unwrap();
-        let _window = gat_io::cache_object_test_support::with_verify_window(2);
         for unmemoized in [false, true] {
             let cache = root.open_client();
             let mut sink = CollectPlanSink::default();
@@ -1296,6 +1295,8 @@ mod tests {
                 format!("content {i}").as_bytes(),
             );
         }
+        // Record the proofs that the measured plan looks up.
+        plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
 
         let before = test_support::snapshot();
         let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
@@ -1310,7 +1311,7 @@ mod tests {
             })
         )));
         // 16 distinct desired-only oids, one logical request, and --
-        // since 16 is far below the SQLite bind budget (32766, see
+        // since 16 is far below the bind budget of one statement (see
         // `SQL_BIND_BUDGET`) -- a single physical `SELECT ... IN (...)`
         // statement, never 16 point lookups.
         assert_eq!(
@@ -1523,6 +1524,40 @@ mod tests {
         std::fs::write(tmp.path().join("gat.lock"), "not a gat lock\n").unwrap();
 
         assert!(sync(&repo, &SyncOptions::default()).is_err());
+    }
+
+    #[test]
+    fn a_git_directory_row_fails_the_sync_before_any_file_changes() {
+        for reserved in [".git/hooks/post-merge", "vendor/git~1/hooks/post-merge"] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let first = track(&repo, "-first.bin", b"first");
+            let mut lock = gat_core::lock::Lock::default();
+            lock.upsert(first.path, first.oid);
+            lock.upsert(GatPath::parse_canonical(reserved).unwrap(), first.oid);
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                &lock,
+                gat_core::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+
+            let limits = crate::limits::ExecutionLimits::for_test(1, 1, 1, 1);
+            let error = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap_err();
+
+            assert!(
+                matches!(
+                    error.kind(),
+                    crate::workspace::sync::SyncErrorKind::WorktreePath {
+                        kind: crate::workspace::sync::WorktreePathFailureKind::InfrastructurePath,
+                        path,
+                    } if path == reserved
+                ),
+                "{error:?}"
+            );
+            assert!(!tmp.path().join("-first.bin").exists());
+            assert!(!tmp.path().join(reserved).exists());
+        }
     }
 
     /// A malformed row discovered part-way through the streaming
@@ -1807,18 +1842,15 @@ mod tests {
     /// window's worth of distinct oids for a `--rematerialize` run with
     /// many more unique oids than that, rather than retaining every
     /// verified oid for the rest of the operation
-    /// (`MergeBuffer::flush` verifies without the memo). Overrides `VERIFY_WINDOW` down to a small value
-    /// (rather than needing a many-thousand-object fixture) to exercise
-    /// the same bounded-memo code path deterministically.
+    /// (`MergeBuffer::flush` verifies without the memo).
     #[test]
     fn rematerialize_keeps_the_cache_verification_memo_bounded_across_many_unique_oids() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        let verify_window = 4;
-        let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
+        let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
-        limits.sync.merge_window = std::num::NonZeroUsize::new(verify_window).unwrap();
-        let count = verify_window * 5 + 3;
+        limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
+        let count = merge_window * 5 + 3;
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         for i in 0..count {
             let content = format!("unique-{i}").into_bytes();
@@ -1850,9 +1882,9 @@ mod tests {
         assert_eq!(outcome.rematerialized, count);
         let high_water = gat_io::cache_object_test_support::memo_high_water();
         assert!(
-            high_water <= verify_window,
+            high_water <= merge_window,
             "expected the cache-verification memo to stay bounded near one verification \
-             window ({verify_window}) even though --rematerialize enqueued {count} unique \
+             window ({merge_window}) even though --rematerialize enqueued {count} unique \
              oids, got {high_water}"
         );
     }
@@ -1869,13 +1901,12 @@ mod tests {
 
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        let verify_window = 8;
-        let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
+        let merge_window = 8;
         let mut limits = crate::limits::ExecutionLimits::tiny();
-        limits.sync.merge_window = std::num::NonZeroUsize::new(verify_window).unwrap();
+        limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
         let ingested = ingest(&repo, b"shared content".as_slice());
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        let path_count = verify_window * 2;
+        let path_count = merge_window * 2;
         for i in 0..path_count {
             lock.upsert(
                 GatPath::parse_canonical(&format!("file-{i:06}.bin")).unwrap(),
@@ -1903,7 +1934,7 @@ mod tests {
         // One distinct oid per merge window (at most `path_count /
         // merge_window` windows, rounded up) -- never one filesystem
         // verification per path.
-        let max_windows = path_count.div_ceil(verify_window);
+        let max_windows = path_count.div_ceil(merge_window);
         assert!(
             after.fs_verifications - before.fs_verifications <= max_windows,
             "expected at most {max_windows} filesystem verifications for {path_count} paths \

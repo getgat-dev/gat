@@ -42,10 +42,10 @@ fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
 ///
 /// # Errors
 ///
-/// Fails when the staged copy does not match `lock`, a rename fails, or a
-/// leftover transaction needs explicit recovery. The old lock stays live
-/// unless restoring it after a failed promotion also fails, which leaves the
-/// transaction for explicit recovery.
+/// Fails when the staged copy does not match `lock`, a rename fails, `.gat` is
+/// a separate mount, or a leftover transaction needs explicit recovery. The
+/// old lock stays live unless restoring it after a failed promotion also
+/// fails, which leaves the transaction for explicit recovery.
 pub(super) fn reshape_transactional(
     root: &Path,
     lock: &OrderedEntries<'_>,
@@ -94,9 +94,11 @@ fn prepare_and_commit_first_rename(
             )?)
         };
         let live = root.join("gat.lock");
-        crate::atomic::rename(&live, &txn.backup_path())
-            .map_err(|source| LockError::io("moving aside", &live, source))?;
-        crate::atomic::sync_dir(root);
+        crate::atomic::rename(&live, &txn.backup_path()).map_err(|source| match source.kind() {
+            // An overlay filesystem can refuse to move a directory.
+            std::io::ErrorKind::CrossesDevices => PersistenceError::ReshapeAcrossMounts.into(),
+            _ => LockError::io("moving aside", &live, source),
+        })?;
         Ok(staged)
     };
     match prepare() {
@@ -318,7 +320,6 @@ pub fn recover_prepared_reshape(
         }
         crate::atomic::rename(&live_path, &displaced_live)
             .map_err(|source| LockError::io("moving aside", &live_path, source))?;
-        crate::atomic::sync_dir(root);
     }
     crate::atomic::rename(&candidate_path, &live_path)
         .map_err(|source| LockError::io("promoting", &candidate_path, source))?;
@@ -359,22 +360,22 @@ mod tests {
     };
 
     fn sample_lock() -> Lock {
-        let mut lock = Lock::default();
-        lock.upsert_many([
-            Entry {
-                path: gat_core::lexical_path::GatPath::parse_canonical("a.bin").unwrap(),
-                oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
-            },
-            Entry {
-                path: gat_core::lexical_path::GatPath::parse_canonical("dir/b.bin").unwrap(),
-                oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
-            },
-            Entry {
-                path: gat_core::lexical_path::GatPath::parse_canonical("dir/c.bin").unwrap(),
-                oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
-            },
-        ]);
-        lock
+        Lock {
+            entries: vec![
+                Entry {
+                    path: gat_core::lexical_path::GatPath::parse_canonical("a.bin").unwrap(),
+                    oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
+                },
+                Entry {
+                    path: gat_core::lexical_path::GatPath::parse_canonical("dir/b.bin").unwrap(),
+                    oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
+                },
+                Entry {
+                    path: gat_core::lexical_path::GatPath::parse_canonical("dir/c.bin").unwrap(),
+                    oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
+                },
+            ],
+        }
     }
 
     /// Reshape from the shape currently on disk.

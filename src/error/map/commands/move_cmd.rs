@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::MoveError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::MoveError;
 use gat_engine::{WorktreeMoveError, WorktreeRollbackError};
@@ -13,14 +13,13 @@ impl From<MoveError> for Failure {
             MoveError::Acquisition(source) => (*source).into(),
             MoveError::PathPolicy(source) => source.into(),
             MoveError::RepositoryMutation(source) => (*source).into(),
-            MoveError::SourceNotTracked { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is not tracked by Gat")
+            MoveError::SourceNotTracked { ref path } => Self::new(Diagnostic::new("This path is not tracked by Gat")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::run_hint(
                         "gat ls-files --path . -o",
                         " at the repository root to check all tracked paths.",
                     ))),
             MoveError::DestinationTracked { ref dst, .. } => Self::new(Diagnostic::new(
-                    ErrorCode::Conflict,
                     "The destination is already tracked by Gat",
                 )
                 .with_subject(UserLine::gat_path(dst))
@@ -46,22 +45,23 @@ impl From<MoveError> for Failure {
                 ref backup,
                 ..
             } => {
-                let code = match &**rollback_source {
+                const SUMMARY: &str =
+                    "Tracking-state publication and the move rollback both failed";
+                let cause = match &**rollback_source {
                     WorktreeRollbackError::RestoreDestination(source) => {
                         return Self::new(restore_destination_diagnostic(source).with_detail(
                                 "The source was restored, but the original destination remains \
                                  in its recovery backup.",
                             ));
                     }
-                    WorktreeRollbackError::Rename { source, .. } => super::super::io_code(source),
+                    WorktreeRollbackError::Rename { source, .. } => {
+                        super::super::io_diagnostic(source, SUMMARY)
+                    }
                     WorktreeRollbackError::Path(source) => {
-                        super::super::worktree_path::worktree_path_code(source)
+                        super::super::worktree_path::worktree_path_diagnostic(source).reframe(SUMMARY)
                     }
                 };
-                let diagnostic = Diagnostic::new(
-                    code,
-                    "Tracking-state publication and the move rollback both failed",
-                )
+                let diagnostic = cause
                 .with_subject(UserLine::gat_path(dst))
                 .with_detail(
                     "The rename completed; the moved path was not restored to its original \
@@ -124,7 +124,6 @@ fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
         WorktreeMoveError::DestinationIsDirectory { ref dst } => {
             return Failure::new(
                 Diagnostic::new(
-                    ErrorCode::Conflict,
                     "The destination is an existing directory",
                 )
                 .with_subject(UserLine::gat_path(dst))
@@ -135,7 +134,7 @@ fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
         }
         WorktreeMoveError::DestinationExists { ref dst } => {
             return Failure::new(
-                Diagnostic::new(ErrorCode::Conflict, "The destination already exists")
+                Diagnostic::new("The destination already exists")
                     .with_subject(UserLine::gat_path(dst))
                     .with_hint("Choose a different destination, or back up the existing file before using `--force` to replace it."),
             );
@@ -156,14 +155,14 @@ fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
             ..
         } => (dst, source, "Could not rename the working-tree path"),
     };
-    let diagnostic = Diagnostic::new(super::super::io_code(source), summary)
-        .with_subject(UserLine::path_text(path));
+    let diagnostic =
+        super::super::io_diagnostic(source, summary).with_subject(UserLine::path_text(path));
     Failure::new(diagnostic)
 }
 
 fn restore_destination_diagnostic(error: &gat_engine::RestoreMoveDestinationError) -> Diagnostic {
-    Diagnostic::new(
-        super::super::io_code(&error.source),
+    super::super::io_diagnostic(
+        &error.source,
         "Could not restore the original move destination",
     )
     .with_subject(UserLine::path(&error.backup))
@@ -225,7 +224,6 @@ mod tests {
         ] {
             let failure: Failure = MoveError::Worktree(Box::new(error)).into();
             let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), ErrorCode::Conflict);
             assert!(diagnostic.hints().join(" ").contains(hint));
             assert!(!diagnostic.subject().unwrap().contains(['\n', '\u{1b}']));
         }
@@ -253,7 +251,10 @@ mod tests {
                 MoveError::Worktree(Box::new(WorktreeMoveError::RestoreDestination(restore)))
             };
             let failure: Failure = error.into();
-            assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "Could not restore the original move destination"
+            );
             assert!(failure.diagnostic().subject().unwrap().contains("recovery"));
             assert!(
                 !failure
@@ -275,15 +276,13 @@ mod tests {
             source: Box::new(publication_failure()),
         }
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
-        assert_eq!(failure.diagnostic().subject(), Some("original"));
-        assert!(
-            failure
-                .diagnostic()
-                .detail()
-                .unwrap()
-                .contains("rolled back")
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat couldn't publish the updated tracked state"
         );
+        assert_eq!(failure.diagnostic().subject(), Some("original"));
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("Permission denied.") && detail.contains("rolled back"));
         assert_safe(&failure);
 
         let failure: Failure = MoveError::RollbackFailed {
@@ -298,16 +297,14 @@ mod tests {
             backup: Some("recovery\n\u{1b}[31m/destination".into()),
         }
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::StorageExhausted);
-        assert_eq!(failure.diagnostic().subject(), Some("destination"));
-        assert!(
-            failure
-                .diagnostic()
-                .detail()
-                .unwrap()
-                .contains("not restored")
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Tracking-state publication and the move rollback both failed"
         );
+        assert_eq!(failure.diagnostic().subject(), Some("destination"));
         let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("The storage device is full."));
+        assert!(detail.contains("not restored"));
         assert!(detail.contains("Backup of the replaced destination"));
         assert!(detail.contains("recovery") && !detail.contains('\u{1b}'));
         assert!(
@@ -335,7 +332,8 @@ mod tests {
             backup: None,
         }
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("Permission denied."));
         assert_eq!(failure.diagnostic().subject(), Some("destination"));
         assert_safe(&failure);
     }
@@ -360,7 +358,10 @@ mod tests {
                 }
             };
             let failure: Failure = MoveError::Worktree(Box::new(error)).into();
-            assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+            assert_eq!(
+                failure.diagnostic().detail().as_deref(),
+                Some("Permission denied.")
+            );
             assert!(!failure.diagnostic().subject().unwrap().contains('\n'));
             assert!(!failure.diagnostic().subject().unwrap().contains('\u{1b}'));
             assert_safe(&failure);
@@ -382,7 +383,10 @@ mod tests {
             }),
         }
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat couldn't reconcile .gitignore"
+        );
         assert!(
             failure
                 .diagnostic()

@@ -22,6 +22,7 @@ use gat_io::{
     DesiredWalk, GitIgnoreObservation, GitIgnoreProof, LockStore, RepositoryLayout, ValidatedLock,
 };
 use std::cell::OnceCell;
+use std::collections::HashSet;
 use std::ops::Range;
 
 mod error;
@@ -277,9 +278,48 @@ impl<'cfg> BlockConfig<'cfg> {
         held.into_iter().eq(expected)
     }
 
-    /// A validated lock cannot name both a file and its descendants. If
-    /// every line is its corresponding file's exact rule, none can subsume
-    /// another. Compare one line at a time, or write a missing block directly.
+    /// The count of a block that holds just the exact rule of every tracked
+    /// path, found without building any rule. Tracked paths never lie below
+    /// one another, so none of those rules can make another redundant. A
+    /// checkout that updates `gat.lock` and `.gitignore` together leaves one.
+    fn exact_rules(body: &str, state: &gat_io::GitIgnoreState<'_>) -> Result<Option<usize>> {
+        enum Stop {
+            Mismatch,
+            Failed(GitIgnoreError),
+        }
+        impl From<gat_io::StateStoreError> for Stop {
+            fn from(error: gat_io::StateStoreError) -> Self {
+                Self::Failed(error.into())
+            }
+        }
+
+        let Some(mut lines) = Self::derived_lines(body, HEADER, &Self::closing()) else {
+            return Ok(None);
+        };
+        let count = lines.clone().count();
+        // A path added or dropped alone shows here, before any walk.
+        if count == 0 || state.desired_count()? != count as u64 {
+            return Ok(None);
+        }
+        let mut scratch = String::new();
+        let walked = state.walk_desired_paths(|path| {
+            if lines
+                .next()
+                .is_some_and(|line| is_exact_rule(&mut scratch, path, line))
+            {
+                Ok(DesiredWalk::Next)
+            } else {
+                Err(Stop::Mismatch)
+            }
+        });
+        match walked {
+            Ok(()) => Ok(Some(count)),
+            Err(Stop::Mismatch) => Ok(None),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+
+    /// As [`Self::exact_rules`], also writing a missing block directly.
     /// Any mismatch leaves the existing rules to full reconciliation.
     fn exact_block(existing: &str, body: Option<&str>, lock: &ValidatedLock) -> Option<Edit> {
         if lock.is_empty() {
@@ -290,8 +330,7 @@ impl<'cfg> BlockConfig<'cfg> {
             let mut lines = Self::derived_lines(body, HEADER, &closing)?;
             let mut scratch = String::new();
             let mut matches = |path: GatPathRef<'_>, line: &str| {
-                scratch.clear();
-                (GitIgnoreRule::append_exact_path(&mut scratch, path)? == line).then_some(())
+                is_exact_rule(&mut scratch, path, line).then_some(())
             };
             // Check the tail before merging a long common prefix. Both ends
             // must use the same path order as generation, even across shards.
@@ -325,18 +364,24 @@ impl<'cfg> BlockConfig<'cfg> {
     fn reconcile(&self, existing: &str, tracked: Tracked<'_>) -> Result<(Edit, usize)> {
         let (before, body) = managed_block::split(existing);
         let fragments = Self::fragments(before);
+        let only_paths = self.pinned.is_empty() && self.mounts.is_empty() && fragments.is_empty();
         let proposed: &[GitIgnoreRule<'_>] = match tracked {
             Tracked::Lock(lock) => {
-                if self.pinned.is_empty()
-                    && self.mounts.is_empty()
-                    && fragments.is_empty()
-                    && let Some(edit) = Self::exact_block(existing, body, lock)
-                {
+                if only_paths && let Some(edit) = Self::exact_block(existing, body, lock) {
                     return Ok((edit, lock.len()));
                 }
                 &[]
             }
-            Tracked::Mutation { proposed, .. } => proposed,
+            Tracked::Mutation { state, proposed } => {
+                if only_paths
+                    && proposed.is_empty()
+                    && let Some(body) = body
+                    && let Some(count) = Self::exact_rules(body, state)?
+                {
+                    return Ok((Edit::Unchanged, count));
+                }
+                proposed
+            }
         };
         let candidates: Vec<_> = block_lines(body.unwrap_or_default())
             .filter_map(|(_, text)| GitIgnoreRule::parse(text))
@@ -398,6 +443,12 @@ impl<'cfg> BlockConfig<'cfg> {
     }
 }
 
+/// Whether `line` is the rule for just `path`. `scratch` is reused storage.
+fn is_exact_rule(scratch: &mut String, path: GatPathRef<'_>, line: &str) -> bool {
+    scratch.clear();
+    GitIgnoreRule::append_exact_path(scratch, path).is_some_and(|rule| rule == line)
+}
+
 /// Reconcile the managed block with the on-disk `gat.lock`, for
 /// maintenance. `None` where `git.manage_gitignore` is off.
 pub fn reconcile(repo: &Repo) -> Result<Option<GitIgnoreStatus>> {
@@ -442,8 +493,10 @@ pub(crate) fn preview(
 ///    managed block's lines are compared against the recorded identity. A
 ///    read that straddles a rewrite fails closed; one that finds the block
 ///    changed is the read the reconciliation then starts from.
-/// 3. **Reconcile**: anything else, and always when a rule is proposed,
-///    since a proposal can earn its place while nothing else changed.
+/// 3. **Reconcile**: anything else.
+///
+/// A proposed rule can earn its place while nothing else changed, so the
+/// proof is enough only if the block already holds every proposed rule.
 pub(crate) fn reconcile_proven(
     repo: &Repo,
     state: &mut gat_io::GitIgnoreState<'_>,
@@ -454,18 +507,17 @@ pub(crate) fn reconcile_proven(
         return Ok(None);
     };
     let expected = block.fingerprint(&state.desired_identity()?);
-    let observed = if proposed.is_empty() {
-        match state.prove::<GitIgnoreError>(repo.layout(), expected)? {
-            GitIgnoreProof::Current { count } => {
+    let observed = match state.prove::<GitIgnoreError>(repo.layout(), expected)? {
+        GitIgnoreProof::Current { count } => {
+            if holds_proposed(repo, proposed)? {
                 return Ok(Some(GitIgnoreStatus {
                     changed: false,
                     count,
                 }));
             }
-            GitIgnoreProof::Stale(observed) => observed,
+            None
         }
-    } else {
-        None
+        GitIgnoreProof::Stale(observed) => observed,
     };
     let (status, update) = publish(
         repo,
@@ -475,6 +527,16 @@ pub(crate) fn reconcile_proven(
     )?;
     state.record_gitignore_output(expected, status.count, update)?;
     Ok(Some(status))
+}
+
+fn holds_proposed(repo: &Repo, proposed: &[GitIgnoreRule<'_>]) -> Result<bool> {
+    if proposed.is_empty() {
+        return Ok(true);
+    }
+    let existing = gat_io::read_gitignore(repo.layout())?.unwrap_or_default();
+    let body = managed_block::extract_body(&existing).unwrap_or_default();
+    let mut absent: HashSet<_> = proposed.iter().map(GitIgnoreRule::as_str).collect();
+    Ok(block_lines(body).any(|(_, line)| absent.remove(line) && absent.is_empty()))
 }
 
 /// Reconcile the block `.gitignore` holds (see [`BlockConfig::reconcile`])
@@ -937,6 +999,28 @@ mod tests {
     }
 
     #[test]
+    fn a_proposal_the_block_already_answers_changes_no_state() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let mut store = store_with_lock(&repo, &lock_of(&["data/a.bin", "data/b.bin"]));
+        let adopted = reconcile_store(&repo, &mut store, &["/data/*.bin"]);
+        let visited = || gat_io::state_test_support::snapshot().walked_paths;
+        let _blocker =
+            gat_io::state_test_support::block_writes(&tmp.path().join(".gat/state/state.sqlite3"));
+
+        let before = visited();
+        let held = reconcile_store(&repo, &mut store, &["/data/*.bin"]);
+        assert_eq!(visited(), before, "the proof makes a walk unnecessary");
+        // Only a walk can tell that nothing needs this rule.
+        let unneeded = reconcile_store(&repo, &mut store, &["/data/*.bin", "/unused/*"]);
+        assert!(visited() > before);
+
+        for status in [held, unneeded] {
+            assert_eq!((status.changed, status.count), (false, adopted.count));
+        }
+    }
+
+    #[test]
     fn store_and_lock_reconcile_to_the_same_block() {
         let paths = ["a\nb", "dir/x y.bin", "dir/[z].bin", "top.bin", "é/ü.bin"];
         let from_lock = git_repo();
@@ -948,6 +1032,36 @@ mod tests {
         reconcile_store(&repo, &mut store, &[]);
 
         assert_eq!(block(from_store.path()), block(from_lock.path()));
+    }
+
+    /// A checkout can bring any block along with a new lock.
+    #[test]
+    fn store_and_lock_agree_on_a_block_neither_has_recorded() {
+        let paths = ["a.bin", "dir/[z].bin", "dir/x y.bin", "dir0", "é/ü.bin"];
+        let exact = "/a.bin\n/dir/\\[z\\].bin\n/dir/x y.bin\n/dir0\n/é/ü.bin\n";
+        for (held, kept) in [
+            (exact.to_owned(), true),
+            (exact.replace("/dir0\n", ""), false),
+            (exact.replace("/dir0", "/dir1"), false),
+            (exact.replace("/a.bin", "/*.bin"), true),
+            (exact.replace("/dir0", "/dir"), false),
+            (format!("{exact}/unused\n"), false),
+        ] {
+            let from_lock = git_repo();
+            let repo = repository(from_lock.path());
+            std::fs::write(gitignore(from_lock.path()), merged_block(&held)).unwrap();
+            let expected = reconcile_lock(&repo, &lock_of(&paths)).unwrap();
+
+            let from_store = git_repo();
+            let repo = repository(from_store.path());
+            let mut store = store_with_lock(&repo, &lock_of(&paths));
+            std::fs::write(gitignore(from_store.path()), merged_block(&held)).unwrap();
+            let status = reconcile_store(&repo, &mut store, &[]);
+
+            assert_eq!(status, expected, "{held}");
+            assert_eq!(status.changed, !kept, "{held}");
+            assert_eq!(block(from_store.path()), block(from_lock.path()), "{held}");
+        }
     }
 
     #[test]
@@ -1311,7 +1425,7 @@ mod tests {
         }
     }
 
-    /// A rewrite landing between the stats that bracket a content read must
+    /// Rewrites landing between the stats that bracket every content read must
     /// fail the sync closed, even though the bytes read still hold a
     /// well-formed block. The hook forces the race deterministically.
     #[test]
@@ -1331,8 +1445,32 @@ mod tests {
         let reconciled = reconcile_lock(&repo, &lock_of(&["a.bin", "b.bin"]));
         hooks::clear();
 
-        assert!(proven.is_err());
-        assert!(reconciled.is_err());
+        for error in [proven.err().unwrap(), reconciled.err().unwrap()] {
+            assert_eq!(error.failure_kind(), GitIgnoreFailureKind::Conflict);
+        }
+    }
+
+    #[test]
+    fn a_single_rewrite_during_the_read_is_read_again() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
+
+        let mut rewrite = Some(rewrite_on(tmp.path()));
+        hooks::set(move |path: &Path| {
+            if let Some(mut rewrite) = rewrite.take() {
+                rewrite(path);
+            }
+        });
+        let result = reconcile_lock(&repo, &lock_of(&["a.bin", "b.bin"]));
+        hooks::clear();
+
+        assert!(result.unwrap().changed);
+        let text = std::fs::read_to_string(gitignore(tmp.path())).unwrap();
+        assert_eq!(
+            text,
+            format!("{BEGIN}\n{HEADER}/a.bin\n/b.bin\n{KEPT}{END}\n# concurrent edit\n")
+        );
     }
 
     /// An edit landing after the read but before publication is retried

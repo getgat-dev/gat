@@ -113,8 +113,9 @@ pub enum ProcessResourcesError {
 /// Initializes Gat's process-wide Rayon pool and Tokio runtime.
 ///
 /// The returned runtime must remain alive until all command work and output
-/// rendering complete; pass it to [`shutdown`] then. Rayon is initialized before the runtime because its
-/// global pool can only be configured once per process.
+/// rendering complete; pass it to [`shutdown`] then. Rayon is initialized
+/// before the runtime because its global pool can only be configured once per
+/// process.
 pub fn initialize(command: &Command) -> Result<tokio::runtime::Runtime, ProcessResourcesError> {
     let policy = ProcessResourcePolicy::new(
         Workload::of(command),

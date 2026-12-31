@@ -24,13 +24,7 @@
 //! ```
 //!
 //! Route identities stay inside the compiled policy; reports borrow the
-//! selecting route's name through [`EffectivePathPolicy::route_name`].
-//!
-//! ```compile_fail,E0624
-//! fn inspect(remote: gat_engine::ResolvedRemote) {
-//!     let _ = remote.route();
-//! }
-//! ```
+//! selecting route through [`EffectivePathPolicy::route`].
 //!
 //! Only engine reconciliation can turn an [`Operation`] into a mutation.
 //!
@@ -74,7 +68,8 @@ mod workspace;
 mod worktree;
 
 pub use gat_io::{
-    AddExclusion, AddExclusionReason, CachePresence, InvalidFileRemoteReason, MergeAttributes,
+    AddExclusion, AddExclusionReason, CachePresenceChecker, InvalidFileRemoteReason,
+    MergeAttributes, RemoteErrorClass,
 };
 
 pub use compare::{
@@ -88,13 +83,13 @@ pub use desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
 pub use desired_view::DesiredView;
 pub use gc::{
     GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
-    GcRepositoryIssue,
+    GcRepositoryIssue, WorktreeLockError,
 };
 pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
 pub use history::{HistoryCoverage, HistoryError, HistoryErrorKind, parse_cli_date};
 pub use initialization::{
     GitIntegrationStatus, HookInstallation, InitializationError, InitializationErrorKind,
-    InitializationService, ManagedHook, ResolvedCacheLocation,
+    InitializationService, ManagedHook,
 };
 pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};
 pub use limits::{
@@ -146,17 +141,17 @@ pub use repository_mutation::{
 pub use resources::*;
 pub use transfer::{
     CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
-    PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
-    ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
-    TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
-    UploadCacheFailureKind, UploadError, UploadPhase, UploadRemoteFailureKind,
-    UploadWriteFailureKind, repair, visit_history_entries, visit_transfer_entries,
+    PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject, RemoteCopy,
+    RemotePresenceError, RepairResult, Routing, TransferCacheError, TransferCacheOperation,
+    TransferFiles, TransferRoute, UploadCacheFailureKind, UploadError, UploadPhase, repair,
+    visit_history_entries, visit_transfer_entries,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
-    SyncOutcome, SyncPass, SyncTransfers, WorktreePathFailureKind as SyncWorktreePathFailureKind,
+    SyncOutcome, SyncPass, SyncPreview, SyncTransfers,
+    WorktreePathFailureKind as SyncWorktreePathFailureKind,
 };
 pub use worktree::{
     EntryKind, FileRemoval, MoveError as WorktreeMoveError, PendingMove,
@@ -300,9 +295,7 @@ pub mod test_support {
     pub use crate::gc::test_support::{gc_sweep_failure, repository_issue};
     pub use crate::gitignore::reconcile as reconcile_gitignore_for_test;
     pub use crate::limits::ExecutionLimits;
-    pub use crate::path_policy::test_support::{
-        policy_comparisons, policy_compilations, remote_route_resolutions,
-    };
+    pub use crate::path_policy::test_support::{policy_compilations, remote_route_resolutions};
     pub use crate::remote_session::test_support::{remote_open_count_for, remote_opens};
     pub use crate::repository_mutation::{
         load_materialized_for_test, record_materialized_for_test,

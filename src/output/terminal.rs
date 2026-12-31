@@ -849,21 +849,6 @@ pub fn list_hint_text(text: &UserLine, width: usize) -> String {
 }
 
 #[cfg(test)]
-fn hint_text(text: &UserLine, width: usize) -> String {
-    wrap_user_line("hint: ", text, width)
-}
-
-#[cfg(test)]
-pub fn wrap_user_line(prefix: &str, text: &UserLine, width: usize) -> String {
-    flow::wrap(prefix, &" ".repeat(prefix.width()), text, width)
-}
-
-#[cfg(test)]
-fn wrap_with_hanging_indent(prefix: &str, text: &'static str, width: usize) -> String {
-    wrap_user_line(prefix, &UserLine::authored(text), width)
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use crate::output::strip_ansi as plain;
@@ -879,6 +864,11 @@ mod tests {
         output.set_full_output(full);
         render(&mut output);
         plain(&String::from_utf8(bytes).unwrap())
+    }
+
+    fn wrap_with_hanging_indent(prefix: &str, text: &'static str, width: usize) -> String {
+        let indent = " ".repeat(prefix.width());
+        flow::wrap(prefix, &indent, &UserLine::authored(text), width)
     }
 
     #[test]
@@ -1394,7 +1384,7 @@ mod tests {
             UserLine::path_text("data  files/日本語.bin"),
             UserLine::authored("' were skipped."),
         ]);
-        let wrapped = hint_text(&hint, 28);
+        let wrapped = list_hint_text(&hint, 28);
         assert!(wrapped.contains("'my mount'"));
         assert!(wrapped.contains("'data  files/日本語.bin'"));
         assert!(wrapped.lines().count() > 1);
@@ -1407,7 +1397,7 @@ mod tests {
                 .all(|line| line.starts_with("      "))
         );
         assert_eq!(
-            hint_text(&UserLine::authored("Nothing skipped."), 100),
+            list_hint_text(&UserLine::authored("Nothing skipped."), 100),
             "hint: Nothing skipped."
         );
     }

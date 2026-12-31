@@ -115,7 +115,7 @@ mod tests {
 
         repo.worktree_client()
             .remove_and_prune(
-                &repo.resolved_cache_root().unwrap().deferred_client(),
+                &repo.resolved_cache_root().unwrap().open_client(),
                 &[FileRemoval::unchecked(gp("nested/b.bin"))],
                 &gat_core::progress::ProgressHandle::default(),
             )

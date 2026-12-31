@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::ConfigError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::{ConfigError, ResourceAction};
 use gat_core::config_keys::{ConfigPath, ConfigResource, ResourceDefault, ResourceField};
@@ -13,7 +13,7 @@ impl From<ConfigError> for Failure {
                 resource,
                 action,
             } => Self::new(resource_diagnostic(&key, resource, action)),
-            ConfigError::UnknownKey { key } => Self::new(Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown config key")
+            ConfigError::UnknownKey { key } => Self::new(Diagnostic::new("Unknown config key")
                     .with_subject(UserLine::config_key(&key))
                     .with_detail(UserLine::compose([
                         UserLine::authored("Expected one of: "),
@@ -24,7 +24,7 @@ impl From<ConfigError> for Failure {
                             ", ",
                         ),
                     ]))),
-            ConfigError::WrongValueCount { key, got } => Self::new(Diagnostic::new(ErrorCode::InvalidArgumentValue, "Wrong number of values")
+            ConfigError::WrongValueCount { key, got } => Self::new(Diagnostic::new("Wrong number of values")
                     .with_subject(UserLine::config_key(key.as_str()))
                     .with_detail(UserLine::compose([
                         UserLine::authored("Expected one value, received "),
@@ -42,19 +42,16 @@ impl From<ConfigError> for Failure {
                         UserLine::authored("."),
                     ]))),
             ConfigError::ClearNotSupportedForScalar { key } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "`--clear` requires a list setting",
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
                 .with_hint("Use `--unset` to restore inheritance.")),
             ConfigError::EmptyListNotAllowed { key } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "At least one value is required",
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
                 .with_hint("Supply each list item as a separate argument, or use `--unset` to restore inheritance.")),
             ConfigError::ClearAlwaysInvalid { ref key, .. } => Self::new(Diagnostic::new(
-                    ErrorCode::InvalidArgumentValue,
                     "This setting requires a nonempty list",
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
@@ -157,16 +154,13 @@ fn resource_diagnostic(key: &str, resource: ConfigResource, action: ResourceActi
         // Unknown fields and bare names must never suggest an unrelated edit.
         _ => UserLine::run_hint(inspect, " to inspect a named definition."),
     };
-    let mut diagnostic = Diagnostic::new(
-        ErrorCode::InvalidArgumentValue,
-        "Managed resources use their own commands",
-    )
-    .with_subject(UserLine::config_key(key))
-    .with_hint(primary)
-    .with_hint(UserLine::use_hint(
-        help,
-        " for available operations and options.",
-    ));
+    let mut diagnostic = Diagnostic::new("Managed resources use their own commands")
+        .with_subject(UserLine::config_key(key))
+        .with_hint(primary)
+        .with_hint(UserLine::use_hint(
+            help,
+            " for available operations and options.",
+        ));
     if path == Some(ConfigPath::ResourceField(ResourceField::MountRevisionLock))
         && action != ResourceAction::Inspect
     {

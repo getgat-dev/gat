@@ -105,12 +105,12 @@ param(
   # Saves the resource to $OutFile, or returns the URL that $Uri redirects to
   # without reading its body.
   function Invoke-ReleaseRequest {
-    param([string]$Uri, [string]$OutFile, [int]$TimeoutMilliseconds = 120000)
+    param([string]$Uri, [string]$OutFile, [int]$StallMilliseconds = 60000)
 
     # Web cmdlet timeouts differ between PowerShell versions and may cover only
-    # connection establishment. Bound every asynchronous network operation by
-    # the same deadline, including response-body reads.
-    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    # connection establishment. Bound each asynchronous network operation,
+    # including every response-body read, so that a stalled download fails and a
+    # slow one can finish.
     $currentUri = [Uri]$Uri
     $request = $null
     $response = $null
@@ -118,16 +118,13 @@ param(
     $outputStream = $null
     try {
       # Framework and modern .NET differ on HTTPS-to-HTTP redirects. Follow
-      # redirects ourselves and keep every hop inside the original deadline.
+      # redirects ourselves so every hop is checked.
       for ($redirects = 0; ; $redirects++) {
-        if ($deadline.ElapsedMilliseconds -ge $TimeoutMilliseconds) {
-          throw [Net.WebException]::new('download timed out', [Net.WebExceptionStatus]::Timeout)
-        }
         $request = [Net.WebRequest]::Create($currentUri)
         $request.UserAgent = 'gat-installer'
         $request.AllowAutoRedirect = $false
         $pending = $request.GetResponseAsync()
-        if (-not $pending.Wait([Math]::Max(0, $TimeoutMilliseconds - [int]$deadline.ElapsedMilliseconds))) {
+        if (-not $pending.Wait($StallMilliseconds)) {
           throw [Net.WebException]::new('download timed out', [Net.WebExceptionStatus]::Timeout)
         }
         $response = $pending.GetAwaiter().GetResult()
@@ -143,12 +140,9 @@ param(
       $outputStream = [IO.File]::Create($OutFile)
       $buffer = New-Object byte[] 81920
       while ($true) {
-        if ($deadline.ElapsedMilliseconds -ge $TimeoutMilliseconds) {
-          throw [Net.WebException]::new('download timed out', [Net.WebExceptionStatus]::Timeout)
-        }
         try {
           $pending = $inputStream.ReadAsync($buffer, 0, $buffer.Length)
-          if (-not $pending.Wait([Math]::Max(0, $TimeoutMilliseconds - [int]$deadline.ElapsedMilliseconds))) {
+          if (-not $pending.Wait($StallMilliseconds)) {
             throw [Net.WebException]::new('download timed out', [Net.WebExceptionStatus]::Timeout)
           }
           $count = $pending.GetAwaiter().GetResult()

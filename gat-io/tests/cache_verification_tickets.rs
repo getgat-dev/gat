@@ -21,7 +21,7 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
     let tmp = tempfile::tempdir().unwrap();
     let repo = RepositoryLayout::at(tmp.path().to_owned());
     let cache = repo.resolve_cache_root(None);
-    let client = cache.deferred_client();
+    let client = cache.open_client();
     let [ready, stopped, pending] = ["ready", "stopped", "pending"]
         .map(|s| Oid::from_bytes(*blake3::hash(s.as_bytes()).as_bytes()));
     let mut lock = Lock::default();
@@ -49,7 +49,7 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
     let mut work = client.prepare_verification(&[ready, stopped, pending]);
     let mut first = true;
     let ticket = loop {
-        let mut ticket = work.verify().unwrap();
+        let mut ticket = work.verify(|| false).unwrap();
         if !first {
             ticket.retain_recovery(|oid| *oid == pending);
         }
@@ -71,7 +71,10 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
 
     // Dropping a request before the first page must also leave no stale
     // miss that could hide the last copy from a slower, earlier request.
-    let mut ticket = client.prepare_verification(&[stopped]).verify().unwrap();
+    let mut ticket = client
+        .prepare_verification(&[stopped])
+        .verify(|| false)
+        .unwrap();
     ticket.retain_recovery(|_| false);
     let ticket = ticket
         .prepare_recovery(&mut sources, |_| None)
@@ -85,7 +88,7 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
     let mut work = client.prepare_verification(&[stopped]);
     let ticket = loop {
         match work
-            .verify()
+            .verify(|| false)
             .unwrap()
             .prepare_recovery(&mut sources, |_| None)
             .unwrap()
@@ -131,7 +134,7 @@ fn alternate_recovery_can_only_publish_to_the_cache_that_issued_the_ticket() {
     let mut work = client.prepare_verification(&[present.oid, absent, oid, oid]);
     let ticket = loop {
         match work
-            .verify()
+            .verify(|| false)
             .unwrap()
             .prepare_recovery(&mut sources, |_| None)
             .unwrap()
@@ -166,7 +169,7 @@ fn foreign_ticket_is_verified_against_the_receiving_cache() {
     let completed = a
         .open_client()
         .prepare_verification(&[ingested.oid])
-        .verify()
+        .verify(|| false)
         .unwrap();
     let receiver = b.open_client();
     assert_eq!(
@@ -186,9 +189,15 @@ fn publication_invalidates_both_pending_and_memo_only_tickets() {
     let client = root.open_client();
     let bytes = b"newly published";
     let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(bytes).as_bytes());
-    let pending = client.prepare_verification(&[oid]).verify().unwrap();
+    let pending = client
+        .prepare_verification(&[oid])
+        .verify(|| false)
+        .unwrap();
     assert_eq!(client.verify(&oid).unwrap(), ObjectVerification::Missing);
-    let known = client.prepare_verification(&[oid]).verify().unwrap();
+    let known = client
+        .prepare_verification(&[oid])
+        .verify(|| false)
+        .unwrap();
     let (_, receipt) = root.writer().ingest(&bytes[..]).unwrap();
     client.record_publications(&[receipt]);
     for ticket in [pending, known] {

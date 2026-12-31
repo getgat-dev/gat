@@ -16,8 +16,8 @@ impl From<DiffError> for Failure {
 
 #[cfg(test)]
 mod tests {
+    use crate::error::Failure;
     use crate::error::map::assert_sentinel_hidden;
-    use crate::error::{ErrorCode, Failure};
 
     const SENTINEL: &str = "SENTINEL-diff-technical";
 
@@ -35,15 +35,18 @@ mod tests {
     fn wrapped_sources_hide_their_technical_text() {
         use gat_command::DiffError;
         let cases = [
-            (DiffError::Snapshot(state().into()), ErrorCode::StateCorrupt),
+            (
+                DiffError::Snapshot(state().into()),
+                "Gat's local state is corrupted",
+            ),
             (
                 DiffError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
-                ErrorCode::FilesystemUnavailable,
+                "Gat could not determine the current directory",
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
-            assert_eq!(failure.diagnostic().code(), expected);
+            assert_eq!(failure.diagnostic().summary(), expected);
             assert_sentinel_hidden(&failure, SENTINEL);
         }
     }

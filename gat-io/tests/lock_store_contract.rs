@@ -316,7 +316,7 @@ fn a_path_in_two_shards_is_reported_as_misplaced() {
         panic!("refresh accepted duplicate rows or reported the wrong error");
     };
     assert_misplaced(error);
-    assert_eq!(store.desired_count(DesiredQuery::all()).unwrap(), 0);
+    assert!(!store.desired_any(DesiredQuery::all()).unwrap());
 }
 
 #[test]
@@ -364,10 +364,7 @@ fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
                 panic!("expected the refresh to reject the lock");
             };
             assert_conflict(error);
-            assert_eq!(
-                store.desired_count(DesiredQuery::all()).unwrap(),
-                u64::from(indexed)
-            );
+            assert_eq!(store.desired_any(DesiredQuery::all()).unwrap(), indexed);
         }
     }
 }

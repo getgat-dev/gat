@@ -29,10 +29,8 @@ pub struct SyncOutcome {
     /// resolve these.
     pub obstructed: Vec<(GatPath, Obstruction)>,
     pub missing: Vec<(GatPath, Oid)>,
-    /// Paths where the working file diverged *and* the cache object gat
-    /// would have replaced it with is itself corrupted -- not fixable by
-    /// `--force` (which would just write back the same bad bytes); needs
-    /// `gat sync --repair`.
+    /// Desired paths left as they are because their cache object is corrupted.
+    /// `--force` cannot fix that; `gat sync --repair` can.
     pub corrupted: Vec<(GatPath, Oid)>,
     pub dry_run: bool,
     /// How reconciling the managed `.gitignore` block with `gat.lock` went

@@ -1,18 +1,19 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    GitIgnoreFailureKind, RepositoryAccessFailureKind, SyncCacheFailureKind as CacheFailureKind,
-    SyncError, SyncErrorKind, SyncFileStateFailureKind as FileStateFailureKind,
+    FilesystemFailureKind, GitIgnoreFailureKind, RepositoryAccessFailureKind,
+    SyncCacheFailureKind as CacheFailureKind, SyncError, SyncErrorKind,
+    SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
     SyncWorktreePathFailureKind as WorktreePathFailureKind,
 };
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use super::config::configuration_diagnostic;
 use super::repository::repository_access_diagnostic;
 use super::{
     CACHE_UNAVAILABLE_SUMMARY, cache_in_use_diagnostic, cancelled, config_load_summary,
-    filesystem_code, state_diagnostic,
+    filesystem_diagnostic, state_diagnostic,
 };
 use crate::presentation::UserLine;
 
@@ -40,10 +41,9 @@ pub(super) fn classify(err: &SyncError) -> Diagnostic {
 
 pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
     match kind {
-        SyncErrorKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(*kind),
-            "Could not synchronize the working tree",
-        ),
+        SyncErrorKind::Filesystem(kind) => {
+            filesystem_diagnostic(*kind, "Could not synchronize the working tree")
+        }
         SyncErrorKind::Lock(kind) => {
             repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
         }
@@ -51,11 +51,10 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
         SyncErrorKind::Cache(kind) => classify_cache(kind),
         SyncErrorKind::WorktreePath { kind, path } => {
             let diagnostic = match kind {
-                WorktreePathFailureKind::OutsideRepository => Diagnostic::new(
-                    ErrorCode::PathOutsideRepository,
-                    "Path escapes the repository root",
-                )
-                .with_hint(super::worktree_path::STAY_INSIDE_REPOSITORY_HINT),
+                WorktreePathFailureKind::OutsideRepository => {
+                    Diagnostic::new("Path escapes the repository root")
+                        .with_hint("Pass a path that stays inside the repository root.")
+                }
                 WorktreePathFailureKind::InfrastructurePath => {
                     super::worktree_path::infrastructure_path_diagnostic()
                 }
@@ -63,26 +62,20 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
                     super::worktree_path::symlink_diagnostic()
                 }
                 WorktreePathFailureKind::Filesystem(kind) => {
-                    Diagnostic::new(filesystem_code(*kind), "Could not access this path")
+                    filesystem_diagnostic(*kind, "Could not access this path")
                 }
             };
             diagnostic.with_subject(UserLine::path_text(path))
         }
         SyncErrorKind::FileState(kind) => match kind {
-            FileStateFailureKind::UnsupportedFileType => Diagnostic::new(
-                ErrorCode::UnsupportedFileType,
-                "Expected an existing regular file",
-            ),
-            FileStateFailureKind::Conflict => {
-                Diagnostic::new(ErrorCode::Conflict, "A file was modified concurrently")
-                    .with_hint(CONCURRENT_WRITER_HINT)
+            FileStateFailureKind::UnsupportedFileType => {
+                Diagnostic::new("Expected an existing regular file")
             }
+            FileStateFailureKind::Conflict => Diagnostic::new("A file was modified concurrently")
+                .with_hint(CONCURRENT_WRITER_HINT),
         },
         SyncErrorKind::WorktreeMutation { kind, path } => with_optional_path(
-            Diagnostic::new(
-                filesystem_code(*kind),
-                "Could not synchronize the working tree",
-            ),
+            filesystem_diagnostic(*kind, "Could not synchronize the working tree"),
             path.as_deref(),
         ),
         SyncErrorKind::GitIgnore(kind) => classify_gitignore(kind),
@@ -98,46 +91,33 @@ fn with_optional_path(diagnostic: Diagnostic, path: Option<&str>) -> Diagnostic 
 }
 
 fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
-    let summary = match kind {
-        CacheFailureKind::InUse => return cache_in_use_diagnostic(),
-        CacheFailureKind::PermissionDenied
-        | CacheFailureKind::StorageExhausted
-        | CacheFailureKind::Unavailable => CACHE_UNAVAILABLE_SUMMARY,
-        CacheFailureKind::ObjectMissing => "Could not read a cached object",
-        CacheFailureKind::Materialization(_) => "Could not materialize a cached object",
-    };
-    let diagnostic = Diagnostic::new(cache_code(kind), summary);
     match kind {
-        CacheFailureKind::Materialization(modes) => diagnostic.with_hint(UserLine::compose([
-            UserLine::authored("Every configured cache.materialization_strategy mode failed ("),
-            UserLine::join(
-                modes.iter().map(|mode| UserLine::identifier(mode.as_str())),
-                ", ",
-            ),
-            UserLine::authored("). Run "),
-            UserLine::command("gat config cache.materialization_strategy <mode> [<mode>...]"),
-            UserLine::authored(
-                " to change the fallback order. The `copy` mode works on most filesystems.",
-            ),
-        ])),
-        CacheFailureKind::StorageExhausted => diagnostic.with_hint(
-            super::problem::cache_write_hint(gat_engine::FilesystemFailureKind::StorageExhausted),
+        CacheFailureKind::InUse => cache_in_use_diagnostic(),
+        CacheFailureKind::PermissionDenied => filesystem_diagnostic(
+            FilesystemFailureKind::PermissionDenied,
+            CACHE_UNAVAILABLE_SUMMARY,
         ),
-        CacheFailureKind::InUse
-        | CacheFailureKind::PermissionDenied
-        | CacheFailureKind::ObjectMissing
-        | CacheFailureKind::Unavailable => diagnostic,
-    }
-}
-
-const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
-    match kind {
-        CacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-        CacheFailureKind::ObjectMissing => ErrorCode::ObjectMissing,
-        CacheFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
-        CacheFailureKind::InUse
-        | CacheFailureKind::Unavailable
-        | CacheFailureKind::Materialization(_) => ErrorCode::CacheUnavailable,
+        CacheFailureKind::StorageExhausted => {
+            let kind = FilesystemFailureKind::StorageExhausted;
+            filesystem_diagnostic(kind, CACHE_UNAVAILABLE_SUMMARY)
+                .with_hint(super::problem::cache_write_hint(kind))
+        }
+        CacheFailureKind::Unavailable => Diagnostic::new(CACHE_UNAVAILABLE_SUMMARY),
+        CacheFailureKind::ObjectMissing => Diagnostic::new("Could not read a cached object"),
+        CacheFailureKind::Materialization(modes) => {
+            Diagnostic::new("Could not materialize a cached object").with_hint(UserLine::compose([
+                UserLine::authored("Every configured cache.materialization_strategy mode failed ("),
+                UserLine::join(
+                    modes.iter().map(|mode| UserLine::identifier(mode.as_str())),
+                    ", ",
+                ),
+                UserLine::authored("). Run "),
+                UserLine::command("gat config cache.materialization_strategy <mode> [<mode>...]"),
+                UserLine::authored(
+                    " to change the fallback order. The `copy` mode works on most filesystems.",
+                ),
+            ]))
+        }
     }
 }
 
@@ -151,15 +131,14 @@ pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
         }
         GitIgnoreFailureKind::State(kind) => state_diagnostic(*kind),
         GitIgnoreFailureKind::Filesystem(kind) => {
-            Diagnostic::new(filesystem_code(*kind), "Could not reconcile .gitignore")
+            filesystem_diagnostic(*kind, "Could not reconcile .gitignore")
         }
         GitIgnoreFailureKind::UnsupportedFileType => Diagnostic::new(
-            ErrorCode::UnsupportedFileType,
             ".gitignore is not a regular file",
         )
         .with_hint("Use a regular file for `.gitignore`. Gat cannot update a symlink or other special file."),
         GitIgnoreFailureKind::Conflict => {
-            Diagnostic::new(ErrorCode::Conflict, ".gitignore was modified concurrently")
+            Diagnostic::new(".gitignore was modified concurrently")
                 .with_hint(CONCURRENT_WRITER_HINT)
         }
     }
@@ -174,13 +153,17 @@ fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnosti
         MutationAuthorityFailureKind::RepositoryLocked => {
             repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
         }
-        MutationAuthorityFailureKind::Filesystem(kind) => Diagnostic::new(
-            filesystem_code(*kind),
+        MutationAuthorityFailureKind::Filesystem(kind) => filesystem_diagnostic(
+            *kind,
             "Could not confirm exclusive access to gat.lock for this sync",
         ),
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
             configuration_diagnostic(kind, config_load_summary(*scope))
         }
+        MutationAuthorityFailureKind::ConfigurationChanged(scope) => {
+            super::repository::configuration_changed_diagnostic(*scope)
+        }
+        MutationAuthorityFailureKind::MountPending => super::mount::pending_diagnostic(),
         MutationAuthorityFailureKind::Conflict => {
             super::desired_revision::desired_state_changed_diagnostic()
         }
@@ -206,7 +189,10 @@ mod tests {
         let failure: Failure = error.into();
         let diagnostic = failure.diagnostic();
 
-        assert_eq!(diagnostic.code(), ErrorCode::RepositoryLocked);
+        assert_eq!(
+            diagnostic.summary(),
+            "Another Gat process is modifying this repository"
+        );
         assert_eq!(diagnostic.subject(), None);
         assert!(!diagnostic.summary().contains(marker));
     }
@@ -218,7 +204,10 @@ mod tests {
         });
         let failure: Failure = error.into();
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::CacheUnavailable);
+        assert_eq!(
+            diagnostic.summary(),
+            "Another Gat process is using the local object cache"
+        );
         assert!(diagnostic.summary().contains("Another Gat process"));
         assert!(!format!("{diagnostic:?}").contains("marker"));
     }
@@ -232,7 +221,7 @@ mod tests {
         let failure: Failure = error.into();
         let diagnostic = failure.diagnostic();
 
-        assert_eq!(diagnostic.code(), ErrorCode::StateCorrupt);
+        assert_eq!(diagnostic.summary(), "Gat's local state is corrupted");
         assert!(!diagnostic.summary().contains(marker));
         assert!(!diagnostic.detail().unwrap_or_default().contains(marker));
     }
@@ -250,7 +239,7 @@ mod tests {
         }
         .into();
         let failure: Failure = gat_engine::test_support::sync_flush_failure(primary, flush).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        assert_eq!(failure.diagnostic().summary(), "Could not access this path");
         assert!(
             failure
                 .diagnostic()
@@ -269,14 +258,14 @@ mod tests {
             source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SENTINEL_SOURCE"),
         })
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        assert_eq!(failure.diagnostic().summary(), "Could not access this path");
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
         assert_eq!(failure.diagnostic().subject(), Some("data/a.bin"));
 
         let failure: Failure =
             gat_engine::SyncError::from(gat_engine::RepositoryError::ConfigLoad {
                 scope: gat_core::config::ConfigScope::Project,
-                source: gat_io::ConfigError::Invalid {
+                source: Box::new(gat_io::ConfigError::Invalid {
                     path: "repo/gat.yaml".into(),
                     problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
                         found: 99,
@@ -284,12 +273,12 @@ mod tests {
                     },
                     location: None,
                     source: None,
-                },
+                }),
             })
             .into();
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::UnsupportedConfigVersion
+            failure.diagnostic().summary(),
+            "Could not load the project gat.yaml"
         );
         assert_eq!(failure.diagnostic().subject(), Some("repo/gat.yaml"));
     }

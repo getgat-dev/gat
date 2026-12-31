@@ -11,7 +11,9 @@ use super::{
 };
 use crate::cache::client::{CacheReuse, RecoveryHistory, ReuseChecks, VerificationGeneration};
 use crate::cache::object::{self, CacheProbe, CheckedIngest, LocalPublication};
-use crate::cache::{CacheClient, CachePresence, CacheWriter, ObjectVerification, StagingWindow};
+use crate::cache::{
+    CacheClient, CachePresenceChecker, CacheWriter, ObjectVerification, StagingWindow,
+};
 use crate::file_state::{
     CoherentObservation, StatCheck, StatProof, check_stat, coherent_observation,
     stat_proof_from_metadata,
@@ -439,7 +441,7 @@ impl WorktreeFileStatus {
     /// spelling. Reuse the digest already observed for this destination.
     pub fn recognize_prior(
         &mut self,
-        checkout: &mut WorktreeCheckout<'_>,
+        checkout: &WorktreeCheckout<'_>,
         cache: &CacheClient,
         path: &GatPath,
         prior: &MaterializedRow,
@@ -797,11 +799,21 @@ impl<'a> SiblingChecks<'a> {
             });
             let proof = match (parent, proof) {
                 (SharedParent::Missing, _) => return Ok(File::Absent),
-                (SharedParent::Directory, Some(proof)) => proof,
-                _ => return inspect_leaf(root, path, full, None),
+                (SharedParent::Directory, proof) => proof,
+                (SharedParent::CheckIndividually, _) => {
+                    return inspect_leaf(root, path, full, None);
+                }
             };
             let metadata = std::fs::symlink_metadata(&full);
-            if let Ok(meta) = &metadata
+            // An absent new file involves neither recorded content nor a read.
+            // Its publication checks the ancestors again.
+            if proof.is_none()
+                && matches!(&metadata, Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            {
+                return Ok(File::Absent);
+            }
+            if let Some(proof) = proof
+                && let Ok(meta) = &metadata
                 && let Some(observed) = stat_proof_from_metadata(meta)
                 && proof.matches(&observed)
                 && stat_only()
@@ -1210,6 +1222,7 @@ pub(crate) fn check_regular_file(
     expected: Oid,
     prior: Option<FileIdentity>,
     objects: &ReuseChecks<'_>,
+    cancelled: impl Fn() -> bool,
 ) -> Result<FileReuse> {
     let File::Regular(file) = inspect(root, path)? else {
         return Ok(FileReuse::Ingest);
@@ -1232,7 +1245,10 @@ pub(crate) fn check_regular_file(
             }
         }
     }
-    let read = file.hash()?;
+    let read = file.hash_with(|path, size| {
+        object::hash_live_file_unless_cancelled(path, size, cancelled)?
+            .ok_or(WorktreeMutationError::Cancelled)
+    })?;
     if read.oid != expected {
         return Ok(FileReuse::Changed(read.oid, read.proof));
     }
@@ -1286,7 +1302,7 @@ impl WorktreeSource {
 /// a mismatching source needs to be read again to stage its verified bytes.
 struct Recovery<'a> {
     source: &'a WorktreeSource,
-    presence: CachePresence,
+    presence: CachePresenceChecker,
     writer: Option<CacheWriter>,
     checks: &'a [WorktreeCheck<'a>],
     preview: Option<&'a HashMap<Oid, ObjectVerification>>,
@@ -1304,7 +1320,7 @@ struct ObjectRecovery {
 }
 
 impl ObjectRecovery {
-    fn missing(&self, presence: &CachePresence, target: &Oid) -> bool {
+    fn missing(&self, presence: &CachePresenceChecker, target: &Oid) -> bool {
         matches!(
             self.probe.get_or_init(|| presence.probe(target)),
             CacheProbe::Missing
@@ -1853,6 +1869,37 @@ mod tests {
         assert!(matches!(
             next.inspect(tmp.path(), &entries[1].path, checks[1], || false),
             Ok(File::Regular(_))
+        ));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn new_siblings_share_an_existing_directory_only_while_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("dir")).unwrap();
+        let entries = ["dir/first", "dir/second", "dir/third"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes(*blake3::hash(b"data").as_bytes()),
+        });
+        let checks = entries
+            .each_ref()
+            .map(|entry| WorktreeCheck::Desired { entry, prior: None });
+        let siblings = SiblingChecks::new(&checks, &ProofPolicy::default());
+        let inspect = |i: usize| siblings.inspect(root, &entries[i].path, checks[i], || false);
+        assert!(matches!(inspect(0), Ok(File::Absent)));
+
+        // A link installed since then shows which siblings walk the parents.
+        let external = tempfile::tempdir().unwrap();
+        std::fs::write(external.path().join("third"), b"outside").unwrap();
+        std::fs::remove_dir(root.join("dir")).unwrap();
+        std::os::unix::fs::symlink(external.path(), root.join("dir")).unwrap();
+        assert!(matches!(inspect(1), Ok(File::Absent)));
+        assert!(matches!(
+            inspect(2),
+            Err(WorktreeMutationError::Path(
+                WorktreePathError::SymlinkAncestor { .. }
+            ))
         ));
     }
 

@@ -2,7 +2,7 @@
 
 use gat_engine::{
     GitIntegrationStatus, HookInstallation, InitializationError, ManagedHook, MergeAttributes,
-    Repository, ResolvedCacheLocation,
+    Repository,
 };
 
 /// What `gat init` writes as a repository's first `.gatignore`. Gat adds
@@ -129,7 +129,7 @@ pub enum InitConfigOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitOutcome {
-    pub cache_location: ResolvedCacheLocation,
+    pub cache_location: gat_core::cache_location::CacheLocation,
     pub hooks: InitHooksOutcome,
     pub merge_driver: InitGitIntegrationOutcome,
     pub attributes: InitGitIntegrationOutcome,
@@ -151,13 +151,13 @@ pub enum InitError {
 
 pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, InitError> {
     let service = repo.initialization()?;
+    let config = repo
+        .load_config()
+        .map_err(|e| InitError::Repository(Box::new(e)))?;
+    let cache_location = repo.resolved_cache_location(&config);
     let wanted = MergeAttributes {
         lock: !request.no_merge_driver,
-        gitignore: repo
-            .load_config()
-            .map_err(|e| InitError::Repository(Box::new(e)))?
-            .git
-            .manage_gitignore(),
+        gitignore: config.git.manage_gitignore(),
     };
     // The attributes never name a merge driver that is not installed.
     let (merge_driver, attributes) = if wanted.lock {
@@ -204,9 +204,6 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
         None
     };
     let gatignore_created = service.create_gatignore_if_absent(STARTER_GATIGNORE)?;
-    let cache_location = service
-        .initialize_cache()
-        .map_err(|e| InitError::Repository(Box::new(e)))?;
     // Recorded last, so an interrupted init still prompts for a rerun.
     service.record_initialized()?;
     Ok(InitOutcome {

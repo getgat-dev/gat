@@ -218,7 +218,7 @@ impl<'repo> DesiredOperation<'repo> {
         let (repo, _, session) = operation.split_for_sync();
         let evidence = session.cache.take_recovery_evidence();
         if !evidence.is_empty() {
-            repo.invalidate_recovery_proofs(evidence.pending(), Some(desired))?;
+            repo.invalidate_recovery_proofs(evidence.pending(), desired)?;
         }
         Ok(operation)
     }

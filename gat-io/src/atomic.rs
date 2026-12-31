@@ -114,14 +114,22 @@ pub type Result<T> = std::result::Result<T, AtomicError>;
 /// How many times [`retry_transient`] repeats a failed rename.
 const RENAME_RETRIES: u32 = 10;
 
-/// Run `rename`, which publishes at `destination`, retrying transient Windows
-/// failures with a short backoff.
+/// Whether a rename that failed with `error` can succeed moments later.
 ///
-/// Windows refuses to replace a file while another handle has it open without
-/// `FILE_SHARE_DELETE`, such as a virus scanner's or a concurrent writer's,
-/// and reports "Access is denied" although the destination is free moments
-/// later. A directory at `destination` causes the same error but is a real
-/// obstruction, so it fails at once. Unix renames never fail transiently.
+/// Windows refuses to move or replace a file while another handle has it open
+/// without `FILE_SHARE_DELETE`, such as a virus scanner's or an editor's. It
+/// reports a sharing violation for the file being moved and "Access is denied"
+/// for the one being replaced. Unix renames never fail transiently.
+fn is_transient(error: &std::io::Error) -> bool {
+    const ERROR_SHARING_VIOLATION: i32 = 32;
+    cfg!(windows)
+        && (error.kind() == std::io::ErrorKind::PermissionDenied
+            || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION))
+}
+
+/// Run `rename`, which publishes at `destination`, retrying transient failures
+/// with a short backoff. A directory at `destination` is a real obstruction
+/// that Windows reports like a transient one, so it fails at once.
 pub(crate) fn retry_transient<T>(
     destination: &Path,
     mut rename: impl FnMut() -> std::io::Result<T>,
@@ -130,10 +138,7 @@ pub(crate) fn retry_transient<T>(
     loop {
         match rename() {
             Err(error)
-                if cfg!(windows)
-                    && error.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempt < RENAME_RETRIES
-                    && !destination.is_dir() =>
+                if is_transient(&error) && attempt < RENAME_RETRIES && !destination.is_dir() =>
             {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
@@ -155,6 +160,42 @@ pub(crate) fn persist_with_retry<T>(
     path: &Path,
 ) -> std::result::Result<T, tempfile::PersistError<T>> {
     persist_retrying(tmp, path, |tmp, path| tmp.persist(path))
+}
+
+/// As [`persist_with_retry`], but fail with
+/// [`AlreadyExists`](std::io::ErrorKind::AlreadyExists) instead of replacing
+/// anything at `path`.
+///
+/// Some filesystems, such as FUSE mounts and macOS volumes, support neither an
+/// exclusive rename nor hard links. The destination is checked just before an
+/// ordinary rename there, which can replace a file created in between.
+pub(crate) fn persist_new<T>(
+    tmp: tempfile::NamedTempFile<T>,
+    path: &Path,
+) -> std::result::Result<T, tempfile::PersistError<T>> {
+    persist_new_with(tmp, path, |tmp, path| tmp.persist_noclobber(path))
+}
+
+fn persist_new_with<T>(
+    tmp: tempfile::NamedTempFile<T>,
+    path: &Path,
+    exclusive: impl Fn(
+        tempfile::NamedTempFile<T>,
+        &Path,
+    ) -> std::result::Result<T, tempfile::PersistError<T>>,
+) -> std::result::Result<T, tempfile::PersistError<T>> {
+    persist_retrying(tmp, path, |tmp, path| {
+        exclusive(tmp, path).or_else(|failed| {
+            let vacant = failed.error.kind() != std::io::ErrorKind::AlreadyExists
+                && !is_transient(&failed.error)
+                && matches!(crate::local_directory::entry_exists(path), Ok(false));
+            if vacant {
+                failed.file.persist(path)
+            } else {
+                Err(failed)
+            }
+        })
+    })
 }
 
 fn persist_retrying<T>(
@@ -291,7 +332,7 @@ fn fill(
 }
 
 /// Atomically write `contents` to `path`, replacing any file there.
-pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     publish(
         stage_open(staging_beside(path)?, path, contents.as_bytes())?,
         path,
@@ -314,7 +355,7 @@ pub(crate) fn write_atomic_private(path: &Path, contents: &str) -> Result<()> {
 /// As [`write_atomic`], but the published file is executable by everyone who
 /// may read it. Windows has no executable bit.
 pub(crate) fn write_atomic_executable(path: &Path, contents: &[u8]) -> Result<()> {
-    let tmp = stage_open(staging_beside(path)?, path, contents)?;
+    let tmp = create_atomic_tmp(staging_beside(path)?, path)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -328,7 +369,7 @@ pub(crate) fn write_atomic_executable(path: &Path, contents: &[u8]) -> Result<()
             source,
         })?;
     }
-    publish(tmp, path).map(drop)
+    publish(fill(tmp, path, contents)?, path).map(drop)
 }
 
 fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
@@ -349,11 +390,11 @@ fn publish<T>(tmp: tempfile::NamedTempFile<T>, path: &Path) -> Result<T> {
 
 /// Create `path` with `contents` unless something already exists there, which
 /// is left untouched and unread. Returns whether this call created the file.
-/// The check and the publication are one atomic step, so exactly one of
-/// several racing callers creates it.
-pub fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
+/// Exactly one of several racing callers creates it, except on filesystems
+/// where [`persist_new`] cannot check and publish in one step.
+pub(crate) fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
     let tmp = stage_open(staging_beside(path)?, path, contents.as_bytes())?;
-    match persist_retrying(tmp, path, |tmp, path| tmp.persist_noclobber(path)) {
+    match persist_new(tmp, path) {
         Ok(_) => Ok(true),
         Err(failed) if failed.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(failed) => Err(AtomicError::PublishFailed {
@@ -839,6 +880,44 @@ mod tests {
         let path = temp.path().join("file");
         persist_with_retry(failed.file, &path).unwrap();
         assert_eq!(std::fs::read(path).unwrap(), b"contents");
+    }
+
+    #[test]
+    fn only_windows_retries_a_file_that_another_handle_keeps_open() {
+        let temp = tempfile::tempdir().unwrap();
+        let sharing_violation = 32;
+        let mut attempts = 0;
+        let result = retry_transient(&temp.path().join("file"), || {
+            attempts += 1;
+            if attempts == 1 {
+                return Err(std::io::Error::from_raw_os_error(sharing_violation));
+            }
+            Ok(())
+        });
+        assert_eq!(result.is_ok(), cfg!(windows));
+        assert_eq!(attempts, if cfg!(windows) { 2 } else { 1 });
+    }
+
+    #[test]
+    fn new_files_are_published_without_an_exclusive_rename() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        let publish = |contents: &str| {
+            let tmp = publishable_tempfile(".tmp-", temp.path()).unwrap();
+            std::fs::write(tmp.path(), contents).unwrap();
+            persist_new_with(tmp, &path, |file, _| {
+                Err(tempfile::PersistError {
+                    error: std::io::ErrorKind::Unsupported.into(),
+                    file,
+                })
+            })
+            .map(drop)
+            .map_err(|failed| failed.error.kind())
+        };
+        assert_eq!(publish("first"), Ok(()));
+        assert_eq!(publish("second"), Err(std::io::ErrorKind::Unsupported));
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+        assert!(temp_file_leftovers(temp.path()).is_empty());
     }
 
     #[cfg(unix)]

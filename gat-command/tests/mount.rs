@@ -17,7 +17,6 @@ fn gp(path: &str) -> GatPath {
 
 fn mount_config(target: &str) -> MountConfig {
     MountConfig {
-        // hygiene-ok: configuration-only test URL; never dialed.
         url: GitLocationSpec::from_string("https://example.invalid/source.git".to_string()),
         target: gp(target),
         path: GatSubpath::Root,
@@ -275,6 +274,38 @@ fn clearing_mount_filters_expands_the_snapshot_and_preserves_the_other_list() {
         };
         assert_eq!(details.exclude.is_empty(), clear_exclude);
         assert_eq!(details.include.is_empty(), clear_include || clear_exclude);
+    }
+}
+
+#[test]
+fn environment_settings_govern_the_ignore_file_of_a_mount_change() {
+    let source = source_repo(&[("a.bin", 'a')]);
+    for (variable, value, expected) in [
+        ("GAT_GIT_MANAGE_GITIGNORE", "false", None),
+        ("GAT_GIT_IGNORE_PATTERNS", "[\"*.tmp\"]", Some("*.tmp")),
+    ] {
+        let destination = git_repo();
+        let repo = gat_engine::Invocation::from_pairs([(variable, value)])
+            .unwrap()
+            .repository_at(destination.path().to_path_buf());
+        let ignore = destination.path().join(".gitignore");
+        let check = |step| {
+            let text = std::fs::read_to_string(&ignore).unwrap_or_default();
+            match expected {
+                None => assert!(!ignore.exists(), "{step}: {text}"),
+                Some(pattern) => {
+                    assert!(text.lines().any(|line| line == pattern), "{step}: {text}");
+                }
+            }
+        };
+        let add = add_request(source.path(), Some("vendor"), ConfigScope::Project);
+        mount(&repo, add, &NoopProgress).unwrap();
+        check("add");
+        let update = MountRequest::Update(update_fields(Some("moved")));
+        mount(&repo, update, &NoopProgress).unwrap();
+        check("update");
+        let persisted = repo.load_config_scoped(ConfigScope::Project).unwrap();
+        assert_eq!(persisted.git, Config::default().git);
     }
 }
 
@@ -1307,7 +1338,7 @@ fn an_update_replaces_unedited_files_and_a_removal_leaves_them() {
     };
     let sync = || {
         let request = gat_command::SyncRequest {
-            selection: Some(gat_core::selection::Selection::root()),
+            selection: gat_core::selection::Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,

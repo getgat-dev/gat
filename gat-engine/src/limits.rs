@@ -25,10 +25,10 @@ pub const LOCAL_TRANSFER_CONCURRENCY: NonZeroUsize = NonZeroUsize::new(128).unwr
 /// proportional to that list, and it persists proofs in bounded batches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TransferLimits {
-    /// How many admitted obligations a transfer coordinator retains at once:
-    /// the span from the oldest unfinished obligation to the newest admitted
-    /// one. The selection walk admits another obligation whenever the oldest
-    /// ones retire, so this bounds retained metadata, not remote concurrency.
+    /// How many admitted obligations of a transfer coordinator may be
+    /// unfinished at once. The selection walk admits another obligation
+    /// whenever any other one completes, so this bounds retained metadata,
+    /// not remote concurrency.
     pub in_flight: NonZeroUsize,
 }
 

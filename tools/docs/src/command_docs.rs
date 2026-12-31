@@ -489,7 +489,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "No history",
                 ["gc", "--no-history", "--dry-run"],
-                "Retain the current working lock and peer protections without consulting this repository’s history."
+                "Retain working locks and peer protections without consulting this repository’s history."
             ),
             example!(
                 "Remote",

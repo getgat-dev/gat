@@ -109,7 +109,7 @@ impl CurrentComparison<'_> {
     /// Presence-only cache inspection, which neither opens the cache proof
     /// database nor verifies contents.
     #[must_use]
-    pub fn cache_presence(&self) -> crate::CachePresence {
+    pub fn cache_presence(&self) -> crate::CachePresenceChecker {
         self.repo.resolved_cache_root_from(&self.config).presence()
     }
 

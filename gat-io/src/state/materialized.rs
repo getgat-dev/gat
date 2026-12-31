@@ -14,7 +14,7 @@ use super::{Lock, load_materialized_rows};
 /// A bounded cursor over the selected ledger entries of a single snapshot.
 pub struct MaterializedRows<'a> {
     conn: &'a Connection,
-    pages: super::query::CheckoutScan<'a>,
+    pages: super::query::RangeScan<'a>,
     buffer: std::vec::IntoIter<MaterializedRow>,
 }
 
@@ -23,19 +23,14 @@ impl MaterializedRows<'_> {
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> Result<Option<MaterializedRow>> {
         const SQL: (&str, &str) = ordered_range_sql!(
+            "state",
             "path, materialized_oid, materialized_proof",
             "materialized_oid IS NOT NULL"
         );
-        if self.buffer.len() == 0 {
+        while self.buffer.len() == 0 && self.pages.lower_bound().is_some() {
             self.buffer = self
                 .pages
-                .read(
-                    self.conn,
-                    SQL,
-                    super::query::RANGE_STREAM_PAGE_ROWS,
-                    super::decode_materialized_row,
-                )?
-                .into_iter();
+                .read_page(self.conn, SQL, super::decode_materialized_row)?;
         }
         Ok(self.buffer.next())
     }
@@ -342,7 +337,7 @@ impl StateStore {
         let _snapshot = self.read_snapshot()?;
         f(MaterializedRows {
             conn: &self.conn,
-            pages: super::query::CheckoutScan::new(super::DesiredQuery::for_selection(selection)),
+            pages: super::query::RangeScan::for_selection(selection),
             buffer: std::vec::IntoIter::default(),
         })
     }

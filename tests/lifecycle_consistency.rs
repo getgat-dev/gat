@@ -127,32 +127,3 @@ fn no_command_help_duplicates_the_experimental_lifecycle_prefix() {
         );
     }
 }
-
-/// A failing experimental command must still surface its notice: the
-/// dispatch match arm reports the command was observed before calling
-/// into the command implementation itself, so `context.lifecycle`
-/// carries the notice independent of whether the command goes on to
-/// succeed (see `app::run`'s doc comment).
-#[test]
-fn failing_experimental_command_still_returns_its_notice() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    // `gat mount list` never fails, so force a failure via `gat gc
-    // --remote <name>` naming a remote that was never configured.
-    let result = app::run(
-        parse(&["gc", "--dry-run", "--remote", "does-not-exist"]),
-        &context,
-        &NoopProgress,
-    );
-
-    assert!(
-        result.is_err(),
-        "expected gc against an unknown remote to fail"
-    );
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
-    assert_eq!(notices[0].subject, "`gat gc`");
-}

@@ -6,7 +6,7 @@ pub use route::{RouteError, RouteOutcome, RouteRecord, RouteRequest, route};
 mod saved_selection;
 pub use saved_selection::{
     SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
-    named_selection, saved_selection,
+    saved_selection,
 };
 mod mount;
 pub use mount::{

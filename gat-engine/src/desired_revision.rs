@@ -19,11 +19,20 @@ pub enum DesiredRevisionError {
     Access(RepositoryAccessError),
     #[error(transparent)]
     Stale(#[from] StaleDesiredRevisionError),
+    /// The captured configuration may not belong to the live lock.
+    #[error(transparent)]
+    Configuration(Box<crate::RepositoryError>),
 }
 
 impl From<LockError> for DesiredRevisionError {
     fn from(source: LockError) -> Self {
         Self::Access(RepositoryAccessError::from_lock(source))
+    }
+}
+
+impl From<crate::RepositoryError> for DesiredRevisionError {
+    fn from(source: crate::RepositoryError) -> Self {
+        Self::Configuration(Box::new(source))
     }
 }
 

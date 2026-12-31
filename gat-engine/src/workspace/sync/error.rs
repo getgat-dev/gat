@@ -52,6 +52,9 @@ pub enum MutationAuthorityFailureKind {
     RepositoryLocked,
     Filesystem(FilesystemFailureKind),
     Configuration(Option<ConfigScope>, crate::ConfigAccessFailureKind),
+    /// The configuration was edited after the operation read it.
+    ConfigurationChanged(ConfigScope),
+    MountPending,
     Conflict,
 }
 
@@ -289,6 +292,10 @@ fn classify_repository(
 
     match source {
         RepositoryError::Cancelled => MutationAuthorityFailureKind::Cancelled,
+        RepositoryError::ConfigurationChanged { scope } => {
+            MutationAuthorityFailureKind::ConfigurationChanged(*scope)
+        }
+        RepositoryError::PendingMount => MutationAuthorityFailureKind::MountPending,
         RepositoryError::SettingLock { source } => classify_atomic(source),
         RepositoryError::CurrentDirectory(source) => {
             MutationAuthorityFailureKind::Filesystem(classify_io(source))
@@ -300,20 +307,29 @@ fn classify_repository(
     }
 }
 
-const fn classify_mutation_authority(
+fn classify_mutation_authority(
     source: &crate::desired_revision::DesiredRevisionError,
 ) -> MutationAuthorityFailureKind {
     use crate::desired_revision::DesiredRevisionError;
 
     match source {
         DesiredRevisionError::Access(source) => classify_access(source.kind()),
+        DesiredRevisionError::Configuration(source) => classify_repository(source),
         DesiredRevisionError::Stale(_) => MutationAuthorityFailureKind::Conflict,
     }
 }
 
 impl From<LockError> for SyncError {
     fn from(source: LockError) -> Self {
-        Self::new(SyncErrorKind::Lock(classify_lock(&source)), source)
+        let kind = match &source {
+            // Name the row, as a path refused at publication is named.
+            LockError::GitDirectoryPath { path } => SyncErrorKind::WorktreePath {
+                kind: WorktreePathFailureKind::InfrastructurePath,
+                path: path.clone(),
+            },
+            source => SyncErrorKind::Lock(classify_lock(source)),
+        };
+        Self::new(kind, source)
     }
 }
 

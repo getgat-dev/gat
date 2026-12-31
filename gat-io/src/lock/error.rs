@@ -40,6 +40,11 @@ pub enum LockError {
     #[error(transparent)]
     Domain(#[from] LockDomainError),
 
+    /// The live lock tracks a path inside a Git directory, or inside a name
+    /// some filesystem resolves to one.
+    #[error("{path:?} is inside a Git directory and can never be tracked")]
+    GitDirectoryPath { path: String },
+
     /// A shard file (or the whole shard tree) is corrupt in a way not
     /// covered by a more specific variant.
     #[error("`{}` is corrupt: {source}", path.display())]
@@ -179,6 +184,11 @@ pub enum PersistenceError {
         live_path: PathBuf,
         backup_path: PathBuf,
     },
+
+    /// The live lock cannot be renamed into `.gat`, so it cannot be replaced
+    /// by a recoverable transaction.
+    #[error("gat.lock cannot be moved into .gat, which is on another filesystem or mount")]
+    ReshapeAcrossMounts,
 
     /// An explicit recovery named something other than a directory directly
     /// inside the transaction namespace.

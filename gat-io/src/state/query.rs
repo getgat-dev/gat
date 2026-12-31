@@ -27,7 +27,7 @@
 
 mod checkout;
 mod copies;
-pub(super) use checkout::CheckoutScan;
+pub(super) use checkout::RangeScan;
 pub use checkout::{CheckoutRow, CheckoutRows};
 pub(crate) use copies::CopyQuery;
 pub use copies::EarlierCopies;
@@ -396,7 +396,17 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
     DesiredSpan::Union(UnionPlan { ranges, exact })
 }
 
-impl DesiredSpan<'_> {
+impl<'a> DesiredSpan<'a> {
+    fn into_plan(self) -> UnionPlan<'a> {
+        match self {
+            Self::Union(plan) => plan,
+            span => UnionPlan {
+                ranges: span.into_ranges(),
+                exact: Vec::new(),
+            },
+        }
+    }
+
     /// Disjoint path intervals for a walk that can seek past subtrees.
     /// Appending NUL gives the immediate successor of a key in binary
     /// order, which bounds a single key exclusively.
@@ -548,6 +558,10 @@ fn sparse_in_range(conn: &Connection, lower: &str, upper: Option<&str>) -> Resul
     }
 }
 
+/// Decoded rows a paged range scan holds. It binds only its bounds, so the
+/// bind budget of a statement says nothing about this size.
+pub(super) const PAGE_ROWS: usize = 512;
+
 // The path index covers names, but retrieving an OID from it also
 // requires one primary-key lookup per row. Read the table directly if
 // skipping retirements would save at most one page of decoded rows.
@@ -555,7 +569,7 @@ fn sparse_in_range(conn: &Connection, lower: &str, upper: Option<&str>) -> Resul
 pub(super) fn prefer_primary(conn: &Connection) -> Result<bool> {
     #[cfg(any(test, feature = "test-support"))]
     test_support::record_sql_statement_prepared();
-    at_most_retired(conn, RANGE_STREAM_PAGE_ROWS)
+    at_most_retired(conn, PAGE_ROWS)
 }
 
 /// The partial shard index puts retirements together, including in flat repositories.
@@ -583,9 +597,13 @@ const PRIMARY_ALL_SQL: &str =
 pub(super) const DESIRED_PATHS_FROM: &str =
     "SELECT path FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 ORDER BY path";
 
-const DESIRED_RANGE_SQL: &str = "SELECT path, desired_oid FROM state WHERE desired_oid IS NOT NULL
-       AND path >= ?1 AND path < ifnull(?2, (SELECT max(path) FROM state) || char(0))
-     ORDER BY path LIMIT ?3";
+const DESIRED_RANGE: (&str, &str) =
+    ordered_range_sql!("state", "path, desired_oid", "desired_oid IS NOT NULL");
+const PRIMARY_RANGE: (&str, &str) = ordered_range_sql!(
+    "state NOT INDEXED",
+    "path, desired_oid",
+    "desired_oid IS NOT NULL"
+);
 
 // The exact path and descendant range are disjoint. Two ordered seeks
 // let SQLite return the first match without sorting the whole subtree.
@@ -715,80 +733,59 @@ fn selected(entry: EntryRef<'_>, residual: Option<&Selection>) -> bool {
     residual.is_none_or(|s| s.matches_str(entry.path.as_str()))
 }
 
-/// Page size for one bounded fetch of a union plan's range stream --
-/// deliberately independent of [`sql_chunk_size`]'s bind-variable
-/// transport budget. A range fetch always binds a small, fixed number
-/// of parameters (lower and upper bounds plus the limit) no
-/// matter how many rows `LIMIT` returns, so the bind budget gives no
-/// reason to buffer tens of thousands of rows per page; this is purely
-/// a memory/laziness knob bounding how much of the *current* range
-/// [`RangeStream::fill`] may hold before the caller (or the union
-/// cursor's other stream) is given a chance to run.
-pub(super) const RANGE_STREAM_PAGE_ROWS: usize = 512;
+/// Merge disjoint ranges and exact results in path order, reading only
+/// the stream whose lower bound could produce the next row.
+struct UnionCursor<'a> {
+    ranges: RangePages<'a>,
+    exact: ExactCursor<'a>,
+}
 
-struct RangeStream<'a> {
+struct RangePages<'a> {
     conn: &'a Connection,
-    ranges: VecDeque<LexicalRange>,
+    scan: RangeScan<'a>,
+    /// Chosen before the first page.
+    sql: Option<(&'static str, &'static str)>,
     buffer: std::vec::IntoIter<Entry>,
 }
 
-impl RangeStream<'_> {
+impl RangePages<'_> {
     fn lower_bound(&self) -> Option<&str> {
         self.buffer
             .as_slice()
             .first()
             .map(|row| row.path.as_str())
-            .or_else(|| self.ranges.front().map(|range| range.lower.as_str()))
+            .or_else(|| self.scan.lower_bound())
     }
 
-    fn fill(&mut self, residual: Option<&Selection>) -> Result<()> {
-        let range = &mut self.ranges[0];
+    fn fill(&mut self) -> Result<()> {
+        let sql = match self.sql {
+            Some(sql) => sql,
+            None => *self.sql.insert(if prefer_primary(self.conn)? {
+                PRIMARY_RANGE
+            } else {
+                DESIRED_RANGE
+            }),
+        };
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_sql_statement_prepared();
-        let mut stmt = self
-            .conn
-            .prepare_cached(DESIRED_RANGE_SQL)
-            .state_context("preparing desired-state union range cursor")?;
-        let mut rows = stmt
-            .query((&range.lower, &range.upper, RANGE_STREAM_PAGE_ROWS as i64))
-            .state_context("querying desired-state union range rows")?;
-        let mut page = Vec::new();
-        let mut seen = 0;
-        while let Some(entry) = next_candidate(&mut rows)? {
-            seen += 1;
-            // The SQL limit counts candidates, even when the last row
-            // or the whole page is excluded.
-            if seen == RANGE_STREAM_PAGE_ROWS {
-                range.resume_after(entry.path.as_str());
-            }
-            if selected(entry, residual) {
-                page.push(entry.into());
-            }
-        }
-        if seen < RANGE_STREAM_PAGE_ROWS {
-            self.ranges.pop_front();
-        }
-        self.buffer = page.into_iter();
+        self.buffer = self
+            .scan
+            .read_page(self.conn, sql, |row| Ok(decode_desired_row(row)?.into()))?;
         Ok(())
     }
 }
 
-/// Merge disjoint ranges and exact results in path order, reading only
-/// the stream whose lower bound could produce the next row.
-struct UnionCursor<'a> {
-    ranges: RangeStream<'a>,
-    exact: ExactCursor<'a>,
-}
-
 impl<'a> UnionCursor<'a> {
-    fn open(conn: &'a Connection, plan: UnionPlan<'a>) -> Self {
-        let ranges = RangeStream {
-            conn,
-            ranges: plan.ranges.into(),
-            buffer: Vec::new().into_iter(),
-        };
-        let exact = ExactCursor::new(conn, plan.exact);
-        Self { ranges, exact }
+    fn open(conn: &'a Connection, plan: UnionPlan<'a>, residual: Option<&'a Selection>) -> Self {
+        Self {
+            ranges: RangePages {
+                conn,
+                scan: RangeScan::new(plan.ranges, residual),
+                sql: None,
+                buffer: Vec::new().into_iter(),
+            },
+            exact: ExactCursor::new(conn, plan.exact),
+        }
     }
 
     fn next_row(&mut self, residual: Option<&Selection>) -> Result<Option<Entry>> {
@@ -804,7 +801,7 @@ impl<'a> UnionCursor<'a> {
                 if let Some(row) = self.ranges.buffer.next() {
                     return Ok(Some(row));
                 }
-                self.ranges.fill(residual)?;
+                self.ranges.fill()?;
             } else if exact.is_some() {
                 if let Some(row) = self.exact.buffer.next() {
                     return Ok(Some(row));
@@ -898,6 +895,16 @@ where
     };
     let mut statement;
     let source = match query.span {
+        // Only the pager can seek past an excluded subtree.
+        span if let Some(selection) = query.residual
+            && selection.excluded_subtrees().next().is_some() =>
+        {
+            RowSource::Union(Box::new(UnionCursor::open(
+                conn,
+                span.into_plan(),
+                query.residual,
+            )))
+        }
         DesiredSpan::Union(ref plan)
             if let [range] = plan.ranges.as_slice()
                 && let Some(upper) = range.upper.as_deref()
@@ -906,7 +913,9 @@ where
             statement = prepare_scope()?;
             RowSource::range(&mut statement, (&range.lower, upper, None::<&str>))?
         }
-        DesiredSpan::Union(plan) => RowSource::Union(Box::new(UnionCursor::open(conn, plan))),
+        DesiredSpan::Union(plan) => {
+            RowSource::Union(Box::new(UnionCursor::open(conn, plan, query.residual)))
+        }
         DesiredSpan::All => {
             statement = prepare(if prefer_primary(conn)? {
                 PRIMARY_ALL_SQL
@@ -937,30 +946,6 @@ pub(super) fn desired_rows_on(conn: &Connection, query: DesiredQuery<'_>) -> Res
         }
         Ok(entries)
     })
-}
-
-/// One `COUNT(*)` over an `All` (`scope = None`) or `Scope` span, so a
-/// caller that only needs *how many* rows match never pays for decoding
-/// any of them.
-fn count_scope_rows(conn: &Connection, scope: Option<&GatPath>) -> Result<u64> {
-    #[cfg(any(test, feature = "test-support"))]
-    test_support::record_sql_statement_prepared();
-    let decode = |row: &rusqlite::Row<'_>| {
-        let count = row.get::<_, i64>(0)?;
-        u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
-    };
-    if let Some(scope) = scope {
-        let (lower, upper) = descendant_range(scope.as_str());
-        conn.prepare_cached(DESIRED_SCOPE_COUNT)?
-            .query_row((lower, upper, scope.as_str()), decode)
-    } else {
-        conn.query_row(
-            "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL",
-            [],
-            decode,
-        )
-    }
-    .state_context("counting desired-state rows")
 }
 
 /// Lend the rows of one nonflat shard in path order.
@@ -1004,6 +989,8 @@ impl StateStore {
                     .query([lower.as_str()])
                     .state_context("seeking in desired-path walk")?;
                 while let Some(row) = rows.next().state_context("reading desired path")? {
+                    #[cfg(any(test, feature = "test-support"))]
+                    test_support::record_walked_path();
                     let raw = super::text_column(row, 0).state_context("reading desired path")?;
                     let path = super::decode_path_ref(raw, "desired-state row")?;
                     if let Some(directory) = visit(path)?.skipped_ancestor(path) {
@@ -1067,21 +1054,31 @@ impl StateStore {
         self.with_desired_rows(query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
     }
 
-    /// The number of desired rows matching `query`. A plain scope runs one
-    /// `COUNT(*)`. Any other shape advances a cursor without collecting.
-    pub fn desired_count(&self, query: DesiredQuery<'_>) -> Result<u64> {
-        match (&query.span, query.residual) {
-            (DesiredSpan::Scope(scope), None) => count_scope_rows(&self.conn, Some(scope)),
-            (DesiredSpan::All, None) => count_scope_rows(&self.conn, None),
-            _ => self.with_desired_rows(query, |mut rows| {
-                let mut n: u64 = 0;
-                while rows.map_next(|_| ())?.is_some() {
-                    n += 1;
-                }
-                Ok(n)
-            }),
-        }
+    /// The number of desired rows, without decoding any.
+    pub(crate) fn desired_total(&self) -> Result<u64> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_sql_statement_prepared();
+        self.conn
+            .prepare_cached("SELECT count(*) FROM state WHERE desired_oid IS NOT NULL")?
+            .query_row([], read_count)
+            .state_context("counting desired-state rows")
     }
+
+    /// The number of desired rows at or below `scope`, without decoding any.
+    pub fn desired_count(&self, scope: &GatPath) -> Result<u64> {
+        #[cfg(any(test, feature = "test-support"))]
+        test_support::record_sql_statement_prepared();
+        let (lower, upper) = descendant_range(scope.as_str());
+        self.conn
+            .prepare_cached(DESIRED_SCOPE_COUNT)?
+            .query_row((lower, upper, scope.as_str()), read_count)
+            .state_context("counting desired-state rows")
+    }
+}
+
+fn read_count(row: &rusqlite::Row<'_>) -> rusqlite::Result<u64> {
+    let count = row.get::<_, i64>(0)?;
+    u64::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
 }
 
 impl DesiredStateWrite<'_> {
@@ -1342,9 +1339,9 @@ mod tests {
         assert_eq!(rows[2052].path, gp("gap"));
         assert_eq!(rows.last().unwrap().path, gp("zzz/tail"));
         assert!(rows.windows(2).all(|pair| pair[0].path < pair[1].path));
-        let steps = status(DESIRED_RANGE_SQL, VmStep);
+        let steps = status(DESIRED_RANGE.1, VmStep);
         assert!(steps < 40_000, "{steps} steps paging through retired paths");
-        assert_eq!(status(DESIRED_RANGE_SQL, Sort), 0);
+        assert_eq!(status(DESIRED_RANGE.1, Sort), 0);
         assert_eq!(
             walk_skipping(&store, &["cat", "data"]),
             ["aaa", "cat/first", "data/00000", "gap", "omit", "zzz/tail"]
@@ -1400,8 +1397,8 @@ mod tests {
     fn scoped_query_steps(store: &StateStore, sql: &str) -> i32 {
         let mut stmt = store.conn.prepare(sql).unwrap();
         {
-            let mut rows = if sql == DESIRED_RANGE_SQL {
-                stmt.query(("data/", "data0", RANGE_STREAM_PAGE_ROWS as i64))
+            let mut rows = if sql == DESIRED_RANGE.1 {
+                stmt.query(("data/", "data0"))
             } else {
                 stmt.query(("data/", "data0", "data"))
             }
@@ -1432,11 +1429,8 @@ mod tests {
             ] {
                 assert_eq!(paths(store.desired_rows(query).unwrap()), expected);
             }
-            assert_eq!(
-                store.desired_count(DesiredQuery::scope(&scope)).unwrap(),
-                expected.len() as u64
-            );
-            for sql in [DESIRED_SCOPE_SQL, DESIRED_RANGE_SQL, DESIRED_SCOPE_COUNT] {
+            assert_eq!(store.desired_count(&scope).unwrap(), expected.len() as u64);
+            for sql in [DESIRED_SCOPE_SQL, DESIRED_RANGE.1, DESIRED_SCOPE_COUNT] {
                 let steps = scoped_query_steps(&store, sql);
                 assert!(steps < 1000, "{steps} steps for {sql}");
             }
@@ -1470,12 +1464,7 @@ mod tests {
                     )
                     .unwrap();
             }
-            assert_eq!(
-                store
-                    .desired_count(DesiredQuery::scope(&selection))
-                    .unwrap(),
-                4097 - retired
-            );
+            assert_eq!(store.desired_count(&selection).unwrap(), 4097 - retired);
         }
     }
 
@@ -1501,7 +1490,7 @@ mod tests {
         ] {
             assert!(store.desired_rows(query).unwrap().is_empty());
         }
-        assert_eq!(store.desired_count(DesiredQuery::scope(&scope)).unwrap(), 0);
+        assert_eq!(store.desired_count(&scope).unwrap(), 0);
         for sql in [DESIRED_SCOPE_SQL, DESIRED_SCOPE_COUNT] {
             let steps = scoped_query_steps(&store, sql);
             assert!(steps < 1000, "{steps} steps for {sql}");
@@ -1532,7 +1521,7 @@ mod tests {
                 paths(store.desired_rows(DesiredQuery::scope(&scope)).unwrap()),
                 ["data", "data/a", "data/c", "data/z"]
             );
-            assert_eq!(store.desired_count(DesiredQuery::scope(&scope)).unwrap(), 4);
+            assert_eq!(store.desired_count(&scope).unwrap(), 4);
             assert_eq!(
                 paths(
                     store
@@ -1552,7 +1541,7 @@ mod tests {
                     ["data/a", "data/c", "data/z"]
                 );
             }
-            for sql in [DESIRED_SCOPE_SQL, DESIRED_SCOPE_COUNT, DESIRED_RANGE_SQL] {
+            for sql in [DESIRED_SCOPE_SQL, DESIRED_SCOPE_COUNT, DESIRED_RANGE.1] {
                 let steps = scoped_query_steps(&store, sql);
                 assert!(steps < 1000, "{steps} steps, sharded={sharded}, sql={sql}");
             }
@@ -1731,7 +1720,7 @@ mod tests {
     fn an_unbounded_last_range_includes_the_last_key_across_pages() {
         let last = '\u{10ffff}';
         let mut keys = vec!["a".to_owned()];
-        keys.extend((0..=RANGE_STREAM_PAGE_ROWS).map(|i| format!("{last}/{i:04}")));
+        keys.extend((0..=PAGE_ROWS).map(|i| format!("{last}/{i:04}")));
         let refs: Vec<_> = keys.iter().map(String::as_str).collect();
         let (_tmp, store) = store_with(&refs);
         for retired in [false, true] {
@@ -1802,9 +1791,7 @@ mod tests {
     fn union_range_resumes_after_a_fully_rejected_page_without_owning_it() {
         use gat_core::lock::test_probes::owned_entries;
 
-        let mut names: Vec<_> = (0..RANGE_STREAM_PAGE_ROWS)
-            .map(|i| format!("dir/{i:04}.txt"))
-            .collect();
+        let mut names: Vec<_> = (0..PAGE_ROWS).map(|i| format!("dir/{i:04}.txt")).collect();
         names.extend(["dir/last.bin".to_owned(), "other.txt".to_owned()]);
         let refs: Vec<_> = names.iter().map(String::as_str).collect();
         let (_tmp, store) = store_with(&refs);
@@ -1904,9 +1891,7 @@ mod tests {
 
     #[test]
     fn short_range_pages_need_no_empty_probe_and_full_pages_resume() {
-        let mut keys: Vec<_> = (0..=RANGE_STREAM_PAGE_ROWS)
-            .map(|i| format!("a/{i:04}"))
-            .collect();
+        let mut keys: Vec<_> = (0..=PAGE_ROWS).map(|i| format!("a/{i:04}")).collect();
         keys.extend(["b".to_owned(), "c/x".to_owned()]);
         let refs: Vec<_> = keys.iter().map(String::as_str).collect();
         let (_tmp, store) = store_with(&refs);
@@ -1917,7 +1902,7 @@ mod tests {
         ]);
         let before = test_support::snapshot();
         assert_eq!(paths(store.desired_rows(query).unwrap()), keys);
-        assert_eq!(test_support::snapshot().statements - before.statements, 4);
+        assert_eq!(test_support::snapshot().statements - before.statements, 5);
     }
 
     #[test]
@@ -1932,7 +1917,7 @@ mod tests {
         let before = test_support::snapshot();
         assert!(store.desired_any(query).unwrap());
         let after = test_support::snapshot();
-        assert_eq!(after.statements - before.statements, 2);
+        assert_eq!(after.statements - before.statements, 3);
         assert_eq!(after.candidate_rows - before.candidate_rows, 1);
     }
 
@@ -1965,8 +1950,8 @@ mod tests {
         let after = test_support::snapshot();
         assert_eq!(
             after.statements - before.statements,
-            1,
-            "desired_any must open exactly one statement (the first range's), not one per range"
+            2,
+            "desired_any must open only the density probe and the first range's statement"
         );
         assert_eq!(
             after.candidate_rows - before.candidate_rows,
@@ -1980,7 +1965,7 @@ mod tests {
     /// empty ranges: `UnionCursor::next_row` must compare cheap lower
     /// bounds and see that the exact stream's actual row already sorts
     /// before every range's own `lower` bound, so it can return without
-    /// ever calling `RangeStream::fill`.
+    /// ever calling `RangePages::fill`.
     #[test]
     fn desired_any_does_not_touch_many_later_empty_ranges_after_an_early_exact_hit() {
         let range_count = 50;
@@ -2042,8 +2027,8 @@ mod tests {
         let after = test_support::snapshot();
         assert_eq!(
             after.statements - before.statements,
-            1,
-            "desired_any must open exactly one statement (the range's), not any exact chunk"
+            2,
+            "desired_any must open only the density probe and the range's statement"
         );
         assert_eq!(
             after.candidate_rows - before.candidate_rows,
@@ -2273,7 +2258,6 @@ mod tests {
             })
         })?;
         assert_eq!(ids, [Oid::from_bytes([1; 32]), Oid::from_bytes([3; 32])]);
-        assert_eq!(store.desired_count(selected)?, 2);
         assert_eq!(owned_entries(), before);
 
         let keys = [gp("a.bin"), gp("c.bin")];
@@ -2338,35 +2322,87 @@ mod tests {
         assert!(!store.desired_any(DesiredQuery::exact(&missing)).unwrap());
     }
 
-    /// `mount show`'s tracked-row count must be a `COUNT(*)`,
-    /// not a full row materialize-then-`.len()` -- verified here by
-    /// agreement with the collecting path over every query shape
-    /// `desired_count` fast-paths (`Scope`/`All`), plus the generic cursor
-    /// fallback for an `Exact` span.
     #[test]
     fn desired_count_agrees_with_collecting_every_matching_row() {
         let (_tmp, store) = store_with(&["data/a.bin", "data/b.bin", "data.bin", "other.bin"]);
-        assert_eq!(
+        for (scope, count) in [("data", 2), ("data.bin", 1), ("missing", 0)] {
+            let scope = gp(scope);
+            assert_eq!(store.desired_count(&scope).unwrap(), count);
+            let rows = store.desired_rows(DesiredQuery::scope(&scope)).unwrap();
+            assert_eq!(rows.len() as u64, count);
+        }
+    }
+
+    #[test]
+    fn desired_reads_seek_past_excluded_subtrees() {
+        let names = [
+            "a",
+            "data",
+            "data/a",
+            "data/raw",
+            "data/raw.bin",
+            "data/raw0",
+            "z",
+        ];
+        let (_tmp, store) = store_with(&names);
+        store
+            .conn
+            .execute_batch(
+                "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i<999)
+                 INSERT INTO state(path, target_oid, desired_shard_id)
+                 SELECT printf('data/raw/%04d', i), zeroblob(32), 'gat.lock' FROM n;",
+            )
+            .unwrap();
+        for (scope, include, exclude, expected) in [
+            (None, &[][..], "data/raw/**", &names[..]),
+            (
+                None,
+                &["data/raw*", "data/raw/**", "z"],
+                "data/raw/**",
+                &names[3..],
+            ),
+            (None, &["data/raw/**"], "data/raw/**", &[]),
+            (Some("data"), &[], "raw/**", &names[1..6]),
+        ] {
+            let selected = selection(scope, include, &[exclude]);
+            let mut all = paths(store.desired_rows(DesiredQuery::all()).unwrap());
+            all.retain(|path| selected.matches_str(path));
+            assert_eq!(all, expected);
+            let visited = candidate_rows_visited_delta(|| {
+                let query = DesiredQuery::for_selection(&selected);
+                assert_eq!(paths(store.desired_rows(query).unwrap()), expected);
+            });
+            // Only the first row of the excluded subtree is read.
+            assert!(visited <= expected.len() + 1, "{selected:?} read {visited}");
+        }
+    }
+
+    #[test]
+    fn dense_ranges_read_the_table_without_index_lookups() {
+        let (_tmp, store) = store_with(&["a/1", "b/1"]);
+        let plan = |sql: &str| -> String {
             store
-                .desired_count(DesiredQuery::scope(&gp("data")))
-                .unwrap(),
-            store
-                .desired_rows(DesiredQuery::scope(&gp("data")))
+                .conn
+                .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), ["a/", "a0"], |row| {
+                    row.get(3)
+                })
                 .unwrap()
-                .len() as u64
-        );
-        assert_eq!(
-            store
-                .desired_count(DesiredQuery::scope(&gp("missing")))
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            store.desired_count(DesiredQuery::all()).unwrap(),
-            store.desired_rows(DesiredQuery::all()).unwrap().len() as u64
-        );
-        let paths = vec![gp("data/a.bin"), gp("other.bin")];
-        assert_eq!(store.desired_count(DesiredQuery::exact(&paths)).unwrap(), 2);
+        };
+        assert!(plan(PRIMARY_RANGE.1).contains("PRIMARY KEY"));
+        assert!(plan(DESIRED_RANGE.1).contains("state_desired_path"));
+        let query = || {
+            DesiredQuery::from_candidate_bounds([
+                CandidateBound::prefix("a/"),
+                CandidateBound::prefix("b/"),
+            ])
+        };
+        let steps = |sql: &str| {
+            let statement = store.conn.prepare_cached(sql).unwrap();
+            statement.get_status(rusqlite::StatementStatus::VmStep)
+        };
+        assert_eq!(paths(store.desired_rows(query()).unwrap()), ["a/1", "b/1"]);
+        assert!(steps(PRIMARY_RANGE.1) > 0);
+        assert_eq!(steps(DESIRED_RANGE.1), 0);
     }
 
     #[test]
@@ -2375,10 +2411,7 @@ mod tests {
         let insert = "WITH RECURSIVE n(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM n WHERE i+1<?1)
                       INSERT INTO state(path, stored_oid)
                       SELECT printf('data/old-%05d', i), zeroblob(32) FROM n";
-        store
-            .conn
-            .execute(insert, [RANGE_STREAM_PAGE_ROWS as i64])
-            .unwrap();
+        store.conn.execute(insert, [PAGE_ROWS as i64]).unwrap();
         assert!(prefer_primary(&store.conn).unwrap());
         let before = store.desired_rows(DesiredQuery::all()).unwrap();
         store

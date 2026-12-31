@@ -107,7 +107,7 @@ function Remove-Item {
 }
 
 # Replace the transport boundary in a parsed copy; real transport tests below
-# exercise network deadlines independently of the release fixtures.
+# exercise network stalls independently of the release fixtures.
 $tokens = $null
 $parseErrors = $null
 $installerAst = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors)

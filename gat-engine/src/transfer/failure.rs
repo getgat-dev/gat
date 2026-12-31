@@ -21,7 +21,8 @@ pub(super) enum Severity {
 /// The reported failure is the lowest-index failure of the most severe
 /// [`Severity`] recorded: a remote failure never hides a local one, even one
 /// past the frontier from an object that had already started. When every
-/// failure has one severity, it is the frontier's failure.
+/// failure has one severity, it is the frontier's failure. A deferred failure
+/// is ranked with the others but sets no frontier.
 pub(super) struct LowestFailure<E> {
     frontier: Option<usize>,
     reported: Option<(Severity, usize, E)>,
@@ -47,13 +48,7 @@ impl<E> LowestFailure<E> {
     /// Records `error` for `index` and reports whether it moved the frontier
     /// earlier.
     pub(super) fn record_ranked(&mut self, index: usize, severity: Severity, error: E) -> bool {
-        let reported = self
-            .reported
-            .as_ref()
-            .is_none_or(|(current, at, _)| (severity, index) < (*current, *at));
-        if reported {
-            self.reported = Some((severity, index, error));
-        }
+        self.defer(index, severity, error);
         let earlier = self.frontier.is_none_or(|frontier| index < frontier);
         if earlier {
             self.frontier = Some(index);
@@ -61,7 +56,24 @@ impl<E> LowestFailure<E> {
         earlier
     }
 
-    /// The index of the earliest failure.
+    /// Records `error` for `index` as reportable without stopping the
+    /// pipeline.
+    pub(super) fn defer(&mut self, index: usize, severity: Severity, error: E) {
+        let reported = self
+            .reported
+            .as_ref()
+            .is_none_or(|(current, at, _)| (severity, index) < (*current, *at));
+        if reported {
+            self.reported = Some((severity, index, error));
+        }
+    }
+
+    /// Whether any failure was recorded, including deferred ones.
+    pub(super) const fn has_reported(&self) -> bool {
+        self.reported.is_some()
+    }
+
+    /// The index of the earliest stopping failure.
     pub(super) const fn frontier(&self) -> Option<usize> {
         self.frontier
     }

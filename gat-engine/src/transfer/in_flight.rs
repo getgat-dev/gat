@@ -1,8 +1,7 @@
-//! The admitted transfer obligations, completed in any order and retired
-//! in input order.
+//! The admitted transfer obligations that have not completed yet.
 
 use gat_core::progress::ProgressHandle;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroUsize;
 
 /// Identity used by selection to admit one transfer for several paths.
@@ -12,40 +11,38 @@ pub(super) trait Transfer {
     fn key(&self) -> Self::Key;
 }
 
-struct Slot<T, S> {
+struct Slot<T> {
     item: T,
-    status: Option<S>,
     entries: u64,
 }
 
-/// Admitted obligations in input order. Each obligation is addressed by its
-/// operation-wide input index and retires once it and every earlier
-/// obligation have completed, so retained metadata spans at most the
-/// coordinator's in-flight limit while results stay in input order.
-pub(super) struct InFlight<T: Transfer, S> {
-    first: usize,
-    slots: VecDeque<Slot<T, S>>,
+/// Unfinished obligations, each addressed by its operation-wide input index.
+/// An obligation leaves as soon as it completes, so the coordinator's
+/// in-flight limit bounds unfinished work and one slow object occupies only
+/// its own slot.
+pub(super) struct InFlight<T: Transfer> {
+    next: usize,
+    slots: BTreeMap<usize, Slot<T>>,
     // Built only for non-adjacent repeats with visible progress. Once
-    // populated, this covers exactly the live slots until the queue drains.
+    // populated, this covers exactly the live slots until the last completes.
     positions: HashMap<T::Key, usize>,
     // Repeated paths can trigger a poll without reserving object slots.
     shared: usize,
 }
 
-impl<T: Transfer, S> Default for InFlight<T, S> {
+impl<T: Transfer> Default for InFlight<T> {
     fn default() -> Self {
         Self {
-            first: 0,
-            slots: VecDeque::new(),
+            next: 0,
+            slots: BTreeMap::new(),
             positions: HashMap::new(),
             shared: 0,
         }
     }
 }
 
-impl<T: Transfer, S> InFlight<T, S> {
-    /// Admitted obligations not yet retired, including completed ones
-    /// waiting behind an earlier unfinished obligation.
+impl<T: Transfer> InFlight<T> {
+    /// Admitted obligations that have not completed.
     pub(super) fn len(&self) -> usize {
         self.slots.len()
     }
@@ -60,39 +57,41 @@ impl<T: Transfer, S> InFlight<T, S> {
         true
     }
 
-    /// Appends `item` and returns its input index.
+    /// Admits `item` and returns its input index.
     pub(super) fn admit(&mut self, item: T) -> usize {
         self.admit_for(item, 1)
     }
 
     pub(super) fn admit_for(&mut self, item: T, entries: u64) -> usize {
-        let index = self.first + self.slots.len();
+        let index = self.next;
+        self.next += 1;
         if !self.positions.is_empty() {
             self.positions.insert(item.key(), index);
         }
-        self.slots.push_back(Slot {
-            item,
-            status: None,
-            entries,
-        });
+        self.slots.insert(index, Slot { item, entries });
         index
     }
 
-    /// The admitted, not yet retired obligation at `index`.
+    /// Whether the obligation at `index` has yet to complete.
+    pub(super) fn contains(&self, index: usize) -> bool {
+        self.slots.contains_key(&index)
+    }
+
+    /// The unfinished obligation at `index`.
     ///
     /// # Panics
-    /// Panics if `index` was retired or never admitted.
+    /// Panics if `index` completed or was never admitted.
     pub(super) fn get(&self, index: usize) -> &T {
-        &self.slots[self.offset(index)].item
+        &self.slot(index).item
     }
 
     pub(super) fn entries(&self, index: usize) -> u64 {
-        self.slots[self.offset(index)].entries
+        self.slot(index).entries
     }
 
-    /// A later reference joins the same pending completion. Once complete
-    /// (even before retirement), it can be credited immediately. Failed
-    /// requests stop admission, so an absent request has already succeeded.
+    /// A later reference joins the same pending completion. Once complete, it
+    /// can be credited immediately. Failed requests stop admission, so an
+    /// absent request has already succeeded.
     /// Returns whether the coordinator needs to poll for work now.
     #[must_use]
     pub(super) fn share(
@@ -105,9 +104,7 @@ impl<T: Transfer, S> InFlight<T, S> {
             self.shared += 1;
         }
         if progress.is_enabled() {
-            if let Some(slot) = self.shared_slot(key)
-                && slot.status.is_none()
-            {
+            if let Some(slot) = self.shared_slot(key) {
                 slot.entries += 1;
             } else {
                 progress.inc(1);
@@ -116,64 +113,42 @@ impl<T: Transfer, S> InFlight<T, S> {
         self.take_shared_window(limit)
     }
 
-    fn shared_slot(&mut self, key: T::Key) -> Option<&mut Slot<T, S>> {
-        if self.slots.back()?.item.key() == key {
-            return self.slots.back_mut();
-        }
-        if self.positions.is_empty() {
-            self.positions.extend(
-                self.slots
-                    .iter()
-                    .enumerate()
-                    .map(|(i, slot)| (slot.item.key(), self.first + i)),
-            );
-        }
-        let index = *self.positions.get(&key)?;
-        self.slots.get_mut(index - self.first)
+    fn shared_slot(&mut self, key: T::Key) -> Option<&mut Slot<T>> {
+        let (&latest, slot) = self.slots.last_key_value()?;
+        let index = if slot.item.key() == key {
+            latest
+        } else {
+            if self.positions.is_empty() {
+                self.positions
+                    .extend(self.slots.iter().map(|(&i, slot)| (slot.item.key(), i)));
+            }
+            *self.positions.get(&key)?
+        };
+        self.slots.get_mut(&index)
     }
 
-    /// Records the terminal status of the obligation at `index`.
+    /// Removes the obligation at `index`, whose work has finished, and
+    /// returns it with the entries it supplied.
     ///
     /// # Panics
-    /// Panics if `index` is not in flight or already completed.
-    pub(super) fn complete(&mut self, index: usize, status: S) {
-        let offset = self.offset(index);
-        assert!(
-            self.slots[offset].status.replace(status).is_none(),
-            "transfer obligation completed more than once"
-        );
-    }
-
-    /// Retires the completed prefix in input order.
-    pub(super) fn retire(&mut self, mut retired: impl FnMut(T, S)) {
-        while self.slots.front().is_some_and(|slot| slot.status.is_some()) {
-            let slot = self.slots.pop_front().unwrap();
-            if !self.positions.is_empty() {
-                self.positions.remove(&slot.item.key());
-            }
-            self.first += 1;
+    /// Panics if `index` already completed or was never admitted.
+    pub(super) fn complete(&mut self, index: usize) -> (T, u64) {
+        let Slot { item, entries } = self
+            .slots
+            .remove(&index)
+            .expect("transfer obligation is in flight");
+        if !self.positions.is_empty() {
+            self.positions.remove(&item.key());
+        }
+        if self.slots.is_empty() {
             self.shared = 0;
-            retired(slot.item, slot.status.unwrap());
         }
+        (item, entries)
     }
 
-    /// Retires every completed obligation in input order and drops the
-    /// unfinished ones, once a stopped coordinator will finish no more.
-    pub(super) fn abandon(&mut self, mut retired: impl FnMut(T, S)) {
-        self.first += self.slots.len();
-        self.shared = 0;
-        self.positions.clear();
-        for slot in self.slots.drain(..) {
-            if let Some(status) = slot.status {
-                retired(slot.item, status);
-            }
-        }
-    }
-
-    fn offset(&self, index: usize) -> usize {
-        index
-            .checked_sub(self.first)
-            .filter(|offset| *offset < self.slots.len())
+    fn slot(&self, index: usize) -> &Slot<T> {
+        self.slots
+            .get(&index)
             .expect("transfer obligation is in flight")
     }
 }
@@ -204,15 +179,16 @@ mod tests {
         }
         assert_eq!(active.entries(0), 6);
         assert_eq!(active.positions.len(), active.len());
-        active.complete(0, ());
-        active.retire(|_, ()| {});
+        assert_eq!(active.complete(0), ("a", 6));
         active.admit("d");
         active.admit("e");
         assert!(active.shared_slot("a").is_none());
         assert_eq!(active.shared_slot("b").unwrap().entries, 6);
         assert_eq!(active.shared_slot("d").unwrap().item, "d");
         assert_eq!(active.positions.len(), active.len());
-        active.abandon(|_, ()| {});
+        for index in 1..=4 {
+            active.complete(index);
+        }
         assert!(active.positions.is_empty());
         active.admit("f");
         assert!(active.shared_slot("d").is_none());
@@ -233,71 +209,36 @@ mod tests {
         assert!(!active.share(limit, &quiet, "a"));
         active.admit("c");
         assert!(active.take_shared_window(limit));
-        active.complete(0, ());
-        active.retire(|_, ()| {});
-        active.complete(1, ());
-        active.complete(2, ());
-        active.retire(|_, ()| {});
+        for index in 0..3 {
+            active.complete(index);
+        }
         for _ in 0..limit.get() {
             assert!(!active.share(limit, &quiet, "a"));
         }
     }
 
+    /// Completed obligations free their slots behind an unfinished one, and
+    /// input indices are never reused.
     #[test]
-    fn retires_completed_prefix_in_input_order() {
+    fn a_completion_frees_its_slot_behind_an_unfinished_obligation() {
         let mut in_flight = InFlight::default();
         for item in ["a", "b", "c"] {
             in_flight.admit(item);
         }
-        in_flight.complete(2, 'c');
-        in_flight.complete(1, 'b');
-        let mut retired = Vec::new();
-        in_flight.retire(|item, status| retired.push((item, status)));
-        assert!(retired.is_empty(), "the first obligation is still running");
-
-        in_flight.complete(0, 'a');
-        in_flight.retire(|item, status| retired.push((item, status)));
-        assert_eq!(retired, [("a", 'a'), ("b", 'b'), ("c", 'c')]);
-        assert_eq!(in_flight.len(), 0);
-        assert_eq!(
-            in_flight.admit("d"),
-            3,
-            "indices keep counting after retirement"
-        );
+        assert_eq!(in_flight.complete(2), ("c", 1));
+        assert_eq!(in_flight.complete(1), ("b", 1));
+        assert_eq!(in_flight.len(), 1);
+        assert!(in_flight.contains(0) && !in_flight.contains(1));
+        assert_eq!(in_flight.admit("d"), 3);
         assert_eq!(*in_flight.get(3), "d");
     }
 
     #[test]
-    #[should_panic(expected = "transfer obligation completed more than once")]
+    #[should_panic(expected = "transfer obligation is in flight")]
     fn completing_twice_is_rejected() {
         let mut in_flight = InFlight::default();
         in_flight.admit("a");
-        in_flight.complete(0, ());
-        in_flight.complete(0, ());
-    }
-
-    #[test]
-    fn abandoning_retires_completions_behind_an_unfinished_obligation() {
-        let mut in_flight = InFlight::default();
-        for item in ["a", "b", "c", "d"] {
-            in_flight.admit(item);
-        }
-        in_flight.complete(3, 'd');
-        in_flight.complete(1, 'b');
-        let mut retired = Vec::new();
-        in_flight.abandon(|item, status| retired.push((item, status)));
-        assert_eq!(retired, [("b", 'b'), ("d", 'd')]);
-        assert_eq!(in_flight.len(), 0);
-        assert_eq!(in_flight.admit("e"), 4, "indices keep counting");
-    }
-
-    #[test]
-    #[should_panic(expected = "transfer obligation is in flight")]
-    fn retired_indices_are_no_longer_addressable() {
-        let mut in_flight = InFlight::default();
-        in_flight.admit("a");
-        in_flight.complete(0, ());
-        in_flight.retire(|_, ()| {});
-        in_flight.get(0);
+        in_flight.complete(0);
+        in_flight.complete(0);
     }
 }

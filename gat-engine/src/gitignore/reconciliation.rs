@@ -47,6 +47,9 @@ pub(super) struct Reconciliation<'a> {
     root: Option<usize>,
     /// Candidates naming one path, by that path.
     named: HashMap<Cow<'a, str>, usize>,
+    /// The directory of the last path below no named candidate. Its other
+    /// files need no lookup.
+    unnamed: String,
     patterns: Vec<Pattern<'a>>,
     /// Rules for the tracked paths no candidate covers.
     uncovered: Vec<GitIgnoreRule<'static>>,
@@ -81,6 +84,7 @@ impl<'a> Reconciliation<'a> {
             candidates,
             root,
             named,
+            unnamed: String::new(),
             patterns,
             uncovered: Vec::new(),
             approximated: false,
@@ -125,14 +129,18 @@ impl<'a> Reconciliation<'a> {
             return skip_to(path.ancestors().skip(1).last());
         }
         // `ancestors` runs from the path itself outwards.
-        let above = path
-            .ancestors()
-            .skip(1)
-            .filter_map(|ancestor| Some((ancestor, *self.named.get(ancestor.as_str())?)))
-            .last();
-        if let Some((directory, candidate)) = above {
-            self.used[candidate] = true;
-            return skip_to(Some(directory));
+        if let Some(parent) = path.ancestors().nth(1)
+            && parent.as_str() != self.unnamed
+        {
+            let above = parent
+                .ancestors()
+                .filter_map(|ancestor| Some((ancestor, *self.named.get(ancestor.as_str())?)))
+                .last();
+            if let Some((directory, candidate)) = above {
+                self.used[candidate] = true;
+                return skip_to(Some(directory));
+            }
+            parent.as_str().clone_into(&mut self.unnamed);
         }
         let mut outermost: Option<&str> = None;
         for pattern in &self.patterns {

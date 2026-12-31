@@ -252,16 +252,11 @@ impl CacheRoot {
         storage_entry(&storage, &parent, name, &canonical)
     }
 
+    /// A client that opens the proof database when it first needs a proof, and
+    /// creates it only to record one.
     #[must_use]
     pub fn open_client(&self) -> crate::CacheClient {
-        crate::CacheClient::open_shared(Arc::clone(&self.inner))
-    }
-
-    /// Reuse-only batches need neither a proof database nor a writable
-    /// cache. Defer opening the index until the first verification or write.
-    #[must_use]
-    pub fn deferred_client(&self) -> crate::CacheClient {
-        crate::CacheClient::deferred(Arc::clone(&self.inner))
+        crate::CacheClient::new(Arc::clone(&self.inner))
     }
 
     /// A client for previews. It creates and changes no file: proofs that
@@ -277,8 +272,8 @@ impl CacheRoot {
     }
 
     #[must_use]
-    pub fn presence(&self) -> crate::CachePresence {
-        crate::CachePresence::new(Arc::clone(&self.inner))
+    pub fn presence(&self) -> crate::CachePresenceChecker {
+        crate::CachePresenceChecker::new(Arc::clone(&self.inner))
     }
 
     #[must_use]
@@ -446,12 +441,6 @@ mod tests {
             panic!("expected directory preparation failure");
         };
         assert_eq!(path, external);
-        let crate::CacheMaintenanceError::Io { path, .. } =
-            root.maintenance().rebuild_database().unwrap_err()
-        else {
-            panic!("expected directory preparation failure");
-        };
-        assert_eq!(path, external);
         assert!(!layout.cache_root_path().exists());
 
         std::fs::create_dir_all(layout.cache_root_path()).unwrap();
@@ -464,12 +453,6 @@ mod tests {
         };
         assert_eq!(path, layout.cache_root_path().join(".gitignore"));
         assert_eq!(source.kind(), std::io::ErrorKind::InvalidData);
-        let crate::CacheMaintenanceError::Io { path, .. } =
-            root.maintenance().rebuild_database().unwrap_err()
-        else {
-            panic!("expected local storage preparation failure");
-        };
-        assert_eq!(path, layout.cache_root_path().join(".gitignore"));
     }
 
     #[test]
@@ -535,6 +518,10 @@ mod tests {
         );
     }
 
+    fn absent_object_receipt() -> crate::CachePublication {
+        crate::CachePublication::remove(gat_core::oid::Oid::from_bytes([1; 32]))
+    }
+
     #[test]
     fn absent_cache_gate_never_authorizes_a_later_writable_open() {
         let temp = tempfile::tempdir().unwrap();
@@ -546,7 +533,8 @@ mod tests {
         std::fs::create_dir_all(root.display_path()).unwrap();
         assert!(ready.is_none());
         assert!(!root.display_path().join("cache.sqlite3").exists());
-        let _ = root.open_client();
+        root.open_client()
+            .record_publications(&[absent_object_receipt()]);
         assert!(temp.path().join(".gat/.gitignore").is_file());
         assert!(root.display_path().join("cache.sqlite3").is_file());
     }
@@ -571,12 +559,13 @@ mod tests {
         let ignore = temp.path().join(".gat/.gitignore");
         std::fs::write(&ignore, b"!unignore\n").unwrap();
         let root = layout.resolve_cache_root(None);
-        let _ = root.open_client();
+        let receipts = [absent_object_receipt()];
+        root.open_client().record_publications(&receipts);
         assert!(!root.display_path().join("cache.sqlite3").exists());
         assert!(root.writer().begin_ingest().is_err());
         std::fs::remove_file(ignore).unwrap();
         root.writer().begin_ingest().unwrap();
-        let _ = root.open_client();
+        root.open_client().record_publications(&receipts);
         assert!(root.display_path().join("cache.sqlite3").is_file());
     }
 }

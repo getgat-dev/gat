@@ -248,7 +248,7 @@ pub enum MountWorkflowError {
     #[error("could not acquire mount mutation authority")]
     Acquire {
         #[source]
-        source: BoxedSource,
+        source: AtomicError,
     },
     #[error("could not read the pending mount transaction journal")]
     ReadJournal {
@@ -283,7 +283,7 @@ pub enum MountWorkflowError {
     #[error("could not publish mount configuration")]
     PublishConfig {
         #[source]
-        source: BoxedSource,
+        source: Box<RepositoryError>,
     },
     #[error("could not replay the staged mount snapshot")]
     ReplayRows {
@@ -306,10 +306,8 @@ pub enum MountWorkflowError {
 }
 
 impl MountWorkflowError {
-    fn acquire(source: AtomicError) -> Self {
-        Self::Acquire {
-            source: Box::new(source),
-        }
+    const fn acquire(source: AtomicError) -> Self {
+        Self::Acquire { source }
     }
 
     fn read_journal(source: MountJournalError) -> Self {
@@ -396,9 +394,7 @@ impl MountRowSource {
 pub(crate) struct MountTransition {
     pub(crate) scope: ConfigScope,
     pub(crate) name: MountName,
-    pub(crate) pre_config: Config,
     pub(crate) post_config: Config,
-    pub(crate) post_effective_config: Config,
     pub(crate) change: MountChange,
 }
 
@@ -655,9 +651,7 @@ impl<'repo> LockedMount<'repo, '_> {
         let MountTransition {
             scope,
             name,
-            pre_config,
             post_config,
-            post_effective_config,
             change,
         } = transition;
         let journal = mount_journal(self.repo);
@@ -676,11 +670,12 @@ impl<'repo> LockedMount<'repo, '_> {
                     scope,
                     name,
                     post_config,
-                    pre_config,
+                    pre_config: self.layers.scoped(scope).clone(),
                     shard_levels: self.levels,
                     phase: MountTxnPhase::Publish,
                 };
-                self.repo
+                let effective = self
+                    .repo
                     .validate_config_candidate(self.layers, &record.post_config, scope)
                     .map_err(MountWorkflowError::publish_config)?;
                 journal
@@ -709,7 +704,7 @@ impl<'repo> LockedMount<'repo, '_> {
                 }
                 mark_published(self.repo, &journal, &mut record)?;
                 handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
-                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
+                reconcile_mount_gitignore(self.repo, self.state()?, &effective)?;
                 Ok(MountMutationOutcome {
                     removed,
                     imported: replay.imported,
@@ -828,13 +823,14 @@ fn roll_back_config(
 }
 
 /// Records that only `.gitignore` is left to do. Recovery no longer publishes
-/// the configuration after this, so its rename must be durable first; it can be
-/// on another filesystem than the journal.
+/// the rows or the configuration after this, so their renames must be durable
+/// first; both can be on another filesystem than the journal.
 fn mark_published(
     repo: &Repository,
     journal: &MountJournal,
     record: &mut MountTxnRecord,
 ) -> Result<(), MountWorkflowError> {
+    gat_io::LockStore::sync_repository(repo.layout()).map_err(MountWorkflowError::replay_rows)?;
     repo.sync_config_scoped(record.scope)
         .map_err(MountWorkflowError::publish_config)?;
     record.phase = MountTxnPhase::Regenerate;
@@ -1085,7 +1081,6 @@ mod tests {
 
     pub(super) fn mount_config(target: GatPath) -> MountConfig {
         MountConfig {
-            // hygiene-ok: recovery test stores configuration only and never fetches this URL.
             url: "https://example.invalid/source.git".to_string().into(),
             target,
             path: GatSubpath::Root,
@@ -1184,8 +1179,7 @@ mod tests {
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
@@ -1197,9 +1191,7 @@ mod tests {
                 locked.apply(MountTransition {
                     scope: ConfigScope::Project,
                     name: name.clone(),
-                    pre_config: pre_config.clone(),
                     post_config: post_config.clone(),
-                    post_effective_config: post_config.clone(),
                     change: MountChange::Add {
                         target: target.clone(),
                         source,
@@ -1252,16 +1244,11 @@ mod tests {
                 .exists()
         );
 
-        let mounted_config = destination
-            .load_config_scoped(ConfigScope::Project)
-            .unwrap();
         let outcome = with_locked(&destination, |locked| {
             locked.apply(MountTransition {
                 scope: ConfigScope::Project,
                 name,
-                pre_config: mounted_config,
                 post_config: Config::default(),
-                post_effective_config: Config::default(),
                 change: MountChange::Remove { target },
             })
         })
@@ -1277,8 +1264,7 @@ mod tests {
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
@@ -1290,9 +1276,7 @@ mod tests {
                 locked.apply(MountTransition {
                     scope: ConfigScope::Project,
                     name: name.clone(),
-                    pre_config: pre_config.clone(),
                     post_config: post_config.clone(),
-                    post_effective_config: post_config.clone(),
                     change: MountChange::Add {
                         target: target.clone(),
                         source,
@@ -1327,8 +1311,7 @@ mod tests {
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
@@ -1340,9 +1323,7 @@ mod tests {
                 locked.apply(MountTransition {
                     scope: ConfigScope::Project,
                     name: name.clone(),
-                    pre_config: pre_config.clone(),
                     post_config: post_config.clone(),
-                    post_effective_config: post_config.clone(),
                     change: MountChange::Add {
                         target: target.clone(),
                         source,
@@ -1382,10 +1363,19 @@ mod tests {
         );
     }
 
-    /// The configuration can be on another filesystem than the journal.
+    /// The configuration and the lock can be on other filesystems than the
+    /// journal.
     #[cfg(unix)]
     #[test]
-    fn the_journal_outlives_a_configuration_that_is_not_durable() {
+    fn the_journal_outlives_publications_that_are_not_durable() {
+        check_journal_outlives_an_unsyncable_directory(|configuration, _| configuration);
+        check_journal_outlives_an_unsyncable_directory(|_, repository| repository);
+    }
+
+    #[cfg(unix)]
+    fn check_journal_outlives_an_unsyncable_directory(
+        choose: for<'a> fn(&'a std::path::Path, &'a std::path::Path) -> &'a std::path::Path,
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         if !test_support_git::permission_denial_is_enforced() {
             return;
@@ -1402,8 +1392,9 @@ mod tests {
             .insert(name.clone(), mount_config(gp("models")));
         let global = home.path().join(".gat");
         std::fs::create_dir(&global).unwrap();
+        let directory = choose(&global, dir.path());
         let mode = |mode| {
-            std::fs::set_permissions(&global, std::fs::Permissions::from_mode(mode)).unwrap();
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         // Files in it can be written and renamed, but it cannot be synced.
         mode(0o300);
@@ -1411,9 +1402,7 @@ mod tests {
             locked.apply(MountTransition {
                 scope: ConfigScope::Global,
                 name: name.clone(),
-                pre_config: Config::default(),
                 post_config: post_config.clone(),
-                post_effective_config: post_config.clone(),
                 change: MountChange::Add {
                     target: gp("models"),
                     source,
@@ -1423,7 +1412,8 @@ mod tests {
         mode(0o700);
 
         assert!(result.is_err());
-        assert!(mount_journal(&repo).read().unwrap().is_some());
+        let record = mount_journal(&repo).read().unwrap().unwrap();
+        assert_eq!(record.phase, MountTxnPhase::Publish);
         repo.mounts().recover_pending(&NoopProgress).unwrap();
         assert!(mount_journal(&repo).read().unwrap().is_none());
         assert_eq!(
@@ -1449,9 +1439,7 @@ mod tests {
             locked.apply(MountTransition {
                 scope: ConfigScope::Project,
                 name: name.clone(),
-                pre_config: empty.clone(),
                 post_config: mounted.clone(),
-                post_effective_config: mounted.clone(),
                 change: MountChange::Add {
                     target: old_target.clone(),
                     source,
@@ -1470,9 +1458,7 @@ mod tests {
                 locked.apply(MountTransition {
                     scope: ConfigScope::Project,
                     name: name.clone(),
-                    pre_config: mounted.clone(),
                     post_config: updated.clone(),
-                    post_effective_config: updated.clone(),
                     change: MountChange::Update {
                         old_target: old_target.clone(),
                         new_target: new_target.clone(),
@@ -1514,9 +1500,7 @@ mod tests {
                 locked.apply(MountTransition {
                     scope: ConfigScope::Project,
                     name: name.clone(),
-                    pre_config: updated.clone(),
                     post_config: empty.clone(),
-                    post_effective_config: empty.clone(),
                     change: MountChange::Remove {
                         target: new_target.clone(),
                     },

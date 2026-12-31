@@ -48,7 +48,7 @@ pub enum RepositoryError {
     ConfigLoad {
         scope: ConfigScope,
         #[source]
-        source: ConfigError,
+        source: Box<ConfigError>,
     },
 
     /// The effective (merged) mount configuration is invalid.
@@ -63,6 +63,9 @@ pub enum RepositoryError {
     InvalidEffectiveRoutes(#[source] gat_core::config::ConfigError),
     #[error("invalid effective selections")]
     InvalidEffectiveSelections(#[source] gat_core::config::ConfigError),
+    /// The invocation names a selection the effective configuration lacks.
+    #[error("unknown selection")]
+    UnknownSelection { name: gat_core::name::SelectionName },
 
     /// The parent directory of a scope's `gat.yaml` (`~/.gat/` or
     /// `<repo_root>/.gat/`) could not be created before writing.
@@ -164,6 +167,7 @@ impl RepositoryError {
             | Self::UndefinedResourceRemote { .. }
             | Self::InvalidEffectiveMounts(_)
             | Self::InvalidEffectiveSelections(_)
+            | Self::UnknownSelection { .. }
             | Self::InvalidEffectiveRoutes(_) => None,
         }
     }
@@ -259,7 +263,16 @@ struct CapturedConfig {
 /// scope can change at any time.
 pub struct PinnedConfig {
     pub(crate) effective: Config,
-    revisions: [Option<gat_io::ConfigRevision>; 3],
+    pub(crate) revisions: ConfigRevisions,
+}
+
+/// The scope documents that established an effective configuration.
+pub(crate) struct ConfigRevisions([Option<gat_io::ConfigRevision>; 3]);
+
+impl ConfigRevisions {
+    pub(crate) fn require_current(&self, repo: &Repository) -> Result<(), RepositoryError> {
+        repo.check_config_revisions(self.0.each_ref().map(Option::as_ref))
+    }
 }
 
 /// Proof that a [`PinnedConfig`] was still current once the repository was
@@ -279,12 +292,16 @@ impl PinnedConfig {
     ///
     /// # Errors
     /// Returns [`crate::RepositoryMutationError::Stale`] if a scope document
-    /// changed, or the failure to read one.
+    /// changed, the failure to read one, or a cancellation of the invocation,
+    /// for which this is the last point that has changed nothing.
     pub fn confirm<E>(&self, repo: &Repository) -> Result<Confirmed, E>
     where
         E: From<crate::RepoSnapshotError> + From<crate::RepositoryMutationError>,
     {
-        match self.require_current(repo) {
+        match repo
+            .check_cancelled()
+            .and_then(|()| self.require_current(repo))
+        {
             Ok(()) => Ok(Confirmed(())),
             Err(RepositoryError::ConfigurationChanged { .. }) => {
                 Err(crate::RepositoryMutationError::Stale.into())
@@ -294,7 +311,7 @@ impl PinnedConfig {
     }
 
     pub(crate) fn require_current(&self, repo: &Repository) -> Result<(), RepositoryError> {
-        repo.check_config_revisions(self.revisions.each_ref().map(Option::as_ref))
+        self.revisions.require_current(repo)
     }
 }
 
@@ -334,7 +351,7 @@ impl ConfigLayers {
         let revisions = self.layers.each_mut().map(|layer| layer.revision.take());
         Ok(PinnedConfig {
             effective: self.into_effective()?,
-            revisions,
+            revisions: ConfigRevisions(revisions),
         })
     }
 
@@ -359,7 +376,10 @@ impl ConfigLayers {
 fn config_load_error(scope: ConfigScope, error: ScopedConfigError) -> RepositoryError {
     match error {
         ScopedConfigError::Layout(source) => source.into(),
-        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad { scope, source },
+        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad {
+            scope,
+            source: Box::new(source),
+        },
     }
 }
 
@@ -442,6 +462,19 @@ impl Repository {
         }
     }
 
+    /// Another worktree, observed by the same invocation.
+    pub(crate) fn at_worktree(&self, root: PathBuf) -> Self {
+        Self::from_layout(
+            gat_io::RepositoryLayout::at(root.clone()),
+            gat_core::pathspec::PathspecBase::in_directory(
+                root,
+                gat_core::lexical_path::GatSubpath::Root,
+            ),
+            std::sync::Arc::clone(&self.inputs),
+            self.cancellation.clone(),
+        )
+    }
+
     /// Repository-bound mount recovery and state-transition service.
     ///
     /// The service owns repository mutation authority and exposes no journal,
@@ -459,7 +492,7 @@ impl Repository {
         ConfigurationLock::acquire(self.layout(), self.global_config_dir().as_deref())
     }
 
-    /// Fails once the invocation is cancelled, so read-only work can stop early.
+    /// Fails once the invocation is cancelled.
     pub fn check_cancelled(&self) -> Result<(), RepositoryError> {
         if self.cancellation.is_cancelled() {
             Err(RepositoryError::Cancelled)
@@ -500,6 +533,21 @@ impl Repository {
         crate::test_support::record_cache_location_resolution();
         self.layout()
             .resolve_cache_root(config.cache.location.as_ref())
+    }
+
+    /// The cache directory that `config` selects, for display.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "Resolved cache paths are nonempty"
+    )]
+    #[must_use]
+    pub fn resolved_cache_location(
+        &self,
+        config: &Config,
+    ) -> gat_core::cache_location::CacheLocation {
+        let root = self.resolved_cache_root_from(config);
+        gat_core::cache_location::CacheLocation::try_from_path(root.display_path().to_path_buf())
+            .expect("nonempty cache location")
     }
 
     pub fn validate_remote_url(
@@ -569,13 +617,16 @@ impl Repository {
         })
     }
 
+    /// Checks that `candidate` can replace `scope` and that every layer is still
+    /// the one read. Returns the configuration this would put into effect for
+    /// the invocation.
     pub(crate) fn validate_config_candidate(
         &self,
         layers: &ConfigLayers,
         candidate: &Config,
         scope: ConfigScope,
-    ) -> Result<(), RepositoryError> {
-        let effective = layers.candidate_effective(scope, candidate)?;
+    ) -> Result<Config, RepositoryError> {
+        let mut effective = layers.candidate_effective(scope, candidate)?;
         for name in effective
             .remotes
             .default
@@ -591,7 +642,9 @@ impl Repository {
                 .layers
                 .each_ref()
                 .map(|layer| layer.revision.as_ref()),
-        )
+        )?;
+        layers.overrides.apply_to(&mut effective);
+        Ok(effective)
     }
 
     /// See [`ConfigStore::files`].
@@ -717,10 +770,7 @@ impl ConfigLayers {
 }
 
 impl Repository {
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "Catalog defaults are exhaustive and resolved cache paths are nonempty"
-    )]
+    #[allow(clippy::missing_panics_doc, reason = "Catalog defaults are exhaustive")]
     pub fn read_setting(
         &self,
         key: gat_core::settings::SettingKey,
@@ -739,12 +789,7 @@ impl Repository {
                 value.apply(&mut config);
             }
             gat_core::settings::SettingAssignment::CacheLocation(
-                gat_core::cache_location::CacheLocation::try_from_path(
-                    self.resolved_cache_root_from(&config)
-                        .display_path()
-                        .to_path_buf(),
-                )
-                .expect("nonempty cache location"),
+                self.resolved_cache_location(&config),
             )
         } else {
             value.expect("every scalar/list setting has a default")
@@ -972,7 +1017,7 @@ mod tests {
         let ConfigError::Invalid {
             source: Some(gat_io::ConfigDecodeError::Yaml(yaml_source)),
             ..
-        } = &source
+        } = &*source
         else {
             panic!("expected an invalid YAML document, got {source:?}");
         };

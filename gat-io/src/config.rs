@@ -1,9 +1,8 @@
 //! `gat.yaml`'s I/O-owned configuration boundary: [`ConfigStore`] reads
 //! and decodes a config file from disk into the pure semantic
 //! [`gat_core::config::Config`], writes one back out atomically, reports
-//! filesystem/YAML-decoding/encoding failures, and normalizes
-//! hand-authored text (route/mount paths, reserved names) at the point
-//! it enters the typed model. The pure semantic model itself -- every
+//! filesystem/YAML-decoding/encoding failures, and rejects reserved
+//! route names. The pure semantic model itself -- every
 //! persisted config section's typed value, merge/validation logic, and
 //! value-level parsing -- lives in [`gat_core::config`]; see its module
 //! docs for the layering rules (global/project/local,
@@ -18,13 +17,11 @@ mod decode;
 use crate::file_state::{StatProof, stat_proof_from_metadata};
 use gat_core::config::{
     CacheConfig, Config, ConfigDocumentLocation, ConfigDocumentProblem, ConfigKeyPath, ConfigScope,
-    GitConfig, LockConfig, MountConfig, MountsConfig, RESERVED_DEFAULT_ROUTE_NAME, RemotesConfig,
-    RouteConfig, RoutesConfig, SelectionsConfig, SyncConfig,
+    GitConfig, LockConfig, MountsConfig, RESERVED_DEFAULT_ROUTE_NAME, RemotesConfig, RoutesConfig,
+    SelectionsConfig, SyncConfig,
 };
-use gat_core::config_keys::{ConfigResource, ResourceField};
-use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
+use gat_core::config_keys::ConfigResource;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use crate::{LayoutError, RepositoryLayout};
@@ -77,8 +74,6 @@ pub enum ConfigDecodeError {
     #[error(transparent)]
     Yaml(#[from] yaml_serde::Error),
     #[error(transparent)]
-    Path(#[from] LexicalPathError),
-    #[error(transparent)]
     Value(#[from] Box<gat_core::config::ConfigError>),
 }
 
@@ -120,21 +115,8 @@ pub enum ScopedConfigWriteError {
     Write(#[from] ConfigWriteError),
 }
 
-/// Human-authored deserialization input for `routes:`/`mounts:` in
-/// `gat.yaml`, mirroring [`Config`] field-for-field except that
-/// path-bearing values (`routes.*.path`, `mounts.*.target`) are held as
-/// raw, not-yet-validated `String`s rather than
-/// [`gat_core::lexical_path::GatPath`]. [`ConfigStore::load_file`]
-/// deserializes the YAML into this representation first, then explicitly
-/// converts each path-bearing field with the lenient
-/// [`gat_core::lexical_path::GatPath::normalize`] (see
-/// [`ConfigInput::into_config`]) -- this is the one place hand-authored
-/// `gat.yaml` text is allowed to use lenient spellings (`./foo`,
-/// redundant separators, backslashes, a trailing separator); the
-/// resulting [`Config`]/[`RouteConfig`]/[`MountConfig`] remain strictly
-/// typed domain structures whose own generic `Deserialize` (used e.g. by
-/// the mount-transaction journal, whose text is machine-produced and
-/// already canonical) expects canonical, already-validated values.
+/// A `gat.yaml` document: the sections of [`Config`] beside the version.
+/// Flattening `Config` instead would lose the position of any error in it.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ConfigInput {
@@ -153,9 +135,9 @@ struct ConfigInput {
     #[serde(default)]
     lock: LockConfig,
     #[serde(default)]
-    mounts: MountsConfigInput,
+    mounts: MountsConfig,
     #[serde(default)]
-    routes: RoutesConfigInput,
+    routes: RoutesConfig,
     #[serde(default)]
     git: GitConfig,
 }
@@ -169,164 +151,27 @@ struct ConfigDocument<'a> {
     config: &'a Config,
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(transparent)]
-struct RoutesConfigInput {
-    by_name: BTreeMap<String, RouteConfigInput>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RouteConfigInput {
-    path: String,
-    remote: String,
-}
-
-impl RouteConfigInput {
-    /// Converts a raw, hand-authored route path into a canonical
-    /// [`RouteConfig`].
-    fn into_route_config(self) -> Result<RouteConfig, LexicalPathError> {
-        Ok(RouteConfig {
-            path: GatPath::normalize(&self.path)?,
-            remote: self.remote.into(),
-        })
+impl From<ConfigInput> for Config {
+    fn from(input: ConfigInput) -> Self {
+        Self {
+            network: input.network,
+            remotes: input.remotes,
+            cache: input.cache,
+            sync: input.sync,
+            selections: input.selections,
+            lock: input.lock,
+            mounts: input.mounts,
+            routes: input.routes,
+            git: input.git,
+        }
     }
 }
 
-#[derive(Debug, Deserialize, Default)]
-#[serde(transparent)]
-struct MountsConfigInput {
-    by_name: BTreeMap<String, MountConfigInput>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct MountConfigInput {
-    url: String,
-    target: String,
-    #[serde(default = "default_source_subpath_str")]
-    path: String,
-    #[serde(default)]
-    rev: Option<gat_core::git::GitRevisionSpec>,
-    #[serde(default)]
-    rev_lock: Option<gat_core::git::GitCommitId>,
-    #[serde(default)]
-    include: Vec<String>,
-    #[serde(default)]
-    exclude: Vec<String>,
-}
-
-fn default_source_subpath_str() -> String {
-    ".".to_string()
-}
-
-impl MountConfigInput {
-    /// Converts raw, hand-authored mount values into a canonical
-    /// [`MountConfig`], naming the field of a rejected value.
-    fn into_mount_config(
-        self,
-        name: &str,
-    ) -> Result<MountConfig, (ResourceField, ConfigDecodeError)> {
-        let target = GatPath::normalize(&self.target)
-            .map_err(|error| (ResourceField::MountTarget, error.into()))?;
-        let path = GatSubpath::normalize(&self.path)
-            .map_err(|error| (ResourceField::MountPath, error.into()))?;
-        let include = parse_mount_glob_patterns(name, ResourceField::MountInclude, self.include)?;
-        let exclude = parse_mount_glob_patterns(name, ResourceField::MountExclude, self.exclude)?;
-        Ok(MountConfig {
-            url: gat_core::git_location::GitLocationSpec::from_string(self.url),
-            target,
-            path,
-            rev: self.rev,
-            rev_lock: self.rev_lock,
-            include,
-            exclude,
-        })
-    }
-}
-
-/// Converts a mount's raw, hand-authored `include`/`exclude` glob strings
-/// into validated [`gat_core::globs::GatGlobPattern`]s, preserving the
-/// mount's `name` and which of `include`/`exclude` failed in the
-/// resulting diagnostic.
-fn parse_mount_glob_patterns(
-    name: &str,
-    field: ResourceField,
-    patterns: Vec<String>,
-) -> Result<Vec<gat_core::globs::GatGlobPattern>, (ResourceField, ConfigDecodeError)> {
-    patterns
-        .into_iter()
-        .map(|pattern| {
-            gat_core::globs::GatGlobPattern::parse(&pattern).map_err(|source| {
-                (
-                    field,
-                    Box::new(gat_core::config::ConfigError::InvalidMountGlobPattern {
-                        name: name.to_string(),
-                        field: field.name(),
-                        pattern,
-                        source: Box::new(source),
-                    })
-                    .into(),
-                )
-            })
-        })
-        .collect()
-}
-
-impl ConfigInput {
-    /// Converts every hand-authored path-bearing field (route paths,
-    /// mount targets) into its canonical typed form.
-    ///
-    /// The reserved `*` route name (`gat route list`'s synthetic
-    /// default-remote row) is rejected here as well as against the merged
-    /// effective route set by
-    /// [`gat_core::config::RoutesConfig::validate_effective`].
-    ///
-    /// A rejected value is returned with the document key it came from.
-    fn into_config(self) -> Result<Config, (ConfigKeyPath, ConfigDecodeError)> {
-        if self
-            .routes
-            .by_name
-            .contains_key(RESERVED_DEFAULT_ROUTE_NAME)
-        {
-            return Err((
-                ConfigKeyPath::resource(ConfigResource::Route, RESERVED_DEFAULT_ROUTE_NAME),
-                Box::new(gat_core::config::ConfigError::ReservedRouteName).into(),
-            ));
-        }
-        let mut routes_by_name = BTreeMap::new();
-        for (name, route) in self.routes.by_name {
-            let route = route.into_route_config().map_err(|error| {
-                (
-                    ConfigKeyPath::resource_field(ResourceField::RoutePath, &name),
-                    error.into(),
-                )
-            })?;
-            routes_by_name.insert(gat_core::name::RouteName::from_string(name), route);
-        }
-        let mut mounts_by_name = BTreeMap::new();
-        for (name, mount) in self.mounts.by_name {
-            let mount = mount
-                .into_mount_config(&name)
-                .map_err(|(field, error)| (ConfigKeyPath::resource_field(field, &name), error))?;
-            mounts_by_name.insert(gat_core::name::MountName::from_string(name), mount);
-        }
-        Ok(Config {
-            network: self.network,
-            remotes: self.remotes,
-            cache: self.cache,
-            sync: self.sync,
-            selections: self.selections,
-            lock: self.lock,
-            mounts: MountsConfig {
-                by_name: mounts_by_name,
-            },
-            routes: RoutesConfig {
-                by_name: routes_by_name,
-            },
-            git: self.git,
-        })
-    }
+/// The version of a document whose other keys this build may not know.
+#[derive(Deserialize)]
+struct DocumentVersion {
+    #[serde(default = "default_version")]
+    version: u32,
 }
 
 const fn default_version() -> u32 {
@@ -545,26 +390,47 @@ impl ConfigStore {
                 Some(source.into()),
             )
         })?;
-        let input: ConfigInput = decode::decode(text).map_err(|rejection| {
-            invalid(
-                rejection.problem,
-                rejection.location,
-                Some(rejection.source.into()),
-            )
-        })?;
-        if input.version != CONFIG_VERSION {
+        let decoded = decode::decode::<ConfigInput>(text);
+        // Another version may define keys and values this one rejects.
+        let version = match &decoded {
+            Ok(input) => Some(input.version),
+            Err(rejection) if rejection.problem == ConfigDocumentProblem::InvalidYaml => None,
+            Err(_) => yaml_serde::from_str::<DocumentVersion>(text)
+                .ok()
+                .map(|document| document.version),
+        };
+        if let Some(found) = version.filter(|&found| found != CONFIG_VERSION) {
             return Err(invalid(
                 ConfigDocumentProblem::UnsupportedVersion {
-                    found: input.version,
+                    found,
                     expected: CONFIG_VERSION,
                 },
                 None,
                 None,
             ));
         }
-        input.into_config().map_err(|(key, source)| {
-            invalid(ConfigDocumentProblem::InvalidValue(key), None, Some(source))
-        })
+        let config = Config::from(decoded.map_err(|rejection| {
+            invalid(
+                rejection.problem,
+                rejection.location,
+                Some(rejection.source.into()),
+            )
+        })?);
+        if config
+            .routes
+            .by_name
+            .contains_key(RESERVED_DEFAULT_ROUTE_NAME)
+        {
+            return Err(invalid(
+                ConfigDocumentProblem::InvalidValue(ConfigKeyPath::resource(
+                    ConfigResource::Route,
+                    RESERVED_DEFAULT_ROUTE_NAME,
+                )),
+                None,
+                Some(Box::new(gat_core::config::ConfigError::ReservedRouteName).into()),
+            ));
+        }
+        Ok(config)
     }
 
     /// Encodes `cfg` as YAML and publishes it atomically at `path`,
@@ -755,6 +621,36 @@ mod tests {
     }
 
     #[test]
+    fn an_unsupported_version_is_reported_before_the_keys_it_may_add() {
+        let decode =
+            |text: &str| problem(ConfigStore::decode(Path::new("gat.yaml"), text.as_bytes()));
+        for text in [
+            "version: 2\nnew: 1\n",
+            "sync:\n  auto_fetch: {}\nversion: 2\n",
+        ] {
+            assert_eq!(
+                decode(text),
+                ConfigDocumentProblem::UnsupportedVersion {
+                    found: 2,
+                    expected: CONFIG_VERSION
+                },
+                "{text:?}"
+            );
+        }
+        for text in ["version: 1\nnew: 1\n", "new: 1\n"] {
+            assert_eq!(
+                decode(text),
+                ConfigDocumentProblem::UnknownKey(ConfigKeyPath::from_keys(["new"])),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            decode("version: 2\nnew: [\n"),
+            ConfigDocumentProblem::InvalidYaml
+        );
+    }
+
+    #[test]
     fn load_file_accepts_a_missing_version_and_returns_only_semantic_config() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("gat.yaml");
@@ -773,7 +669,6 @@ mod tests {
                 "version: {CONFIG_VERSION}\n{}",
                 concat!(
                     "mounts:\n  ",
-                    // hygiene-ok: URL text is decoded from an in-memory config and never fetched.
                     "models:\n    url: https://example.test/models.git\n    target: .\n"
                 )
             ),
@@ -783,8 +678,8 @@ mod tests {
         let ConfigError::Invalid {
             path: error_path,
             problem,
-            source: Some(ConfigDecodeError::Path(source)),
-            ..
+            location,
+            source: Some(ConfigDecodeError::Yaml(_)),
         } = err
         else {
             panic!("expected a path-qualified mount-target error");
@@ -796,7 +691,7 @@ mod tests {
                 "mounts", "models", "target"
             ]))
         );
-        assert!(matches!(source, LexicalPathError::EmptyPath { .. }));
+        assert!(location.is_some());
     }
 
     #[test]

@@ -505,14 +505,16 @@ pub enum OpenRemoteError {
 /// remote-level meaning (`Unexpected`, `IsADirectory`, `NotADirectory`,
 /// `AlreadyExists`, `IsSameFile`, `ConditionNotMatch`, `RangeNotSatisfied`,
 /// and any kind opendal adds later) are transient only while opendal marks
-/// them temporary. [`RetryLayer`] marks every error it finally returns
-/// persistent, exhausted temporary and permanent ones alike, with no typed
-/// way to tell them apart, so those surface as
-/// [`RemoteError::OperationFailed`].
+/// them temporary or a [`deadline::TransitFailure`] caused them. [`RetryLayer`]
+/// marks every error it finally returns persistent, exhausted temporary and
+/// permanent ones alike, so a remote that keeps answering with server errors
+/// surfaces as [`RemoteError::OperationFailed`].
 pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
     use reqsign_core::ErrorKind as SigningKind;
-    let temporary = source.is_temporary();
-    let kind = match signing_error_kind(&source) {
+    let transient = source.is_temporary() || cause::<deadline::TransitFailure>(&source).is_some();
+    // The first request-signing failure, if signing is what failed.
+    let signing = cause::<reqsign_core::Error>(&source).map(reqsign_core::Error::kind);
+    let kind = match signing {
         Some(SigningKind::CredentialInvalid) => {
             return RemoteError::PermissionDenied {
                 denial: RemoteAccessDenial::CredentialsUnavailable,
@@ -537,7 +539,7 @@ pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
             reason: RemoteUnavailability::RateLimited,
             source,
         },
-        _ if temporary => RemoteError::Unavailable {
+        _ if transient => RemoteError::Unavailable {
             reason: RemoteUnavailability::Transient,
             source,
         },
@@ -545,13 +547,10 @@ pub(crate) fn classify_opendal_error(source: opendal::Error) -> RemoteError {
     }
 }
 
-/// The typed kind of the first request-signing failure in `error`'s cause
-/// chain, if signing is what failed. Only the type and its kind enum are
-/// inspected.
-fn signing_error_kind(error: &opendal::Error) -> Option<reqsign_core::ErrorKind> {
+/// The first cause of `error` that has type `T`.
+fn cause<T: std::error::Error + 'static>(error: &opendal::Error) -> Option<&T> {
     std::iter::successors(std::error::Error::source(error), |cause| cause.source())
-        .find_map(|cause| cause.downcast_ref::<reqsign_core::Error>())
-        .map(reqsign_core::Error::kind)
+        .find_map(|cause| cause.downcast_ref())
 }
 
 /// Classifies a local file remote I/O failure by its [`std::io::ErrorKind`]
@@ -994,7 +993,6 @@ mod tests {
         // carries a credential-shaped query value must not have that value
         // survive into the error, its `Display`, or its full source chain
         // merely because structured parsing failed.
-        // hygiene-ok: intentionally malformed URL used only to exercise redaction on a parse failure; never dialed.
         let malformed = format!("https://host:notaport/path?token={}", "supersecretvalue");
         let err = rejected(&malformed);
         let full = full_chain_text(&err);
@@ -1156,7 +1154,6 @@ mod tests {
 
     #[test]
     fn network_remotes_reject_the_file_only_option_in_any_spelling() {
-        // hygiene-ok: rejected while parsing; no URL is dialed.
         for file_only in [
             "s3://bucket?dir_sync=disabled",
             "s3://bucket?dir%5Fsync=disabled",

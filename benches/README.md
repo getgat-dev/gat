@@ -20,6 +20,12 @@ follow the [test isolation rules](../CONTRIBUTING.md#tests) when building fixtur
 
 ## Create a local Criterion benchmark
 
+Add Criterion as a temporary dependency:
+
+```sh
+cargo add --dev criterion@0.8 --no-default-features --features cargo_bench_support
+```
+
 Create a temporary `benches/scratch.rs` and add a temporary harness-free target
 to `Cargo.toml`:
 
@@ -66,8 +72,8 @@ Run a short exploratory sweep with:
 cargo bench --bench scratch -- --measurement-time 1 --warm-up-time 1 --sample-size 10
 ```
 
-Delete `benches/scratch.rs` and its `[[bench]]` entry when the investigation is
-complete. Auto-discovered benches use Cargo's default libtest harness, which
+Delete `benches/scratch.rs`, its `[[bench]]` entry, and the Criterion dependency
+when the investigation is complete. Auto-discovered benches use Cargo's default libtest harness, which
 does not run Criterion's harness or accept its command-line options. Scenario
 choices and generated reports belong in the issue, PR, or local investigation
 that interprets them, not in the repository.

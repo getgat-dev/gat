@@ -143,12 +143,9 @@ pub fn push_with_desired_operation(
     let (mut transfers, desired_view) = desired.split_for_selection();
     let operation = transfers.operation();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), operation.config())?;
+        selection::resolve(&request.selection, operation.config())?;
     let repo = operation.repo();
     let remote = request.remote.as_ref();
-    let policy = operation.policy();
-    // A cache skip can repeat only if the object needs multiple copies.
-    let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
     let unit = request.progress_unit(ProgressUnit::Entries);
     let pushing = progress.begin(ProgressSpec::items(ProgressOperation::Pushing, unit, None));
@@ -159,7 +156,7 @@ pub fn push_with_desired_operation(
 
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
-    let (walked, publisher, total, excluded_mounts, mut retired) = {
+    let (walked, publisher, total, excluded_mounts, mut published) = {
         let mut publisher = transfers.publisher(task)?;
         let routing = publisher.routing();
         if request.history.is_none() {
@@ -177,11 +174,7 @@ pub fn push_with_desired_operation(
                 request.history.is_none().then_some(desired_view),
                 &selection,
             ),
-            retired: Retired {
-                skipped: Vec::new(),
-                cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
-                destinations: BTreeMap::new(),
-            },
+            published: Published::default(),
         };
         let walked = visit_transfer_entries(
             repo,
@@ -195,7 +188,7 @@ pub fn push_with_desired_operation(
             walk.publisher,
             walk.demand.objects(),
             walk.excluded_mounts,
-            walk.retired,
+            walk.published,
         )
     };
     // A failed publisher ended the walk with its failure. Otherwise drain
@@ -204,21 +197,25 @@ pub fn push_with_desired_operation(
     // Progress ends on every path once the pipeline drained.
     let finished = publisher
         .map(|publisher| {
-            publisher.finish(&mut |obligation, status| retired.record(obligation, status))
+            publisher.finish(&mut |index, copy, status| published.record(index, copy, status))
         })
         .transpose();
     pushing.finish();
     let after_uploads = |error: PushError| {
-        let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
+        let uploaded = published
+            .destinations
+            .values()
+            .map(|counts| counts.uploaded);
         error.after_uploads(uploaded.sum())
     };
-    let operation = desired
-        .finish_recovery()
-        .map_err(|error| after_uploads(error.into()))?;
+    // Recovery evidence is persisted even after a failed push, whose own
+    // failure is the one to report.
+    let recovered = desired.finish_recovery();
     let shallow = finished
         .map_err(PushError::from)
         .and(walked)
         .map_err(after_uploads)?;
+    let operation = recovered.map_err(|error| after_uploads(error.into()))?;
     if total == 0
         && let Some(name) = remote
     {
@@ -226,8 +223,9 @@ pub fn push_with_desired_operation(
     }
 
     let catalog = operation.remotes_catalog();
+    let skipped = first_skips(published.skipped);
     let mut destinations = BTreeMap::new();
-    for (id, counts) in retired.destinations {
+    for (id, counts) in published.destinations {
         let name = catalog.remote_name(id)?;
         destinations.insert(name, counts);
     }
@@ -236,8 +234,8 @@ pub fn push_with_desired_operation(
         total,
         destinations,
         excluded_mounts,
+        skipped,
         shallow,
-        skipped: retired.skipped,
     })
 }
 
@@ -250,7 +248,7 @@ struct PushWalk<'op, 'a> {
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
     demand: ObjectDemand<'a, RemoteId>,
-    retired: Retired,
+    published: Published,
 }
 
 impl PushWalk<'_, '_> {
@@ -285,22 +283,23 @@ impl PushWalk<'_, '_> {
             .publisher
             .take()
             .expect("a failed publication ends the walk");
-        self.publisher = Some(publisher.publish(request, &mut |obligation, status| {
-            self.retired.record(obligation, status);
+        self.publisher = Some(publisher.publish(request, &mut |index, copy, status| {
+            self.published.record(index, copy, status);
         })?);
         Ok(())
     }
 }
 
-/// Publication results retire in selection order, so cache skips need no sort.
-struct Retired {
-    skipped: Vec<PushSkip>,
-    cache_skips: Option<HashSet<Oid>>,
+/// Publication results, received in completion order.
+#[derive(Default)]
+struct Published {
+    /// Cache problems by input index.
+    skipped: Vec<(usize, PushSkip)>,
     destinations: BTreeMap<RemoteId, PushCounts>,
 }
 
-impl Retired {
-    fn record(&mut self, object: RemoteCopy, status: PublishStatus) {
+impl Published {
+    fn record(&mut self, index: usize, object: RemoteCopy, status: PublishStatus) {
         let counts = self.destinations.entry(object.remote.id()).or_default();
         let reason = match status {
             PublishStatus::AlreadyPresent => {
@@ -315,17 +314,23 @@ impl Retired {
             PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt { oid: object.oid },
         };
         counts.unpublished += 1;
-        // Obligations retire in selection order, so the first skip of an OID
-        // is the same regardless of the in-flight limit.
-        if self
-            .cache_skips
-            .as_mut()
-            .is_none_or(|seen| seen.insert(object.oid))
-        {
-            self.skipped.push(PushSkip {
-                path: object.representative_path,
-                reason,
-            });
-        }
+        let path = object.representative_path;
+        self.skipped.push((index, PushSkip { path, reason }));
     }
+}
+
+/// Restores selection order and keeps the first skip of an object that
+/// several remotes need.
+fn first_skips(mut skipped: Vec<(usize, PushSkip)>) -> Vec<PushSkip> {
+    skipped.sort_unstable_by_key(|(index, _)| *index);
+    let mut seen = HashSet::new();
+    skipped
+        .into_iter()
+        .map(|(_, skip)| skip)
+        .filter(|skip| {
+            let (PushSkipReason::CacheMissing { oid } | PushSkipReason::CacheCorrupt { oid }) =
+                skip.reason;
+            seen.insert(oid)
+        })
+        .collect()
 }

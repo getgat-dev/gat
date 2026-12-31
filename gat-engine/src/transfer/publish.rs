@@ -7,10 +7,11 @@
 //!
 //! One long-lived pipeline per operation receives obligations from the
 //! selection walk and keeps at most [`crate::limits::TransferLimits::in_flight`]
-//! of them admitted: a new obligation is accepted whenever the oldest ones
-//! retire. Presence checks, cache verification and uploads run as spawned
+//! of them unfinished: a new obligation is accepted whenever any other one
+//! completes. Presence checks, cache verification and uploads run as spawned
 //! tasks that progress independently of the walk; the coordinator collects
-//! their completions and retires terminal statuses in input order.
+//! their completions and reports each terminal status with the obligation's
+//! input index, in completion order.
 
 use super::failure::LowestFailure;
 use super::in_flight::InFlight;
@@ -20,7 +21,10 @@ use super::spawned::Spawned;
 use super::upload::{
     PreparedUpload, UploadError, UploadPhase, WorkerError, execute_upload, worker_error,
 };
-use super::{Routing, TransferCacheError, TransferCacheOperation, TransferServices};
+use super::{
+    MAX_ACTIVE_VERIFICATIONS, Routing, TransferCacheError, TransferCacheOperation,
+    TransferServices, VERIFICATION_BATCH,
+};
 use crate::cache_session::CacheVerificationError;
 use crate::path_policy::ResolvedRemote;
 use crate::remote_catalog::RemoteId;
@@ -35,12 +39,6 @@ use gat_io::{
 };
 use std::collections::{BTreeMap, VecDeque};
 use std::ops::ControlFlow;
-
-const VERIFICATION_BATCH_SIZE: usize = 128;
-/// A batch hashes its objects in parallel but completes only with its slowest
-/// object. A few concurrent batches keep later cache misses moving behind one
-/// large object while bounding queued hashing work and coordinator commits.
-const MAX_ACTIVE_VERIFICATIONS: usize = 4;
 
 /// One object at a resolved destination, identified by its first selected path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -92,7 +90,7 @@ pub enum PublishError {
 ///
 /// [`Self::publish`] consumes the publisher and hands it back while the
 /// pipeline runs. On the first failure the pipeline stops admitting, drains
-/// every started request, retires every completed obligation and returns the
+/// every started request, reports every completed obligation and returns the
 /// failure of the lowest input index, independent of completion order and of
 /// the in-flight limit; the publisher is gone, so nothing can be admitted or
 /// finished afterward. Otherwise call
@@ -126,8 +124,9 @@ impl<'op> Publisher<'op> {
     }
 
     /// Admit a selected path and return the publisher once fewer than the
-    /// in-flight limit remain admitted. `retired` receives every obligation
-    /// whose status is final, in input order.
+    /// in-flight limit remain unfinished. `completed` receives every
+    /// obligation whose status is final with its input index, in completion
+    /// order.
     ///
     /// # Errors
     /// Returns the lowest-index failure, or cancellation, once every started
@@ -135,9 +134,9 @@ impl<'op> Publisher<'op> {
     pub fn publish(
         mut self,
         request: CopyRequest,
-        retired: &mut impl FnMut(RemoteCopy, PublishStatus),
+        completed: &mut impl FnMut(usize, RemoteCopy, PublishStatus),
     ) -> Result<Self, PublishError> {
-        self.0.admit(request, retired)?;
+        self.0.admit(request, completed)?;
         Ok(self)
     }
 
@@ -147,14 +146,14 @@ impl<'op> Publisher<'op> {
     /// Returns the lowest-index failure, or cancellation.
     pub fn finish(
         mut self,
-        retired: &mut impl FnMut(RemoteCopy, PublishStatus),
+        completed: &mut impl FnMut(usize, RemoteCopy, PublishStatus),
     ) -> Result<(), PublishError> {
-        self.0.conclude(retired)
+        self.0.conclude(completed)
     }
 }
 
-/// Streams obligations into one presence-only pipeline that reports, in
-/// input order, whether each object exists on its remote. Admission, errors
+/// Streams obligations into one presence-only pipeline that reports whether
+/// each object exists on its remote. Admission, reporting order, errors
 /// and finishing follow [`Publisher`].
 pub struct PresenceCheck<'op>(Box<Pipeline<'op, Check>>);
 
@@ -169,17 +168,17 @@ impl<'op> PresenceCheck<'op> {
         self.0.services.routing()
     }
 
-    /// Admit a selected path. The callback receives each distinct copy and its presence in
-    /// input order.
+    /// Admit a selected path. The callback receives each distinct copy with
+    /// its input index and presence.
     ///
     /// # Errors
     /// See [`Publisher::publish`].
     pub fn check(
         mut self,
         request: CopyRequest,
-        retired: &mut impl FnMut(RemoteCopy, bool),
+        completed: &mut impl FnMut(usize, RemoteCopy, bool),
     ) -> Result<Self, RemotePresenceError> {
-        self.0.admit(request, retired)?;
+        self.0.admit(request, completed)?;
         Ok(self)
     }
 
@@ -189,9 +188,9 @@ impl<'op> PresenceCheck<'op> {
     /// See [`Publisher::finish`].
     pub fn finish(
         mut self,
-        retired: &mut impl FnMut(RemoteCopy, bool),
+        completed: &mut impl FnMut(usize, RemoteCopy, bool),
     ) -> Result<(), RemotePresenceError> {
-        self.0.conclude(retired)
+        self.0.conclude(completed)
     }
 }
 
@@ -399,7 +398,9 @@ enum RemoteCompletion<W> {
 /// Coordinator state, independent of the services it drives. Every
 /// collection is bounded by the admitted obligations.
 struct PipelineState<M: Mode> {
-    in_flight: InFlight<RemoteCopy, M::Status>,
+    in_flight: InFlight<RemoteCopy>,
+    /// Terminal statuses the caller has yet to receive.
+    completed: Vec<(usize, RemoteCopy, M::Status)>,
     /// Obligations waiting for presence admission.
     presence: RemoteQueues<()>,
     /// Verified uploads waiting for transfer admission, which only
@@ -423,6 +424,7 @@ impl<M: Mode> PipelineState<M> {
     fn new(executor: RemoteExecutor) -> Self {
         Self {
             in_flight: InFlight::default(),
+            completed: Vec::new(),
             presence: RemoteQueues::default(),
             uploads: TransferQueue::new(executor),
             verification: BTreeMap::new(),
@@ -491,7 +493,7 @@ impl<M: Mode> PipelineState<M> {
         self.active_verifications += 1;
         Some(
             self.pending_verification
-                .drain(..self.pending_verification.len().min(VERIFICATION_BATCH_SIZE))
+                .drain(..self.pending_verification.len().min(VERIFICATION_BATCH))
                 .collect(),
         )
     }
@@ -591,7 +593,7 @@ impl<'op, M: Mode> Pipeline<'op, M> {
     fn admit(
         &mut self,
         request: CopyRequest,
-        retired: &mut impl FnMut(RemoteCopy, M::Status),
+        completed: &mut impl FnMut(usize, RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
         let obligation = match request {
             CopyRequest::First(object) => object,
@@ -601,7 +603,7 @@ impl<'op, M: Mode> Pipeline<'op, M> {
                     &self.progress,
                     (oid, destination),
                 ) {
-                    return self.make_room(retired);
+                    return self.make_room(completed);
                 }
                 return Ok(());
             }
@@ -617,18 +619,18 @@ impl<'op, M: Mode> Pipeline<'op, M> {
             Ok(()) => self.state.queue_presence(index),
             Err(error) => self.state.record_error(index, error.into()),
         }
-        self.make_room(retired)
+        self.make_room(completed)
     }
 
     fn make_room(
         &mut self,
-        retired: &mut impl FnMut(RemoteCopy, M::Status),
+        completed: &mut impl FnMut(usize, RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
         let keep = self.services.limits.transfer.in_flight.get() - 1;
-        self.advance(retired, keep);
+        self.advance(completed, keep);
         if self.stopping() {
-            self.drain(retired);
-            return Err(self.stopped(retired));
+            self.drain(completed);
+            return Err(self.state.error.take_or(M::cancelled));
         }
         Ok(())
     }
@@ -657,16 +659,9 @@ impl<'op, M: Mode> Pipeline<'op, M> {
         self.state.error.is_set() || self.services.remote_executor.is_cancelled()
     }
 
-    /// Reports what a drained, stopping pipeline completed, including work
-    /// behind the failed obligation, and returns why it stopped.
-    fn stopped(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status)) -> M::Error {
-        self.state.in_flight.abandon(retired);
-        self.state.error.take_or(M::cancelled)
-    }
-
     /// Finishes every started request.
-    fn drain(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status)) {
-        self.advance(retired, 0);
+    fn drain(&mut self, completed: &mut impl FnMut(usize, RemoteCopy, M::Status)) {
+        self.advance(completed, 0);
         self.services
             .cache_session
             .finish_recovery(self.worktree.take());
@@ -675,11 +670,11 @@ impl<'op, M: Mode> Pipeline<'op, M> {
     /// Drains every admitted obligation and reports the outcome.
     fn conclude(
         &mut self,
-        retired: &mut impl FnMut(RemoteCopy, M::Status),
+        completed: &mut impl FnMut(usize, RemoteCopy, M::Status),
     ) -> Result<(), M::Error> {
-        self.drain(retired);
+        self.drain(completed);
         if self.stopping() {
-            return Err(self.stopped(retired));
+            return Err(self.state.error.take_or(M::cancelled));
         }
         assert_eq!(
             self.state.in_flight.len(),
@@ -690,10 +685,10 @@ impl<'op, M: Mode> Pipeline<'op, M> {
     }
 
     /// Collects completions and starts ready work until at most `keep`
-    /// obligations remain admitted, or after a failure or cancellation until
+    /// obligations remain unfinished, or after a failure or cancellation until
     /// every spawned request finished. Blocks on the runtime only while it
     /// must wait, so admission below the limit costs no runtime entry.
-    fn advance(&mut self, retired: &mut impl FnMut(RemoteCopy, M::Status), keep: usize) {
+    fn advance(&mut self, completed: &mut impl FnMut(usize, RemoteCopy, M::Status), keep: usize) {
         loop {
             // Coalesce ready completions, e.g. cache misses, before starting
             // the work they enable.
@@ -701,7 +696,9 @@ impl<'op, M: Mode> Pipeline<'op, M> {
                 self.process(completion);
             }
             self.schedule();
-            self.state.in_flight.retire(&mut *retired);
+            for (index, object, status) in self.state.completed.drain(..) {
+                completed(index, object, status);
+            }
             if self.spawned.is_idle() {
                 // This pipeline is its operation's only transfer coordinator
                 // and admission never refuses work while nothing is held, so
@@ -780,8 +777,9 @@ impl<'op, M: Mode> Pipeline<'op, M> {
     }
 
     fn complete(&mut self, index: usize, status: M::Status) {
-        self.state.in_flight.complete(index, status);
-        self.progress.inc(self.state.in_flight.entries(index));
+        let (object, entries) = self.state.in_flight.complete(index);
+        self.progress.inc(entries);
+        self.state.completed.push((index, object, status));
     }
 }
 
@@ -809,8 +807,10 @@ impl PipelineState<Publish> {
 impl Pipeline<'_, Publish> {
     fn start_verification(&mut self, oids: Vec<Oid>, prepared: gat_io::PreparedCacheVerification) {
         let executor = self.services.remote_executor.clone();
+        let cancellation = executor.cancellation();
         self.spawned.spawn(async move {
-            let result = match executor.local(move || prepared.verify()).await {
+            let verify = move || prepared.verify(|| cancellation.is_cancelled());
+            let result = match executor.local(verify).await {
                 Ok(result) => result.map_err(Into::into),
                 Err(source) => Err(CacheVerificationError::Worker(source)),
             };
@@ -876,7 +876,7 @@ impl Pipeline<'_, Publish> {
                     }
                     continue;
                 }
-                // Completed cache-only checks still retire on cancellation. A
+                // Completed cache-only checks still count on cancellation. A
                 // stopped worktree search has not established a cache miss.
                 VerifiedCacheEntry::Missing if cancelled && self.worktree.is_some() => continue,
                 VerifiedCacheEntry::Valid(_) if cancelled => continue,
@@ -935,10 +935,10 @@ mod tests {
         let mut pipeline =
             Pipeline::<Check>::new(operation.transfer_services(), ProgressHandle::default());
         let count = 200;
-        let mut retired = 0;
-        let mut record = |_: RemoteCopy, present: bool| {
+        let mut reported = 0;
+        let mut record = |_, _: RemoteCopy, present: bool| {
             assert!(!present);
-            retired += 1;
+            reported += 1;
         };
         for tag in 0..count {
             pipeline
@@ -949,7 +949,7 @@ mod tests {
                 .unwrap();
         }
         pipeline.conclude(&mut record).unwrap();
-        assert_eq!(retired, usize::from(count));
+        assert_eq!(reported, usize::from(count));
         let submissions = pipeline.services.remote_executor.local_submissions();
         // Exact grouping depends on worker timing; one worker per obligation
         // would be `count`.
@@ -1030,7 +1030,7 @@ mod tests {
         let error = pipeline
             .admit(
                 CopyRequest::First(publish_object(remote.id(), 0)),
-                &mut |_, _| panic!("nothing completes"),
+                &mut |_, _, _| panic!("nothing completes"),
             )
             .unwrap_err();
         assert!(matches!(error, RemotePresenceError::Cancelled), "{error:?}");
@@ -1049,36 +1049,6 @@ mod tests {
         assert_send_static::<RemoteCopy>();
         assert_send_static::<PublishStatus>();
         assert_send_static::<PublishError>();
-    }
-
-    #[test]
-    fn completed_obligations_retire_in_input_order() {
-        let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a"]);
-        let objects: Vec<_> = (0..4)
-            .map(|tag| publish_object(handles[0].id(), tag))
-            .collect();
-        let mut state = admitted_state(&objects);
-        for (index, status) in [
-            (1, PublishStatus::AlreadyPresent),
-            (3, PublishStatus::Uploaded),
-            (0, PublishStatus::CacheMissing),
-            (2, PublishStatus::CacheCorrupt),
-        ] {
-            state.in_flight.complete(index, status);
-        }
-        let mut retired = Vec::new();
-        state.in_flight.retire(|object, status| {
-            retired.push((object.oid.as_bytes()[0], status));
-        });
-        assert_eq!(
-            retired,
-            [
-                (0, PublishStatus::CacheMissing),
-                (1, PublishStatus::AlreadyPresent),
-                (2, PublishStatus::CacheCorrupt),
-                (3, PublishStatus::Uploaded),
-            ]
-        );
     }
 
     #[test]
@@ -1188,7 +1158,7 @@ mod tests {
     fn verification_batches_are_bounded_without_waiting_for_a_full_batch() {
         let (_dir, handles) = crate::remote_session::test_support::open_handles(&["a"]);
         let remote_id = handles[0].id();
-        let objects = (0..(VERIFICATION_BATCH_SIZE + 3))
+        let objects = (0..(VERIFICATION_BATCH + 3))
             .map(|tag| publish_object(remote_id, (tag).to_le_bytes()[0]))
             .collect::<Vec<_>>();
         let mut state = admitted_state(&objects);
@@ -1199,7 +1169,7 @@ mod tests {
 
         assert_eq!(
             state.start_verification_batch().map(|batch| batch.len()),
-            Some(VERIFICATION_BATCH_SIZE)
+            Some(VERIFICATION_BATCH)
         );
         assert_eq!(
             state.start_verification_batch().map(|batch| batch.len()),
@@ -1214,7 +1184,7 @@ mod tests {
         let mut state = empty_state();
         let batches = MAX_ACTIVE_VERIFICATIONS + 1;
         state.pending_verification.extend(
-            (0..batches * VERIFICATION_BATCH_SIZE)
+            (0..batches * VERIFICATION_BATCH)
                 .map(|tag| Oid::from_bytes(*blake3::hash(&tag.to_le_bytes()).as_bytes())),
         );
 
@@ -1223,19 +1193,19 @@ mod tests {
         let unique: std::collections::BTreeSet<_> = started.iter().flatten().collect();
         assert_eq!(
             unique.len(),
-            MAX_ACTIVE_VERIFICATIONS * VERIFICATION_BATCH_SIZE,
+            MAX_ACTIVE_VERIFICATIONS * VERIFICATION_BATCH,
             "concurrent batches must be disjoint"
         );
         assert_eq!(
             state.pending_verification.len(),
-            VERIFICATION_BATCH_SIZE,
+            VERIFICATION_BATCH,
             "a saturated pipeline leaves later misses queued"
         );
 
         state.finish_verification_batch();
         assert_eq!(
             state.start_verification_batch().map(|batch| batch.len()),
-            Some(VERIFICATION_BATCH_SIZE)
+            Some(VERIFICATION_BATCH)
         );
         assert_eq!(state.start_verification_batch(), None);
     }
@@ -1290,7 +1260,10 @@ mod tests {
             // Simulate verified completions arriving after the error was recorded.
             let cache = cache_root.open_client();
             for index in [2, 0, 1] {
-                let completed = cache.prepare_verification(&[oids[index]]).verify().unwrap();
+                let completed = cache
+                    .prepare_verification(&[oids[index]])
+                    .verify(|| false)
+                    .unwrap();
                 let Some(VerifiedCacheEntry::Valid(source)) =
                     cache.commit_verified_objects(completed).unwrap().pop()
                 else {
@@ -1309,6 +1282,7 @@ mod tests {
         let mut state = admitted_state(&objects);
         let error = |message: &'static str| {
             PublishError::Presence(RemotePresenceError::PresenceCheck {
+                kind: gat_io::RemoteErrorClass::Failed,
                 remote_name: Arc::from("a"),
                 route: None,
                 path: GatPath::parse_canonical("f").unwrap(),
@@ -1390,8 +1364,8 @@ mod tests {
             let object = publish_object(resolved.id(), tag);
             pipeline.state.in_flight.admit(object);
         }
-        let mut retired = Vec::new();
-        test(&mut pipeline, &mut retired);
+        let mut reported = Vec::new();
+        test(&mut pipeline, &mut reported);
     }
 
     /// Delivers a presence outcome as if its probe had been started.
@@ -1410,8 +1384,8 @@ mod tests {
     }
 
     /// Every order in which four presence checks can complete, two of them
-    /// failing, reports the lowest failing index, retires only what precedes
-    /// it while running, and retires the later completion once it stops.
+    /// failing, reports the lowest failing index and each successful check
+    /// with its own input index as soon as it completes.
     #[test]
     fn presence_failures_report_the_lowest_index_in_every_completion_order() {
         let outcomes = [Some(true), None, Some(false), None];
@@ -1429,27 +1403,28 @@ mod tests {
         }
         assert_eq!(orders.len(), 24);
         for order in orders {
-            with_pipeline::<Check>(4, |pipeline, retired| {
+            with_pipeline::<Check>(4, |pipeline, reported| {
                 for &index in &order {
                     complete_presence(
                         pipeline,
                         index,
                         outcomes[index].ok_or(PresenceProbeError::Incomplete),
                     );
-                    pipeline.state.in_flight.retire(|object, present| {
-                        retired.push((object.oid.as_bytes()[0], present));
-                    });
                 }
                 assert_eq!(error_index(pipeline), Some(1), "order {order:?}");
-                assert_eq!(*retired, [(0, true)], "order {order:?}");
-                let mut record = |object: RemoteCopy, present| {
-                    retired.push((object.oid.as_bytes()[0], present));
+                let mut record = |index, object: RemoteCopy, present| {
+                    assert_eq!(usize::from(object.oid.as_bytes()[0]), index);
+                    reported.push((object.oid.as_bytes()[0], present));
                 };
                 assert!(matches!(
                     pipeline.conclude(&mut record),
                     Err(RemotePresenceError::PresenceCheck { .. })
                 ));
-                assert_eq!(*retired, [(0, true), (2, false)], "order {order:?}");
+                let expected: Vec<_> = order
+                    .iter()
+                    .filter_map(|&index| Some((u8::try_from(index).unwrap(), outcomes[index]?)))
+                    .collect();
+                assert_eq!(*reported, expected, "order {order:?}");
             });
         }
     }
@@ -1462,8 +1437,11 @@ mod tests {
             let late = pipeline.state.in_flight.admit(first);
             pipeline.state.register_verification(oid, late);
             assert_eq!(pipeline.state.start_verification_batch(), Some(vec![oid]));
-            let client = pipeline.services.cache_root.deferred_client();
-            let ticket = client.prepare_verification(&[oid]).verify().unwrap();
+            let client = pipeline.services.cache_root.open_client();
+            let ticket = client
+                .prepare_verification(&[oid])
+                .verify(|| false)
+                .unwrap();
             pipeline
                 .state
                 .record_error(2, PublishError::Upload(UploadError::Cancelled));
@@ -1502,7 +1480,7 @@ mod tests {
     /// waiting for cache verification.
     #[test]
     fn an_upload_failure_waits_for_earlier_unverified_obligations() {
-        with_pipeline::<Publish>(3, |pipeline, retired| {
+        with_pipeline::<Publish>(3, |pipeline, reported| {
             // Obligation 0 is absent and waits for verification of an object
             // the cache does not hold; obligation 2's upload fails first.
             complete_presence(pipeline, 0, Ok(false));
@@ -1512,18 +1490,18 @@ mod tests {
             }));
             complete_presence(pipeline, 1, Ok(true));
             assert_eq!(error_index(pipeline), Some(2));
-            let mut record = |object: RemoteCopy, status| {
-                retired.push((object.oid.as_bytes()[0], status));
+            let mut record = |_, object: RemoteCopy, status| {
+                reported.push((object.oid.as_bytes()[0], status));
             };
             assert!(matches!(
                 pipeline.conclude(&mut record),
                 Err(PublishError::Upload(UploadError::Cancelled))
             ));
             assert_eq!(
-                *retired,
+                *reported,
                 [
-                    (0, PublishStatus::CacheMissing),
-                    (1, PublishStatus::AlreadyPresent)
+                    (1, PublishStatus::AlreadyPresent),
+                    (0, PublishStatus::CacheMissing)
                 ]
             );
         });
@@ -1542,7 +1520,7 @@ mod tests {
             assert_eq!(error_index(pipeline), Some(1));
             complete_presence(pipeline, 0, Ok(true));
             assert!(matches!(
-                pipeline.conclude(&mut |_, _| {}),
+                pipeline.conclude(&mut |_, _, _| {}),
                 Err(PublishError::Presence(
                     RemotePresenceError::PresenceCheck { .. }
                 ))
@@ -1561,7 +1539,7 @@ mod tests {
             }
             pipeline.services.remote_executor.cancellation().cancel();
             let error = pipeline
-                .conclude(&mut |_, _| panic!("nothing completes"))
+                .conclude(&mut |_, _, _| panic!("nothing completes"))
                 .unwrap_err();
             assert!(pipeline.spawned.is_idle());
             error
@@ -1580,12 +1558,12 @@ mod tests {
         });
     }
 
-    /// Cancellation while presence checks run drains them, retires what
+    /// Cancellation while presence checks run drains them, reports what
     /// completed, and reports cancellation; unstarted checks report
     /// cancellation instead of running.
     #[test]
     fn cancellation_while_active_drains_started_checks() {
-        with_pipeline::<Check>(2, |pipeline, retired| {
+        with_pipeline::<Check>(2, |pipeline, reported| {
             for index in 0..2 {
                 pipeline.open_remote(index).unwrap();
                 pipeline.state.queue_presence(index);
@@ -1597,38 +1575,54 @@ mod tests {
                 .unwrap();
             pipeline.services.remote_executor.cancellation().cancel();
             pipeline.process(first);
-            let mut record = |object: RemoteCopy, present| {
-                retired.push((object.oid.as_bytes()[0], present));
+            let mut record = |_, object: RemoteCopy, present| {
+                reported.push((object.oid.as_bytes()[0], present));
             };
             assert!(matches!(
                 pipeline.conclude(&mut record),
                 Err(RemotePresenceError::Cancelled)
             ));
             assert!(pipeline.spawned.is_idle(), "every started check drained");
-            assert_eq!(retired.first(), Some(&(0, false)));
+            assert_eq!(reported.first(), Some(&(0, false)));
         });
     }
 
-    /// Cancellation during cache verification lets the running batch finish
-    /// but starts no upload, and reports cancellation.
+    /// A cancelled verification batch reads none of its remaining objects,
+    /// draws no conclusion about them, starts no upload and reports
+    /// cancellation.
     #[test]
-    fn cancellation_during_verification_starts_no_upload() {
-        with_pipeline::<Publish>(1, |pipeline, retired| {
-            pipeline.open_remote(0).unwrap();
-            complete_presence(pipeline, 0, Ok(false));
-            Publish::start(pipeline);
-            assert!(!pipeline.spawned.is_idle());
+    fn cancellation_during_verification_reads_no_further_object() {
+        with_pipeline::<Publish>(0, |pipeline, _| {
+            let cache_root = pipeline.services.cache_root;
+            let (ingested, _) = cache_root.writer().ingest(&b"unread"[..]).unwrap();
+            let _unread = gat_io::cache_race_test_hooks::install(
+                cache_root.object_path_for_test(&ingested.oid),
+                |_| panic!("a cancelled batch reads nothing"),
+            );
+            let origin = pipeline
+                .services
+                .remotes_catalog
+                .id_of(&gat_core::name::RemoteName::from("origin"))
+                .unwrap();
+            let mut object = publish_object(origin, 0);
+            object.oid = ingested.oid;
+            let index = pipeline.state.in_flight.admit(object);
+            pipeline.open_remote(index).unwrap();
+            complete_presence(pipeline, index, Ok(false));
+            let oids = pipeline.state.start_verification_batch().unwrap();
+            let prepared = pipeline
+                .services
+                .cache_session
+                .prepare_verification(cache_root, &oids);
+
             pipeline.services.remote_executor.cancellation().cancel();
-            let mut record = |object: RemoteCopy, status| {
-                retired.push((object.oid.as_bytes()[0], status));
-            };
+            pipeline.start_verification(oids, prepared);
             assert!(matches!(
-                pipeline.conclude(&mut record),
+                pipeline.conclude(&mut |_, _, _| panic!("nothing completes")),
                 Err(PublishError::Upload(UploadError::Cancelled))
             ));
             assert!(pipeline.spawned.is_idle());
             assert!(pipeline.state.uploads.is_empty());
-            assert_eq!(*retired, [(0, PublishStatus::CacheMissing)]);
         });
     }
 
@@ -1714,7 +1708,7 @@ mod tests {
     #[test]
     fn cancellation_stops_the_single_object_reverification_pass() {
         let count = MAX_ACTIVE_VERIFICATIONS + 2;
-        with_pipeline::<Publish>(u8::try_from(count).unwrap(), |pipeline, retired| {
+        with_pipeline::<Publish>(u8::try_from(count).unwrap(), |pipeline, reported| {
             for index in 0..count {
                 let oid = pipeline.state.in_flight.get(index).oid;
                 pipeline.state.register_verification(oid, index);
@@ -1729,8 +1723,8 @@ mod tests {
             let unstarted = count - MAX_ACTIVE_VERIFICATIONS;
             assert_eq!(pipeline.state.single_verification.len(), unstarted);
             pipeline.services.remote_executor.cancellation().cancel();
-            let mut record = |object: RemoteCopy, status| {
-                retired.push((object.oid.as_bytes()[0], status));
+            let mut record = |_, object: RemoteCopy, status| {
+                reported.push((object.oid.as_bytes()[0], status));
             };
             assert!(matches!(
                 pipeline.conclude(&mut record),
@@ -1742,10 +1736,10 @@ mod tests {
                 unstarted,
                 "no single verification starts after cancellation"
             );
-            let expected: Vec<_> = (0..MAX_ACTIVE_VERIFICATIONS)
-                .map(|tag| (u8::try_from(tag).unwrap(), PublishStatus::CacheMissing))
-                .collect();
-            assert_eq!(*retired, expected);
+            // Each running single either finished or skipped its object.
+            assert!(reported.iter().all(|&(tag, status)| {
+                usize::from(tag) < MAX_ACTIVE_VERIFICATIONS && status == PublishStatus::CacheMissing
+            }));
         });
     }
 }

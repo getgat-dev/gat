@@ -105,6 +105,50 @@ fn sync_directory(dir: &Path) -> Result<()> {
         .map_err(|source| LockError::io("syncing", dir, source))
 }
 
+/// Durably record every directory entry of the live lock.
+pub(super) fn sync_live(root: &Path) -> Result<()> {
+    let path = root.join("gat.lock");
+    if no_follow_leaf_kind(&path)? == Some(LeafKind::Directory) {
+        shard::sync_directories(&path)?;
+    }
+    sync_directory(root)
+}
+
+/// Create the empty directory `private`, which is under `.gat`, unless files
+/// cannot be renamed from there into `root`: `.gat` can be a volume of its
+/// own, for example in a container. Returns the directory in `root` that was
+/// created instead in that case. The caller holds the repository lock.
+///
+/// Only a rename can tell. Two mounts of one filesystem report the same device
+/// but still refuse renames between them.
+pub(super) fn create_private(root: &Path, private: &Path) -> Result<Option<PathBuf>> {
+    let beside = root.join(".gat-lock-staging");
+    if let Some(parent) = private.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|source| LockError::io("creating", parent, source))?;
+    }
+    clear_directory(&beside)?;
+    std::fs::create_dir(&beside).map_err(|source| LockError::io("creating", &beside, source))?;
+    match crate::atomic::rename(&beside, private) {
+        Ok(()) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => Ok(Some(beside)),
+        Err(source) => {
+            let _ = std::fs::remove_dir(&beside);
+            Err(LockError::io("creating", private, source))
+        }
+    }
+}
+
+/// Remove `dir` and everything in it, if it exists.
+fn clear_directory(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
+            Err(LockError::io("clearing", dir, source))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// A reshape proven necessary by an unlocked shape observation and confirmed
 /// while holding the repository-wide lock. Applying it retains that lock in
 /// the returned capability so a caller can coherently observe the newly
@@ -883,7 +927,7 @@ pub(crate) fn on_disk_shape_at(path: &Path) -> Result<Option<OnDiskShape>> {
 pub struct LockWriteGuard {
     // Held for the full lifetime of the shape observation.
     _guard: crate::atomic::RepoLock,
-    shape: Option<OnDiskShape>,
+    incremental: bool,
 }
 
 impl LockWriteGuard {
@@ -895,7 +939,7 @@ impl LockWriteGuard {
     /// reshape as a side effect).
     #[must_use]
     pub const fn can_publish_incrementally(&self) -> bool {
-        self.shape.is_some()
+        self.incremental
     }
 }
 
@@ -909,28 +953,25 @@ pub(crate) fn acquire_matching_shape(
     target: LockShardLevels,
 ) -> Result<LockWriteGuard> {
     let guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let shape = on_disk_shape(layout.root_path())?.filter(|shape| shape.shard_levels() == target);
+    let shape = on_disk_shape(layout.root_path())?;
     Ok(LockWriteGuard {
         _guard: guard,
-        shape,
+        incremental: shape.is_some_and(|shape| shape.shard_levels() == target),
     })
 }
 
 /// As [`acquire_matching_shape`], but nothing tracked yet also selects the
-/// sparse pipeline, in the shape `target` calls for: there is no existing
+/// sparse pipeline: there is no existing
 /// representation to conflict with.
 pub(crate) fn acquire_current_or_target_shape(
     layout: &crate::RepositoryLayout,
     target: LockShardLevels,
 ) -> Result<LockWriteGuard> {
     let guard = crate::atomic::RepoLock::acquire_repository(layout)?;
-    let shape = match on_disk_shape(layout.root_path())? {
-        Some(shape) => (shape.shard_levels() == target).then_some(shape),
-        None => Some(OnDiskShape::for_levels(target)),
-    };
+    let shape = on_disk_shape(layout.root_path())?;
     Ok(LockWriteGuard {
         _guard: guard,
-        shape,
+        incremental: shape.is_none_or(|shape| shape.shard_levels() == target),
     })
 }
 
@@ -970,13 +1011,20 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
 }
 
 pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
-    read_with_levels(root).map(|(_, lock)| lock)
+    let read_once = || read_files(&list_shard_files(root)?);
+    // A reshape can move a file after discovery. Retry the whole observation.
+    match read_once() {
+        Err(error) if discovered_file_moved(&error) => read_once(),
+        result => result,
+    }
 }
 
 /// The stat of every live shard file, in shard order.
 pub(super) fn shard_stats(
     root: &Path,
 ) -> Result<Vec<(LockShardId, Option<crate::file_state::StatProof>)>> {
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::record_shard_stat_pass();
     let files = list_shard_files(root)?;
     let stat = |file: &ShardFile| {
         let proof = crate::file_state::observe_regular_file_no_follow(&file.full_path);
@@ -1006,22 +1054,6 @@ pub(super) fn settled<T>(root: &Path, read: impl Fn() -> Result<T>) -> Result<T>
         path: root.join("gat.lock"),
     }
     .into())
-}
-
-/// Report the depth of the same files that supplied the rows. No files
-/// means no physical depth, even though the logical lock is empty.
-pub(super) fn read_with_levels(root: &Path) -> Result<(Option<LockShardLevels>, ValidatedLock)> {
-    let read_once = || {
-        let files = list_shard_files(root)?;
-        // Discovery has already rejected mixed depths.
-        let levels = files.first().map(|file| file.shard_id.levels());
-        read_files(&files).map(|lock| (levels, lock))
-    };
-    // A reshape can move a file after discovery. Retry the whole observation.
-    match read_once() {
-        Err(error) if discovered_file_moved(&error) => read_once(),
-        result => result,
-    }
 }
 
 /// Whether `error` came from a discovered lock file that a concurrent reshape

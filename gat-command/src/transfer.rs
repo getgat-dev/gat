@@ -4,7 +4,6 @@
 use gat_core::history::HistorySelection;
 use gat_core::name::RemoteName;
 use gat_core::progress::ProgressUnit;
-use gat_core::selection::Selection;
 use gat_engine::{
     Operation, RemoteCatalogError, RemoteIdentityError, RemoteSessionError,
     UnknownRemoteOverrideError,
@@ -14,8 +13,7 @@ use gat_engine::{
 /// which remote serves them.
 #[derive(Clone, Debug, Default)]
 pub struct TransferRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
+    pub selection: super::RequestedSelection,
     /// None routes each path; Some overrides routing with one remote.
     pub remote: Option<RemoteName>,
     /// None selects the current desired state. Some selects only that

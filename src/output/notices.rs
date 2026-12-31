@@ -45,18 +45,6 @@ fn integration_hint_line() -> UserLine {
     ])
 }
 
-/// The factual lifecycle sentence shared by terminal notices and the
-/// generated documentation warnings (`crate::lifecycle`), so the two cannot
-/// drift apart. `note` is authored registry prose stated only for
-/// deprecations.
-pub(crate) const fn lifecycle_reason(kind: NoticeKind, note: Option<&'static str>) -> &'static str {
-    match (kind, note) {
-        (NoticeKind::Experimental, _) => "its interface or behavior may change.",
-        (NoticeKind::Deprecated, Some(note)) => note,
-        (NoticeKind::Deprecated, None) => "retained for compatibility.",
-    }
-}
-
 /// Builds the approved logical notice text as a [`UserLine`], the only
 /// place this wording decision is made for stderr rendering.
 fn notice_line(notice: &Notice) -> UserLine {
@@ -68,7 +56,7 @@ fn notice_line(notice: &Notice) -> UserLine {
         UserLine::authored(verb),
         UserLine::identifier(notice.subject),
         UserLine::authored(" - "),
-        UserLine::authored(lifecycle_reason(notice.kind, notice.note)),
+        UserLine::authored(notice.reason()),
     ])
 }
 
@@ -97,41 +85,6 @@ mod tests {
         assert_eq!(
             notice_line(&notice).as_str(),
             "Experimental: `gat route` - its interface or behavior may change."
-        );
-    }
-
-    #[test]
-    fn notice_prose_matches_documentation() {
-        for kind in [NoticeKind::Experimental, NoticeKind::Deprecated] {
-            for note in [None, Some("`safe` is the default.")] {
-                let notice = Notice {
-                    kind,
-                    surface: Surface::Command("test"),
-                    subject: "test",
-                    note,
-                };
-                assert!(
-                    notice_line(&notice)
-                        .as_str()
-                        .ends_with(lifecycle_reason(kind, note))
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn lifecycle_reason_states_each_policy_factually() {
-        assert_eq!(
-            lifecycle_reason(NoticeKind::Experimental, Some("Ignored.")),
-            "its interface or behavior may change."
-        );
-        assert_eq!(
-            lifecycle_reason(NoticeKind::Deprecated, Some("`safe` is the default.")),
-            "`safe` is the default."
-        );
-        assert_eq!(
-            lifecycle_reason(NoticeKind::Deprecated, None),
-            "retained for compatibility."
         );
     }
 

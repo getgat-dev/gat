@@ -4,7 +4,7 @@
 //! miss first tries matching working files before it queues for download.
 //! A batch is verified when the coordinator would otherwise block on a full
 //! span, when it drains, after a failure, or, while other work runs or waits,
-//! once [`ACTIVE_VERIFY_BATCH`] objects are pending, so later misses join
+//! once [`VERIFICATION_BATCH`] objects are pending, so later misses join
 //! running downloads soon.
 //!
 //! While downloads run or wait, batches are verified on workers, so hashing
@@ -18,20 +18,14 @@ use super::failure::{LowestFailure, Severity};
 use super::in_flight::InFlight;
 use super::receive::{ReceiveObject, Received, WorkerError, start_receives};
 use super::spawned::Spawned;
-use super::{ReceiveError, Routing, TransferCacheOperation, TransferFiles, TransferServices};
+use super::{
+    MAX_ACTIVE_VERIFICATIONS, ReceiveError, Routing, TransferCacheOperation, TransferFiles,
+    TransferServices, VERIFICATION_BATCH,
+};
 use crate::remote_executor::TransferQueue;
 use gat_core::oid::Oid;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
 use gat_io::{CachePublication, CacheWriter, FreshVerification, ObjectVerification, RemoteClient};
-
-/// Objects verified against the cache together while downloads run or wait,
-/// so later cache misses join them soon; see the module documentation.
-const ACTIVE_VERIFY_BATCH: usize = 128;
-
-/// A batch completes only with its slowest object. A few concurrent batches
-/// keep later misses moving behind one large object while bounding queued
-/// hashing work.
-const MAX_ACTIVE_VERIFICATIONS: usize = 4;
 
 /// Cache publications by origin. Already cached objects contribute to neither count.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,8 +50,8 @@ pub struct DownloadFailure {
 /// cache, remote session and remote executor. Objects the cache already holds
 /// are never downloaded, and no remote is opened for them.
 ///
-/// At most [`crate::limits::TransferLimits::in_flight`] objects stay
-/// admitted. Downloads run as spawned tasks that progress independently of
+/// At most [`crate::limits::TransferLimits::in_flight`] objects are
+/// unfinished at once. Downloads run as spawned tasks that progress independently of
 /// the caller's walk. [`Self::download`] consumes the downloader and hands it
 /// back while the pipeline runs; on the first failure it instead drains
 /// started downloads, publishes every object received so far, and returns the
@@ -93,7 +87,7 @@ struct Pipeline<'op> {
     /// borrows them, so [`Self::recovers`] tells whether there are any.
     sources: Option<gat_io::RecoverySources<'op>>,
     recovers: bool,
-    in_flight: InFlight<ReceiveObject, ()>,
+    in_flight: InFlight<ReceiveObject>,
     /// Admitted indices awaiting cache verification, in input order.
     unverified: Vec<usize>,
     active_verifications: usize,
@@ -106,6 +100,7 @@ struct Pipeline<'op> {
     error: LowestFailure<ReceiveError>,
     progress: ProgressHandle,
     files: Option<&'op TransferFiles<'op>>,
+    passes_absent_objects: bool,
 }
 
 /// What a pipeline's spawned work reports.
@@ -143,6 +138,7 @@ impl<'op> Downloader<'op> {
             error: LowestFailure::default(),
             progress,
             files: None,
+            passes_absent_objects: false,
         }))
     }
 
@@ -151,6 +147,14 @@ impl<'op> Downloader<'op> {
     #[must_use]
     pub(crate) fn for_files(mut self, files: &'op TransferFiles<'op>) -> Self {
         self.0.files = Some(files);
+        self
+    }
+
+    /// Continue past an object its remote does not hold, and report it only
+    /// from [`Self::finish`]. Every other failure still stops the pipeline.
+    #[must_use]
+    pub fn past_absent_objects(mut self) -> Self {
+        self.0.passes_absent_objects = true;
         self
     }
 
@@ -190,7 +194,7 @@ impl<'op> Downloader<'op> {
     }
 
     /// Admits `object`, which callers deduplicate by OID, and returns the
-    /// downloader once fewer than the in-flight limit remain admitted.
+    /// downloader once fewer than the in-flight limit remain unfinished.
     ///
     /// # Errors
     /// Returns the [reported failure](Self#reported-failure), or
@@ -244,7 +248,7 @@ impl<'op> Pipeline<'op> {
 
     fn finish(&mut self) -> Result<DownloadOutcome, Box<DownloadFailure>> {
         self.drain();
-        if self.stopping() {
+        if self.stopping() || self.error.has_reported() {
             return Err(Box::new(self.failure()));
         }
         debug_assert_eq!(self.in_flight.len(), 0, "every admitted object completes");
@@ -278,7 +282,7 @@ impl<'op> Pipeline<'op> {
     }
 
     /// Collects completions, verifies and starts ready work until at most
-    /// `keep` objects remain admitted, or after a failure or cancellation
+    /// `keep` objects remain unfinished, or after a failure or cancellation
     /// until all started work finished. Blocks on the runtime only while it
     /// must wait: a fully cached fetch never enters it, and admission below
     /// the limit costs no runtime entry.
@@ -290,7 +294,6 @@ impl<'op> Pipeline<'op> {
             self.collect_ready();
             self.recover();
             self.start_downloads();
-            self.in_flight.retire(|_, ()| {});
             if self.verification_due(verification_limit) {
                 self.verify();
                 continue;
@@ -326,8 +329,7 @@ impl<'op> Pipeline<'op> {
         match completion {
             Completion::Received((index, result)) => self.received(index, result),
             Completion::CacheHit(index) => {
-                self.in_flight.credit(index, &self.progress, self.files);
-                self.in_flight.complete(index, ());
+                self.available(index);
             }
             Completion::Verified { indices, result } => {
                 self.active_verifications -= 1;
@@ -337,8 +339,14 @@ impl<'op> Pipeline<'op> {
                         self.route_misses(&indices, &statuses);
                     }
                     Err(source) => {
-                        let path = self.in_flight.get(indices[0]).representative_path.clone();
-                        self.record_error(indices[0], ReceiveError::TaskFailed { path, source });
+                        // Objects already reported as hits need nothing more.
+                        let unverified = indices
+                            .into_iter()
+                            .find(|index| self.in_flight.contains(*index));
+                        if let Some(index) = unverified {
+                            let path = self.in_flight.get(index).representative_path.clone();
+                            self.record_error(index, ReceiveError::TaskFailed { path, source });
+                        }
                     }
                 }
             }
@@ -378,7 +386,7 @@ impl<'op> Pipeline<'op> {
         }
         self.error.is_set()
             || self.in_flight.len() > keep
-            || (self.is_busy() && self.unverified.len() >= ACTIVE_VERIFY_BATCH)
+            || (self.is_busy() && self.unverified.len() >= VERIFICATION_BATCH)
     }
 
     /// Whether other work runs or waits that verifying here would hold up.
@@ -390,11 +398,7 @@ impl<'op> Pipeline<'op> {
     /// the next batch on a worker.
     fn verify(&mut self) {
         let busy = self.is_busy();
-        let limit = if busy {
-            ACTIVE_VERIFY_BATCH
-        } else {
-            usize::MAX
-        };
+        let limit = if busy { VERIFICATION_BATCH } else { usize::MAX };
         let batch = self.unverified.len().min(limit);
         let indices: Vec<_> = self.unverified.drain(..batch).collect();
         let oids = indices
@@ -433,7 +437,7 @@ impl<'op> Pipeline<'op> {
         let statuses = self.commit_verification(&indices, completed);
         for (&index, &status) in indices.iter().zip(&statuses) {
             if status == ObjectVerification::Valid {
-                self.in_flight.complete(index, ());
+                self.in_flight.complete(index);
             }
         }
         self.route_misses(&indices, &statuses);
@@ -487,7 +491,7 @@ impl<'op> Pipeline<'op> {
             let mut pending = std::mem::take(&mut self.recoverable);
             // Concurrent batches can finish out of order.
             pending.sort_unstable();
-            for batch in pending.chunks(ACTIVE_VERIFY_BATCH) {
+            for batch in pending.chunks(VERIFICATION_BATCH) {
                 self.recover_batch(batch);
             }
         }
@@ -526,8 +530,7 @@ impl<'op> Pipeline<'op> {
             Ok(Some(receipt)) => {
                 self.publications.push(receipt);
                 self.completed.recovered += 1;
-                self.in_flight.credit(index, &self.progress, self.files);
-                self.in_flight.complete(index, ());
+                self.available(index);
             }
             Ok(None) => self.enqueue(index),
             Err(source) => {
@@ -566,8 +569,7 @@ impl<'op> Pipeline<'op> {
             Ok(publication) => {
                 self.publications.push(publication);
                 self.completed.downloaded += 1;
-                self.in_flight.credit(index, &self.progress, self.files);
-                self.in_flight.complete(index, ());
+                self.available(index);
             }
             Err(source) => {
                 let error = ReceiveError::from_worker(
@@ -576,9 +578,20 @@ impl<'op> Pipeline<'op> {
                     self.in_flight.get(index),
                     source,
                 );
-                self.record_error(index, error);
+                if self.passes_absent_objects && error.is_absent_object() {
+                    self.in_flight.complete(index);
+                    self.error.defer(index, Severity::Remote, error);
+                } else {
+                    self.record_error(index, error);
+                }
             }
         }
+    }
+
+    /// Completes the object at `index`, which the cache now holds.
+    fn available(&mut self, index: usize) {
+        self.in_flight.credit(index, &self.progress, self.files);
+        self.in_flight.complete(index);
     }
 
     fn record_error(&mut self, index: usize, error: ReceiveError) {
@@ -601,7 +614,7 @@ impl<'op> Pipeline<'op> {
     }
 }
 
-impl InFlight<ReceiveObject, ()> {
+impl InFlight<ReceiveObject> {
     fn credit(&self, index: usize, progress: &ProgressHandle, files: Option<&TransferFiles<'_>>) {
         if let Some(files) = files {
             files.credit(&self.get(index).oid);
@@ -666,7 +679,7 @@ mod tests {
         let remote = tempfile::tempdir().unwrap();
         let (_tmp, repo) =
             repository(&[("origin", test_support_git::file_remote_url(remote.path()))]);
-        let in_flight = 2 * ACTIVE_VERIFY_BATCH;
+        let in_flight = 2 * VERIFICATION_BATCH;
         let count = 2 * in_flight + 7;
         let oids = cached_objects(&repo, count);
         let limits = crate::ExecutionLimits::for_test(in_flight, 4096, 8, 4);
@@ -702,7 +715,7 @@ mod tests {
         let fixture = fixture(0);
         let mut operation =
             crate::acquire_operation_without_desired_state(&fixture.repo, &NoopProgress).unwrap();
-        let objects: Vec<_> = (0..ACTIVE_VERIFY_BATCH)
+        let objects: Vec<_> = (0..VERIFICATION_BATCH)
             .map(|index| {
                 let oid = Oid::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes());
                 object(&operation, "origin", oid)
@@ -1266,6 +1279,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Later objects complete and make room for more than a full window
+    /// behind a first download that never finishes on its own.
+    #[test]
+    fn objects_beyond_the_limit_download_behind_a_held_first_object() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let limits = crate::ExecutionLimits::for_test(4, 4096, 8, 4);
+        let count = 3 * limits.transfer.in_flight.get();
+        let fixture = fixture(count);
+        let mut operation =
+            crate::DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
+                .unwrap()
+                .finish_selection();
+        let objects: Vec<_> = fixture
+            .oids
+            .iter()
+            .map(|oid| object(&operation, "origin", *oid))
+            .collect();
+        let held = object(&operation, "origin", Oid::from_bytes([0xee; 32]));
+        let mut downloader = operation.downloader(ProgressHandle::default()).unwrap();
+        let (_, publication) = downloader
+            .0
+            .cache_writer
+            .ingest(std::io::Cursor::new("held"))
+            .unwrap();
+        downloader.0.in_flight.admit(held);
+        // A stalled walk fails the held download instead of hanging the test.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        downloader.0.spawned.spawn(async move {
+            let finished = tokio::task::spawn_blocking(move || {
+                released.recv_timeout(std::time::Duration::from_secs(30))
+            });
+            let result = finished.await.unwrap();
+            Completion::from((
+                0,
+                result
+                    .map(|()| publication)
+                    .map_err(|_| WorkerError::Cancelled),
+            ))
+        });
+
+        for object in objects {
+            downloader = downloader.download(object).unwrap();
+        }
+
+        assert!(downloader.0.in_flight.contains(0));
+        release.send(()).unwrap();
+        assert_eq!(downloader.finish().unwrap().downloaded, count + 1);
     }
 
     /// While a verification batch has yet to run, a queued download still

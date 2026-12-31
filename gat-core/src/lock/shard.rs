@@ -267,9 +267,6 @@ impl LockShardId {
             prefix[depth] = parse_hex_byte(component).ok_or_else(|| corrupt(raw))?;
             depth += 1;
         }
-        if depth == 0 {
-            return Err(corrupt(raw));
-        }
         Ok(Self {
             depth: LockShardLevels::new(u8::try_from(depth).map_err(|_| corrupt(raw))?)
                 .map_err(|_| corrupt(raw))?,

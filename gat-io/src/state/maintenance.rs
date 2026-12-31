@@ -53,36 +53,76 @@ fn confirmed_corruption(
     if source.kind() == StateSqlErrorKind::Corrupt {
         return Ok(Box::new(source));
     }
-    Err(StateStoreError::QueryFailed {
+    Err(inspection_failed(source))
+}
+
+fn inspection_failed(source: StateSqlError) -> StateMaintenanceError {
+    StateStoreError::QueryFailed {
         operation: "inspecting repository state".to_owned(),
         source,
     }
-    .into())
+    .into()
 }
 
+/// Check the database without creating or changing any file.
+///
+/// # Errors
+/// Returns an error if the database cannot be reached or keeps changing during
+/// the inspection. Damage is a finding, not an error.
 pub fn inspect_database(
     repository: &RepositoryLayout,
 ) -> Result<StateDatabaseHealth, StateMaintenanceError> {
-    let db_path = repository.materialized_db_path();
-    let path = db_path.as_path();
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(StateDatabaseHealth::Absent);
-        }
-        Err(source) => return Err(StateMaintenanceError::io(path, source)),
-    };
-    if !meta.is_file() {
-        return Ok(StateDatabaseHealth::Unreadable(
-            DatabaseUnreadable::NotARegularFile,
-        ));
+    let path = repository.materialized_db_path();
+    if let Some(health) = inspect_file(&path)? {
+        return Ok(health);
     }
-    // A read-only connection may still create WAL coordination files.
+    crate::sql::inspect_without_writing(&path, inspect_opened, |health| {
+        matches!(health, Ok(health) if !matches!(health, StateDatabaseHealth::Unreadable(_)))
+    })
+    .unwrap_or_else(|busy| Err(inspection_failed(StateSqlError::from_sqlite(busy))))
+}
+
+/// As [`inspect_database`], for the holder of the repository lock. `SQLite` may
+/// create the files it needs to read a log that an interrupted process left.
+///
+/// # Errors
+/// Returns an error if repository storage cannot be prepared or the database
+/// cannot be reached.
+pub fn inspect_database_for_repair(
+    repository: &RepositoryLayout,
+) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    let path = repository.materialized_db_path();
+    if let Some(health) = inspect_file(&path)? {
+        return Ok(health);
+    }
     repository
         .local_directory()
         .ensure()
         .map_err(|error| StateMaintenanceError::io(error.path, error.source))?;
-    let mut conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    inspect_opened(Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ))
+}
+
+/// The finding, if there is no regular file to open.
+fn inspect_file(path: &Path) -> Result<Option<StateDatabaseHealth>, StateMaintenanceError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(StateDatabaseHealth::Absent));
+        }
+        Err(source) => return Err(StateMaintenanceError::io(path, source)),
+    };
+    Ok((!meta.is_file()).then_some(StateDatabaseHealth::Unreadable(
+        DatabaseUnreadable::NotARegularFile,
+    )))
+}
+
+fn inspect_opened(
+    conn: rusqlite::Result<Connection>,
+) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    let mut conn = match conn {
         Ok(conn) => conn,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(

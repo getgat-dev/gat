@@ -24,12 +24,13 @@ jobs:
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
       installers: ${{ steps.diff.outputs.installers }}
+      release: ${{ steps.diff.outputs.release }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect documentation-only and installer changes
+      - name: Detect documentation-only, installer, and release build changes
         id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -38,6 +39,7 @@ jobs:
           # installers live in docs/ but must never take the docs-only path.
           docs_only=false
           installers=true
+          release=true
           if git diff --quiet "$BASE" HEAD -- \
             docs/install.sh docs/install.ps1 \
             tools/check/test-installers.sh tools/check/test-installers.ps1 \
@@ -49,8 +51,14 @@ jobs:
               docs_only=true
             fi
           fi
-          echo "installers=$installers" >> "$GITHUB_OUTPUT"
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$BASE" HEAD -- \
+            .github/workflows/release-build.yml .github/release-toolchain/ \
+            rust-toolchain.toml tools/check/ \
+            tests/cli_integration/release_artifact.rs
+          then
+            release=false
+          fi
+          printf '%s\n' "release=$release" "installers=$installers" "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
 
   actionlint:
     needs: changes
@@ -137,14 +145,9 @@ jobs:
           PARTITION: ${{ matrix.partition }}
         shell: bash
         run: cargo nextest run --workspace --profile ci --all-features --locked --no-fail-fast --partition "hash:$PARTITION"
-      # Nextest runs each test in its own process and skips doctests. Run the
-      # whole workspace once under Cargo's native harness so unit, integration,
-      # and doc targets stay valid there too.
-      - name: Standard harness (workspace, including doctests)
-        if: runner.os == 'Linux'
-        run: cargo test --workspace --all-features --locked
+      # Nextest skips doctests.
       - name: Doctests
-        if: runner.os != 'Linux' && startsWith(matrix.partition, '1/')
+        if: startsWith(matrix.partition, '1/')
         run: cargo test --workspace --doc --all-features --locked
 
   msrv:
@@ -170,9 +173,11 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - name: Check and test with minimum supported Rust
+      # Also the only run of the suite under Cargo's native harness, which
+      # shares one process between tests.
+      - name: Build benches and test with minimum supported Rust
         run: |
-          cargo check --workspace --all-targets --all-features --locked
+          cargo test --workspace --benches --no-run --all-features --locked
           cargo test --workspace --all-features --locked
 
   docs:
@@ -267,13 +272,12 @@ jobs:
         run: shellcheck docs/install.sh tools/check/test-installers.sh tools/check/test-linux-release.sh
       - name: Unix installer fixtures
         run: bash tools/check/test-installers.sh "$INSTALLER_SHELL"
-      # Enable once the v0.1.0 release and its assets are publicly downloadable.
-      # - name: Install v0.1.0 over HTTPS and smoke-test the binary
-      #   env:
-      #     GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
-      #   run: |
-      #     "$INSTALLER_SHELL" docs/install.sh --version v0.1.0
-      #     "$GAT_INSTALL_DIR/gat" --version
+      - name: Install v0.1.0 over HTTPS and smoke-test the binary
+        env:
+          GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
+        run: |
+          "$INSTALLER_SHELL" docs/install.sh --version v0.1.0
+          "$GAT_INSTALL_DIR/gat" --version
 
   installers-windows:
     name: installers (${{ matrix.name }})
@@ -330,14 +334,20 @@ jobs:
           }
       - name: PowerShell installer fixtures
         run: ./tools/check/test-installers.ps1
-      # Enable once the v0.1.0 release and its assets are publicly downloadable.
-      # - name: Install v0.1.0 over HTTPS and smoke-test the binary
-      #   env:
-      #     GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
-      #   run: |
-      #     ./docs/install.ps1 -Version v0.1.0
-      #     & "$env:GAT_INSTALL_DIR/gat.exe" --version
-      #     if ($LASTEXITCODE -ne 0) { throw 'Installed gat failed its smoke test' }
+      - name: Install v0.1.0 over HTTPS and smoke-test the binary
+        env:
+          GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
+        run: |
+          ./docs/install.ps1 -Version v0.1.0
+          & "$env:GAT_INSTALL_DIR/gat.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed gat failed its smoke test' }
+
+  # Exercises release packaging before a toolchain change can merge. The merge
+  # queue already ran it for a push to `main`.
+  release-build:
+    needs: changes
+    if: needs.changes.outputs.release == 'true' && github.event_name != 'push'
+    uses: ./.github/workflows/release-build.yml
 
   # The only check the `main` ruleset requires. Jobs can be added, renamed,
   # or split without touching branch protection.
@@ -354,6 +364,7 @@ jobs:
       - build
       - installers-unix
       - installers-windows
+      - release-build
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

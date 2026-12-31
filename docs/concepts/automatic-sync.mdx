@@ -103,7 +103,8 @@ If a directory with unmanaged files, or a file in place of a parent directory,
 blocks a tracked path, move it aside and sync again. `--force` does not remove it.
 
 Sync and pull fail while any path is unresolved. Git hooks only report such paths,
-so the Git operation itself still succeeds.
+so the Git operation itself still succeeds. With `sync.auto_fetch`, a hook skips
+objects that the remote does not have and still fetches the others.
 
 ## Working-tree validation
 
@@ -135,8 +136,8 @@ compares tracking metadata; it does not inspect payload edits.
 
   The metadata check also applies to `gat.lock`. Changing a content ID
   leaves the lock's size unchanged. If its modification time also stays the
-  same, every command except `gat sync --dry-run` keeps using the previous
-  lock contents.
+  same, some commands, including `gat status`, keep using the previous lock
+  contents.
 
   To make Gat read the file again, update its modification time, for example
   with `touch gat.lock` or `touch <file>`.

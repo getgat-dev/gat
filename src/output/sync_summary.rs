@@ -137,13 +137,18 @@ fn append_changes(parts: &mut Vec<UserLine>, effects: &SyncChanges, mode: Change
     }
     if let Some(levels) = effects.reshaped {
         let levels = usize::from(levels.get());
-        parts.push(if levels == 0 {
-            UserLine::authored("reshaped gat.lock into a flat file")
+        let shape = if levels == 0 {
+            UserLine::authored("a flat file")
         } else {
-            UserLine::compose([
-                UserLine::authored("reshaped gat.lock into "),
-                UserLine::counted(levels, "shard level", "shard levels"),
-            ])
-        });
+            UserLine::counted(levels, "shard level", "shard levels")
+        };
+        parts.push(UserLine::compose([
+            UserLine::authored(if dry_run {
+                "would reshape gat.lock into "
+            } else {
+                "reshaped gat.lock into "
+            }),
+            shape,
+        ]));
     }
 }

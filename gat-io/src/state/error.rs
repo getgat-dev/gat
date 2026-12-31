@@ -82,8 +82,8 @@ pub(crate) type Result<T> = std::result::Result<T, StateStoreError>;
 /// per-statement variant to be practical, and the *classification* that
 /// actually matters (busy/locked, corrupt, permission-denied, disk-full,
 /// or none of the above) is derived uniformly from the underlying
-/// [`rusqlite::Error`] by the mapping layer's rusqlite classifier, not
-/// from which statement failed.
+/// [`rusqlite::Error`] when [`StateSqlError`] wraps it, not from which
+/// statement failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StateStoreError {
     /// The database file itself could not be opened (or opened

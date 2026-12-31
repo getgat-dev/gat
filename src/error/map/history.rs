@@ -1,55 +1,43 @@
 //! `Failure` mapping for engine-owned Git history errors.
 
-use super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_engine::{HistoryError, HistoryErrorKind};
 
 impl From<gat_core::history::ReversedTimeWindow> for Failure {
     fn from(_: gat_core::history::ReversedTimeWindow) -> Self {
         Self::new(
-            Diagnostic::new(
-                ErrorCode::InvalidArgumentValue,
-                "The history start date must not be later than the end date",
-            )
-            .with_hint("Use `--since` with a date at or before `--until`."),
+            Diagnostic::new("The history start date must not be later than the end date")
+                .with_hint("Use `--since` with a date at or before `--until`."),
         )
     }
 }
 
 pub(super) fn open_repository_diagnostic() -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::RepositoryUnavailable,
-        "Could not open the Git repository",
-    )
+    Diagnostic::new("Could not open the Git repository")
 }
 
 pub(super) fn unresolved_revision_diagnostic(revision: &str) -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::InvalidArgumentValue,
-        "Could not resolve that revision",
-    )
-    .with_subject(UserLine::identifier(revision))
-    .with_hint(if revision == "HEAD" {
-        "Check that the current branch has at least one commit."
-    } else {
-        "Check the branch, tag or commit ID and try again."
-    })
+    Diagnostic::new("Could not resolve that revision")
+        .with_subject(UserLine::identifier(revision))
+        .with_hint(if revision == "HEAD" {
+            "Check that the current branch has at least one commit."
+        } else {
+            "Check the branch, tag or commit ID and try again."
+        })
 }
 
 pub(super) fn invalid_lock_snapshot_diagnostic(label: &str) -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::ObjectCorrupt,
-        "A persisted gat.lock is not valid",
-    )
-    .with_subject(UserLine::identifier(label))
-    .with_hint("Check the selected lock for corruption or incompatible formatting.")
+    Diagnostic::new("A persisted gat.lock is not valid")
+        .with_subject(UserLine::identifier(label))
+        .with_hint("Check the selected lock for corruption or incompatible formatting.")
 }
 
 impl From<HistoryError> for Failure {
     fn from(err: HistoryError) -> Self {
         match err.kind() {
             HistoryErrorKind::InvalidDate => {
-                let diagnostic = Diagnostic::new(ErrorCode::InvalidArgumentValue, "Invalid date")
+                let diagnostic = Diagnostic::new("Invalid date")
                     .with_subject(UserLine::identifier(err.subject()))
                     .with_hint("Use a Git date such as `2025-01-30`.");
                 Self::new(diagnostic)
@@ -66,7 +54,6 @@ impl From<HistoryError> for Failure {
                 Self::new(diagnostic)
             }
             HistoryErrorKind::Traversal => Self::new(Diagnostic::new(
-                ErrorCode::GitOperationFailed,
                 "Could not read the repository's commit history",
             )),
             HistoryErrorKind::InvalidLockSnapshot => {
@@ -98,7 +85,7 @@ mod tests {
         let err = gat_engine::parse_cli_date(input).unwrap_err();
         let failure = Failure::from(err);
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
+        assert_eq!(failure.diagnostic().summary(), "Invalid date");
         assert_eq!(failure.diagnostic().subject(), Some(input));
         assert!(failure.diagnostic().hints()[0].contains("2025-01-30"));
         assert!(gat_engine::parse_cli_date("2025-01-30").is_ok());
@@ -111,10 +98,6 @@ mod tests {
         let error = history_error(&repo);
         let failure = Failure::from(error);
 
-        assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::RepositoryUnavailable
-        );
         assert_eq!(
             failure.diagnostic().summary(),
             "Could not open the Git repository"
@@ -141,7 +124,6 @@ mod tests {
         assert_eq!(error.kind(), HistoryErrorKind::Traversal);
         let failure = Failure::from(error);
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert_eq!(
             failure.diagnostic().summary(),
             "Could not read the repository's commit history"
@@ -167,7 +149,6 @@ mod tests {
         assert!(label.starts_with("gat.lock blob "), "{label}");
         let failure = Failure::from(error);
 
-        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectCorrupt);
         assert_eq!(
             failure.diagnostic().summary(),
             "A persisted gat.lock is not valid"

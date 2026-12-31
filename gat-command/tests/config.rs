@@ -591,12 +591,16 @@ fn ignore_patterns_preserve_commas() {
 
 #[test]
 fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions() {
-    use gat_command::{SelectionOutcome, SelectionRequest, named_selection, saved_selection};
+    use gat_command::{SelectionOutcome, SelectionRequest, saved_selection};
     use gat_core::config::SelectionConfig;
     use gat_core::globs::GatGlobPattern;
     use gat_core::lexical_path::GatSubpath;
 
     let (temp, repo) = repository();
+    let resolve = |name: &str| {
+        let definition = repo.load_config().unwrap().selections.by_name[name].clone();
+        gat_core::selection::Selection::from(definition)
+    };
     for (name, definition, matches_future) in [
         (
             "future",
@@ -631,14 +635,12 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
                 ..
             }
         ));
-        let selection = named_selection(&repo, &name.into()).unwrap();
+        let selection = resolve(name);
         assert!(!selection.matches_str("root.bin"));
         assert_eq!(
             selection.matches_str("future-assets/model.bin"),
             matches_future
         );
-        // Resolving consumes only the in-memory configuration, not the saved definition.
-        assert!(named_selection(&repo, &name.into()).is_ok());
     }
     assert!(!temp.path().join("gat.lock").exists());
     assert!(!temp.path().join("future-assets").exists());
@@ -647,7 +649,7 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
         "selections:\n  all: {}\n  default: all\n",
     )
     .unwrap();
-    let selection = named_selection(&repo, &"all".into()).unwrap();
+    let selection = resolve("all");
     assert!(selection.is_unrestricted());
     assert!(selection.matches_str("root.bin"));
     assert!(selection.matches_str("future-assets/model.bin"));
@@ -686,7 +688,6 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
             config.remotes.by_name.insert(
                 name.into(),
                 RemoteConfig {
-                    // hygiene-ok: configuration-only fixture; no remote is opened.
                     url: RemoteUrlTemplate::from_string("file:///unused".into()),
                 },
             );

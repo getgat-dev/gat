@@ -14,7 +14,7 @@ mod ownership;
 mod remote;
 mod remote_status;
 mod remove;
-mod repo_snapshot;
+pub(super) mod repo_snapshot;
 mod route;
 mod selection;
 mod status;

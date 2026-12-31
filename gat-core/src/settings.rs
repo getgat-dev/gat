@@ -282,10 +282,10 @@ settings! {
         "Timeout in seconds for one backend operation attempt, not an entire transfer.",
         [ConfigDocValue::Unsigned(60)];
     NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, required(const { TimeoutSeconds::checked_default(60) }),
-        "Timeout in seconds for one read, write, or body operation.",
+        "Timeout in seconds for one read, write, or body operation. A request that sends data gets one more second per 16 KiB.",
         [ConfigDocValue::Unsigned(60)];
     NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, required(const { ConcurrencyLimit::checked_default(256) }),
-        "Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.",
+        "Maximum simultaneous physical network requests per operation. Memory limits can keep transfers below it: at most 63 downloads run at once per remote and 127 overall.",
         [ConfigDocValue::Unsigned(256)];
 }
 

@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// shards, so one shard larger than the budget is published alone.
 const PUBLISH_ROW_BUDGET: usize = 1 << 18;
 
+/// The largest add into an empty ledger that keeps the indexes in place.
+pub(super) const BULK_ADD_ROWS: usize = 7_500;
+
 impl DesiredStateWrite<'_> {
     /// Publish the rows staged in this transaction and record the resulting
     /// files. Only the touched shards of a lock already in its configured
@@ -223,7 +226,7 @@ impl DesiredStateWrite<'_> {
         let write = || self.upsert_prepared(entries, levels);
         // An add can be scoped. Only an empty ledger makes it a complete
         // import, and small batches are cheaper with the indexes in place.
-        if entries.len() > sql_chunk_size(4) && BulkImport::is_empty(&self.tx)? {
+        if entries.len() > BULK_ADD_ROWS && BulkImport::is_empty(&self.tx)? {
             BulkImport::Merge.run(&self.tx, !levels.is_flat(), write)
         } else {
             write()
@@ -379,8 +382,7 @@ pub(super) enum RefreshRows<'a> {
     Shard(ChangedShard<'a>),
 }
 
-/// Collect at most one SQL statement of edits while finding retired paths.
-/// Above that bound, replay the original rows instead of keeping a second copy.
+/// Collect a bounded number of edits while finding retired paths. Above it, replay the original rows instead of keeping a second copy.
 #[derive(Default)]
 struct DesiredDelta<'a> {
     stale: Vec<GatPath>,
@@ -389,7 +391,7 @@ struct DesiredDelta<'a> {
 }
 
 impl<'a> DesiredDelta<'a> {
-    const LIMIT: usize = sql_chunk_size(3);
+    const LIMIT: usize = 10_000;
 
     fn record(&mut self, edit: ShardRow<'a>) {
         if self.edits.len() < Self::LIMIT {
@@ -661,11 +663,9 @@ impl StateStore {
     }
 
     /// Run `f` inside one explicit desired-state transaction, committing only
-    /// if `f` returns `Ok`. Sharded `gat rm`/`gat mv` use this to keep the
-    /// `SQLite` desired mirror and the sparse touched-shard filesystem publish
-    /// on one failure boundary: if writing any shard file fails, the SQL
-    /// mutation rolls back instead of leaving `SQLite` claiming a desired state
-    /// the on-disk `gat.lock/` tree never actually reached.
+    /// if `f` returns `Ok`. Publishing the lock files from within `f` puts
+    /// them and the mirror on one failure boundary: if writing any file fails,
+    /// the mirror never claims a desired state the lock did not reach.
     pub(crate) fn desired_write<T, E>(
         &mut self,
         f: impl FnOnce(&DesiredStateWrite<'_>) -> std::result::Result<T, E>,
@@ -686,17 +686,8 @@ impl StateStore {
         Ok(out)
     }
 
-    /// The complete desired mirror as a [`Lock`], sorted by path -- reads
-    /// straight from `SQLite` instead of reparsing/sorting `gat.lock` from
-    /// disk. The caller must first refresh the mirror from every current shard.
-    ///
-    /// **Full materialization is deliberate here and only here.** This is
-    /// the persistence/interchange representation: use it for
-    /// an operation whose actual result *is* the complete desired state
-    /// (a flat-shape full rewrite, a reshape, an explicit cross-shape
-    /// fallback). Every other reader -- selection-aware or not -- should
-    /// express its intent as a [`DesiredQuery`] and stream/collect through
-    /// [`Self::with_desired_rows`]/[`Self::desired_rows`] instead.
+    /// The complete desired mirror as a [`Lock`], sorted by path.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load_desired_as_lock(&self) -> Result<Lock> {
         Ok(Lock {
             entries: self.desired_rows(DesiredQuery::all())?,
@@ -793,7 +784,7 @@ mod tests {
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
         let flat = LockShardId::flat();
-        let count = u32::try_from(sql_chunk_size_with_shared_binds(2, 1)).unwrap() + 1;
+        let count = u32::try_from(DesiredDelta::LIMIT).unwrap() + 1;
         let rows = |byte| {
             (0..count)
                 .map(|index| Entry {

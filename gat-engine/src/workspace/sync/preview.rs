@@ -9,8 +9,11 @@ use crate::desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
 use crate::gitignore;
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
+use gat_core::lock::LockShardLevels;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
-use gat_io::{LockStore, StateMutation, StateStore, ValidatedLock, WorktreeClient};
+use gat_io::{
+    DesiredRefreshError, LockStore, StateMutation, StateStore, ValidatedLock, WorktreeClient,
+};
 
 /// A preview never creates or refreshes the desired mirror. Missing or
 /// uninitialized state counts as empty. Supported older schemas are read in place.
@@ -20,8 +23,18 @@ pub(crate) struct PreviewState<'repo> {
     desired_lock: ValidatedLock,
 }
 
+/// What a sync would do.
+pub struct SyncPreview {
+    pub outcome: SyncOutcome,
+    /// The shard depth that sync would first give an existing `gat.lock`.
+    pub reshape: Option<LockShardLevels>,
+}
+
 impl<'repo> PreviewState<'repo> {
-    pub(crate) fn open(repo: &'repo Repo, progress: Option<&ProgressHandle>) -> Result<Self> {
+    pub(crate) fn open(
+        repo: &'repo Repo,
+        progress: Option<&ProgressHandle>,
+    ) -> std::result::Result<Self, DesiredRefreshError> {
         set_phase(progress, ProgressActivity::LoadingMaterializedState);
         let store = StateStore::open_pinned_if_exists(repo.layout())?;
         set_phase(progress, ProgressActivity::LoadingTrackedState);
@@ -40,7 +53,7 @@ impl<'repo> PreviewState<'repo> {
         limits: &crate::ExecutionLimits,
         opts: &SyncOptions,
         progress: Option<&ProgressHandle>,
-    ) -> Result<SyncOutcome> {
+    ) -> Result<SyncPreview> {
         let Self {
             repo,
             store,
@@ -87,7 +100,12 @@ impl<'repo> PreviewState<'repo> {
         planned?;
         let mut outcome = sink.finish()?;
         outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock)?;
-        Ok(outcome)
+        let target = cfg.lock.shard_levels();
+        let reshape = desired_lock
+            .shard_levels()
+            .is_some_and(|levels| levels != target)
+            .then_some(target);
+        Ok(SyncPreview { outcome, reshape })
     }
 }
 
