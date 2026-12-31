@@ -1035,6 +1035,9 @@ impl StateStore {
     /// `path`-ordered, residual-filtered cursor over exactly the rows
     /// `query` describes. Full traversals stream; nothing here builds a
     /// whole-repo `Vec<Entry>`/[`gat_core::lock::Lock`] on the caller's behalf.
+    ///
+    /// The caller holds the repository lock or has pinned a snapshot: a query
+    /// can take several statements, which only then read one generation.
     pub fn with_desired_rows<T, E>(
         &self,
         query: DesiredQuery<'_>,
