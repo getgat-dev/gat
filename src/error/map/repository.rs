@@ -143,24 +143,30 @@ impl From<gat_engine::RepositoryAccessError> for Failure {
     }
 }
 
-pub(super) fn repository_access_diagnostic(kind: RepositoryAccessFailureKind) -> Diagnostic {
-    const LOCK_INACCESSIBLE: &str = "Could not access gat.lock";
-    let kind = match kind {
-        RepositoryAccessFailureKind::Filesystem(kind) => {
-            return filesystem_diagnostic(kind, "Could not acquire the repository lock");
-        }
-        RepositoryAccessFailureKind::RepositoryLocked => LockFailureKind::RepositoryLocked,
-        RepositoryAccessFailureKind::Lock(kind) => kind,
-    };
+pub(super) fn repository_access_diagnostic(kind: &RepositoryAccessFailureKind) -> Diagnostic {
     match kind {
+        RepositoryAccessFailureKind::Filesystem(kind) => {
+            filesystem_diagnostic(*kind, "Could not acquire the repository lock")
+        }
+        RepositoryAccessFailureKind::RepositoryLocked => {
+            lock_diagnostic(&LockFailureKind::RepositoryLocked)
+        }
+        RepositoryAccessFailureKind::Lock(kind) => lock_diagnostic(kind),
+    }
+}
+
+pub(super) fn lock_diagnostic(kind: &LockFailureKind) -> Diagnostic {
+    const LOCK_INACCESSIBLE: &str = "Could not access gat.lock";
+    match kind {
+        LockFailureKind::Invalid { shard, reason } => {
+            super::lock::lock_domain_diagnostic(reason, *shard)
+        }
         LockFailureKind::RepositoryLocked => {
             Diagnostic::new("Another Gat process is modifying this repository")
                 .with_detail("It will release the lock automatically when it finishes or exits.")
         }
         LockFailureKind::Corrupt => Diagnostic::new("gat.lock is corrupted")
             .with_hint(crate::presentation::RESTORE_LOCK_HINT),
-        LockFailureKind::Incompatible => Diagnostic::new("Unsupported gat.lock format")
-            .with_hint("Upgrade Gat or restore gat.lock from a compatible version."),
         LockFailureKind::InvalidPath => Diagnostic::new("gat.lock contains an invalid path")
             .with_hint(super::lock::RESTORE_LOCK_ROW_HINT),
         LockFailureKind::UnsupportedFileType => {

@@ -21,13 +21,13 @@ fn describe(value: Option<&Oid>) -> UserLine {
 
 /// Names the stage in the summary and the cause in a detail.
 fn access_diagnostic(
-    kind: gat_engine::RepositoryAccessFailureKind,
+    kind: &gat_engine::RepositoryAccessFailureKind,
     summary: &'static str,
 ) -> Diagnostic {
     use gat_engine::RepositoryAccessFailureKind;
     match kind {
         RepositoryAccessFailureKind::Filesystem(kind) => {
-            super::super::filesystem_diagnostic(kind, summary)
+            super::super::filesystem_diagnostic(*kind, summary)
         }
         kind => super::super::repository::repository_access_diagnostic(kind).reframe(summary),
     }
@@ -170,10 +170,7 @@ mod tests {
         }
         .into();
 
-        assert_eq!(
-            failure.diagnostic().summary(),
-            "Unsupported gat.lock format"
-        );
+        assert_eq!(failure.diagnostic().summary(), "gat.lock is malformed");
     }
 
     /// Physical read/publish failures keep their filesystem classification

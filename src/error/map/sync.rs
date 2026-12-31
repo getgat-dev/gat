@@ -1,7 +1,7 @@
 //! `Failure` mapping for engine-owned reconciliation failures.
 
 use gat_engine::{
-    FilesystemFailureKind, GitIgnoreFailureKind, RepositoryAccessFailureKind,
+    FilesystemFailureKind, GitIgnoreFailureKind, LockFailureKind,
     SyncCacheFailureKind as CacheFailureKind, SyncError, SyncErrorKind,
     SyncFileStateFailureKind as FileStateFailureKind,
     SyncMutationAuthorityFailureKind as MutationAuthorityFailureKind,
@@ -10,7 +10,7 @@ use gat_engine::{
 
 use super::super::{Diagnostic, Failure};
 use super::config::configuration_diagnostic;
-use super::repository::repository_access_diagnostic;
+use super::repository::lock_diagnostic;
 use super::{
     CACHE_UNAVAILABLE_SUMMARY, cache_in_use_diagnostic, cancelled, config_load_summary,
     filesystem_diagnostic, state_diagnostic,
@@ -44,9 +44,7 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
         SyncErrorKind::Filesystem(kind) => {
             filesystem_diagnostic(*kind, "Could not synchronize the working tree")
         }
-        SyncErrorKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
-        }
+        SyncErrorKind::Lock(kind) => lock_diagnostic(kind),
         SyncErrorKind::State(kind) => state_diagnostic(*kind),
         SyncErrorKind::Cache(kind) => classify_cache(kind),
         SyncErrorKind::WorktreePath { kind, path } => {
@@ -128,9 +126,7 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
 
 pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
     match kind {
-        GitIgnoreFailureKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
-        }
+        GitIgnoreFailureKind::Lock(kind) => lock_diagnostic(kind),
         GitIgnoreFailureKind::Configuration(scope, kind) => {
             configuration_diagnostic(kind, config_load_summary(*scope))
         }
@@ -152,11 +148,9 @@ pub(super) fn classify_gitignore(kind: &GitIgnoreFailureKind) -> Diagnostic {
 fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnostic {
     match kind {
         MutationAuthorityFailureKind::Cancelled => cancelled("Operation cancelled"),
-        MutationAuthorityFailureKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
-        }
+        MutationAuthorityFailureKind::Lock(kind) => lock_diagnostic(kind),
         MutationAuthorityFailureKind::RepositoryLocked => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
+            lock_diagnostic(&LockFailureKind::RepositoryLocked)
         }
         MutationAuthorityFailureKind::Filesystem(kind) => filesystem_diagnostic(
             *kind,

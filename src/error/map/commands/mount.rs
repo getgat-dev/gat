@@ -19,6 +19,12 @@ fn mount_scope_diagnostic(
         ))
 }
 
+/// A `gat.lock` failure in the repository that a mount copies from.
+fn source_lock_diagnostic(kind: &LockFailureKind) -> Diagnostic {
+    super::super::repository::lock_diagnostic(kind)
+        .with_detail("The affected lock belongs to the mount source repository.")
+}
+
 impl From<MountError> for Failure {
     fn from(err: MountError) -> Self {
         match err {
@@ -131,17 +137,15 @@ impl From<MountError> for Failure {
                 MountSourceErrorKind::ResolveRevision => Self::new(Diagnostic::new(
                         "Could not resolve that revision in the source repository",
                     )),
-                MountSourceErrorKind::LoadLock(kind) => {
-                    let mut diagnostic = super::super::repository::repository_access_diagnostic(
-                        gat_engine::RepositoryAccessFailureKind::Lock(kind),
+                MountSourceErrorKind::InvalidLock => Self::new(source_lock_diagnostic(
+                        &LockFailureKind::Corrupt,
                     )
-                    .with_detail("The affected lock belongs to the mount source repository.");
-                    if kind == LockFailureKind::Corrupt {
-                        diagnostic = diagnostic.without_hints().with_hint(
-                            "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
-                        );
-                    }
-                    Self::new(diagnostic)
+                    .without_hints()
+                    .with_hint(
+                        "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
+                    )),
+                MountSourceErrorKind::LoadLock => {
+                    Self::new(source_lock_diagnostic(&LockFailureKind::Unavailable))
                 }
                 MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
                     Self::new(Diagnostic::new(
@@ -364,14 +368,8 @@ mod tests {
                 MountSourceErrorKind::OpenRepository,
                 "Could not prepare the mount source repository",
             ),
-            (
-                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Corrupt),
-                "gat.lock is corrupted",
-            ),
-            (
-                MountSourceErrorKind::LoadLock(gat_engine::LockFailureKind::Unavailable),
-                "Could not access gat.lock",
-            ),
+            (MountSourceErrorKind::InvalidLock, "gat.lock is corrupted"),
+            (MountSourceErrorKind::LoadLock, "Could not access gat.lock"),
             (
                 MountSourceErrorKind::LoadConfig,
                 "Could not prepare the mount source repository",

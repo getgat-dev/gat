@@ -196,8 +196,10 @@ mod tests {
             Failure::from(error)
         };
         let working = failure();
-        assert_eq!(working.diagnostic().summary(), "gat.lock is corrupted");
-        assert!(working.diagnostic().detail().unwrap().contains("linked"));
+        assert_eq!(working.diagnostic().summary(), "gat.lock is malformed");
+        let detail = working.diagnostic().detail().unwrap();
+        assert!(detail.contains("Line 1: "), "{detail}");
+        assert!(detail.contains("linked"), "{detail}");
 
         test_support_git::run_git(&linked, &["add", "gat.lock"]);
         std::fs::remove_file(linked.join("gat.lock")).unwrap();

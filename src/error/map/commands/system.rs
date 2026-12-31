@@ -33,7 +33,7 @@ impl From<SystemError> for Failure {
             MaintenanceErrorKind::Cache => Diagnostic::new("Could not maintain local cache state"),
             MaintenanceErrorKind::CacheInUse => super::super::cache_in_use_diagnostic(),
             MaintenanceErrorKind::RepositoryAccess(kind) => {
-                super::super::repository::repository_access_diagnostic(*kind)
+                super::super::repository::repository_access_diagnostic(kind)
             }
         };
         let diagnostic = err.completed.iter().fold(diagnostic, completed_changes);

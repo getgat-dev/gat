@@ -152,10 +152,10 @@ fn classify_acquisition(source: &AtomicError) -> RepoSnapshotErrorKind {
     }
 }
 
-const fn classify_repository_access(kind: RepositoryAccessFailureKind) -> RepoSnapshotErrorKind {
+fn classify_repository_access(kind: &RepositoryAccessFailureKind) -> RepoSnapshotErrorKind {
     match kind {
-        RepositoryAccessFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(kind),
-        RepositoryAccessFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(kind),
+        RepositoryAccessFailureKind::Lock(kind) => RepoSnapshotErrorKind::Lock(kind.clone()),
+        RepositoryAccessFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
         RepositoryAccessFailureKind::RepositoryLocked => RepoSnapshotErrorKind::RepositoryLocked,
     }
 }

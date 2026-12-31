@@ -33,12 +33,18 @@ pub enum OnDiskKind {
 /// error text is not intended for user-facing output.
 #[derive(Debug, thiserror::Error)]
 pub enum LockError {
-    /// A pure lock-format/domain failure -- a structural fact about row
-    /// syntax, path canonicality, OID format, or cross-row/cross-shard
-    /// path invariants, independent of any filesystem or on-disk state.
-    /// The pure validation portion is owned by [`LockDomainError`].
+    /// A lock-format failure outside the contents of one lock file, such as a
+    /// row in the wrong shard or a path conflict between two shards.
     #[error(transparent)]
     Domain(#[from] LockDomainError),
+
+    /// The contents of one lock file are not valid.
+    #[error("`{shard}` is not valid: {source}")]
+    InvalidShard {
+        shard: super::LockShardId,
+        #[source]
+        source: LockDomainError,
+    },
 
     /// The live lock tracks a path inside a Git directory, or inside a name
     /// some filesystem resolves to one.
@@ -254,7 +260,7 @@ mod tests {
         let path = PathBuf::from("gat.lock/ab.tsv");
         let err = LockError::CorruptShard {
             path: path.clone(),
-            source: Box::new(LockDomainError::Empty),
+            source: Box::new(super::super::LockShardLevels::new(9).unwrap_err()),
         };
         let LockError::CorruptShard {
             path: error_path, ..
@@ -265,7 +271,7 @@ mod tests {
         assert_eq!(error_path, &path);
         assert!(
             err.source()
-                .and_then(|source| source.downcast_ref::<LockDomainError>())
+                .and_then(|source| source.downcast_ref::<gat_core::lock::LockShardLevelsError>())
                 .is_some()
         );
     }

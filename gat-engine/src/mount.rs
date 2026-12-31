@@ -7,7 +7,6 @@
 //! Journal codecs and staged files remain in `gat-io`; physical desired-state
 //! shape and `SQLite` coordination remain behind its opaque mount session.
 
-use crate::LockFailureKind;
 use crate::repository::{ConfigLayers, Repository, RepositoryError};
 use crate::resources::defining_scope;
 use gat_core::config::{Config, ConfigScope, MountConfig};
@@ -62,7 +61,8 @@ pub enum MountSourceErrorKind {
     ResolveRevision,
     UnsupportedHashKind,
     LoadConfig,
-    LoadLock(LockFailureKind),
+    InvalidLock,
+    LoadLock,
     InferredTarget,
 }
 
@@ -118,13 +118,10 @@ impl MountSourceError {
             gat_io::GitProjectError::Config(_) | gat_io::GitProjectError::InvalidConfigKind => {
                 MountSourceErrorKind::LoadConfig
             }
-            gat_io::GitProjectError::Lock(error) => {
-                let kind = match error {
-                    gat_io::LockSnapshotError::Invalid { .. } => LockFailureKind::Corrupt,
-                    _ => LockFailureKind::Unavailable,
-                };
-                MountSourceErrorKind::LoadLock(kind)
+            gat_io::GitProjectError::Lock(gat_io::LockSnapshotError::Invalid { .. }) => {
+                MountSourceErrorKind::InvalidLock
             }
+            gat_io::GitProjectError::Lock(_) => MountSourceErrorKind::LoadLock,
             gat_io::GitProjectError::Resolve(error) => match error.kind() {
                 gat_io::ResolveCommitErrorKind::ResolveRevision => {
                     MountSourceErrorKind::ResolveRevision

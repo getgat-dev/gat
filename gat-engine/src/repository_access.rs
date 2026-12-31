@@ -1,5 +1,6 @@
 //! Semantic failures while reading or mutating repository-owned state.
 
+use gat_core::lock::{LockDomainError, LockShardId};
 use gat_io::AtomicError;
 use gat_io::LockError;
 
@@ -23,10 +24,15 @@ pub enum StateFailureKind {
 }
 
 /// Semantic `gat.lock` failure classes needed above the engine boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockFailureKind {
+    /// The rows or the header of the lock are not valid.
+    Invalid {
+        /// The file at fault, if the lock is sharded and only one is.
+        shard: Option<LockShardId>,
+        reason: Box<LockDomainError>,
+    },
     Corrupt,
-    Incompatible,
     InvalidPath,
     UnsupportedFileType,
     PermissionDenied,
@@ -40,7 +46,7 @@ pub enum LockFailureKind {
 }
 
 /// Application-facing category for repository state access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryAccessFailureKind {
     Lock(LockFailureKind),
     Filesystem(FilesystemFailureKind),
@@ -68,8 +74,8 @@ impl RepositoryAccessError {
     }
 
     #[must_use]
-    pub const fn kind(&self) -> RepositoryAccessFailureKind {
-        self.kind
+    pub const fn kind(&self) -> &RepositoryAccessFailureKind {
+        &self.kind
     }
 
     pub(crate) fn from_lock(source: LockError) -> Self {
@@ -190,18 +196,20 @@ pub(crate) fn classify_lock(source: &LockError) -> RepositoryAccessFailureKind {
 }
 
 pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
-    use gat_core::lock::LockDomainError;
     match source {
-        LockError::Domain(LockDomainError::UnsupportedVersion { .. }) => {
-            LockFailureKind::Incompatible
-        }
-        LockError::Domain(LockDomainError::InvalidRowPath { .. })
-        | LockError::GitDirectoryPath { .. } => LockFailureKind::InvalidPath,
+        LockError::Domain(reason) => LockFailureKind::Invalid {
+            shard: None,
+            reason: Box::new(reason.clone()),
+        },
+        LockError::InvalidShard { shard, source } => LockFailureKind::Invalid {
+            shard: (!shard.is_flat()).then_some(*shard),
+            reason: Box::new(source.clone()),
+        },
+        LockError::GitDirectoryPath { .. } => LockFailureKind::InvalidPath,
         LockError::Persistence(gat_io::PersistenceError::ReshapeAcrossMounts) => {
             LockFailureKind::ReshapeAcrossMounts
         }
-        LockError::Domain(_)
-        | LockError::CorruptShard { .. }
+        LockError::CorruptShard { .. }
         | LockError::MixedShardTopology { .. }
         | LockError::NonUtf8Path { .. }
         | LockError::Persistence(_) => LockFailureKind::Corrupt,
@@ -261,7 +269,7 @@ mod tests {
             path: PathBuf::from(SENTINEL),
         });
 
-        assert_eq!(error.kind(), RepositoryAccessFailureKind::RepositoryLocked);
+        assert_eq!(*error.kind(), RepositoryAccessFailureKind::RepositoryLocked);
         assert!(!error.to_string().contains(SENTINEL));
         assert!(
             std::iter::successors(Some(&error as &dyn std::error::Error), |source| source
@@ -350,7 +358,7 @@ mod tests {
 
         for (source, expected) in cases {
             let error = RepositoryAccessError::from_atomic(source);
-            assert_eq!(error.kind(), expected);
+            assert_eq!(*error.kind(), expected);
             assert!(!error.to_string().contains(SCRATCH));
         }
     }
@@ -382,7 +390,7 @@ mod tests {
         });
 
         assert_eq!(
-            error.kind(),
+            *error.kind(),
             RepositoryAccessFailureKind::Lock(LockFailureKind::PermissionDenied)
         );
         assert!(!error.to_string().contains(SENTINEL));

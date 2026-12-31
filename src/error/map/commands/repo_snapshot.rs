@@ -1,7 +1,7 @@
 //! `Failure` mapping for coherent repository-snapshot acquisition.
 
 use super::super::super::{Diagnostic, Failure};
-use super::super::repository::repository_access_diagnostic;
+use super::super::repository::{lock_diagnostic, repository_access_diagnostic};
 use super::super::{cancelled, config_load_summary, state_diagnostic};
 use gat_engine::{
     RepoSnapshotError, RepoSnapshotErrorKind, RepositoryAccessFailureKind, SnapshotFailureKind,
@@ -18,10 +18,10 @@ pub(in crate::error::map) fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind
         RepoSnapshotErrorKind::Cancelled => cancelled("Operation cancelled"),
         RepoSnapshotErrorKind::Repository => Diagnostic::new("Could not prepare the repository"),
         RepoSnapshotErrorKind::RepositoryLocked => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::RepositoryLocked)
+            repository_access_diagnostic(&RepositoryAccessFailureKind::RepositoryLocked)
         }
         RepoSnapshotErrorKind::RepositoryLock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Filesystem(*kind))
+            repository_access_diagnostic(&RepositoryAccessFailureKind::Filesystem(*kind))
         }
         RepoSnapshotErrorKind::MountRecovery(kind) => {
             super::super::mount::recovery_diagnostic(*kind)
@@ -31,9 +31,7 @@ pub(in crate::error::map) fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind
             super::super::config::configuration_diagnostic(kind, config_load_summary(*scope))
         }
         RepoSnapshotErrorKind::State(kind) => state_diagnostic(*kind),
-        RepoSnapshotErrorKind::Lock(kind) => {
-            repository_access_diagnostic(RepositoryAccessFailureKind::Lock(*kind))
-        }
+        RepoSnapshotErrorKind::Lock(kind) => lock_diagnostic(kind),
         RepoSnapshotErrorKind::Snapshot(kind) => match kind {
             SnapshotFailureKind::UnknownSelection(name) => {
                 super::super::repository::unknown_default_selection_diagnostic(name.as_str())
@@ -178,8 +176,11 @@ mod tests {
     #[test]
     fn lock_failures_share_the_repository_access_wording() {
         for kind in [
+            LockFailureKind::Invalid {
+                shard: None,
+                reason: Box::new(gat_core::lock::LockDomainError::Empty),
+            },
             LockFailureKind::Corrupt,
-            LockFailureKind::Incompatible,
             LockFailureKind::InvalidPath,
             LockFailureKind::UnsupportedFileType,
             LockFailureKind::PermissionDenied,
@@ -189,8 +190,8 @@ mod tests {
             LockFailureKind::RepositoryLocked,
             LockFailureKind::ReshapeAcrossMounts,
         ] {
+            let expected = lock_diagnostic(&kind);
             let failure = Failure::from(lock_error(kind));
-            let expected = repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind));
             let diagnostic = failure.diagnostic();
             assert_eq!(diagnostic.summary(), expected.summary());
             assert_eq!(diagnostic.detail(), expected.detail());

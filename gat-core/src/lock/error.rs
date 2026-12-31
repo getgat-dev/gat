@@ -17,15 +17,15 @@ pub type Result<T> = std::result::Result<T, LockDomainError>;
 /// `gat.lock` row syntax, path canonicality, OID format, or a
 /// cross-row/cross-shard path invariant, that never depends on
 /// filesystem or on-disk state.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LockDomainError {
     /// A lock file/shard has no content at all -- not even a version
     /// header.
     #[error("lock file is empty")]
     Empty,
 
-    /// The version header of a lock file/shard is missing or does not
-    /// match the version this build writes.
+    /// The version header of a lock file/shard names another version than
+    /// this build writes.
     #[error("unrecognised lock-file version: expected {expected:?}, got {got:?}")]
     UnsupportedVersion { expected: String, got: String },
 
@@ -80,8 +80,10 @@ pub enum LockDomainError {
 
 /// Why [`LockDomainError::MalformedRow`] was raised: a framing or ordering
 /// violation, never a preformatted parser message.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MalformedRowReason {
+    #[error("the first line is not a version header")]
+    MissingVersion,
     #[error("expected a TAB after exactly 64 hexadecimal bytes")]
     InvalidSeparator,
     #[error("record must end with a newline (LF or CRLF)")]

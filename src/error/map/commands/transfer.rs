@@ -435,10 +435,7 @@ mod tests {
         let source = gat_core::lock::Lock::parse("not-a-lock").unwrap_err();
         let failure: Failure = gat_command::PushError::from(source).into();
 
-        assert_eq!(
-            failure.diagnostic().summary(),
-            "Unsupported gat.lock format"
-        );
+        assert_eq!(failure.diagnostic().summary(), "gat.lock is malformed");
     }
 
     #[test]

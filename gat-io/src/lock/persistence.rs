@@ -606,8 +606,11 @@ fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
             .map_err(|source| LockError::io("reading", path, source))
     })?;
     let text = std::str::from_utf8(buffer).map_err(|error| corrupt_shard(path, error))?;
-    let view = ValidatedLockFile::parse_compact(text)
-        .map_err(|error| corrupt_shard(path, LockError::from(error)))?;
+    let view =
+        ValidatedLockFile::parse_compact(text).map_err(|source| LockError::InvalidShard {
+            shard: file.shard_id,
+            source,
+        })?;
     ResidentShard::from_decoded((file.shard_id, view), ())
 }
 
@@ -693,8 +696,10 @@ fn decode_resident_shard<E>(
 ) -> Result<ResidentShard<E>> {
     let path = &file.full_path;
     let text = String::from_utf8(bytes).map_err(|err| corrupt_shard(path, err.utf8_error()))?;
-    let view = ValidatedLockFile::from_owned(text)
-        .map_err(|err| corrupt_shard(path, LockError::from(err)))?;
+    let view = ValidatedLockFile::from_owned(text).map_err(|source| LockError::InvalidShard {
+        shard: file.shard_id,
+        source,
+    })?;
     ResidentShard::from_decoded(retain_shard(file.shard_id, view), evidence)
 }
 

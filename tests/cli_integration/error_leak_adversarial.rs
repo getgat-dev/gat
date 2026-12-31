@@ -147,6 +147,57 @@ fn corrupt_lock_file_failure_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
 
+/// A user can only repair the lock by the file and line at fault, and must not
+/// restore a lock that a newer Gat wrote.
+#[test]
+fn an_invalid_lock_names_its_fault_and_the_fix() {
+    let row = |path: &str| format!("{}\t{path}\n", "a".repeat(64));
+    let version = "version https://getgat.dev/spec/lock-v";
+    for file in ["gat.lock", "gat.lock/ab.tsv"] {
+        let sharded = file != "gat.lock";
+        let line = if sharded {
+            "Line 2 of gat.lock/ab.tsv: "
+        } else {
+            "Line 2: "
+        };
+        for (content, expected) in [
+            (
+                format!("{version}2\n"),
+                [
+                    "Unsupported gat.lock format",
+                    "found https://getgat.dev/spec/lock-v2",
+                    "upgrade gat",
+                ],
+            ),
+            (
+                format!("{version}1\n{}", row("../escape")),
+                ["invalid path", line, "../escape"],
+            ),
+            (
+                format!("{version}1\nnot a row\n"),
+                ["gat.lock is malformed", line, "restore it"],
+            ),
+        ] {
+            let repo = init_repo();
+            repo.write(file, content);
+            let out = gat(repo.path(), &["status"]);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            // The rendered text wraps.
+            let message = stderr(&out)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for part in expected {
+                assert!(
+                    message.contains(part.trim()),
+                    "{file}: {part:?} in {message}"
+                );
+            }
+            assert!(message.contains(file), "{message}");
+        }
+    }
+}
+
 #[test]
 fn mount_rejects_a_corrupt_source_before_publication() {
     let source = init_repo();

@@ -270,6 +270,34 @@ fn reads_and_refreshes_identify_the_same_invalid_utf8_file() {
 }
 
 #[test]
+fn invalid_contents_name_their_file_and_reason() {
+    use gat_io::{DesiredRefreshError, LockDomainError, LockError, StateStore};
+
+    for levels in shapes() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let id = gat_core::lock::LockShardId::for_path(&entry("a", 1).path, levels);
+        let path = temp.path().join(id.to_string());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "version https://getgat.dev/spec/lock-v2\n").unwrap();
+
+        let assert_unsupported = |error| {
+            assert!(matches!(
+                error,
+                LockError::InvalidShard { shard, source: LockDomainError::UnsupportedVersion { .. } }
+                    if shard == id
+            ));
+        };
+        assert_unsupported(LockStore::read_repository(&layout).unwrap_err());
+        let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
+            panic!("refresh accepted another format or lost the file error");
+        };
+        assert_unsupported(error);
+    }
+}
+
+#[test]
 fn malformed_shard_identity_retains_the_physical_path_and_semantic_source() {
     let temp = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());

@@ -114,9 +114,16 @@ impl<'a> ValidatedLockFile<'a> {
         if source.is_empty() {
             return Err(LockDomainError::Empty);
         }
-        let unsupported = || LockDomainError::UnsupportedVersion {
-            expected: VERSION.to_owned(),
-            got: source.lines().next().unwrap_or_default().to_owned(),
+        let unsupported = || {
+            let version = |header: &str| header.strip_prefix("version ").map(str::to_owned);
+            let header = source.lines().next().unwrap_or_default();
+            match version(VERSION).zip(version(header)) {
+                Some((expected, got)) => LockDomainError::UnsupportedVersion { expected, got },
+                None => LockDomainError::MalformedRow {
+                    line: 1,
+                    reason: MalformedRowReason::MissingVersion,
+                },
+            }
         };
         let rest = source.strip_prefix(VERSION).ok_or_else(unsupported)?;
         let body = match rest
@@ -424,6 +431,28 @@ mod tests {
                 Err(LockDomainError::UnsupportedVersion { .. })
             ));
         }
+    }
+
+    /// Another format needs another Gat, but text that names no version, such
+    /// as a conflict marker, needs the lock restored.
+    #[test]
+    fn a_first_line_without_a_version_is_malformed_not_unsupported() {
+        for header in ["<<<<<<< HEAD\n", "\n", "versions\n"] {
+            assert_eq!(
+                ValidatedLockFile::parse(&format!("{header}{VERSION}\n")).unwrap_err(),
+                LockDomainError::MalformedRow {
+                    line: 1,
+                    reason: MalformedRowReason::MissingVersion,
+                }
+            );
+        }
+        assert_eq!(
+            ValidatedLockFile::parse("version https://getgat.dev/spec/lock-v2\n").unwrap_err(),
+            LockDomainError::UnsupportedVersion {
+                expected: "https://getgat.dev/spec/lock-v1".into(),
+                got: "https://getgat.dev/spec/lock-v2".into(),
+            }
+        );
     }
 
     #[test]

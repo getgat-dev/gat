@@ -184,14 +184,14 @@ fn classify_atomic(source: &AtomicError) -> MutationAuthorityFailureKind {
     }
 }
 
-const fn classify_access(
-    kind: crate::repository_access::RepositoryAccessFailureKind,
+fn classify_access(
+    kind: &crate::repository_access::RepositoryAccessFailureKind,
 ) -> MutationAuthorityFailureKind {
     use crate::repository_access::RepositoryAccessFailureKind;
     match kind {
-        RepositoryAccessFailureKind::Lock(kind) => MutationAuthorityFailureKind::Lock(kind),
+        RepositoryAccessFailureKind::Lock(kind) => MutationAuthorityFailureKind::Lock(kind.clone()),
         RepositoryAccessFailureKind::Filesystem(kind) => {
-            MutationAuthorityFailureKind::Filesystem(kind)
+            MutationAuthorityFailureKind::Filesystem(*kind)
         }
         RepositoryAccessFailureKind::RepositoryLocked => {
             MutationAuthorityFailureKind::RepositoryLocked

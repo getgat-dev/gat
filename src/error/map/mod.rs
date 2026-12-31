@@ -143,18 +143,14 @@ mod tests {
 
     #[test]
     fn fixable_causes_are_stated_whichever_kind_of_error_carries_them() {
-        use gat_engine::{
-            LockFailureKind, RepositoryAccessFailureKind, SyncCacheFailureKind, SyncErrorKind,
-        };
+        use gat_engine::{LockFailureKind, SyncCacheFailureKind, SyncErrorKind};
         let io = |kind| io_diagnostic(&std::io::Error::new(kind, "SENTINEL"), "summary");
         for (diagnostics, cause) in [
             (
                 [
                     io(std::io::ErrorKind::PermissionDenied),
                     state_diagnostic(StateFailureKind::PermissionDenied),
-                    repository::repository_access_diagnostic(RepositoryAccessFailureKind::Lock(
-                        LockFailureKind::PermissionDenied,
-                    )),
+                    repository::lock_diagnostic(&LockFailureKind::PermissionDenied),
                     sync::classify_kind(&SyncErrorKind::Cache(
                         SyncCacheFailureKind::PermissionDenied,
                     )),
@@ -165,9 +161,7 @@ mod tests {
                 [
                     io(std::io::ErrorKind::StorageFull),
                     state_diagnostic(StateFailureKind::StorageExhausted),
-                    repository::repository_access_diagnostic(RepositoryAccessFailureKind::Lock(
-                        LockFailureKind::StorageExhausted,
-                    )),
+                    repository::lock_diagnostic(&LockFailureKind::StorageExhausted),
                     sync::classify_kind(&SyncErrorKind::Cache(
                         SyncCacheFailureKind::StorageExhausted,
                     )),

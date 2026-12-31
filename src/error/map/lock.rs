@@ -2,7 +2,7 @@
 
 use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
-use gat_core::lock::{LockDomainError, MalformedRowReason};
+use gat_core::lock::{LockDomainError, LockShardId, MalformedRowReason};
 
 /// Next step for a single bad `gat.lock` row.
 pub(super) const RESTORE_LOCK_ROW_HINT: &str =
@@ -16,6 +16,7 @@ const RESTORE_DUPLICATE_ROW_HINT: &str =
 /// reusing the reason's own (developer-facing) `Display`.
 const fn malformed_row_problem(reason: &MalformedRowReason) -> &'static str {
     match reason {
+        MalformedRowReason::MissingVersion => "expected the version header of gat.lock.",
         MalformedRowReason::InvalidSeparator => {
             "expected a tab after a 64-character lowercase hexadecimal object ID."
         }
@@ -26,28 +27,41 @@ const fn malformed_row_problem(reason: &MalformedRowReason) -> &'static str {
     }
 }
 
-/// `Line N.`, or `Line N: ` followed by an authored explanation.
-fn line_detail(line: usize, problem: Option<&'static str>) -> UserLine {
-    let line = UserLine::count(line);
-    match problem {
-        Some(problem) => UserLine::compose([
-            UserLine::authored("Line "),
-            line,
-            UserLine::authored(": "),
-            UserLine::authored(problem),
-        ]),
-        None => UserLine::compose([UserLine::authored("Line "), line, UserLine::authored(".")]),
+/// `Line N.`, or `Line N: ` followed by an authored explanation. Names the
+/// file of a sharded lock after the line.
+fn line_detail(line: usize, shard: Option<LockShardId>, problem: Option<&'static str>) -> UserLine {
+    let mut parts = vec![UserLine::authored("Line "), UserLine::count(line)];
+    if let Some(shard) = shard {
+        parts.push(UserLine::authored(" of "));
+        parts.push(UserLine::path_text(&shard.to_string()));
     }
+    match problem {
+        Some(problem) => parts.extend([UserLine::authored(": "), UserLine::authored(problem)]),
+        None => parts.push(UserLine::authored(".")),
+    }
+    UserLine::compose(parts)
 }
 
-fn lock_domain_diagnostic(err: &LockDomainError) -> Diagnostic {
+/// `shard` is the file at fault, unless the lock is one file or the failure
+/// spans several.
+pub(super) fn lock_domain_diagnostic(
+    err: &LockDomainError,
+    shard: Option<LockShardId>,
+) -> Diagnostic {
+    let line_detail = |line, problem| line_detail(line, shard, problem);
+    let whole_file = |summary| match shard {
+        Some(shard) => {
+            Diagnostic::new(summary).with_subject(UserLine::path_text(&shard.to_string()))
+        }
+        None => Diagnostic::new(summary),
+    };
     match err {
-        LockDomainError::Empty => Diagnostic::new("gat.lock is empty").with_hint(
+        LockDomainError::Empty => whole_file("gat.lock is empty").with_hint(
             "gat.lock is missing its version header; restore it from version control \
                  before retrying.",
         ),
         LockDomainError::UnsupportedVersion { expected, got } => {
-            Diagnostic::new("Unsupported gat.lock format")
+            whole_file("Unsupported gat.lock format")
                 .with_detail(UserLine::compose([
                     UserLine::authored("Expected version "),
                     UserLine::identifier(expected),
@@ -133,7 +147,7 @@ fn lock_domain_diagnostic(err: &LockDomainError) -> Diagnostic {
 /// Map pure lock-domain failures to CLI diagnostics.
 impl From<LockDomainError> for Failure {
     fn from(err: LockDomainError) -> Self {
-        Self::new(lock_domain_diagnostic(&err))
+        Self::new(lock_domain_diagnostic(&err, None))
     }
 }
 
