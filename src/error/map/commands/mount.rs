@@ -3,6 +3,8 @@
 use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::MountError;
+use gat_core::git::GitRevisionSpec;
+use gat_core::git_location::GitLocationSpec;
 use gat_engine::{LockFailureKind, MountSourceErrorKind};
 
 fn mount_scope_diagnostic(
@@ -23,6 +25,76 @@ fn mount_scope_diagnostic(
 fn source_lock_diagnostic(kind: &LockFailureKind) -> Diagnostic {
     super::super::repository::lock_diagnostic(kind)
         .with_detail("The affected lock belongs to the mount source repository.")
+}
+
+/// Names the source, and the revision for a failure that can depend on it.
+fn source_diagnostic(
+    kind: MountSourceErrorKind,
+    location: &GitLocationSpec,
+    revision: Option<&GitRevisionSpec>,
+) -> Diagnostic {
+    let at_revision = |diagnostic: Diagnostic| match revision {
+        Some(revision) => diagnostic.with_detail(UserLine::with_identifier(
+            "Requested revision: ",
+            revision.as_str(),
+            "",
+        )),
+        None => diagnostic,
+    };
+    match kind {
+        MountSourceErrorKind::Cancelled => {
+            return super::super::cancelled("Source clone cancelled");
+        }
+        MountSourceErrorKind::InvalidLocation => Diagnostic::new(
+            "Not a recognized Git repository location",
+        )
+        .with_hint(
+            "Provide a local path, an `https://`/`http://`/`ssh://`/`git://`/`file://` \
+             URL, or an scp-like `[user@]host:path`.",
+        ),
+        MountSourceErrorKind::MissingRepositoryName => {
+            Diagnostic::new("Could not infer a mount target name from that location")
+                .with_hint("Provide the target directory after the source URL.")
+        }
+        MountSourceErrorKind::LocalSourceMissing => {
+            Diagnostic::new("Local mount source does not exist")
+                .with_hint("Check the path to the source Git repository.")
+        }
+        MountSourceErrorKind::ResolveRevision => at_revision(Diagnostic::new(if revision.is_some() {
+            "Could not resolve that revision in the source repository"
+        } else {
+            "Could not resolve `HEAD` in the source repository"
+        })),
+        MountSourceErrorKind::InvalidLock => at_revision(
+            source_lock_diagnostic(&LockFailureKind::Corrupt)
+                .without_hints()
+                .with_hint(
+                    "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
+                ),
+        ),
+        MountSourceErrorKind::LoadLock => {
+            at_revision(source_lock_diagnostic(&LockFailureKind::Unavailable))
+        }
+        MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
+            Diagnostic::new("Could not clone the source repository")
+        }
+        MountSourceErrorKind::UnsupportedHashKind => Diagnostic::new(
+            "The source repository uses an unsupported Git object hash format",
+        )
+        .with_hint("Use a source repository with a supported Git object format."),
+        MountSourceErrorKind::InferredTarget => {
+            Diagnostic::new("Could not infer a valid mount target from that location")
+        }
+        MountSourceErrorKind::LoadConfig => {
+            at_revision(Diagnostic::new("Could not prepare the mount source repository"))
+        }
+        MountSourceErrorKind::ResolvePath
+        | MountSourceErrorKind::CreateTemporary
+        | MountSourceErrorKind::OpenRepository => {
+            Diagnostic::new("Could not prepare the mount source repository")
+        }
+    }
+    .with_subject(UserLine::git_location(location))
 }
 
 impl From<MountError> for Failure {
@@ -114,59 +186,11 @@ impl From<MountError> for Failure {
                 .with_detail(super::definition_scope(defining_scope, Some(write_scope)))
                 .with_hint("To keep the existing route, replace `--remote` with `--no-setup` and retry.")),
             MountError::Source {
-                kind, ref location, ..
-            } => match kind {
-                MountSourceErrorKind::Cancelled => {
-                    Self::new(super::super::cancelled("Source clone cancelled"))
-                }
-                MountSourceErrorKind::InvalidLocation => Self::new(Diagnostic::new(
-                        "Not a recognized Git repository location",
-                    )
-                    .with_hint(
-                        "Provide a local path, an `https://`/`http://`/`ssh://`/`git://`/`file://` \
-                             URL, or an scp-like `[user@]host:path`.",
-                    )),
-                MountSourceErrorKind::MissingRepositoryName => Self::new(Diagnostic::new(
-                        "Could not infer a mount target name from that location",
-                    )
-                    .with_hint("Provide the target directory after the source URL.")),
-                MountSourceErrorKind::LocalSourceMissing => Self::new(Diagnostic::new(
-                        "Local mount source does not exist",
-                    )
-                    .with_hint("Check the path to the source Git repository.")),
-                MountSourceErrorKind::ResolveRevision => Self::new(Diagnostic::new(
-                        "Could not resolve that revision in the source repository",
-                    )),
-                MountSourceErrorKind::InvalidLock => Self::new(source_lock_diagnostic(
-                        &LockFailureKind::Corrupt,
-                    )
-                    .without_hints()
-                    .with_hint(
-                        "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
-                    )),
-                MountSourceErrorKind::LoadLock => {
-                    Self::new(source_lock_diagnostic(&LockFailureKind::Unavailable))
-                }
-                MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
-                    Self::new(Diagnostic::new(
-                            "Could not clone the source repository",
-                        )
-                        .with_subject(UserLine::git_location(location)))
-                }
-                MountSourceErrorKind::UnsupportedHashKind => Self::new(Diagnostic::new(
-                        "The source repository uses an unsupported Git object hash format",
-                    )
-                    .with_hint("Use a source repository with a supported Git object format.")),
-                MountSourceErrorKind::InferredTarget => Self::new(Diagnostic::new(
-                        "Could not infer a valid mount target from that location",
-                    )),
-                MountSourceErrorKind::ResolvePath
-                | MountSourceErrorKind::CreateTemporary
-                | MountSourceErrorKind::OpenRepository
-                | MountSourceErrorKind::LoadConfig => Self::new(Diagnostic::new(
-                        "Could not prepare the mount source repository",
-                    )),
-            },
+                kind,
+                ref location,
+                ref revision,
+                ..
+            } => Self::new(source_diagnostic(kind, location, revision.as_ref())),
         }
     }
 }
@@ -341,12 +365,50 @@ mod tests {
     }
 
     #[test]
+    fn source_failures_name_the_redacted_location_and_the_revision_they_depend_on() {
+        use MountSourceErrorKind as Kind;
+        const SECRET: &str = "s3cr3t-token-41d7";
+        for (kind, names_revision) in [
+            (Kind::InvalidLocation, false),
+            (Kind::MissingRepositoryName, false),
+            (Kind::LocalSourceMissing, false),
+            (Kind::OpenRepository, false),
+            (Kind::CloneFetch, false),
+            (Kind::ResolveRevision, true),
+            (Kind::LoadConfig, true),
+            (Kind::InvalidLock, true),
+        ] {
+            let failure = |revision: Option<&str>| {
+                let source =
+                    gat_engine::MountSourceError::test_error(kind, std::io::Error::other(SECRET));
+                Failure::from(MountError::Source {
+                    kind,
+                    location: GitLocationSpec::from_string(format!(
+                        "https://user:{SECRET}@example.invalid/models.git"
+                    )),
+                    revision: revision.map(Into::into),
+                    source: Box::new(source),
+                })
+            };
+            let named = failure(Some("v9\nSENTINEL"));
+            let subject = named.diagnostic().subject().unwrap();
+            assert!(subject.contains("example.invalid/models.git"), "{kind:?}");
+            crate::error::map::assert_sentinel_hidden(&named, SECRET);
+            let detail = named.diagnostic().detail().unwrap_or_default();
+            assert_eq!(detail.contains(r"v9\nSENTINEL"), names_revision, "{kind:?}");
+
+            let unnamed = failure(None).diagnostic().detail().unwrap_or_default();
+            assert!(!unnamed.contains("revision"), "{kind:?}: {unnamed}");
+        }
+    }
+
+    #[test]
     fn source_failures_classify_and_hide_their_source_text() {
         const SENTINEL: &str = "SENTINEL-mount-source-technical";
         for (kind, expected) in [
             (
                 MountSourceErrorKind::ResolveRevision,
-                "Could not resolve that revision in the source repository",
+                "Could not resolve `HEAD` in the source repository",
             ),
             (
                 MountSourceErrorKind::UnsupportedHashKind,
