@@ -32,8 +32,8 @@ pub struct WriteFailure {
 
 /// Writers borrowed for one rendering pass. No operation is executed here.
 ///
-/// Flushing policy: stderr is flushed after every [`Output::line`] and once
-/// after each [`Output::lines`] block. Stdout may be a buffered writer and is
+/// Flushing policy: stderr is flushed after every `Output::line` and once
+/// after each `Output::lines` block. Stdout may be a buffered writer and is
 /// flushed only before the next stderr output or record batch (so the two
 /// streams keep their written order) and at the end of a rendering pass, so
 /// buffered destination failures still reach the caller.

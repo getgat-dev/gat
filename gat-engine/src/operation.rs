@@ -221,7 +221,7 @@ impl<'repo> Operation<'repo> {
 
     /// Applies the configured lock shape, if needed, and adopts the resulting
     /// generation. The same critical section covers the reshape and its
-    /// observation, so [`Self::mutate`] accepts this operation's own reshape
+    /// observation, so `Self::mutate` accepts this operation's own reshape
     /// and still rejects every other change.
     ///
     /// Returns the new shard levels when a reshape happened. `on_reshape` runs

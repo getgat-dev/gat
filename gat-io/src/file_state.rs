@@ -255,8 +255,7 @@ pub(crate) const fn check_stat(
 /// [`stat_proof_from_metadata`]), so a caller that already inspected the
 /// path's metadata does not stat it a second time. When no proof-only match
 /// can be established, `hash` is invoked to actually (re-)read `path`
-/// (e.g. [`crate::cache::object::hash_file_oid`]) through
-/// `coherent_observation`: a mutation observed while hashing fails
+/// through `coherent_observation`: a mutation observed while hashing fails
 /// this call outright rather than returning any `Hashed` result that
 /// could be mistaken for a confirmed identity.
 ///
