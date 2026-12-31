@@ -80,6 +80,19 @@ For changes limited to `.md` files and the `docs/` site, the CI workflow runs
 only path detection, documentation checks, and the required `ci` job. Changes
 to `docs/install.sh` or `docs/install.ps1` run full CI, including installer tests.
 
+To temporarily skip operating systems in the test, build, and installer jobs, set
+the Actions repository variable `CI_SKIP_OS` to any of `linux`, `macos`, and
+`windows`, separated by spaces or commas:
+
+```sh
+gh variable set CI_SKIP_OS --body "macos windows"
+gh variable delete CI_SKIP_OS  # restore full coverage
+```
+
+The `ci` job still passes without the skipped jobs and shows a warning naming the
+skipped systems, so changes can merge untested on them. Other Linux jobs and the
+release packaging matrix ignore the variable.
+
 ### Dependabot merge automation setup
 
 The [Dependabot auto-merge workflow](.github/workflows/dependabot-auto-merge.yml)
