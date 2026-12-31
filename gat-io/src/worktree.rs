@@ -443,7 +443,7 @@ pub enum Obstruction {
 
 /// Name prefix of the staged files an interrupted publication can leave
 /// beside their destination. The cache still holds their contents.
-const STAGED_PREFIX: &str = ".gat-materialize-";
+pub(crate) const STAGED_PREFIX: &str = ".gat-materialize-";
 /// Name prefix of the directory in which a move backs up the file it
 /// replaces. After an interruption it may hold the only copy.
 const MOVE_BACKUP_PREFIX: &str = ".gat-move-";

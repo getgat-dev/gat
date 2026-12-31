@@ -345,3 +345,30 @@ fn list_overrides_and_masked_writes_report_the_effective_environment_source() {
     assert_eq!(stored.sync.auto_fetch, Some(false));
     assert!(stored.git.ignore_patterns.is_none());
 }
+
+/// Files that Gat creates in the working tree are as accessible as any other
+/// new file, whatever mode the cache keeps its objects in.
+#[cfg(unix)]
+#[test]
+fn restored_files_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = init_repo();
+    let dir = repo.path();
+    let file = dir.join("a.bin");
+    std::fs::write(&file, b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "a.bin"]), "add");
+    for (umask, mode) in [("077", 0o600), ("002", 0o664)] {
+        std::fs::remove_file(&file).unwrap();
+        // Only a separate process can use another umask.
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"umask "$1"; exec "$0" sync"#])
+            .arg(common::gat_bin())
+            .arg(umask)
+            .current_dir(dir);
+        common::isolated_child_env(&mut command);
+        assert_ok(&command.output().unwrap(), "sync");
+        let metadata = std::fs::metadata(&file).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, mode, "umask {umask}");
+    }
+}

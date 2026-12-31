@@ -486,10 +486,19 @@ impl HashedObject {
         self.oid
     }
 
+    /// Seal the staged bytes: read-only first, so that the sync also covers
+    /// the mode, then durable.
     pub(super) fn finalize(self, objects_dir: &Path) -> Result<FinalizedObject> {
-        let tmp = self.tmp?;
-        sync_staged(&tmp)?;
-        FinalizedObject::new(objects_dir, tmp, self.oid)
+        let Self { tmp, oid } = self;
+        let tmp = tmp?;
+        // Protect the staged inode, leaving any existing hardlinks read-only.
+        #[cfg(unix)]
+        protect_staged(&tmp)?;
+        let dest = cache_path_oid(objects_dir, &oid);
+        let file = crate::atomic::FinalizedFile::sync(tmp, &dest)?;
+        #[cfg(any(test, feature = "test-support"))]
+        record_sync_all();
+        Ok(FinalizedObject { oid, dest, file })
     }
 }
 
@@ -647,16 +656,6 @@ fn staging_unwritable(tmp: &NamedTempFile, source: std::io::Error) -> CacheError
         path: tmp.path().to_path_buf(),
         source,
     }
-}
-
-/// Make a fully written temp file durable before it can be published.
-fn sync_staged(tmp: &NamedTempFile) -> Result<()> {
-    tmp.as_file()
-        .sync_all()
-        .map_err(|source| staging_unwritable(tmp, source))?;
-    #[cfg(any(test, feature = "test-support"))]
-    record_sync_all();
-    Ok(())
 }
 
 /// Which large-file `ingest_file` implementation to use. The canonical
@@ -860,15 +859,6 @@ pub(crate) struct FinalizedObject {
 }
 
 impl FinalizedObject {
-    fn new(objects_dir: &Path, tmp: NamedTempFile, oid: Oid) -> Result<Self> {
-        let dest = cache_path_oid(objects_dir, &oid);
-        // Protect the staged inode, leaving any existing hardlinks read-only.
-        #[cfg(unix)]
-        protect_staged(&tmp)?;
-        let file = crate::atomic::FinalizedFile::new(tmp, &dest)?;
-        Ok(Self { oid, dest, file })
-    }
-
     pub(crate) fn prepare(self, defer: bool) -> Result<LocalPublication> {
         if defer {
             Ok(LocalPublication::AfterValidation(self))
@@ -954,7 +944,7 @@ fn before_file_hash(path: &Path) {
 #[cfg(any(test, feature = "test-support"))]
 static HASH_FILE_MEASUREMENT_GATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-// Test-only count of durability syncs of staged cache files. `sync_staged`
+// Test-only count of durability syncs of staged cache files. Sealing a file
 // always runs on its caller's thread (never inside the concurrent copy/hash
 // halves of `Hybrid`/`Mmap`), so a thread-local counter is sufficient.
 #[cfg(any(test, feature = "test-support"))]
@@ -1146,31 +1136,26 @@ pub(crate) fn protect(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The mode of a working-tree file that owns its inode (a copy or clone).
-#[cfg(unix)]
-const WORKTREE_FILE_MODE: u32 = 0o644;
-
-/// Undo the cache's read-only bit on a materialized working-tree copy.
-/// Only the cache entry should stay locked; files checked out into the
-/// working tree are ordinary, writable files.
-#[cfg(unix)]
+/// Make a published object writable (test fixtures that damage one).
+#[cfg(any(test, feature = "test-support"))]
+#[cfg_attr(
+    not(unix),
+    expect(
+        clippy::unnecessary_wraps,
+        clippy::missing_const_for_fn,
+        reason = "Shares the fallible, non-const Unix signature; Windows protection is not modeled"
+    )
+)]
 pub fn unprotect(path: &Path) -> Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(WORKTREE_FILE_MODE)).map_err(
+    #[cfg(unix)]
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o644)).map_err(
         |source| CacheError::EntryUnwritable {
             path: path.to_path_buf(),
             source,
         },
-    )
-}
-
-#[cfg(not(unix))]
-#[expect(
-    clippy::unnecessary_wraps,
-    clippy::missing_const_for_fn,
-    reason = "Shares the fallible, non-const Unix signature; Windows protection is not modeled"
-)]
-pub fn unprotect(_path: &Path) -> Result<()> {
+    )?;
+    #[cfg(not(unix))]
+    let _ = path;
     Ok(())
 }
 
@@ -1193,6 +1178,9 @@ pub enum Materialized {
 /// (works across filesystems, but exposes the cache object path), or
 /// [`MaterializationMode::Copy`] (always works, but duplicates the data).
 /// An unsupported mode falls through to the next one.
+///
+/// A reflink or a copy owns its inode, so its permissions follow the umask
+/// like those of any newly created file, not the read-only cache object.
 ///
 /// `dest` must be a fresh private name in an existing directory. Every mode
 /// creates it exclusively, so a name another process took meanwhile is left
@@ -1283,40 +1271,32 @@ fn finish_created(dest: &Path, finished: Result<()>) -> std::result::Result<(), 
     })
 }
 
+fn open_object(obj: &Path) -> std::result::Result<File, Attempt> {
+    File::open(obj).map_err(|source| Attempt::Failed(entry_unreadable(obj, source)))
+}
+
 /// Claim `dest` exclusively for a copy.
 fn create_copy(dest: &Path) -> std::result::Result<File, Attempt> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, WORKTREE_FILE_MODE);
-    create(options.open(dest), |source| CacheError::EntryUnwritable {
-        path: dest.to_path_buf(),
-        source,
+    create(File::create_new(dest), |source| {
+        CacheError::EntryUnwritable {
+            path: dest.to_path_buf(),
+            source,
+        }
     })
 }
 
 /// Copy into the exclusively created file itself. `std::fs::copy` would
 /// reopen it with `O_TRUNC`, after which ext4 (`auto_da_alloc`) writes the
 /// file back on close, a measurable per-file cost for small files; the
-/// kernel copy behind `std::io::copy` is the same `copy_file_range`. The
-/// mode is set on the open file so the result does not depend on the umask.
+/// kernel copy behind `std::io::copy` is the same `copy_file_range`.
 #[cfg(target_os = "linux")]
 fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
-    use std::os::unix::fs::PermissionsExt;
-    let mut source =
-        File::open(obj).map_err(|source| Attempt::Failed(entry_unreadable(obj, source)))?;
+    let mut source = open_object(obj)?;
     let mut copy = create_copy(dest)?;
+    let copied = std::io::copy(&mut source, &mut copy).map(drop);
     finish_created(
         dest,
-        std::io::copy(&mut source, &mut copy)
-            .map_err(|source| copy_failed(obj, dest, source))
-            .and_then(|_| {
-                copy.set_permissions(std::fs::Permissions::from_mode(WORKTREE_FILE_MODE))
-                    .map_err(|source| CacheError::EntryUnwritable {
-                        path: dest.to_path_buf(),
-                        source,
-                    })
-            }),
+        copied.map_err(|source| copy_failed(obj, dest, source)),
     )
 }
 
@@ -1326,26 +1306,80 @@ fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
 #[cfg(not(target_os = "linux"))]
 fn copy_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
     // Opening the object first tells a missing one from a failed copy.
-    File::open(obj).map_err(|source| Attempt::Failed(entry_unreadable(obj, source)))?;
+    drop(open_object(obj)?);
     drop(create_copy(dest)?);
     finish_created(
         dest,
         std::fs::copy(obj, dest)
             .map_err(|source| copy_failed(obj, dest, source))
-            .and_then(|_| unprotect(dest)),
+            .and_then(|_| restore_created_mode(dest)),
     )
 }
 
 /// A copy-on-write clone: shares storage with `obj` until either side is
-/// written. The clone is its own inode, so it needs the same unprotect as a
-/// plain copy. The clone creates `dest` exclusively and removes it when
+/// written. Cloning into a file created here leaves its mode alone.
+#[cfg(target_os = "linux")]
+fn reflink_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
+    let source = open_object(obj)?;
+    let clone = create_copy(dest)?;
+    finish_created(
+        dest,
+        reflink_copy::reflink_file(&source, &clone)
+            .map_err(|source| copy_failed(obj, dest, source)),
+    )
+}
+
+/// A copy-on-write clone: shares storage with `obj` until either side is
+/// written. The clone creates `dest` exclusively and removes it when
 /// cloning fails. Apple's `clonefile` is the exception to exclusive creation:
 /// it follows a symlink at `dest`, which a fresh private name never is.
+#[cfg(not(target_os = "linux"))]
 fn reflink_writable(obj: &Path, dest: &Path) -> std::result::Result<(), Attempt> {
     create(reflink_copy::reflink(obj, dest), |source| {
         entry_unreadable(obj, source)
     })?;
-    finish_created(dest, unprotect(dest))
+    finish_created(dest, restore_created_mode(dest))
+}
+
+/// The native copy and clone calls also copy the cache object's read-only
+/// mode. Give `dest` the mode of a newly created file instead.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn restore_created_mode(dest: &Path) -> Result<()> {
+    let parent = dest.parent().expect("a destination is inside a directory");
+    created_mode(parent)
+        .and_then(|mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(dest, mode)
+        })
+        .map_err(|source| CacheError::EntryUnwritable {
+            path: dest.to_path_buf(),
+            source,
+        })
+}
+
+/// The mode the umask leaves a newly created file, learned from one probe in
+/// `dir`. The umask itself can only be read by changing it, which would affect
+/// files that other threads create meanwhile.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn created_mode(dir: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt as _;
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    if let Some(mode) = MODE.get() {
+        return Ok(*mode);
+    }
+    let probe = crate::atomic::publishable_tempfile(crate::worktree::STAGED_PREFIX, dir)?;
+    let mode = probe.as_file().metadata()?.permissions().mode() & 0o777;
+    Ok(*MODE.get_or_init(|| mode))
+}
+
+/// Windows protection is not modeled, so a copied object is already writable.
+#[cfg(not(unix))]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "Shares the fallible Unix signature"
+)]
+const fn restore_created_mode(_dest: &Path) -> Result<()> {
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -2367,19 +2401,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
-    fn unprotect_restores_writable_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let tmp = tempfile::tempdir().unwrap();
-        let path = tmp.path().join("f");
-        std::fs::write(&path, b"x").unwrap();
-        protect(&path).unwrap();
-        unprotect(&path).unwrap();
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
-    }
-
-    #[test]
     fn materialize_copy_mode_produces_writable_independent_file() {
         let tmp = tempfile::tempdir().unwrap();
         let obj = tmp.path().join("obj");
@@ -2397,9 +2418,11 @@ mod tests {
 
     #[test]
     #[cfg(unix)]
-    fn materialize_copy_mode_sets_the_working_tree_file_mode() {
+    fn materialize_copy_mode_creates_an_ordinary_file() {
         use std::os::unix::fs::PermissionsExt;
         let tmp = tempfile::tempdir().unwrap();
+        let ordinary = tmp.path().join("ordinary");
+        std::fs::write(&ordinary, b"").unwrap();
         let obj = tmp.path().join("obj");
         std::fs::write(&obj, b"payload").unwrap();
         protect(&obj).unwrap();
@@ -2408,8 +2431,8 @@ mod tests {
             materialize(&obj, &dest, &MaterializationMode::Copy.into()).unwrap(),
             Materialized::Created
         );
-        let mode = std::fs::metadata(&dest).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o644);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&dest), mode(&ordinary));
     }
 
     #[test]

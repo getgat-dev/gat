@@ -434,7 +434,7 @@ impl FinalizedFile {
     /// All writes, permission changes and durability syncs must be complete.
     /// Capture the proof on the writing handle. A rename (including retries)
     /// preserves size and modification time, so no destination stat is needed.
-    pub(crate) fn new(tmp: tempfile::NamedTempFile, path: &Path) -> Result<Self> {
+    fn new(tmp: tempfile::NamedTempFile, path: &Path) -> Result<Self> {
         let metadata = tmp
             .as_file()
             .metadata()
