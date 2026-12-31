@@ -856,15 +856,8 @@ pub(super) fn apply_shard_catalog_tx(
     stat_only_updates: &[(LockShardId, StatProof)],
     removed_shards: &[RemovedShard],
 ) -> Result<()> {
-    // A `stat_only`-only refresh never touches shard identities at all,
-    // so the persisted whole-lock identity is provably unchanged and
-    // doesn't need reading back, toggling, or rewriting.
-    let touches_identity = !changed_or_new.is_empty() || !removed_shards.is_empty();
-    let mut identity = if touches_identity {
-        Some(read_desired_identity(tx)?)
-    } else {
-        None
-    };
+    let prior = read_desired_identity(tx)?;
+    let mut identity = prior;
 
     if !removed_shards.is_empty() {
         let mut delete = tx
@@ -875,9 +868,7 @@ pub(super) fn apply_shard_catalog_tx(
             delete
                 .execute([encoded.as_str()])
                 .state_context("removing shard-catalog row for a disappeared shard")?;
-            if let Some(acc) = identity.as_mut() {
-                *acc = acc.toggle_shard(removed.shard_id, &removed.prior_identity);
-            }
+            identity = identity.toggle_shard(removed.shard_id, &removed.prior_identity);
         }
     }
     if !changed_or_new.is_empty() {
@@ -901,12 +892,10 @@ pub(super) fn apply_shard_catalog_tx(
                         .map(|p| crate::file_state::encode_stat_proof(&p)),
                 ))
                 .state_context("upserting shard identity")?;
-            if let Some(acc) = identity.as_mut() {
-                if let Some(prior_identity) = &shard.prior_identity {
-                    *acc = acc.toggle_shard(shard.shard_id, prior_identity);
-                }
-                *acc = acc.toggle_shard(shard.shard_id, &shard.identity);
+            if let Some(prior_identity) = &shard.prior_identity {
+                identity = identity.toggle_shard(shard.shard_id, prior_identity);
             }
+            identity = identity.toggle_shard(shard.shard_id, &shard.identity);
         }
     }
     if !stat_only_updates.is_empty() {
@@ -924,7 +913,7 @@ pub(super) fn apply_shard_catalog_tx(
         }
     }
 
-    if let Some(identity) = identity {
+    if identity != prior {
         write_desired_identity_tx(tx, identity)?;
     }
     Ok(())
