@@ -15,13 +15,7 @@ use gat_core::progress::NoopProgress;
 #[path = "common/mod.rs"]
 mod common;
 use common::test_repo;
-
-/// Delegates to the shared `test-support` crate's `parse_cli`, so this
-/// file doesn't keep its own duplicate of the fixed `"gat"` argv[0]
-/// prepending logic.
-fn parse(args: &[&str]) -> Cli {
-    test_support::parse_cli(args)
-}
+use test_support::parse_cli as parse;
 
 /// One minimal, always-successful invocation per experimental command,
 /// used both to check dispatch notices and (indirectly) that the command

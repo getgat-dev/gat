@@ -1,4 +1,6 @@
-use crate::common::{RecordingProgress, managed_gitignore};
+use crate::common::{
+    RecordingProgress, cache_path, cache_root, managed_gitignore, only_tracked_oid,
+};
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::add;
 use gat_core::lexical_path::LexicalPathError;
@@ -19,14 +21,6 @@ fn paths_and_oids(lock: &gat_core::lock::Lock) -> Vec<(String, String)> {
         .iter()
         .map(|e| (e.path.to_string(), e.oid.to_string()))
         .collect()
-}
-
-fn cache_path(repo: &Repo) -> PathBuf {
-    cache_root(repo).display_path().to_path_buf()
-}
-
-fn cache_root(repo: &Repo) -> gat_io::CacheRoot {
-    gat_engine::test_support::cache_root(repo)
 }
 
 fn add_with_options(
@@ -722,10 +716,7 @@ fn add_repeated_on_an_unchanged_file_never_rehashes_or_reingests_it() {
     let file = tmp.path().join("big.bin");
     std::fs::write(&file, b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-    let original_oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let original_oid = only_tracked_oid(tmp.path());
 
     gat_io::with_exclusive_hash_file_call_count(|| {
         let proofs_before = gat_io::cache_proof_test_support::snapshot();
@@ -966,10 +957,7 @@ fn an_unusable_previous_cache_entry_does_not_block_changed_content() {
         std::fs::write(&path, b"old").unwrap();
         add(&repo, &args, &NoopProgress).unwrap();
         let cache = cache_root(&repo);
-        let old = gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries[0]
-            .oid;
+        let old = only_tracked_oid(tmp.path());
         cache.make_object_writable_for_test(&old).unwrap();
         let blocked = cache.object_path_for_test(&old);
         std::fs::remove_file(&blocked).unwrap();
@@ -986,10 +974,7 @@ fn an_unusable_previous_cache_entry_does_not_block_changed_content() {
             .unwrap();
         add(&repo, &args, &NoopProgress).unwrap();
 
-        let new = gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries[0]
-            .oid;
+        let new = only_tracked_oid(tmp.path());
         assert_eq!(
             std::fs::read(cache.object_path_for_test(&new)).unwrap(),
             changed
@@ -1063,10 +1048,7 @@ fn changed_files_do_not_hash_an_unrelated_cache_candidate() {
                 })
             });
             add(&repo, &args, &NoopProgress).unwrap();
-            let current = gat_io::LockStore::load_repository(&layout(tmp.path()))
-                .unwrap()
-                .entries[0]
-                .oid;
+            let current = only_tracked_oid(tmp.path());
             assert_eq!(
                 std::fs::read(cache.object_path_for_test(&current)).unwrap(),
                 replacement

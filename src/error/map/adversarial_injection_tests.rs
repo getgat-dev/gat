@@ -39,7 +39,7 @@ fn payload_path() -> GatPath {
 
 #[test]
 fn every_named_dynamic_surface_never_forges_an_extra_rendered_line() {
-    let tmp = ::test_support::empty_git_repo();
+    let tmp = ::test_support::TestRepo::empty_git_repo();
     let repo = ::test_support::repository(tmp.path());
     let selection = gat_core::history::HistorySelection::new(
         vec![gat_core::history::HistoryRoot::Revision(PAYLOAD.into())],

@@ -13,14 +13,6 @@ pub use gat_engine::test_support::repository;
 pub use test_support_git::file_remote_url;
 use test_support_git::run_git;
 
-/// A freshly initialized Git repository fixture.
-/// # Panics
-/// Panics if the temporary directory cannot be created or Git initialization fails.
-#[must_use]
-pub fn empty_git_repo() -> TestRepo {
-    TestRepo::empty_git_repo()
-}
-
 /// A Git repository fixture with one initial commit.
 #[must_use]
 pub fn git_repo_with_initial_commit() -> TestRepo {

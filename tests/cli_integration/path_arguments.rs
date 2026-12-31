@@ -1,7 +1,7 @@
 //! Path arguments resolve against the process working directory, like Git
 //! pathspecs, while results stay repository-root-relative.
 use crate::common::{
-    assert_failure_code, assert_stderr_contains, assert_success, gat, init_repo, stdout,
+    assert_failure_code, assert_ok, assert_stderr_contains, gat, init_repo, stdout,
 };
 use std::path::Path;
 
@@ -23,7 +23,7 @@ fn listed(dir: &Path, selection: &[&str]) -> Vec<String> {
 
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = gat(dir, args);
-    assert_success(dir, args, &out);
+    assert_ok(&out, &args.join(" "));
     stdout(&out)
 }
 

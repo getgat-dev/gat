@@ -19,6 +19,10 @@ use std::process::{Command, Output};
 
 #[allow(unused_imports)]
 pub use gat_core::progress::test_support::RecordingProgress;
+/// The fixture for tests that call the library directly: unlike
+/// [`init_repo`], it has not run `gat init`.
+#[allow(unused_imports)]
+pub use test_support::git_repo_with_initial_commit as test_repo;
 
 /// An edit indistinguishable from the original by size and modification time.
 pub fn edit_preserving_stat(path: &Path, bytes: &[u8]) {
@@ -115,8 +119,8 @@ pub fn path_with_gat() -> OsString {
 /// spawned `git` that can invoke `gat` through an installed hook or the
 /// semantic merge driver): the child's home directory ([`HOME_ENV_VAR`])
 /// uses the test thread's own temporary directory, the
-/// global/system git config is redirected to [`isolated_gitconfig`], any
-/// `GAT_CACHE_LOCATION` the test *process* happens to have inherited is
+/// global/system git config is redirected to [`isolated_gitconfig`], every
+/// `GAT_*` settings override the test *process* happens to have inherited is
 /// stripped from the child rather than passed through, as are the color
 /// overrides (`NO_COLOR`, `CLICOLOR`, `CLICOLOR_FORCE`) so rendered bytes
 /// never depend on the caller's terminal preferences, and `PATH` is set
@@ -142,7 +146,6 @@ pub fn isolated_child_env(cmd: &mut Command) {
         cmd.env(HOME_ENV_VAR, home.path());
     });
     cmd.env("PATH", path_with_gat())
-        .env_remove("GAT_CACHE_LOCATION")
         .env_remove("NO_COLOR")
         .env_remove("CLICOLOR")
         .env_remove("CLICOLOR_FORCE");
@@ -242,40 +245,23 @@ pub fn stderr(out: &Output) -> String {
     String::from_utf8_lossy(&out.stderr).into_owned()
 }
 
-/// Renders `command: gat <args>` / `cwd: <dir>` for the richer assertion
-/// helpers below, so a failure message always names exactly which
-/// invocation, in which directory, produced it.
-fn describe(dir: &Path, args: &[&str]) -> String {
-    format!("command: gat {}\ncwd: {}", args.join(" "), dir.display())
-}
-
 /// Renders every diagnostic a failing assertion below should print:
 /// which command, in which directory, its exit code, and both full
 /// output streams -- so a failure is debuggable from the test output
 /// alone, without needing to reproduce it locally.
 fn full_diagnostics(dir: &Path, args: &[&str], out: &Output) -> String {
     format!(
-        "{}\nexit code: {:?}\nstdout:\n{}\nstderr:\n{}",
-        describe(dir, args),
+        "command: gat {}\ncwd: {}\nexit code: {:?}\nstdout:\n{}\nstderr:\n{}",
+        args.join(" "),
+        dir.display(),
         out.status.code(),
         stdout(out),
         stderr(out)
     )
 }
 
-/// Richer alternative to [`assert_ok`]: asserts `out`'s process exited
-/// successfully, panicking with the command, its working directory,
-/// exit code, and both full output streams otherwise.
-pub fn assert_success(dir: &Path, args: &[&str], out: &Output) {
-    assert!(
-        out.status.success(),
-        "expected success, got failure\n{}",
-        full_diagnostics(dir, args, out)
-    );
-}
-
-/// Asserts `out`'s process exited with exactly `code`, with the same
-/// full diagnostics as [`assert_success`] on mismatch.
+/// Asserts `out`'s process exited with exactly `code`, with full
+/// diagnostics on mismatch.
 pub fn assert_failure_code(dir: &Path, args: &[&str], out: &Output, code: i32) {
     assert_eq!(
         out.status.code(),
@@ -355,16 +341,6 @@ pub fn add_default_file_remote(dir: &Path, remote_dir: &Path) {
     );
 }
 
-/// A real git repo (`git init`) with an initial commit, so `gat`'s own
-/// repo discovery has something to discover. Unlike [`init_repo`], this
-/// does *not* run `gat init` -- used by tests that call `app::run`/library
-/// APIs directly rather than spawning the `gat` binary. Built on the
-/// shared `test-support` crate's `TestRepo::git_repo_with_initial_commit`
-/// rather than its own raw `git init`/commit sequence.
-pub fn test_repo() -> test_support::TestRepo {
-    test_support::TestRepo::git_repo_with_initial_commit()
-}
-
 /// A home directory whose global `gat.yaml` relocates the cache to
 /// [`Self::cache_location`]. Default child isolation never points at it, so
 /// a child reaches it only through an explicit [`Self::env`] override.
@@ -401,6 +377,63 @@ impl ConflictingHome {
     }
 }
 
+pub fn gp(path: &str) -> gat_core::lexical_path::GatPath {
+    gat_core::lexical_path::GatPath::parse_canonical(path).unwrap()
+}
+
+pub fn layout(root: &Path) -> gat_io::RepositoryLayout {
+    gat_io::RepositoryLayout::at(root.to_path_buf())
+}
+
+pub fn cache_root(repo: &gat_engine::Repository) -> gat_io::CacheRoot {
+    gat_engine::test_support::cache_root(repo)
+}
+
+pub fn cache_path(repo: &gat_engine::Repository) -> PathBuf {
+    cache_root(repo).display_path().to_path_buf()
+}
+
+/// Everything beneath `path`, without include or exclude patterns.
+pub fn scoped_selection(path: &Path) -> gat_core::selection::Selection {
+    gat_core::selection::Selection::from_scope_patterns(
+        gat_core::lexical_path::GatSubpath::normalize(path).unwrap(),
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// Pushes the current state of `selection`, or of the configured selection.
+pub fn push(
+    repo: &gat_engine::Repository,
+    selection: Option<&gat_core::selection::Selection>,
+    remote: Option<&gat_core::name::RemoteName>,
+    progress: &dyn gat_core::progress::ProgressReporter,
+) -> Result<gat_command::PushOutcome, gat_command::PushError> {
+    gat_command::push(
+        repo,
+        gat_command::TransferRequest {
+            selection: selection.cloned().map(Into::into).unwrap_or_default(),
+            remote: remote.cloned(),
+            history: None,
+        },
+        progress,
+    )
+}
+
+/// Configures a new, empty file remote called `name` and returns its
+/// directory. The first remote of a repository becomes its default.
+pub fn file_remote(repo: &gat_engine::Repository, name: &str) -> tempfile::TempDir {
+    let remote = tempfile::tempdir().unwrap();
+    let url = test_support::file_remote_url(remote.path());
+    test_support::remote_add_with_default(repo, name, url).unwrap();
+    remote
+}
+
+/// Whether the file remote at `root` stores the object `oid`.
+pub fn remote_has(root: &Path, oid: &gat_core::oid::Oid) -> bool {
+    root.join(gat_io::object_key_oid(oid)).exists()
+}
+
 /// Counts regular files anywhere beneath `dir`; a missing directory has none.
 pub fn count_files(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -424,24 +457,27 @@ pub fn has_any_file(dir: &Path) -> bool {
     count_files(dir) > 0
 }
 
-/// The object id of the only file `dir`'s `gat.lock` tracks.
+/// The only object id `dir`'s `gat.lock` tracks, at one or several paths.
 pub fn only_tracked_oid(dir: &Path) -> gat_core::oid::Oid {
-    let entries =
-        gat_io::LockStore::load_repository(&gat_io::RepositoryLayout::at(dir.to_path_buf()))
-            .expect("loading gat.lock")
-            .entries;
-    assert_eq!(entries.len(), 1, "expected exactly one tracked file");
-    entries[0].oid
+    let entries = gat_io::LockStore::load_repository(&layout(dir))
+        .expect("loading gat.lock")
+        .entries;
+    let oid = entries.first().expect("no tracked file").oid;
+    assert!(
+        entries.iter().all(|entry| entry.oid == oid),
+        "expected exactly one tracked object"
+    );
+    oid
 }
 
-/// The repo-local cache path of the only file `dir` tracks.
+/// The repo-local cache path of the only object `dir` tracks.
 pub fn only_cached_object_path(dir: &Path) -> PathBuf {
-    gat_io::RepositoryLayout::at(dir.to_path_buf())
+    layout(dir)
         .resolve_cache_root(None)
         .object_path_for_test(&only_tracked_oid(dir))
 }
 
-/// Overwrites the cached object of the only file `dir` tracks with bytes
+/// Overwrites the only object `dir` tracks in its cache with bytes
 /// that no longer match its content address, returning the object's path.
 pub fn corrupt_only_cached_object(dir: &Path) -> PathBuf {
     let path = only_cached_object_path(dir);
@@ -479,87 +515,44 @@ const FORBIDDEN_LOW_LEVEL_VOCABULARY: &[&str] = &[
     "panicked at",
 ];
 
-/// Strips ANSI SGR/cursor escape sequences (`\x1b[...<letter>`) from `s`,
-/// for *semantic* substring comparisons that shouldn't care whether a
-/// word is colored/bold. Adversarial leak checks should also inspect the
-/// untouched raw bytes separately (terminal injection can hide inside
-/// the escape sequences themselves), which is why this is a separate
-/// helper rather than baked silently into the assertion below.
-pub fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' && chars.peek() == Some(&'[') {
-            chars.next(); // consume '['
-            for next in chars.by_ref() {
-                if next.is_ascii_alphabetic() {
-                    break;
-                }
-            }
-            continue;
+/// Asserts that neither stream of `out` contains any of `needles`, described
+/// by `what`. Escape sequences are stripped first, so that styling cannot
+/// split a forbidden substring; tests of raw terminal injection must inspect
+/// the bytes themselves.
+fn assert_streams_lack<'a>(
+    out: &Output,
+    what: &str,
+    needles: impl IntoIterator<Item = &'a str> + Clone,
+) {
+    for (stream, bytes) in [("stdout", &out.stdout), ("stderr", &out.stderr)] {
+        let text = String::from_utf8_lossy(bytes);
+        let plain = anstream::adapter::strip_str(&text).to_string();
+        for needle in needles.clone() {
+            assert!(
+                !plain.contains(needle),
+                "{stream} must never contain {what} {needle:?}\nstdout:\n{}\nstderr:\n{}",
+                stdout(out),
+                stderr(out)
+            );
         }
-        out.push(c);
     }
-    out
 }
 
-/// Asserts that neither `stdout` nor `stderr` of `out` contain any of
-/// `secrets` verbatim (e.g. a configured credential, URL password, API
-/// token, or query-string value) -- checked independently from
-/// [`assert_no_low_level_error_leak`]'s low-level vocabulary list, since
-/// a secret leak is a distinct, higher-severity failure mode from an
-/// implementation-detail leak and callers should be able to assert one
-/// without the other. Compares against ANSI-stripped text.
+/// Asserts that neither stream contains any of `secrets` verbatim, such as a
+/// configured credential, URL password, API token, or query-string value.
+/// Kept apart from [`assert_no_low_level_error_leak`]: a secret leak is a
+/// distinct, higher-severity failure.
 pub fn assert_no_secret_leak(out: &Output, secrets: &[&str]) {
-    let raw_stdout = stdout(out);
-    let raw_stderr = stderr(out);
-    let clean_stdout = strip_ansi(&raw_stdout);
-    let clean_stderr = strip_ansi(&raw_stderr);
-
-    for secret in secrets {
-        assert!(
-            !clean_stdout.contains(secret),
-            "stdout must never contain the configured secret {secret:?}\nstdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
-        );
-        assert!(
-            !clean_stderr.contains(secret),
-            "stderr must never contain the configured secret {secret:?}\nstdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
-        );
-    }
+    assert_streams_lack(out, "the configured secret", secrets.iter().copied());
 }
 
-/// Asserts that neither `stdout` nor `stderr` of `out` contain any
-/// baseline forbidden low-level/implementation vocabulary
-/// ([`FORBIDDEN_LOW_LEVEL_VOCABULARY`]) or any of `extra_sentinels`
-/// (test-specific unique markers, e.g. a distinctive injected
-/// `std::io::Error` message, that must never surface verbatim to the
-/// user). Comparisons are done on ANSI-stripped text (so colored output
-/// doesn't split a forbidden substring across an escape sequence), but
-/// this only covers semantic leakage -- callers exercising raw
-/// terminal-injection concerns should additionally inspect
-/// `out.stdout`/`out.stderr` byte-for-byte themselves.
-///
-/// Panics with the full stdout/stderr (undecorated) on any match, so a
-/// failure is immediately actionable without needing to reproduce it.
+/// Asserts that neither stream contains implementation vocabulary
+/// ([`FORBIDDEN_LOW_LEVEL_VOCABULARY`]) or any of `extra_sentinels`: unique
+/// markers a test injected, such as a distinctive `std::io::Error` message,
+/// that must never surface verbatim.
 pub fn assert_no_low_level_error_leak(out: &Output, extra_sentinels: &[&str]) {
-    let raw_stdout = stdout(out);
-    let raw_stderr = stderr(out);
-    let clean_stdout = strip_ansi(&raw_stdout);
-    let clean_stderr = strip_ansi(&raw_stderr);
-
-    let mut needles: Vec<&str> = FORBIDDEN_LOW_LEVEL_VOCABULARY.to_vec();
-    needles.extend_from_slice(extra_sentinels);
-
-    for needle in needles {
-        assert!(
-            !clean_stdout.contains(needle),
-            "stdout must never contain low-level/sentinel text {needle:?}\nstdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
-        );
-        assert!(
-            !clean_stderr.contains(needle),
-            "stderr must never contain low-level/sentinel text {needle:?}\nstdout:\n{raw_stdout}\nstderr:\n{raw_stderr}"
-        );
-    }
+    let forbidden = FORBIDDEN_LOW_LEVEL_VOCABULARY.iter().chain(extra_sentinels);
+    assert_streams_lack(out, "low-level/sentinel text", forbidden.copied());
 }
 
 /// A repository for walk-versus-transfer failure precedence: `good` is a

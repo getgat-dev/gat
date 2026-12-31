@@ -3,7 +3,7 @@
 mod common;
 
 use ::test_support::add;
-use common::RecordingProgress;
+use common::{RecordingProgress, cache_root, file_remote, layout, only_tracked_oid};
 use gat_command::{SyncChanges, SyncError, SyncRequest};
 use gat_core::config::{Config, ConfigScope, MaterializationMode};
 use gat_core::lock::{Lock, LockShardLevels};
@@ -13,18 +13,9 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::Repository as Repo;
-use gat_io::CacheRoot;
 use std::path::{Path, PathBuf};
-use test_support::{git_repo_with_initial_commit as test_repo, remote_add_with_default};
+use test_support::git_repo_with_initial_commit as test_repo;
 use test_support_git::{commit_all, run_git};
-
-fn layout(root: &Path) -> gat_io::RepositoryLayout {
-    gat_io::RepositoryLayout::at(root.to_path_buf())
-}
-
-fn cache_root(repo: &Repo) -> CacheRoot {
-    gat_engine::test_support::cache_root(repo)
-}
 
 fn request() -> SyncRequest {
     SyncRequest {
@@ -195,13 +186,7 @@ fn repair_then_rematerialize_reuses_one_snapshot_and_rematerializes_once() {
     )
     .unwrap();
     commit_all(tmp.path(), "add files");
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        test_support_git::file_remote_url(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, &NoopProgress);
 
     let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -325,19 +310,10 @@ fn hook_fetch_sync_and_repair_share_one_operation() {
     )
     .unwrap();
     commit_all(tmp.path(), "add files");
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        test_support_git::file_remote_url(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, &NoopProgress);
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     let root = cache_root(&repo);
     let object = root.object_path_for_test(&oid);
     root.make_object_writable_for_test(&oid).unwrap();
@@ -714,13 +690,7 @@ fn checkout_needing_one_uncached_object(
         ..Default::default()
     })
     .unwrap();
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        repo,
-        "origin",
-        test_support_git::file_remote_url(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(repo, "origin");
     std::fs::write(dir.join("tracked.bin"), b"old").unwrap();
     std::fs::write(dir.join("clean.bin"), b"clean").unwrap();
     add(
@@ -763,13 +733,7 @@ fn fetch_retries_the_uncached_path_after_a_partial_rebuild() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        test_support_git::file_remote_url(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     let file = tmp.path().join("b");
     std::fs::write(tmp.path().join("a"), b"one").unwrap();
     std::fs::write(&file, b"two").unwrap();
@@ -1138,13 +1102,7 @@ fn a_late_conflict_does_not_count_twice_when_forced_to_fetch() {
             ..Default::default()
         })
         .unwrap();
-        let remote = tempfile::tempdir().unwrap();
-        remote_add_with_default(
-            &repo,
-            "origin",
-            test_support_git::file_remote_url(remote.path()),
-        )
-        .unwrap();
+        let _remote = file_remote(&repo, "origin");
         let edited = tmp.path().join("a");
         let missing = tmp.path().join("b");
         std::fs::write(&edited, b"old").unwrap();
@@ -2006,13 +1964,7 @@ fn checkout_needing_repair(dir: &Path, repo: &Repo) -> tempfile::TempDir {
         ..Default::default()
     })
     .unwrap();
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        repo,
-        "origin",
-        test_support_git::file_remote_url(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(repo, "origin");
     std::fs::write(dir.join("a.bin"), b"original").unwrap();
     add(repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(dir, "track a.bin");

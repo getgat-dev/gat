@@ -9,14 +9,13 @@
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{assert_ok, commit_all, count_files, gat, gat_with_env, git, git_with_env};
+use common::{assert_ok, commit_all, count_files, gat, gat_with_env, git, git_with_env, init_repo};
 
 /// A repo with gat initialized (hooks installed) and one committed,
 /// gat-tracked file on `main`.
-fn setup() -> tempfile::TempDir {
-    let tmp = test_support_git::empty_git_repo();
+fn setup() -> test_support::TestRepo {
+    let tmp = init_repo();
     let dir = tmp.path();
-    assert_ok(&gat(dir, &["init"]), "gat init");
     std::fs::write(dir.join("big.bin"), b"main content").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
     commit_all(dir, "initial");
@@ -25,7 +24,8 @@ fn setup() -> tempfile::TempDir {
 
 #[test]
 fn init_installs_hooks_that_are_executable() {
-    let tmp = setup();
+    let tmp = test_support_git::empty_git_repo();
+    assert_ok(&gat(tmp.path(), &["init"]), "gat init");
     let hook = tmp.path().join(".git/hooks/post-checkout");
     assert!(hook.exists());
     let contents = std::fs::read_to_string(&hook).unwrap();

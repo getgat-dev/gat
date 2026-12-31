@@ -2,12 +2,11 @@
 //! layer between argument parsing and command implementations. Unlike
 //! `tests/cli_integration.rs` (which spawns the compiled `gat` binary and
 //! checks streams/exit codes) these tests call `app::run` directly with a
-//! parsed [`Cli`] and an explicit [`Context`], so they can assert on the
+//! parsed [`gat::cli::Cli`] and an explicit [`Context`], so they can assert on the
 //! structured [`Outcome`] itself -- dispatch/policy behavior independent
 //! of terminal rendering -- without paying for a process spawn.
 
 use gat::app::{self, Context};
-use gat::cli::Cli;
 use gat_command::{
     ConfigChange, ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome,
     RemoteOutcome, RouteOutcome, StatusOutcome,
@@ -19,13 +18,7 @@ use gat_engine::Repository as Repo;
 #[path = "common/mod.rs"]
 mod common;
 use common::{commit_all, test_repo};
-
-/// Delegates to the shared `test-support` crate's `parse_cli`, so this
-/// file doesn't keep its own duplicate of the fixed `"gat"` argv[0]
-/// prepending logic.
-fn parse(args: &[&str]) -> Cli {
-    test_support::parse_cli(args)
-}
+use test_support::parse_cli as parse;
 
 fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
     let paths = paths
