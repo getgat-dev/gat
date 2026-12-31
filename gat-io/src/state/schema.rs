@@ -285,9 +285,9 @@ impl BulkImport {
             .exists([])?)
     }
 
-    /// For edits too many to collect, rebuilding the content index pays
-    /// off at roughly one change per sixteen unchanged paths. Skip it
-    /// if scanning retired rows alone would exceed the changed set.
+    /// Rebuilding the content index pays off at roughly one change per
+    /// sixteen unchanged paths, once there are enough changes to matter.
+    /// Skip it if scanning retired rows alone would exceed the changed set.
     pub(super) fn should_rebuild(
         tx: &rusqlite::Transaction<'_>,
         changed: usize,

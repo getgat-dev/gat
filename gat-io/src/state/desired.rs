@@ -23,6 +23,9 @@ const PUBLISH_ROW_BUDGET: usize = 1 << 18;
 /// The largest add into an empty ledger that keeps the indexes in place.
 pub(super) const BULK_ADD_ROWS: usize = 7_500;
 
+/// The largest refresh that never considers rebuilding the indexes.
+const INDEXED_CHANGES: usize = 10_000;
+
 impl DesiredStateWrite<'_> {
     /// Publish the rows staged in this transaction and record the resulting
     /// files. Only the touched shards of a lock already in its configured
@@ -384,20 +387,23 @@ pub(super) enum RefreshRows<'a> {
     Shard(ChangedShard<'a>),
 }
 
-/// Collect a bounded number of edits while finding retired paths. Above it, replay the original rows instead of keeping a second copy.
-#[derive(Default)]
+/// What the previous rows say about the incoming rows that sort up to the
+/// last of them.
 struct DesiredDelta<'a> {
     stale: Vec<GatPath>,
-    edits: Vec<ShardRow<'a>>,
+    /// `None` above [`Self::LIMIT`], which bounds this second list. The
+    /// source rows are replayed instead.
+    edits: Option<Vec<ShardRow<'a>>>,
     unchanged: usize,
 }
 
 impl<'a> DesiredDelta<'a> {
-    const LIMIT: usize = 10_000;
+    const LIMIT: usize = 1 << 16;
 
     fn record(&mut self, edit: ShardRow<'a>) {
-        if self.edits.len() < Self::LIMIT {
-            self.edits.push(edit);
+        self.edits.take_if(|edits| edits.len() == Self::LIMIT);
+        if let Some(edits) = &mut self.edits {
+            edits.push(edit);
         }
     }
 
@@ -405,7 +411,11 @@ impl<'a> DesiredDelta<'a> {
         mut previous: rusqlite::Rows<'_>,
         incoming: &mut std::iter::Peekable<impl Iterator<Item = ShardRow<'a>>>,
     ) -> Result<Self> {
-        let mut delta = Self::default();
+        let mut delta = Self {
+            stale: Vec::new(),
+            edits: Some(Vec::new()),
+            unchanged: 0,
+        };
         while let Some(row) = previous
             .next()
             .state_context("reading prior desired rows")?
@@ -498,24 +508,25 @@ impl RefreshRows<'_> {
         let mut incoming = self.ordered().peekable();
         let delta = self.compare(tx, &mut incoming)?;
         let changes = count - delta.unchanged + delta.stale.len();
-        if changes <= DesiredDelta::LIMIT {
+        let rebuild = complete
+            && changes > INDEXED_CHANGES
+            && BulkImport::should_rebuild(tx, changes, delta.unchanged)?;
+        let DesiredDelta { stale, edits, .. } = delta;
+        if rebuild {
+            drop((edits, incoming));
+            return BulkImport::Merge.run(tx, multiple, || {
+                clear_desired_exact_tx(tx, &stale)?;
+                self.import(tx)
+            });
+        }
+        clear_desired_exact_tx(tx, &stale)?;
+        if let Some(edits) = edits {
             // The comparison ends at the last existing path. The rest of
             // the ordered input contains only new paths.
-            clear_desired_exact_tx(tx, &delta.stale)?;
-            return upsert_rows(tx, delta.edits.into_iter().chain(incoming));
+            return upsert_rows(tx, edits.into_iter().chain(incoming));
         }
         drop(incoming);
-        let stale = delta.stale;
-        let rebuild = complete && BulkImport::should_rebuild(tx, changes, delta.unchanged)?;
-        let update = || {
-            clear_desired_exact_tx(tx, &stale)?;
-            self.import(tx)
-        };
-        if rebuild {
-            BulkImport::Merge.run(tx, multiple, update)
-        } else {
-            update()
-        }
+        self.import(tx)
     }
 }
 
@@ -788,7 +799,7 @@ mod tests {
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
         let flat = LockShardId::flat();
-        let count = u32::try_from(DesiredDelta::LIMIT).unwrap() + 1;
+        let count = u32::try_from(INDEXED_CHANGES).unwrap() + 1;
         let rows = |byte| {
             (0..count)
                 .map(|index| Entry {
@@ -846,6 +857,41 @@ mod tests {
             store.load_all().unwrap(),
             store.load_desired_as_lock().unwrap()
         );
+    }
+
+    #[test]
+    fn a_refresh_applies_every_edit_whether_or_not_it_can_collect_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let shard = LockShardId::parse_canonical("gat.lock/01.tsv").unwrap();
+        let entry = |path: &str, byte| Entry {
+            path: GatPath::parse_canonical(path).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([byte; 32]),
+        };
+        let tx = store.conn.transaction().unwrap();
+        apply_shard_entries_tx(&tx, shard, &[entry("a", 1), entry("z", 1)]).unwrap();
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_unchanged BEFORE INSERT ON state
+             WHEN NEW.path IN ('a', 'z')
+             BEGIN SELECT RAISE(ABORT, 'unexpected resubmission'); END;",
+        )
+        .unwrap();
+        // Every edit sorts before the last existing row, so none of them is
+        // left for the appended rest of the input.
+        let rows = |edits: usize, byte| {
+            std::iter::once(entry("a", 1))
+                .chain((0..edits).map(|index| entry(&format!("m/{index:06}"), byte)))
+                .chain(std::iter::once(entry("z", 1)))
+                .collect::<Vec<_>>()
+        };
+        let collected = rows(DesiredDelta::LIMIT, 2);
+        apply_shard_entries_tx(&tx, shard, &collected).unwrap();
+        tx.execute_batch("DROP TRIGGER reject_unchanged").unwrap();
+        let replayed = rows(DesiredDelta::LIMIT + 1, 3);
+        apply_shard_entries_tx(&tx, shard, &replayed).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap().entries, replayed);
     }
 
     #[test]
@@ -987,7 +1033,10 @@ mod tests {
             let source = refresh_rows(shard, &rows);
             let delta = source.compare(&tx, &mut incoming).unwrap();
             assert_eq!(delta.stale, ["a", "c"]);
-            assert_eq!(delta.edits, [(shard, "0", oid), (shard, "a-", oid)]);
+            assert_eq!(
+                delta.edits.unwrap(),
+                [(shard, "0", oid), (shard, "a-", oid)]
+            );
             assert_eq!(delta.unchanged, 3);
         }
     }
