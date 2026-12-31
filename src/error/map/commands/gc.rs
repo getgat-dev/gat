@@ -113,9 +113,9 @@ impl From<GcError> for Failure {
                     )
                     .with_detail(confirmed_deletions(confirmed))
                     .with_detail(if unconfirmed_batch {
-                        "Additional deletions may have completed in an unconfirmed batch."
+                        "Additional deletions may have completed without confirmation."
                     } else {
-                        "Gat stopped at the first failed deletion. Later objects were left untouched."
+                        "No other objects were deleted."
                     }),
                 };
                 Self::new(match failure.remote() {
@@ -265,7 +265,7 @@ mod tests {
                 unconfirmed_batch
             );
             assert_eq!(
-                detail.contains("Later objects were left untouched"),
+                detail.contains("No other objects were deleted"),
                 !unconfirmed_batch
             );
             assert!(!detail.contains("SENTINEL_SECRET"));

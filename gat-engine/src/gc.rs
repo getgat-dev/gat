@@ -8,6 +8,8 @@ use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
 use gat_core::git_location::GitLocationSpec;
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
 use gat_core::lock::validated::ValidatedLockFile;
@@ -39,8 +41,9 @@ pub enum GcFailureKind {
     /// deleted.
     CacheLock(FilesystemFailureKind),
     RemoteListing(RemoteErrorClass),
-    /// File deletion stops at the first failed unlink. A failed native
-    /// storage batch can have performed additional, unconfirmed deletions.
+    /// Deletion stops after the first failed batch. The batches already
+    /// running finish first and are counted. A failed native storage batch can
+    /// have performed additional, unconfirmed deletions.
     RemoteSweep {
         confirmed: usize,
         unconfirmed_batch: bool,
@@ -771,50 +774,149 @@ fn delete_abandoned_uploads(
     })
 }
 
-/// Delete candidates from a completed inventory one backend batch at a time.
+/// Deletion batches in flight at once, to overlap their round trips.
+const DELETE_CONCURRENCY: usize = 8;
+
+/// What one finished deletion batch is known to have done.
+struct FinishedBatch {
+    confirmed: usize,
+    failure: Option<BatchFailure>,
+}
+
+enum BatchFailure {
+    /// The batch deleted only the objects it confirmed.
+    Remote(gat_io::RemoteError),
+    /// The batch may have deleted objects it could not confirm.
+    Unconfirmed(gat_io::RemoteError),
+    Worker(crate::remote_executor::LocalTransferError),
+}
+
+impl BatchFailure {
+    /// The batch never started.
+    const fn is_cancellation(&self) -> bool {
+        matches!(
+            self,
+            Self::Worker(crate::remote_executor::LocalTransferError::Cancelled)
+        )
+    }
+
+    const fn is_unconfirmed(&self) -> bool {
+        match self {
+            Self::Remote(_) => false,
+            Self::Unconfirmed(_) => true,
+            Self::Worker(_) => !self.is_cancellation(),
+        }
+    }
+
+    fn into_error(self, confirmed: usize, unconfirmed_batch: bool) -> GcError {
+        match self {
+            Self::Remote(source) | Self::Unconfirmed(source) => {
+                sweep_failure(source, confirmed, unconfirmed_batch)
+            }
+            Self::Worker(source) => sweep_task_failure(source, confirmed, unconfirmed_batch),
+        }
+    }
+}
+
+/// Run the batches that `admit` yields and count the confirmed deletions. The
+/// first failure admits no further batch, but every started one finishes and
+/// counts.
+async fn run_delete_batches<B: Future<Output = FinishedBatch>>(
+    mut admit: impl FnMut() -> Option<B>,
+    progress: &ProgressHandle,
+) -> Result<usize> {
+    let mut active = FuturesUnordered::new();
+    let mut confirmed = 0;
+    let mut unconfirmed_batch = false;
+    let mut first_failure: Option<BatchFailure> = None;
+    loop {
+        while first_failure.is_none()
+            && active.len() < DELETE_CONCURRENCY
+            && let Some(batch) = admit()
+        {
+            active.push(batch);
+        }
+        let Some(finished) = active.next().await else {
+            break;
+        };
+        confirmed += finished.confirmed;
+        progress.inc(finished.confirmed as u64);
+        if let Some(failure) = finished.failure {
+            unconfirmed_batch |= failure.is_unconfirmed();
+            // A cancellation must not hide what went wrong in another batch.
+            if first_failure
+                .as_ref()
+                .is_none_or(BatchFailure::is_cancellation)
+            {
+                first_failure = Some(failure);
+            }
+        }
+    }
+    first_failure.map_or(Ok(confirmed), |failure| {
+        Err(failure.into_error(confirmed, unconfirmed_batch))
+    })
+}
+
+/// Delete candidates from a completed inventory in bounded backend batches.
 fn delete_remote_candidates(
     remote: &gat_io::RemoteClient,
     executor: &crate::remote_executor::RemoteExecutor,
     candidates: impl IntoIterator<Item = Oid, IntoIter: ExactSizeIterator>,
     progress: &ProgressHandle,
 ) -> Result<usize> {
-    let mut candidates = candidates.into_iter();
-    if candidates.len() == 0 {
+    // Batches on this thread take turns drawing their objects.
+    let candidates = std::cell::RefCell::new(candidates.into_iter());
+    let remaining = || candidates.borrow().len() != 0;
+    if !remaining() {
         return Ok(0);
     }
     progress.set_activity(ProgressActivity::DeletingRemoteObjects);
-    let file_gc = remote.file_gc();
-    tokio::runtime::Handle::current().block_on(async {
-        let mut confirmed = 0;
-        while candidates.len() != 0 {
-            // Finish any started batch, then stop before admitting another.
-            if executor.is_cancelled() {
-                return Err(GcError::RemoteSweepCancelled { confirmed });
+    let admitting = || remaining() && !executor.is_cancelled();
+    let runtime = tokio::runtime::Handle::current();
+    let confirmed = if let Some(file_gc) = remote.file_gc() {
+        let admit = || {
+            if !admitting() {
+                return None;
             }
-            if let Some(file_gc) = &file_gc {
-                let prepared = file_gc
-                    .prepare_delete_batch(&mut candidates)
-                    .expect("a candidate remains");
-                let outcome = executor
-                    .local_transfer(move || prepared.delete())
-                    .await
-                    .map_err(|error| sweep_task_failure(error, confirmed, true))?;
-                confirmed += outcome.confirmed;
-                progress.inc(outcome.confirmed as u64);
-                if let Some(source) = outcome.error {
-                    return Err(sweep_failure(source, confirmed, false));
+            let batch = file_gc.prepare_delete_batch(&mut *candidates.borrow_mut())?;
+            Some(async move {
+                match executor.local_transfer(move || batch.delete()).await {
+                    Ok(outcome) => FinishedBatch {
+                        confirmed: outcome.confirmed,
+                        failure: outcome.error.map(BatchFailure::Remote),
+                    },
+                    Err(error) => FinishedBatch {
+                        confirmed: 0,
+                        failure: Some(BatchFailure::Worker(error)),
+                    },
                 }
-            } else {
-                let count = remote
-                    .delete_batch(&mut candidates)
-                    .await
-                    .map_err(|source| sweep_failure(source, confirmed, true))?;
-                confirmed += count;
-                progress.inc(count as u64);
-            }
-        }
-        Ok(confirmed)
-    })
+            })
+        };
+        runtime.block_on(run_delete_batches(admit, progress))?
+    } else {
+        // A batch draws its objects once it runs, so the last ones admitted
+        // can find none left.
+        let admit = || {
+            admitting().then_some(async {
+                let mut oids = std::iter::from_fn(|| candidates.borrow_mut().next());
+                match remote.delete_batch(&mut oids).await {
+                    Ok(confirmed) => FinishedBatch {
+                        confirmed,
+                        failure: None,
+                    },
+                    Err(source) => FinishedBatch {
+                        confirmed: 0,
+                        failure: Some(BatchFailure::Unconfirmed(source)),
+                    },
+                }
+            })
+        };
+        runtime.block_on(run_delete_batches(admit, progress))?
+    };
+    if remaining() {
+        return Err(GcError::RemoteSweepCancelled { confirmed });
+    }
+    Ok(confirmed)
 }
 
 impl Repository {
@@ -1099,21 +1201,16 @@ mod tests {
     }
 
     #[test]
-    fn cancellation_after_first_file_batch_stops_before_the_next_batch() {
+    fn cancellation_counts_the_running_file_batches_and_starts_no_other() {
         struct CancelAfterConfirmation {
             cancellation: crate::TransferCancellation,
-            candidates_read: AtomicUsize,
             confirmed: AtomicUsize,
         }
 
         impl gat_core::progress::ActivityBackend for CancelAfterConfirmation {
             fn inc(&self, count: u64) {
-                let read = self.candidates_read.load(Ordering::Relaxed);
-                assert_eq!(
-                    read as u64, count,
-                    "only the first native batch was consumed"
-                );
-                self.confirmed.fetch_add(read, Ordering::Relaxed);
+                self.confirmed
+                    .fetch_add(usize::try_from(count).unwrap(), Ordering::Relaxed);
                 self.cancellation.cancel();
             }
             fn set_activity(&self, _: &ProgressActivity) {}
@@ -1124,7 +1221,8 @@ mod tests {
         let _entered = runtime.enter();
         let (root, handles) =
             crate::remote_session::test_support::open_handles_on_current_runtime(&["remote"]);
-        let last = root.path().join(gat_io::object_key_oid(&oid(256)));
+        let running = 128 * DELETE_CONCURRENCY as u64;
+        let last = root.path().join(gat_io::object_key_oid(&oid(running)));
         std::fs::create_dir_all(last.parent().unwrap()).unwrap();
         std::fs::write(&last, b"preserve").unwrap();
         let executor = crate::remote_executor::RemoteExecutor::new(
@@ -1132,24 +1230,19 @@ mod tests {
         );
         let backend = Arc::new(CancelAfterConfirmation {
             cancellation: executor.cancellation(),
-            candidates_read: AtomicUsize::new(0),
             confirmed: AtomicUsize::new(0),
         });
         let task = gat_core::progress::ProgressTask::from_backend(backend.clone());
-        let candidates = (0..257_u16)
-            .map(|index| oid(u64::from(index)))
-            .inspect(|_| {
-                backend.candidates_read.fetch_add(1, Ordering::Relaxed);
-            });
+        let candidates: Vec<_> = (0..=running).map(oid).collect();
         let result =
             delete_remote_candidates(handles[0].client(), &executor, candidates, &task.handle());
-        assert!(matches!(
-            result,
-            Err(GcError::RemoteSweepCancelled { confirmed: 128 })
-        ));
-        assert_eq!(executor.local_submissions(), 1);
-        assert_eq!(backend.confirmed.load(Ordering::Relaxed), 128);
-        assert_eq!(backend.candidates_read.load(Ordering::Relaxed), 128);
+        let Err(GcError::RemoteSweepCancelled { confirmed }) = result else {
+            panic!("expected a cancelled sweep, got {result:?}");
+        };
+        // A queued batch can still be discarded, but never a started one.
+        assert!(confirmed >= 128 && confirmed.is_multiple_of(128));
+        assert_eq!(backend.confirmed.load(Ordering::Relaxed), confirmed);
+        assert!(executor.local_submissions() <= DELETE_CONCURRENCY);
         assert_eq!(std::fs::read(last).unwrap(), b"preserve");
     }
 
@@ -1279,6 +1372,84 @@ mod tests {
         assert!(!remote.exists(&gat_io::object_key_oid(&oid(1))).unwrap());
         assert!(remote.exists(&child).unwrap());
         assert!(remote.exists(&gat_io::object_key_oid(&oid(3))).unwrap());
+    }
+
+    /// Runs one batch per outcome. The first batch finishes before the others.
+    fn run_batches(outcomes: Vec<FinishedBatch>) -> (Result<usize>, usize, usize) {
+        let progress = Arc::new(DeletionProgress(AtomicUsize::new(0)));
+        let task = gat_core::progress::ProgressTask::from_backend(progress.clone());
+        let active = std::cell::Cell::new(0);
+        let mut outcomes = outcomes.into_iter().enumerate();
+        let admit = || {
+            let (index, outcome) = outcomes.next()?;
+            active.set(active.get() + 1);
+            assert!(active.get() <= DELETE_CONCURRENCY);
+            let active = &active;
+            Some(async move {
+                if index != 0 {
+                    tokio::task::yield_now().await;
+                }
+                active.set(active.get() - 1);
+                outcome
+            })
+        };
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let result = runtime.block_on(run_delete_batches(admit, &task.handle()));
+        assert_eq!(active.get(), 0, "a started batch was abandoned");
+        (result, progress.0.load(Ordering::Relaxed), outcomes.len())
+    }
+
+    const fn finished(confirmed: usize, failure: Option<BatchFailure>) -> FinishedBatch {
+        FinishedBatch { confirmed, failure }
+    }
+
+    #[test]
+    fn deletion_batches_refill_until_the_candidates_run_out() {
+        let batches = 3 * DELETE_CONCURRENCY;
+        let outcomes = (0..batches).map(|_| finished(10, None)).collect();
+        let (result, progress, unstarted) = run_batches(outcomes);
+        assert_eq!(result.unwrap(), 10 * batches);
+        assert_eq!((progress, unstarted), (10 * batches, 0));
+    }
+
+    #[test]
+    fn a_failed_batch_stops_admission_and_counts_the_batches_still_running() {
+        use crate::remote_executor::LocalTransferError::Cancelled;
+        use gat_io::RemoteError::MissingFileRoot;
+
+        for (first, second, unconfirmed_batch) in [
+            (BatchFailure::Remote(MissingFileRoot), None, false),
+            (BatchFailure::Unconfirmed(MissingFileRoot), None, true),
+            (
+                BatchFailure::Remote(MissingFileRoot),
+                Some(BatchFailure::Unconfirmed(MissingFileRoot)),
+                true,
+            ),
+            (
+                BatchFailure::Worker(Cancelled),
+                Some(BatchFailure::Remote(MissingFileRoot)),
+                false,
+            ),
+        ] {
+            let outcomes = [finished(3, Some(first)), finished(4, second)]
+                .into_iter()
+                .chain((0..DELETE_CONCURRENCY).map(|_| finished(10, None)))
+                .collect();
+            let (result, progress, unstarted) = run_batches(outcomes);
+            let confirmed = 7 + 10 * (DELETE_CONCURRENCY - 2);
+            let Err(GcError::Failure(failure)) = result else {
+                panic!("expected a failed sweep, got {result:?}");
+            };
+            assert_eq!(
+                failure.kind(),
+                GcFailureKind::RemoteSweep {
+                    confirmed,
+                    unconfirmed_batch,
+                    class: RemoteErrorClass::Unavailable,
+                }
+            );
+            assert_eq!((progress, unstarted), (confirmed, 2));
+        }
     }
 
     #[test]
