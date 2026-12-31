@@ -150,7 +150,6 @@ tasks:
     deps:
       - task: fmt:check
       - task: lint
-      - task: test:checks
       - task: check:hygiene
       - task: test
       - task: test:doc

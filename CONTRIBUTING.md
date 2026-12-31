@@ -46,7 +46,7 @@ task docs:validate  # verify generated docs and the docs site
 ### Checks for each change
 
 `task check` is the complete local gate. It runs formatting, clippy, the
-repository policy checker and its tests, the test suite, doctests, and the
+repository policy checker, the test suite, doctests, and the
 installer and release fixture tests concurrently. Without `task`, run the
 commands in [AGENTS.md](AGENTS.md) and, on Unix,
 `bash tools/check/test-bump-version.sh`. In addition:

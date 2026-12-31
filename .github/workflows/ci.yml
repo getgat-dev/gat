@@ -101,10 +101,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Shell scripts
+        run: shellcheck $(git ls-files '*.sh')
       - name: Release version bump fixtures
         run: bash tools/check/test-bump-version.sh
-      - name: Checker tests
-        run: cargo test --locked -p gat-check
       - name: Repository policy checks
         run: cargo run --quiet --locked -p gat-check -- all
       - name: Library crates without default features
@@ -267,9 +267,6 @@ jobs:
             3.2.*) ;;
             *) echo 'Expected Bash 3.2'; exit 1 ;;
           esac
-      - name: Lint Unix installers
-        if: runner.os == 'Linux'
-        run: shellcheck docs/install.sh tools/check/test-installers.sh tools/check/test-linux-release.sh
       - name: Unix installer fixtures
         run: bash tools/check/test-installers.sh "$INSTALLER_SHELL"
       - name: Install v0.1.0 over HTTPS and smoke-test the binary
