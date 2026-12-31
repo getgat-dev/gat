@@ -437,7 +437,7 @@ fn leaf(path: &Path) -> &str {
 pub(super) enum LinkChange<'a> {
     Removed,
     Renamed(&'a Path),
-    Published(Option<&'a fs::Metadata>),
+    Published(&'a fs::Metadata),
 }
 
 /// Path order interleaves files with entire child subtrees. Keep the
@@ -499,8 +499,8 @@ impl WorktreeCheckout<'_> {
         }
     }
 
-    /// Patch only an unambiguous name in the original directory. A missing
-    /// post-write observation or uncertain spelling forces a fresh listing.
+    /// Patch only an unambiguous name in the original directory. An uncertain
+    /// spelling forces a fresh listing.
     pub(super) fn update_link(&self, old: &Path, change: LinkChange<'_>) {
         use std::os::unix::fs::MetadataExt;
         let mut listings = self.links.borrow_mut();
@@ -526,8 +526,8 @@ impl WorktreeCheckout<'_> {
                 (LinkChange::Renamed(new), Some(index)) => {
                     leaf(new).clone_into(&mut names[index].1);
                 }
-                (LinkChange::Published(Some(meta)), Some(index)) => names[index].0 = meta.ino(),
-                (LinkChange::Published(Some(meta)), None) if names.is_empty() => {
+                (LinkChange::Published(meta), Some(index)) => names[index].0 = meta.ino(),
+                (LinkChange::Published(meta), None) if names.is_empty() => {
                     names.push((meta.ino(), name.to_owned()));
                 }
                 _ => {

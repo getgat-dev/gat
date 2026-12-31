@@ -566,12 +566,9 @@ pub enum WorktreeMutationError {
     },
 }
 
-/// Build privately beside the destination, then check the authorization
-/// against the current leaf immediately before publication.
-/// Failed strategies can clean up only staged files, never existing user data.
-/// A non-directory ancestor is reported as an obstruction before anything is
-/// staged; a directory at the destination is detected only when publishing
-/// fails, keeping the common case free of an extra `lstat`.
+/// Build privately beside the destination, then publish. Failed strategies
+/// can clean up only staged files, never existing user data. What obstructs
+/// the destination is reported before the object is copied.
 fn materialize(
     checkout: &WorktreeCheckout<'_>,
     objects_dir: &Path,
@@ -582,42 +579,60 @@ fn materialize(
 ) -> Result<Result<Option<StatProof>, Blocked>, WorktreeMutationError> {
     let root = checkout.root;
     let dest = resolve_worktree_path(root, path)?;
-    let ancestry = check_ancestors(root, path, Access::Mutate)?;
-    if matches!(ancestry, Ancestry::Obstructed(_)) {
-        return Ok(Err(Blocked::Obstruction(Obstruction::Ancestor)));
-    }
     let parent = dest.parent().expect("repository-relative file path");
-    if matches!(ancestry, Ancestry::Missing(_)) {
-        std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
-            operation: "creating parent directory for",
-            path: path.clone(),
-            source,
-        })?;
+    match check_ancestors(root, path, Access::Mutate)? {
+        Ancestry::Obstructed(_) => return Ok(Err(Blocked::Obstruction(Obstruction::Ancestor))),
+        Ancestry::Missing(_) => {
+            std::fs::create_dir_all(parent).map_err(|source| WorktreeMutationError::Io {
+                operation: "creating parent directory for",
+                path: path.clone(),
+                source,
+            })?;
+        }
+        // Validation already saw a file where the guard names one.
+        Ancestry::Directories => {
+            if !guard.is_some_and(WorktreeGuard::observed_file)
+                && entry_kind(&dest, path)? == EntryKind::Directory
+            {
+                return Ok(Err(Blocked::Obstruction(Obstruction::Directory)));
+            }
+        }
     }
     let object = cache::object::cache_path_oid(objects_dir, oid);
     #[cfg(unix)]
     checkout.before_mutation(&dest);
     let staged = stage(parent, &object, strategy, path)?;
-    let publish = match guard {
-        Some(WorktreeGuard(Destination::Vacant)) => {
-            let staged = tempfile::NamedTempFile::from_parts((), staged);
-            crate::atomic::persist_new(staged, &dest).map_err(|failed| failed.error)
-        }
-        Some(guard) if !guard.matches(&dest, objects_dir) => {
-            return Ok(Err(Blocked::Changed));
-        }
-        _ => replace(staged, &dest),
-    };
-    match publish {
-        Ok(()) => {
-            let metadata = std::fs::symlink_metadata(&dest).ok();
+    Ok(
+        publish(staged, objects_dir, &dest, path, guard)?.map(|metadata| {
             #[cfg(unix)]
-            checkout.update_link(&dest, identity::LinkChange::Published(metadata.as_ref()));
-            Ok(Ok(metadata
-                .as_ref()
-                .and_then(crate::file_state::stat_proof_from_metadata)))
+            checkout.update_link(&dest, identity::LinkChange::Published(&metadata));
+            crate::file_state::stat_proof_from_metadata(&metadata)
+        }),
+    )
+}
+
+/// Check the authorization against the current leaf immediately before
+/// moving `staged` there. The returned metadata describes the staged file, so
+/// it never vouches for what another process writes once the file is visible.
+fn publish(
+    staged: Staged,
+    objects_dir: &Path,
+    dest: &Path,
+    path: &GatPath,
+    guard: Option<WorktreeGuard>,
+) -> Result<Result<std::fs::Metadata, Blocked>, WorktreeMutationError> {
+    let Staged { file, metadata } = staged;
+    let published = match guard {
+        Some(WorktreeGuard(Destination::Vacant)) => {
+            let file = tempfile::NamedTempFile::from_parts((), file);
+            crate::atomic::persist_new(file, dest).map_err(|failed| failed.error)
         }
-        Err(_) if std::fs::symlink_metadata(&dest).is_ok_and(|metadata| metadata.is_dir()) => {
+        Some(guard) if !guard.matches(dest, objects_dir) => return Ok(Err(Blocked::Changed)),
+        _ => replace(file, dest),
+    };
+    match published {
+        Ok(()) => Ok(Ok(metadata)),
+        Err(_) if std::fs::symlink_metadata(dest).is_ok_and(|metadata| metadata.is_dir()) => {
             Ok(Err(Blocked::Obstruction(Obstruction::Directory)))
         }
         Err(error) if guard.is_some() && error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -629,6 +644,14 @@ fn materialize(
             source,
         }),
     }
+}
+
+/// An object's representation under a private name beside its destination.
+/// Publication changes neither the metadata a proof uses nor the inode.
+struct Staged {
+    /// Removes the staged entry when dropped.
+    file: tempfile::TempPath,
+    metadata: std::fs::Metadata,
 }
 
 /// Rename `staged` over `dest`. Dropping the guard afterwards removes the
@@ -644,15 +667,14 @@ fn replace(staged: tempfile::TempPath, dest: &Path) -> std::io::Result<()> {
 }
 
 /// Create `object`'s representation under a fresh private name in `parent`.
-/// The returned path removes the staged entry when dropped, so a failure
-/// never leaves it behind. Strategies create their name exclusively: a name
-/// that is already taken is left untouched and another one is tried.
+/// Strategies create their name exclusively: a name that is already taken is
+/// left untouched and another one is tried.
 fn stage(
     parent: &Path,
     object: &Path,
     strategy: &MaterializationStrategy,
     path: &GatPath,
-) -> Result<tempfile::TempPath, WorktreeMutationError> {
+) -> Result<Staged, WorktreeMutationError> {
     let mut failure = None;
     let staged = tempfile::Builder::new()
         .prefix(STAGED_PREFIX)
@@ -670,15 +692,20 @@ fn stage(
                 }
             }
         });
-    match (staged, failure) {
-        (Ok(staged), _) => Ok(staged.into_temp_path()),
-        (Err(_), Some(error)) => Err(error.into()),
-        (Err(source), None) => Err(WorktreeMutationError::Io {
+    if let Some(error) = failure {
+        return Err(error.into());
+    }
+    staged
+        .and_then(|staged| {
+            let file = staged.into_temp_path();
+            let metadata = std::fs::symlink_metadata(&file)?;
+            Ok(Staged { file, metadata })
+        })
+        .map_err(|source| WorktreeMutationError::Io {
             operation: "preparing materialization for",
             path: path.clone(),
             source,
-        }),
-    }
+        })
 }
 
 /// What [`materialize`] would find in the way, without its symlink rejection.
@@ -931,6 +958,49 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_destination_is_reported_without_reading_the_object() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("file.bin")).unwrap();
+        for guard in [None, Some(WorktreeGuard(Destination::Vacant))] {
+            let result = materialize(
+                &WorktreeCheckout::new(root.path()),
+                cache.path(),
+                &path("file.bin"),
+                &Oid::from_bytes([0; 32]),
+                &MaterializationMode::Copy.into(),
+                guard,
+            );
+            assert!(matches!(
+                result,
+                Ok(Err(Blocked::Obstruction(Obstruction::Directory)))
+            ));
+        }
+    }
+
+    /// Another process can rewrite the file as soon as it is visible. Such an
+    /// edit must never inherit the proof of the published object.
+    #[test]
+    fn a_publication_proof_never_vouches_for_a_later_edit() {
+        let root = tempfile::tempdir().unwrap();
+        let cache = tempfile::tempdir().unwrap();
+        let oid = cached_object(cache.path(), b"payload");
+        let object = cache::object::cache_path_oid(cache.path(), &oid);
+        let destination = root.path().join("file.bin");
+        let mode = MaterializationMode::Copy.into();
+        let staged = stage(root.path(), &object, &mode, &path("file.bin")).unwrap();
+        std::fs::write(&staged.file, b"a local edit").unwrap();
+
+        let published = publish(staged, cache.path(), &destination, &path("file.bin"), None)
+            .unwrap()
+            .unwrap();
+
+        let proof = crate::file_state::stat_proof_from_metadata(&published).unwrap();
+        let edited = observe_regular_file_no_follow(&destination).unwrap();
+        assert!(!edited.matches(&proof));
+    }
+
+    #[test]
     fn failed_publication_removes_staged_content_and_keeps_the_destination() {
         for mode in [
             MaterializationMode::Copy,
@@ -948,7 +1018,7 @@ mod tests {
             let staged = stage(root.path(), &object, &mode.into(), &path("file.bin")).unwrap();
             assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
 
-            assert!(replace(staged, &destination).is_err());
+            assert!(replace(staged.file, &destination).is_err());
 
             assert_eq!(
                 std::fs::read(destination.join("child")).unwrap(),
