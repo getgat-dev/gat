@@ -58,10 +58,13 @@ use their own commands for inspection and changes.
 "#;
 
 #[derive(Parser)]
+#[group(required = true, multiple = false)]
 struct Options {
-    #[arg(long, conflicts_with = "check")]
+    /// Regenerate the documentation in place.
+    #[arg(long)]
     write: bool,
-    #[arg(long, conflicts_with = "write")]
+    /// Fail if the generated documentation is out of date.
+    #[arg(long)]
     check: bool,
 }
 
