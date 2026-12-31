@@ -807,7 +807,24 @@ pub fn exit_code(outcome: &Outcome) -> u8 {
         Outcome::Pushed(outcome) => u8::from(!outcome.is_complete()),
         Outcome::System(outcome) => u8::from(!outcome.is_complete()),
         Outcome::Pulled(outcome) | Outcome::Synced(outcome) => u8::from(!outcome.is_clean()),
-        _ => 0,
+        // Listed so that a new outcome has to state how it can be incomplete.
+        Outcome::Hooked(_)
+        | Outcome::Initialized(_)
+        | Outcome::Added(_)
+        | Outcome::Removed(_)
+        | Outcome::Remote(_)
+        | Outcome::Selection(_)
+        | Outcome::Configured(_)
+        | Outcome::Status(_)
+        | Outcome::RemoteStatus(_)
+        | Outcome::Diff(_)
+        | Outcome::ListedFiles { .. }
+        | Outcome::Fetched(_)
+        | Outcome::MergeDriverApplied
+        | Outcome::GarbageCollected(_)
+        | Outcome::Moved(_)
+        | Outcome::Mount(_)
+        | Outcome::Route(_) => 0,
     }
 }
 
