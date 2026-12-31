@@ -394,7 +394,12 @@ fn system_clean_cache_refuses_before_purging_temporary_files_for_unsupported_sch
         ],
     );
 
-    assert!(!clean.status.success());
+    assert_eq!(clean.status.code(), Some(1), "{}", stderr(&clean));
+    assert!(
+        stderr(&clean).contains("Gat's local cache uses an unsupported format version"),
+        "{}",
+        stderr(&clean)
+    );
     assert!(
         temporary.exists(),
         "unsupported cache metadata must be rejected before any destructive cleanup"

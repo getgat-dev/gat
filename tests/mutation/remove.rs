@@ -1,5 +1,6 @@
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::{add, remove as rm, remove_with_progress as rm_with_progress};
+use gat_core::lexical_path::LexicalPathError;
 use gat_core::lock::Lock;
 use gat_core::progress::NoopProgress;
 use gat_engine::Repository as Repo;
@@ -911,31 +912,25 @@ fn rm_glob_is_non_recursive_unless_double_star_is_used() {
 }
 
 #[test]
-fn rm_rejects_rooted_scope_without_removing_everything() {
+fn rm_rejects_rooted_and_unc_inputs_without_removing_everything() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    assert!(rm(&repo, &[PathBuf::from("/")], true).is_err());
-    assert_eq!(
-        gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-}
-
-#[test]
-fn rm_rejects_rooted_and_unc_inputs_consistently() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-    add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-
-    for input in [r"\\server\share", "//server/share"] {
-        assert!(rm(&repo, &[PathBuf::from(input)], true).is_err());
+    for input in ["/", r"\\server\share", "//server/share"] {
+        let error = rm(&repo, &[PathBuf::from(input)], true).unwrap_err();
+        // Which forms count as absolute depends on the host.
+        assert!(
+            matches!(
+                error,
+                RemoveError::Lexical(
+                    LexicalPathError::NotRelative { .. }
+                        | LexicalPathError::OutsideRepository { .. }
+                )
+            ),
+            "{input}: {error:?}"
+        );
     }
     assert_eq!(
         gat_io::LockStore::load_repository(&layout(tmp.path()))

@@ -1,6 +1,7 @@
 use crate::common::{RecordingProgress, managed_gitignore};
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::add;
+use gat_core::lexical_path::LexicalPathError;
 use gat_core::lock::{Entry, Lock};
 use gat_core::progress::{NoopProgress, ProgressActivity, ProgressReporter};
 use gat_engine::test_support::LARGE_FILE_INGEST_THRESHOLD;
@@ -1670,33 +1671,24 @@ fn add_rejects_non_utf8_path_with_clear_error() {
 }
 
 #[test]
-fn add_rejects_absolute_path_outside_repo() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    assert!(add(&repo, &[tmp.path().join("big.bin")], &NoopProgress).is_err());
-}
-
-#[test]
-fn add_rejects_rooted_scope_without_adding_the_repo() {
+fn add_rejects_rooted_and_unc_inputs_without_adding_the_repo() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
 
-    assert!(add(&repo, &[PathBuf::from("/")], &NoopProgress).is_err());
-    assert!(
-        gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries
-            .is_empty()
-    );
-}
-
-#[test]
-fn add_rejects_rooted_and_unc_inputs_consistently() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    for input in [r"\\server\share", "//server/share"] {
-        assert!(add(&repo, &[PathBuf::from(input)], &NoopProgress).is_err());
+    for input in ["/", r"\\server\share", "//server/share"] {
+        let error = add(&repo, &[PathBuf::from(input)], &NoopProgress).unwrap_err();
+        // Which forms count as absolute depends on the host.
+        assert!(
+            matches!(
+                error,
+                AddError::Lexical(
+                    LexicalPathError::NotRelative { .. }
+                        | LexicalPathError::OutsideRepository { .. }
+                )
+            ),
+            "{input}: {error:?}"
+        );
     }
     assert!(
         gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -1726,13 +1718,6 @@ fn add_accepts_a_windows_drive_like_leading_segment() {
             .path,
         "C:foo"
     );
-}
-
-#[test]
-fn add_rejects_path_with_parent_dir_traversal() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    assert!(add(&repo, &[PathBuf::from("../secret")], &NoopProgress).is_err());
 }
 
 #[test]

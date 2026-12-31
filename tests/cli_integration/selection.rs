@@ -1,5 +1,12 @@
 //! Named selection parsing, process behavior, and result output.
-use crate::common::{gat, init_repo, stderr, stdout};
+use crate::common::{assert_failure_code, assert_stderr_contains, gat, init_repo, stderr, stdout};
+
+/// Asserts that `gat args` exits with `code` and reports `expected`.
+fn assert_rejected(repo: &test_support::TestRepo, args: &[&str], code: i32, expected: &str) {
+    let out = gat(repo.path(), args);
+    assert_failure_code(repo.path(), args, &out, code);
+    assert_stderr_contains(repo.path(), args, &out, expected);
+}
 
 #[test]
 fn named_selection_reuse_default_and_inline_replacement() {
@@ -147,20 +154,19 @@ fn selection_management_respects_scope_and_validates_removal() {
     ] {
         assert!(gat(repo.path(), &args).status.success());
     }
-    assert!(
-        !gat(
-            repo.path(),
-            &[
-                "selection",
-                "update",
-                "runtime",
-                "--local",
-                "--path",
-                "data"
-            ]
-        )
-        .status
-        .success()
+    let update_local = [
+        "selection",
+        "update",
+        "runtime",
+        "--local",
+        "--path",
+        "data",
+    ];
+    assert_rejected(
+        &repo,
+        &update_local,
+        1,
+        "Defined in: project · Requested: local",
     );
     assert!(
         gat(
@@ -173,21 +179,21 @@ fn selection_management_respects_scope_and_validates_removal() {
     let show = gat(repo.path(), &["selection", "show", "runtime"]);
     assert!(stdout(&show).contains("Path:    data"));
     assert!(!stdout(&show).contains("experimental"));
-    assert!(
-        !gat(
-            repo.path(),
-            &["selection", "update", "runtime", "--path", "ignored"]
-        )
-        .status
-        .success()
+    let update_project = ["selection", "update", "runtime", "--path", "ignored"];
+    assert_rejected(
+        &repo,
+        &update_project,
+        1,
+        "Defined in: local · Requested: project",
     );
     let removed = gat(repo.path(), &["selection", "remove", "runtime", "--local"]);
     assert!(removed.status.success(), "{}", stderr(&removed));
     assert!(stderr(&removed).contains("→ Revealed definition in: project"));
-    assert!(
-        !gat(repo.path(), &["selection", "remove", "runtime"])
-            .status
-            .success()
+    assert_rejected(
+        &repo,
+        &["selection", "remove", "runtime"],
+        1,
+        "Removal would leave the default selection undefined: `runtime`",
     );
     assert!(
         gat(repo.path(), &["selection", "default", "--local", "--unset"])
@@ -264,22 +270,15 @@ fn named_selection_rejects_ambiguity_unknown_names_and_invalid_paths() {
             "not a valid glob pattern",
         ),
     ] {
-        let result = gat(repo.path(), &args);
-        assert_eq!(result.status.code(), Some(code), "{args:?}");
-        assert!(
-            stderr(&result).contains(expected),
-            "{args:?}: {}",
-            stderr(&result)
-        );
+        assert_rejected(&repo, &args, code, expected);
     }
     repo.write("gat.yaml", "selections:\n  default: missing\n");
     for command in ["ls-files", "status", "diff", "sync", "push", "fetch"] {
-        let result = gat(repo.path(), &[command]);
-        assert_eq!(result.status.code(), Some(1), "{command}");
-        assert!(
-            stderr(&result).contains("Default selection does not exist: `missing`"),
-            "{command}: {}",
-            stderr(&result)
+        assert_rejected(
+            &repo,
+            &[command],
+            1,
+            "Default selection does not exist: `missing`",
         );
     }
     // Unsetting can repair a manually authored dangling reference.
@@ -297,20 +296,23 @@ fn generic_config_cannot_write_resource_settings_and_singular_selection_is_rejec
         "remotes.default",
         "mounts.assets.path",
         "routes.assets.path",
-        "selection.path",
-        "selection.include",
         "selections.default",
         "selections.runtime.path",
     ] {
-        assert!(
-            !gat(repo.path(), &["config", key, "runtime"])
-                .status
-                .success(),
-            "{key}"
-        );
+        let managed = format!("Managed resources use their own commands: `{key}`");
+        assert_rejected(&repo, &["config", key, "runtime"], 1, &managed);
+    }
+    for key in ["selection.path", "selection.include"] {
+        let unknown = format!("Unknown config key: `{key}`");
+        assert_rejected(&repo, &["config", key, "runtime"], 1, &unknown);
     }
     repo.write("gat.yaml", "selection:\n  include: ['models/**']\n");
-    assert!(!gat(repo.path(), &["ls-files"]).status.success());
+    assert_rejected(
+        &repo,
+        &["ls-files"],
+        1,
+        "Unknown key `selection` at line 1, column 1.",
+    );
 }
 
 #[test]
@@ -322,7 +324,13 @@ fn invalid_selection_reports_typed_errors_without_parser_text() {
     );
     for command in ["status", "diff", "ls-files"] {
         let result = gat(repo.path(), &[command]);
-        assert!(!result.status.success());
+        assert_failure_code(repo.path(), &[command], &result, 1);
+        assert_stderr_contains(
+            repo.path(),
+            &[command],
+            &result,
+            "Invalid value for `selections.runtime.include[0]` at line 3, column 14",
+        );
         assert!(!stderr(&result).contains("SENTINEL_SELECTION_ERROR"));
     }
 }
