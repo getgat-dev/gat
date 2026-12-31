@@ -182,14 +182,14 @@ pub enum MountJournalError {
     Path(#[from] WorktreePathError),
     #[error("staged mount rows do not form a valid lock")]
     InvalidRows(#[from] gat_core::lock::LockDomainError),
-    #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
+    #[error("{operation} the mount transaction journal at `{}` failed", path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
+    #[error("{operation} the mount transaction journal at `{}` failed", path.display())]
     Serde {
         operation: &'static str,
         path: PathBuf,
@@ -303,8 +303,10 @@ impl MountJournal {
         }
         let decoded: DecodedMountTxnRecord = serde_json::from_str(&body)
             .map_err(|source| MountJournalError::serde("parsing", &path, source))?;
-        let scope =
-            decode_scope(&decoded.scope).ok_or_else(|| MountJournalError::UnknownConfigScope {
+        let scope = ConfigScope::ALL
+            .into_iter()
+            .find(|scope| scope.as_str() == decoded.scope)
+            .ok_or_else(|| MountJournalError::UnknownConfigScope {
                 path: path.clone(),
                 tag: decoded.scope.clone(),
             })?;
@@ -345,7 +347,7 @@ impl MountJournal {
         let encoded = EncodedMountTxnRecord {
             version: MOUNT_TXN_VERSION,
             op: record.change.operation(),
-            scope: encode_scope(record.scope),
+            scope: record.scope.as_str(),
             name: &record.name,
             old_target: record.change.old_target(),
             new_target: record.change.new_target(),
@@ -381,7 +383,6 @@ impl MountJournal {
         let path = self.staged_window_path(window);
         let body = serde_json::to_string(rows)
             .map_err(|source| MountJournalError::serde("serializing", &path, source))?;
-        self.ensure_directory()?;
         crate::atomic::write_atomic(&path, &body)?;
         Ok(())
     }
@@ -556,9 +557,6 @@ impl MountJournal {
             found.push(window);
         }
         found.sort_unstable();
-        if found.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(unexpected_entry());
-        }
         let mut expected = 0;
         for window in found {
             if window != expected {
@@ -634,23 +632,6 @@ fn decode_change(
             }
             Ok(MountTxnChange::Remove { target })
         }
-    }
-}
-
-const fn encode_scope(scope: ConfigScope) -> &'static str {
-    match scope {
-        ConfigScope::Global => "global",
-        ConfigScope::Project => "project",
-        ConfigScope::Local => "local",
-    }
-}
-
-fn decode_scope(tag: &str) -> Option<ConfigScope> {
-    match tag {
-        "global" => Some(ConfigScope::Global),
-        "project" => Some(ConfigScope::Project),
-        "local" => Some(ConfigScope::Local),
-        _ => None,
     }
 }
 
