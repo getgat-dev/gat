@@ -924,7 +924,7 @@ fn check_recovery_ownership(
         layers
             .resource_view()
             .mounts
-            .check_target(target, Some(name))
+            .check_target(name, target)
             .map_err(|_| MountWorkflowError::RecoveryConflict)?;
         if matches!(record.change, MountTxnChange::Remove { .. })
             && let Some((_, revealed)) = layers.revealed_mount_target(name, scope, target)

@@ -320,7 +320,7 @@ fn remove_mount(
             if !detach_only {
                 effective
                     .mounts
-                    .check_target(&existing.target, Some(&name))
+                    .check_target(&name, &existing.target)
                     .map_err(RepositoryError::InvalidEffectiveMounts)?;
             }
 
@@ -509,7 +509,7 @@ fn update_mount(
                 let existing = request.existing(layers)?;
                 effective
                     .mounts
-                    .check_target(&existing.target, Some(&request.name))
+                    .check_target(&request.name, &existing.target)
                     .map_err(RepositoryError::InvalidEffectiveMounts)?;
                 if request.source(existing) != (location, revision) {
                     return Ok(None);

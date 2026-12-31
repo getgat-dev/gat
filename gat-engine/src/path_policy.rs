@@ -49,7 +49,9 @@ type Result<T> = std::result::Result<T, PathPolicyError>;
 #[derive(Debug, thiserror::Error)]
 pub enum PathPolicyError {
     #[error(transparent)]
-    Config(#[from] gat_core::config::ConfigError),
+    Mounts(#[from] gat_core::config::MountTargetOverlap),
+    #[error(transparent)]
+    Routes(#[from] gat_core::config::RouteConflict),
     #[error(transparent)]
     Identity(#[from] super::remote_catalog::RemoteIdentityError),
     /// A configured route names a remote that isn't in `remotes.by_name`.
@@ -606,32 +608,13 @@ mod tests {
             let catalog = RemoteCatalog::from_config(&config.remotes).unwrap();
             assert!(matches!(
                 EffectivePathPolicy::from_config(&config, &catalog),
-                Err(PathPolicyError::Config(gat_core::config::ConfigError::RouteConflict {
-                    first_name,
-                    second_name,
+                Err(PathPolicyError::Routes(gat_core::config::RouteConflict {
+                    first,
+                    second,
                     path,
-                })) if first_name == "aaa" && second_name == "zzz" && path == "data"
+                })) if first == "aaa" && second == "zzz" && path == "data"
             ));
         }
-    }
-
-    #[test]
-    fn routing_compilation_rejects_reserved_names_before_resolving_remotes() {
-        let mut config = Config::default();
-        config.routes.by_name.insert(
-            RouteName::from(gat_core::config::RESERVED_DEFAULT_ROUTE_NAME),
-            RouteConfig {
-                path: gp("data"),
-                remote: rn("missing"),
-            },
-        );
-        let catalog = RemoteCatalog::from_config(&config.remotes).unwrap();
-        assert!(matches!(
-            EffectivePathPolicy::from_config(&config, &catalog),
-            Err(PathPolicyError::Config(
-                gat_core::config::ConfigError::ReservedRouteName
-            ))
-        ));
     }
 
     #[test]
@@ -651,7 +634,7 @@ mod tests {
             };
             assert!(matches!(
                 MountOwnership::new(&mounts),
-                Err(PathPolicyError::Config(_))
+                Err(PathPolicyError::Mounts(_))
             ));
             let config = Config {
                 mounts,
@@ -660,7 +643,7 @@ mod tests {
             let catalog = RemoteCatalog::from_config(&config.remotes).unwrap();
             assert!(matches!(
                 EffectivePathPolicy::from_config(&config, &catalog),
-                Err(PathPolicyError::Config(_))
+                Err(PathPolicyError::Mounts(_))
             ));
         }
     }

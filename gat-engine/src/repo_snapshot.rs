@@ -53,12 +53,7 @@ pub enum SnapshotFailureKind {
         second: RouteName,
     },
     /// Only mount names and repository-relative targets, never upstream URLs.
-    OverlappingMounts {
-        name: Option<String>,
-        target: String,
-        other_name: String,
-        other_target: String,
-    },
+    OverlappingMounts(gat_core::config::MountTargetOverlap),
     RemoteConfiguration,
     PathPolicy,
 }
@@ -175,30 +170,18 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
             RepoSnapshotErrorKind::Filesystem(classify_io(source))
         }
         RepositoryError::NotRepository => RepoSnapshotErrorKind::Repository,
-        RepositoryError::InvalidEffectiveSelections(
-            gat_core::config::ConfigError::UnknownSelection { name },
-        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::UnknownSelection(name.clone())),
-        RepositoryError::InvalidEffectiveRoutes(gat_core::config::ConfigError::RouteConflict {
-            first_name,
-            second_name,
-            ..
-        }) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
-            first: first_name.as_str().into(),
-            second: second_name.as_str().into(),
-        }),
-        RepositoryError::InvalidEffectiveMounts(
-            gat_core::config::ConfigError::MountTargetOverlap {
-                name,
-                target,
-                other_name,
-                other_target,
-            },
-        ) => RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::OverlappingMounts {
-            name: name.clone(),
-            target: target.clone(),
-            other_name: other_name.clone(),
-            other_target: other_target.clone(),
-        }),
+        RepositoryError::InvalidEffectiveSelections(source) => RepoSnapshotErrorKind::Snapshot(
+            SnapshotFailureKind::UnknownSelection(source.name.clone()),
+        ),
+        RepositoryError::InvalidEffectiveRoutes(source) => {
+            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::ConflictingRoutes {
+                first: source.first.clone(),
+                second: source.second.clone(),
+            })
+        }
+        RepositoryError::InvalidEffectiveMounts(source) => {
+            RepoSnapshotErrorKind::Snapshot(SnapshotFailureKind::OverlappingMounts(source.clone()))
+        }
         _ => RepoSnapshotErrorKind::Configuration(
             source.config_scope(),
             source.config_failure_kind(),

@@ -9,7 +9,7 @@
 //! `gat_io::ConfigStore` adds the I/O-owned failure modes (unreadable file,
 //! invalid UTF-8, invalid YAML syntax, unsupported version, ...) and owns
 //! the document version, filesystem reads/writes, and the reserved route-name
-//! check performed at config-load time.
+//! check.
 
 mod named_section;
 
@@ -19,59 +19,31 @@ use crate::settings::SettingValueError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// Typed failures from parsing, validating, and resolving `gat.yaml`'s
-/// schema and values -- every variant that never depends on filesystem
-/// or on-disk state. `gat_io::ConfigStore` adds the I/O-owned failure modes
-/// around it (unreadable file, invalid UTF-8, invalid syntax, unsupported
-/// version). Every variant's own [`thiserror`]-derived `Display` is
-/// deliberately terse and never embeds CLI instructions -- actionable
-/// next-steps belong in the presentation layer built from this error,
-/// not model text.
-#[derive(Debug, thiserror::Error)]
-pub enum ConfigError {
-    #[error("invalid setting {key}: {reason}")]
-    InvalidSettingValue {
-        key: crate::settings::SettingKey,
-        reason: crate::settings::SettingValueError,
-    },
-    #[error("no selection named `{name}`")]
-    UnknownSelection { name: crate::name::SelectionName },
-    /// A route is named `*`, which is reserved for `gat route list`'s
-    /// synthetic default-remote row.
-    #[error("route name `*` is reserved for gat route list's synthetic default-remote row")]
-    ReservedRouteName,
+/// `selections.default` names a selection that no layer defines.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("no selection named `{name}`")]
+pub struct UnknownDefaultSelection {
+    pub name: crate::name::SelectionName,
+}
 
-    /// Two distinct routes configure the exact same effective path.
-    #[error("routes `{first_name}` and `{second_name}` both configure the same path `{path}`")]
-    RouteConflict {
-        first_name: String,
-        second_name: String,
-        path: String,
-    },
+/// Two distinct routes configure the exact same effective path.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("routes `{first}` and `{second}` both configure the same path `{path}`")]
+pub struct RouteConflict {
+    pub first: crate::name::RouteName,
+    pub second: crate::name::RouteName,
+    pub path: crate::lexical_path::GatPath,
+}
 
-    /// A mount's target equals, contains, or is contained within another
-    /// mount's target.
-    #[error("mount target `{target}` overlaps mount `{other_name}`'s target `{other_target}`")]
-    MountTargetOverlap {
-        name: Option<String>,
-        target: String,
-        other_name: String,
-        other_target: String,
-    },
-
-    /// One configured Git ignore pattern is invalid.
-    #[error(transparent)]
-    GitIgnorePattern(#[from] crate::git_ignore::GitIgnorePatternError),
-
-    /// An `include`/`exclude` pattern given for a named mount is invalid.
-    #[error("mount `{name}` has an invalid {field} pattern `{pattern}`")]
-    InvalidMountGlobPattern {
-        name: String,
-        field: &'static str,
-        pattern: String,
-        #[source]
-        source: Box<crate::globs::GlobError>,
-    },
+/// A mount's target equals, contains, or is contained within another
+/// mount's target.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("mount target `{target}` overlaps mount `{other_name}`'s target `{other_target}`")]
+pub struct MountTargetOverlap {
+    pub name: crate::name::MountName,
+    pub target: crate::lexical_path::GatPath,
+    pub other_name: crate::name::MountName,
+    pub other_target: crate::lexical_path::GatPath,
 }
 
 /// One step in a [`ConfigKeyPath`]: a mapping key or a list index.
@@ -606,11 +578,11 @@ impl CacheConfig {
 pub type SelectionsConfig = NamedSection<crate::name::SelectionName, SelectionConfig>;
 
 impl SelectionsConfig {
-    pub fn validate_effective(&self) -> Result<(), ConfigError> {
+    pub fn validate_effective(&self) -> Result<(), UnknownDefaultSelection> {
         if let Some(name) = &self.default
             && !self.by_name.contains_key(name)
         {
-            return Err(ConfigError::UnknownSelection { name: name.clone() });
+            return Err(UnknownDefaultSelection { name: name.clone() });
         }
         Ok(())
     }
@@ -796,21 +768,6 @@ impl GitConfig {
     }
 }
 
-/// Parse the ordered values of `git.ignore_patterns`.
-///
-/// # Errors
-///
-/// Returns the first pattern containing a line break, a NUL or a leading `!`.
-pub fn validate_ignore_patterns(
-    patterns: Vec<String>,
-) -> std::result::Result<Vec<crate::git_ignore::GitIgnorePattern>, ConfigError> {
-    patterns
-        .into_iter()
-        .map(crate::git_ignore::GitIgnorePattern::parse)
-        .collect::<Result<_, _>>()
-        .map_err(Into::into)
-}
-
 /// Named mounts (`mounts:` in `gat.yaml`), keyed by a stable mount
 /// `NAME`. Each mount imports `gat.lock` rows from another Git repository
 /// (`url`/`rev`/`rev_lock`) under an owned destination `target` in this
@@ -844,31 +801,23 @@ impl MountsConfig {
         self
     }
 
-    /// Validates that `target` is a legal mount target given the mounts
-    /// already configured (this should be called against the *effective*,
-    /// fully-merged mount set -- global + project + local -- not a single
-    /// config layer, so a conflict defined in any layer is still caught):
-    /// not `.`, and not overlapping (equal to, containing, or contained
-    /// within) any other existing mount's target. `exclude_name` excludes a
-    /// mount from the check (its own current target, when validating a
-    /// `gat mount update` target move).
-    /// The typed [`crate::lexical_path::GatPath`] already excludes the root;
-    /// root rejection happens when the path is constructed.
+    /// Checks that mount `name` may own `target`: that it does not equal,
+    /// contain, or lie within the target of any *other* mount here. Call it
+    /// on the merged mount set, so a conflict defined in any layer is caught.
     pub fn check_target(
         &self,
+        name: &crate::name::MountName,
         target: &crate::lexical_path::GatPath,
-        exclude_name: Option<&crate::name::MountName>,
-    ) -> std::result::Result<(), ConfigError> {
+    ) -> Result<(), MountTargetOverlap> {
         for (other_name, other) in &self.by_name {
-            if Some(other_name) == exclude_name {
-                continue;
-            }
-            if target.is_or_under(&other.target) || other.target.is_or_under(target) {
-                return Err(ConfigError::MountTargetOverlap {
-                    name: exclude_name.map(ToString::to_string),
-                    target: target.as_str().to_string(),
-                    other_name: other_name.to_string(),
-                    other_target: other.target.as_str().to_string(),
+            if other_name != name
+                && (target.is_or_under(&other.target) || other.target.is_or_under(target))
+            {
+                return Err(MountTargetOverlap {
+                    name: name.clone(),
+                    target: target.clone(),
+                    other_name: other_name.clone(),
+                    other_target: other.target.clone(),
                 });
             }
         }
@@ -887,7 +836,7 @@ impl MountsConfig {
     /// ownership-sensitive operation reads this config. Same-name
     /// collisions across layers are resolved by `Self::merged_with`
     /// before this ever runs, so this only ever sees one target per name.
-    pub fn validate_effective(&self) -> std::result::Result<(), ConfigError> {
+    pub fn validate_effective(&self) -> Result<(), MountTargetOverlap> {
         let mut ordered: Vec<_> = self.by_name.iter().collect();
         ordered.sort_unstable_by(|(a_name, a), (b_name, b)| {
             a.target.cmp(&b.target).then_with(|| a_name.cmp(b_name))
@@ -903,11 +852,11 @@ impl MountsConfig {
             if let Some((other_name, other)) = candidates.last()
                 && mount.target.is_or_under(&other.target)
             {
-                return Err(ConfigError::MountTargetOverlap {
-                    name: Some(name.to_string()),
-                    target: mount.target.to_string(),
-                    other_name: other_name.to_string(),
-                    other_target: other.target.to_string(),
+                return Err(MountTargetOverlap {
+                    name: name.clone(),
+                    target: mount.target.clone(),
+                    other_name: (*other_name).clone(),
+                    other_target: other.target.clone(),
                 });
             }
             candidates.push((name, mount));
@@ -955,10 +904,9 @@ pub struct RoutesConfig {
 }
 
 /// The synthetic name `gat route list` uses for its default-remote
-/// fallback row. Reserved at the config boundary itself -- rejected on
-/// `gat route add`, on mount-generated route names, and here on config
-/// load/validation -- so a real, user-defined or hand-authored route can
-/// never collide with it and make `route list` ambiguous.
+/// fallback row. No configured route may have it: `gat route add` and
+/// mount-generated route names avoid it, and `gat_io::ConfigStore` rejects
+/// a document that defines it.
 pub const RESERVED_DEFAULT_ROUTE_NAME: &str = "*";
 
 impl RoutesConfig {
@@ -1006,17 +954,14 @@ impl RoutesConfig {
     /// time (see [`Self::route_for`]). Same-name collisions across layers
     /// are resolved by `Self::merged_with` before this ever runs, so
     /// this only ever sees one path per name.
-    pub fn validate_effective(&self) -> std::result::Result<(), ConfigError> {
-        if self.by_name.contains_key(RESERVED_DEFAULT_ROUTE_NAME) {
-            return Err(ConfigError::ReservedRouteName);
-        }
-        let mut seen: BTreeMap<&str, &str> = BTreeMap::new();
+    pub fn validate_effective(&self) -> Result<(), RouteConflict> {
+        let mut seen = BTreeMap::new();
         for (name, route) in &self.by_name {
-            if let Some(other_name) = seen.insert(route.path.as_str(), name.as_str()) {
-                return Err(ConfigError::RouteConflict {
-                    first_name: other_name.to_string(),
-                    second_name: name.to_string(),
-                    path: route.path.as_str().to_string(),
+            if let Some(first) = seen.insert(&route.path, name) {
+                return Err(RouteConflict {
+                    first: first.clone(),
+                    second: name.clone(),
+                    path: route.path.clone(),
                 });
             }
         }
@@ -1376,38 +1321,33 @@ mod tests {
     }
 
     #[test]
-    fn validate_ignore_patterns_reports_the_negated_pattern() {
-        let err = validate_ignore_patterns(vec!["!keep.txt".to_string()]).unwrap_err();
-        assert!(matches!(
-            err,
-            ConfigError::GitIgnorePattern(crate::git_ignore::GitIgnorePatternError::Negated { pattern }) if pattern == "!keep.txt"
-        ));
-        assert!(validate_ignore_patterns(vec!["/data/".to_string()]).is_ok());
-    }
-
-    #[test]
     fn check_target_reports_which_two_mounts_overlap() {
         let mut mounts = MountsConfig::default();
         mounts.by_name.insert(
             MountName::from_string("models".to_string()),
             make_mount("../models", "vendor/models"),
         );
-        let err = mounts.check_target(&gp("vendor"), None).unwrap_err();
-        let ConfigError::MountTargetOverlap {
-            other_name,
-            other_target,
-            ..
-        } = err
-        else {
-            panic!("expected ConfigError::MountTargetOverlap");
-        };
-        assert_eq!(other_name, "models");
-        assert_eq!(other_target, "vendor/models");
+        assert_eq!(
+            mounts.check_target(&"new".into(), &gp("vendor")),
+            Err(MountTargetOverlap {
+                name: "new".into(),
+                target: gp("vendor"),
+                other_name: "models".into(),
+                other_target: gp("vendor/models"),
+            })
+        );
+        assert_eq!(
+            mounts.check_target(&"models".into(), &gp("vendor")),
+            Ok(()),
+            "a mount never overlaps its own current target"
+        );
     }
 
     #[test]
     fn owned_merge_moves_list_storage_and_preserves_explicit_empty_overrides() {
-        let patterns = validate_ignore_patterns(vec!["*.bin".into(), "/models/".into()]).unwrap();
+        let patterns: Vec<_> = ["*.bin", "/models/"]
+            .map(|pattern| crate::git_ignore::GitIgnorePattern::parse(pattern).unwrap())
+            .into();
         let allocation = patterns.as_ptr();
         let layer = Config {
             git: GitConfig {
@@ -2188,26 +2128,5 @@ mod tests {
         };
         let merged = global.merged_with(local);
         assert!(merged.validate_effective().is_err());
-    }
-
-    /// Even if a `RoutesConfig` carrying the reserved name were
-    /// constructed directly (bypassing `ConfigStore`'s per-layer check,
-    /// e.g. via in-memory merging), `validate_effective` -- the
-    /// single choke point every effective-config computation
-    /// (including candidate configuration validation) runs
-    /// through -- still rejects it.
-    #[test]
-    fn validate_effective_rejects_the_reserved_star_route_name() {
-        let routes = RoutesConfig {
-            by_name: BTreeMap::from([(
-                RouteName::from_string(RESERVED_DEFAULT_ROUTE_NAME.to_string()),
-                make_route("vendor/models", "bulk"),
-            )]),
-        };
-        let err = routes.validate_effective().unwrap_err();
-        assert!(
-            format!("{err:#}").contains("reserved"),
-            "expected an actionable reserved-name diagnostic, got: {err:#}"
-        );
     }
 }

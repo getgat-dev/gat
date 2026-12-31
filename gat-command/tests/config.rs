@@ -181,8 +181,8 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
                 ConfigAction::Set(vec!["teleport".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidSettingValue {
+        Err(ConfigError::Setting(
+            gat_core::settings::SettingError::InvalidValue {
                 reason: gat_core::settings::SettingValueError::InvalidValue,
                 ..
             }
@@ -196,8 +196,8 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
                 ConfigAction::Set(vec!["copy".to_string(), "copy".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidSettingValue {
+        Err(ConfigError::Setting(
+            gat_core::settings::SettingError::InvalidValue {
                 reason: gat_core::settings::SettingValueError::DuplicateElement,
                 ..
             }
@@ -302,8 +302,8 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
                 ConfigAction::Set(vec!["teleport".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidSettingValue {
+        Err(ConfigError::Setting(
+            gat_core::settings::SettingError::InvalidValue {
                 reason: gat_core::settings::SettingValueError::InvalidValue,
                 ..
             }
@@ -383,8 +383,8 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
                 &repo,
                 request(key, ConfigAction::Set(vec!["nope".to_string()]))
             ),
-            Err(ConfigError::Config(
-                gat_core::config::ConfigError::InvalidSettingValue {
+            Err(ConfigError::Setting(
+                gat_core::settings::SettingError::InvalidValue {
                     reason: gat_core::settings::SettingValueError::InvalidBoolean,
                     ..
                 }
@@ -443,7 +443,7 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
                     ConfigAction::Set(vec![invalid.to_string()])
                 )
             ),
-            Err(ConfigError::Config(_))
+            Err(ConfigError::Setting(_))
         ));
     }
     assert_eq!(std::fs::read(temp.path().join("gat.yaml")).unwrap(), before);

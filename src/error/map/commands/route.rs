@@ -12,7 +12,10 @@ impl From<RouteError> for Failure {
                 super::super::remote_catalog::unknown_remote_diagnostic(remote.as_str()),
             ),
             RouteError::ReservedName => Self::new(
-                super::super::config::reserved_route_name().with_hint("Choose a different name."),
+                Diagnostic::new("Reserved route name")
+                    .with_subject("*")
+                    .with_detail("Gat uses `*` for the default remote.")
+                    .with_hint("Choose a different name."),
             ),
             RouteError::AlreadyExists { name } => Self::new(
                 Diagnostic::new("Duplicate route name")

@@ -141,11 +141,11 @@ pub enum ConfigError {
     ClearAlwaysInvalid {
         key: SettingKey,
         #[source]
-        source: gat_core::config::ConfigError,
+        source: gat_core::settings::SettingError,
     },
 
     #[error(transparent)]
-    Config(#[from] gat_core::config::ConfigError),
+    Setting(#[from] gat_core::settings::SettingError),
 
     #[error(transparent)]
     Repository(Box<RepositoryError>),

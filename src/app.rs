@@ -23,6 +23,7 @@ use gat_command::{
     MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RemovedFiles,
     RequestedSelection, RouteRequest, SyncRequest, TransferRequest,
 };
+use gat_core::config_keys::ResourceField;
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
 use gat_core::globs::GatGlobPattern;
@@ -30,7 +31,7 @@ use gat_core::history::{
     HistoryRequest, HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow,
 };
 use gat_core::lexical_path::GatSubpath;
-use gat_core::name::RemoteName;
+use gat_core::name::{MountName, RemoteName};
 use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::{NoopProgress, ProgressReporter};
 use gat_core::selection::Selection;
@@ -238,20 +239,27 @@ fn resolve_route_request(action: RouteAction, base: &PathspecBase) -> Result<Rou
     })
 }
 
+/// An `--include`/`--exclude` pattern given for a mount is not a glob.
+#[derive(Debug)]
+pub(crate) struct InvalidMountGlob {
+    pub(crate) name: MountName,
+    pub(crate) field: ResourceField,
+    pub(crate) pattern: String,
+}
+
 fn mount_globs(
-    name: &gat_core::name::MountName,
-    field: &'static str,
+    name: &MountName,
+    field: ResourceField,
     patterns: &[String],
 ) -> Result<Vec<GatGlobPattern>> {
     patterns
         .iter()
         .map(|pattern| {
-            GatGlobPattern::parse(pattern).map_err(|source| {
-                gat_core::config::ConfigError::InvalidMountGlobPattern {
-                    name: name.to_string(),
+            GatGlobPattern::parse(pattern).map_err(|_| {
+                InvalidMountGlob {
+                    name: name.clone(),
                     field,
                     pattern: pattern.clone(),
-                    source: Box::new(source),
                 }
                 .into()
             })
@@ -263,7 +271,6 @@ fn mount_globs(
 /// directory; `--path` names a location inside the source repository.
 fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<MountRequest> {
     use gat_core::git_location::GitLocationSpec;
-    use gat_core::name::MountName;
 
     Ok(match action {
         MountAction::List => MountRequest::List,
@@ -294,8 +301,16 @@ fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<Mou
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
-                include: mount_globs(&name, "include", selection.include_globs())?,
-                exclude: mount_globs(&name, "exclude", selection.exclude_globs())?,
+                include: mount_globs(
+                    &name,
+                    ResourceField::MountInclude,
+                    selection.include_globs(),
+                )?,
+                exclude: mount_globs(
+                    &name,
+                    ResourceField::MountExclude,
+                    selection.exclude_globs(),
+                )?,
                 scope: scope.resolve(),
             })
         }
@@ -323,10 +338,10 @@ fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<Mou
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
                 include: replacement_list(clear_include, &include, |values| {
-                    mount_globs(&name, "include", values)
+                    mount_globs(&name, ResourceField::MountInclude, values)
                 })?,
                 exclude: replacement_list(clear_exclude, &exclude, |values| {
-                    mount_globs(&name, "exclude", values)
+                    mount_globs(&name, ResourceField::MountExclude, values)
                 })?,
                 scope: scope.resolve(),
             })

@@ -3,22 +3,21 @@
 
 use crate::cache_location::CacheLocation;
 use crate::config::{
-    CacheConfig, Config, ConfigError, GitConfig, IngestStrategy, LockConfig,
-    MaterializationStrategy, SyncConfig,
+    CacheConfig, Config, GitConfig, IngestStrategy, LockConfig, MaterializationStrategy, SyncConfig,
 };
 use crate::config_keys::{
     ConfigDocValue, ConfigElementSpec, ConfigSection, ConfigValueSpec, EmptyListPolicy,
     ValueCardinality,
 };
-use crate::git_ignore::GitIgnorePattern;
+use crate::git_ignore::{GitIgnorePattern, GitIgnorePatternError};
 use crate::lock::LockShardLevels;
 use serde::{Deserialize, Serialize};
 
 /// Safe value-validation reason. Never contains the rejected input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SettingValueError {
-    #[error("expected exactly one value")]
-    ScalarRequired,
+    #[error("expected exactly one value (got {got})")]
+    ScalarRequired { got: usize },
     #[error("invalid setting value")]
     InvalidValue,
     #[error("value is outside the supported range")]
@@ -31,6 +30,19 @@ pub enum SettingValueError {
     EmptyList,
     #[error("list contains the same value more than once")]
     DuplicateElement,
+}
+
+/// Why the values given for one setting were rejected.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SettingError {
+    #[error("invalid setting {key}: {reason}")]
+    InvalidValue {
+        key: SettingKey,
+        reason: SettingValueError,
+    },
+    /// Unlike other rejected values, a rejected pattern is safe to show.
+    #[error(transparent)]
+    IgnorePattern(#[from] GitIgnorePatternError),
 }
 
 macro_rules! bounded {
@@ -78,7 +90,7 @@ macro_rules! bounded {
                 min: 1,
                 max: Self::MAX as u64,
             };
-            fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+            fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
                 whole_number(scalar(key, values)?)
                     .and_then(|value| Self::new(value).ok())
                     .ok_or_else(|| invalid(key, SettingValueError::OutOfRange))
@@ -169,7 +181,7 @@ macro_rules! settings {
             pub(crate) const fn examples(self) -> &'static [ConfigDocValue] {
                 match self { $( Self::$key => &[$( $example ),*], )* }
             }
-            pub fn parse_values(self, values: &[String]) -> Result<SettingAssignment, ConfigError> {
+            pub fn parse_values(self, values: &[String]) -> Result<SettingAssignment, SettingError> {
                 match self { $( Self::$key => <$ty as SettingDomain>::parse(self, values).map(SettingAssignment::$key), )* }
             }
             #[must_use]
@@ -385,15 +397,18 @@ impl Default for NetworkOptions {
 
 trait SettingDomain: Sized {
     const SPEC: ConfigValueSpec;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError>;
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError>;
 }
-const fn invalid(key: SettingKey, reason: SettingValueError) -> ConfigError {
-    ConfigError::InvalidSettingValue { key, reason }
+const fn invalid(key: SettingKey, reason: SettingValueError) -> SettingError {
+    SettingError::InvalidValue { key, reason }
 }
-fn scalar(key: SettingKey, values: &[String]) -> Result<&str, ConfigError> {
+fn scalar(key: SettingKey, values: &[String]) -> Result<&str, SettingError> {
     match values {
         [value] => Ok(value),
-        _ => Err(invalid(key, SettingValueError::ScalarRequired)),
+        _ => Err(invalid(
+            key,
+            SettingValueError::ScalarRequired { got: values.len() },
+        )),
     }
 }
 /// Plain ASCII digits only: `u32::from_str` also accepts a leading `+`.
@@ -404,7 +419,7 @@ fn whole_number(text: &str) -> Option<u32> {
 }
 impl SettingDomain for bool {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Boolean;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         match scalar(key, values)? {
             "true" => Ok(true),
             "false" => Ok(false),
@@ -414,7 +429,7 @@ impl SettingDomain for bool {
 }
 impl SettingDomain for CacheLocation {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Path;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         Self::try_from_path(std::path::PathBuf::from(scalar(key, values)?))
             .map_err(|reason| invalid(key, reason))
     }
@@ -423,7 +438,7 @@ impl SettingDomain for IngestStrategy {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
         values: crate::config::INGEST_STRATEGIES,
     };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         scalar(key, values)?
             .parse()
             .map_err(|reason| invalid(key, reason))
@@ -436,7 +451,7 @@ impl SettingDomain for MaterializationStrategy {
         ordered: true,
         unique: true,
     };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         Self::from_values(values).map_err(|reason| invalid(key, reason))
     }
 }
@@ -445,7 +460,7 @@ impl SettingDomain for LockShardLevels {
         min: 0,
         max: crate::config::MAX_SHARD_LEVELS as u64,
     };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         whole_number(scalar(key, values)?)
             .ok_or(SettingValueError::OutOfRange)
             .and_then(crate::config::validate_shard_levels)
@@ -459,8 +474,11 @@ impl SettingDomain for Vec<GitIgnorePattern> {
         ordered: true,
         unique: false,
     };
-    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        crate::config::validate_ignore_patterns(values.to_vec())
+    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+        Ok(values
+            .iter()
+            .map(GitIgnorePattern::parse)
+            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -496,7 +514,7 @@ mod tests {
             assert!(
                 matches!(
                     parse(text),
-                    Err(ConfigError::InvalidSettingValue {
+                    Err(SettingError::InvalidValue {
                         key: SettingKey::LockShardLevels,
                         reason: SettingValueError::OutOfRange,
                     })

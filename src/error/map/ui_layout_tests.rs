@@ -137,24 +137,20 @@ fn duplicate_and_reserved_names_follow_the_same_resource_grammar() {
         );
     }
 
-    for failure in [
-        Failure::from(RouteError::ReservedName),
-        Failure::from(gat_core::config::ConfigError::ReservedRouteName),
-    ] {
-        let text = render(&failure, 40, false);
-        assert!(text.starts_with("✗ error: Reserved route name: `*`\n"));
-        assert!(text.contains("default remote"));
-    }
+    let text = render(&Failure::from(RouteError::ReservedName), 40, false);
+    assert!(text.starts_with("✗ error: Reserved route name: `*`\n"));
+    assert!(text.contains("default remote"));
 }
 
 #[test]
 fn overlapping_mounts_explain_both_targets_without_recommending_the_failing_list() {
+    let path = |text| gat_core::lexical_path::GatPath::parse_canonical(text).unwrap();
     let failure = Failure::from(gat_engine::RepositoryError::InvalidEffectiveMounts(
-        gat_core::config::ConfigError::MountTargetOverlap {
-            name: Some("new".into()),
-            target: "data files/models".into(),
+        gat_core::config::MountTargetOverlap {
+            name: "new".into(),
+            target: path("data files/models"),
             other_name: "base`one".into(),
-            other_target: "data files".into(),
+            other_target: path("data files"),
         },
     ));
     let text = render(&failure, 39, false);

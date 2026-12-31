@@ -224,10 +224,10 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
                     }
                 }
                 ConfigElementSpec::GitIgnorePattern => {
-                    config::validate_ignore_patterns(
-                        values.iter().map(|value| (*value).to_string()).collect(),
-                    )
-                    .context("invalid Git-ignore example")?;
+                    for value in values {
+                        gat_core::git_ignore::GitIgnorePattern::parse(*value)
+                            .context("invalid Git-ignore example")?;
+                    }
                 }
                 ConfigElementSpec::MaterializationMode => {
                     config::MaterializationStrategy::from_values(values)

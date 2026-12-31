@@ -3,12 +3,7 @@
 use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::config_keys::{ConfigFieldSpec, ConfigPath, ConfigValueSpec, SettingKey};
-
-pub(super) fn reserved_route_name() -> Diagnostic {
-    Diagnostic::new("Reserved route name")
-        .with_subject("*")
-        .with_detail("Gat uses `*` for the default remote.")
-}
+use gat_core::settings::{SettingError, SettingValueError};
 
 pub(super) fn unknown_selection(name: &str) -> Diagnostic {
     Diagnostic::new("Unknown selection")
@@ -21,27 +16,19 @@ pub(super) fn unknown_selection(name: &str) -> Diagnostic {
 
 /// Listing mounts itself requires nonoverlapping targets. Give enough
 /// information to repair the definitions without first listing them.
-pub(super) fn overlapping_mounts(
-    name: Option<&str>,
-    target: &str,
-    other_name: &str,
-    other_target: &str,
-) -> Diagnostic {
-    let diagnostic = Diagnostic::new("Mount targets overlap")
+pub(super) fn overlapping_mounts(overlap: &gat_core::config::MountTargetOverlap) -> Diagnostic {
+    Diagnostic::new("Mount targets overlap")
+        .with_subject(UserLine::identifier(overlap.name.as_str()))
         .with_detail(UserLine::compose([
             UserLine::authored("Target "),
-            UserLine::path_text(target).inline(),
+            UserLine::path_text(overlap.target.as_str()).inline(),
             UserLine::authored(" conflicts with "),
-            UserLine::path_text(other_target).inline(),
+            UserLine::path_text(overlap.other_target.as_str()).inline(),
             UserLine::authored(" from mount "),
-            UserLine::identifier(other_name).inline(),
+            UserLine::identifier(overlap.other_name.as_str()).inline(),
             UserLine::authored("."),
         ]))
-        .with_hint("Choose separate target directories. Neither target can contain the other.");
-    match name {
-        Some(name) => diagnostic.with_subject(UserLine::identifier(name)),
-        None => diagnostic,
-    }
+        .with_hint("Choose separate target directories. Neither target can contain the other.")
 }
 
 /// Where users look up every supported `gat.yaml` key and value.
@@ -260,50 +247,58 @@ fn enumerated(values: &[&str]) -> UserLine {
     UserLine::join(values.iter().map(|value| UserLine::identifier(value)), ", ")
 }
 
-/// `NAME (VALUE)`: a named mount and its offending value.
-fn named_value(name: &str, value: &str) -> UserLine {
-    UserLine::compose([
-        UserLine::identifier(name),
-        UserLine::authored(" ("),
-        UserLine::identifier(value),
-        UserLine::authored(")"),
-    ])
+impl From<crate::app::InvalidMountGlob> for Failure {
+    fn from(error: crate::app::InvalidMountGlob) -> Self {
+        Self::new(
+            Diagnostic::new(UserLine::compose([
+                UserLine::authored("This mount has an invalid "),
+                UserLine::authored(error.field.name()),
+                UserLine::authored(" pattern"),
+            ]))
+            .with_subject(UserLine::compose([
+                UserLine::identifier(error.name.as_str()),
+                UserLine::authored(" ("),
+                UserLine::identifier(&error.pattern),
+                UserLine::authored(")"),
+            ])),
+        )
+    }
 }
 
-/// `Failure` mapping for `gat_core::config`'s pure semantic/config-value errors.
-impl From<gat_core::config::ConfigError> for Failure {
-    fn from(err: gat_core::config::ConfigError) -> Self {
-        use gat_core::config::ConfigError as DomainError;
-        match &err {
-            DomainError::InvalidSettingValue { key, reason } => Self::new(
+impl From<SettingError> for Failure {
+    fn from(error: SettingError) -> Self {
+        use gat_core::git_ignore::GitIgnorePatternError;
+        Self::new(match error {
+            SettingError::InvalidValue {
+                key,
+                reason: SettingValueError::ScalarRequired { got },
+            } => Diagnostic::new("Wrong number of values")
+                .with_subject(UserLine::config_key(key.as_str()))
+                .with_detail(UserLine::compose([
+                    UserLine::authored("Expected one value, received "),
+                    UserLine::count(got),
+                    UserLine::authored("."),
+                ]))
+                .with_hint(UserLine::compose([
+                    UserLine::authored("Use "),
+                    UserLine::compose([
+                        UserLine::authored("gat config "),
+                        UserLine::identifier(key.as_str()),
+                        UserLine::authored(" <value>"),
+                    ])
+                    .inline(),
+                    UserLine::authored("."),
+                ])),
+            SettingError::InvalidValue { key, reason } => {
                 Diagnostic::new("Invalid value for this setting")
                     .with_subject(UserLine::config_key(key.as_str()))
-                    .with_detail(setting_reason(*key, *reason)),
-            ),
-            DomainError::ReservedRouteName => Self::new(
-                reserved_route_name().with_hint("Rename or remove this route from gat.yaml."),
-            ),
-            DomainError::RouteConflict {
-                first_name,
-                second_name,
-                path,
-            } => Self::new(
-                super::repository::route_conflict_diagnostic(first_name, second_name)
-                    .with_subject(UserLine::path_text(path)),
-            ),
-            DomainError::MountTargetOverlap {
-                name,
-                target,
-                other_name,
-                other_target,
-            } => Self::new(overlapping_mounts(
-                name.as_deref(),
-                target,
-                other_name,
-                other_target,
-            )),
-            DomainError::GitIgnorePattern(source) => {
-                use gat_core::git_ignore::GitIgnorePatternError;
+                    .with_detail(if reason == SettingValueError::EmptyPath {
+                        "Supply a nonempty path, or unset the setting to inherit.".into()
+                    } else {
+                        setting_requirement(key)
+                    })
+            }
+            SettingError::IgnorePattern(source) => {
                 let (message, pattern) = match source {
                     GitIgnorePatternError::Multiline { pattern } => (
                         "git.ignore_patterns entries must not contain line breaks",
@@ -318,26 +313,9 @@ impl From<gat_core::config::ConfigError> for Failure {
                         pattern,
                     ),
                 };
-                Self::new(Diagnostic::new(message).with_subject(UserLine::identifier(pattern)))
+                Diagnostic::new(message).with_subject(UserLine::identifier(&pattern))
             }
-            DomainError::InvalidMountGlobPattern {
-                name,
-                field,
-                pattern,
-                ..
-            } => {
-                let field = *field;
-                Self::new(
-                    Diagnostic::new(UserLine::compose([
-                        UserLine::authored("This mount has an invalid "),
-                        UserLine::authored(field),
-                        UserLine::authored(" pattern"),
-                    ]))
-                    .with_subject(named_value(name, pattern)),
-                )
-            }
-            DomainError::UnknownSelection { name } => Self::new(unknown_selection(name.as_str())),
-        }
+        })
     }
 }
 
@@ -352,21 +330,6 @@ fn setting_requirement(key: SettingKey) -> UserLine {
         expected,
         UserLine::authored("."),
     ])
-}
-
-fn setting_reason(key: SettingKey, reason: gat_core::settings::SettingValueError) -> UserLine {
-    use gat_core::settings::SettingValueError;
-    match reason {
-        SettingValueError::ScalarRequired => "Supply exactly one value.".into(),
-        SettingValueError::InvalidValue
-        | SettingValueError::OutOfRange
-        | SettingValueError::InvalidBoolean
-        | SettingValueError::EmptyList
-        | SettingValueError::DuplicateElement => setting_requirement(key),
-        SettingValueError::EmptyPath => {
-            "Supply a nonempty path, or unset the setting to inherit.".into()
-        }
-    }
 }
 
 impl From<gat_engine::InvocationInputError> for Failure {
@@ -397,38 +360,28 @@ impl From<gat_engine::InvocationInputError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::map::assert_sentinel_hidden;
 
-    /// Named mount values are the subject; the glob parser's
-    /// own explanation stays technical.
     #[test]
-    fn named_value_failures_hide_their_parser_source_text() {
-        let glob = gat_core::globs::GatGlobPattern::parse("data/[").unwrap_err();
-        let glob_text = match &glob {
-            gat_core::globs::GlobError::InvalidGlobSyntax { source, .. } => source.to_string(),
-            other @ gat_core::globs::GlobError::InvalidLexicalSyntax { .. } => {
-                panic!("expected InvalidGlobSyntax, got {other:?}")
-            }
-        };
-        let mount = Failure::from(gat_core::config::ConfigError::InvalidMountGlobPattern {
-            name: "models".to_owned(),
-            field: "include",
+    fn invalid_mount_globs_name_the_mount_field_and_pattern() {
+        let failure = Failure::from(crate::app::InvalidMountGlob {
+            name: "models".into(),
+            field: gat_core::config_keys::ResourceField::MountInclude,
             pattern: "data/[".to_owned(),
-            source: Box::new(glob),
         });
+        let diagnostic = failure.diagnostic();
         assert_eq!(
-            mount.diagnostic().summary(),
+            diagnostic.summary(),
             "This mount has an invalid include pattern"
         );
-        assert!(mount.diagnostic().subject().unwrap().contains("models"));
-        assert_sentinel_hidden(&mount, &glob_text);
+        assert_eq!(diagnostic.subject(), Some("models (data/[)"));
     }
 
     #[test]
     fn invalid_ignore_patterns_cannot_inject_control_characters() {
         for pattern in ["*.bin\n!AUDIT-SENTINEL\r", "/*\0.bin"] {
-            let error =
-                gat_core::config::validate_ignore_patterns(vec![pattern.to_owned()]).unwrap_err();
+            let error = SettingKey::GitIgnorePatterns
+                .parse_values(&[pattern.to_owned()])
+                .unwrap_err();
             let failure = Failure::from(error);
             let diagnostic = failure.diagnostic();
             assert!(!diagnostic.subject().unwrap().contains(['\n', '\r', '\0']));

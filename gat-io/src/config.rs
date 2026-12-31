@@ -73,8 +73,8 @@ pub enum ConfigDecodeError {
     Utf8(#[from] std::str::Utf8Error),
     #[error(transparent)]
     Yaml(#[from] yaml_serde::Error),
-    #[error(transparent)]
-    Value(#[from] Box<gat_core::config::ConfigError>),
+    #[error("route name `{RESERVED_DEFAULT_ROUTE_NAME}` is reserved")]
+    ReservedRouteName,
 }
 
 /// Every way writing a `gat.yaml` config file back out can fail:
@@ -427,7 +427,7 @@ impl ConfigStore {
                     RESERVED_DEFAULT_ROUTE_NAME,
                 )),
                 None,
-                Some(Box::new(gat_core::config::ConfigError::ReservedRouteName).into()),
+                Some(ConfigDecodeError::ReservedRouteName),
             ));
         }
         Ok(config)
@@ -731,7 +731,7 @@ mod tests {
         let cfg = ConfigStore::load_file(&path).unwrap();
         assert!(matches!(
             cfg.routes.validate_effective(),
-            Err(gat_core::config::ConfigError::RouteConflict { .. })
+            Err(gat_core::config::RouteConflict { .. })
         ));
     }
 
@@ -771,7 +771,7 @@ mod tests {
         let err = ConfigStore::load_file(&path).unwrap_err();
         let ConfigError::Invalid {
             problem,
-            source: Some(ConfigDecodeError::Value(source)),
+            source: Some(ConfigDecodeError::ReservedRouteName),
             ..
         } = err
         else {
@@ -781,10 +781,6 @@ mod tests {
             problem,
             ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys(["routes", "*"]))
         );
-        assert!(matches!(
-            *source,
-            gat_core::config::ConfigError::ReservedRouteName
-        ));
     }
 
     #[test]

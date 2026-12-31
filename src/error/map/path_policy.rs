@@ -34,7 +34,15 @@ pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diag
 impl From<PathPolicyError> for Failure {
     fn from(err: PathPolicyError) -> Self {
         match err {
-            PathPolicyError::Config(source) => source.into(),
+            PathPolicyError::Mounts(overlap) => {
+                Self::new(super::config::overlapping_mounts(&overlap))
+            }
+            PathPolicyError::Routes(conflict) => {
+                Self::new(super::repository::route_conflict_diagnostic(
+                    conflict.first.as_str(),
+                    conflict.second.as_str(),
+                ))
+            }
             PathPolicyError::Identity(source) => source.into(),
             PathPolicyError::UnknownRouteRemote {
                 route_name, remote, ..

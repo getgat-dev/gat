@@ -99,42 +99,18 @@ impl From<RepositoryError> for Failure {
                     " to check routes and the default. Keep the remote configured or change the references to it.",
                 ))
                 .with_hint("If several references are broken, correct them together in the configuration files for the listed scopes.")),
-            RepositoryError::InvalidEffectiveMounts(
-                gat_core::config::ConfigError::MountTargetOverlap {
-                    name, target, other_name, other_target,
-                },
-            ) => Self::new(super::config::overlapping_mounts(name.as_deref(), target, other_name, other_target)),
-            RepositoryError::InvalidEffectiveMounts(_) => Self::new(Diagnostic::new(
-                    "The effective mount configuration is invalid",
-                )
-                .with_hint("Check the mount definitions in the global, project and local `gat.yaml` files.")),
-            RepositoryError::InvalidEffectiveSelections(
-                gat_core::config::ConfigError::UnknownSelection { name },
-            ) => Self::new(unknown_default_selection_diagnostic(name.as_str())),
-            RepositoryError::InvalidEffectiveSelections(_) => Self::new(Diagnostic::new(
-                    "The effective selection configuration is invalid",
-                )
-                .with_hint(UserLine::run_hint(
-                    "gat selection list -o",
-                    " to inspect configured selections.",
-                ))),
+            RepositoryError::InvalidEffectiveMounts(overlap) => {
+                Self::new(super::config::overlapping_mounts(overlap))
+            }
+            RepositoryError::InvalidEffectiveSelections(source) => {
+                Self::new(unknown_default_selection_diagnostic(source.name.as_str()))
+            }
             RepositoryError::UnknownSelection { name } => {
                 Self::new(super::config::unknown_selection(name.as_str()))
             }
-            RepositoryError::InvalidEffectiveRoutes(
-                gat_core::config::ConfigError::RouteConflict {
-                    first_name,
-                    second_name,
-                    ..
-                },
-            ) => Self::new(route_conflict_diagnostic(first_name, second_name)),
-            RepositoryError::InvalidEffectiveRoutes(_) => Self::new(Diagnostic::new(
-                    "The effective route configuration is invalid",
-                )
-                .with_hint(UserLine::run_hint(
-                    "gat route list -o",
-                    " to inspect the effective routes.",
-                ))),
+            RepositoryError::InvalidEffectiveRoutes(conflict) => Self::new(
+                route_conflict_diagnostic(conflict.first.as_str(), conflict.second.as_str()),
+            ),
             RepositoryError::ConfigDirectoryCreate { scope, .. } => {
                 let summary = scoped_summary(
                     "Could not create the directory for the ",
@@ -395,34 +371,6 @@ mod tests {
 mod access_classification_tests {
     use super::*;
     use gat_core::config::ConfigScope;
-
-    /// Invalid effective configuration names its kind; the core config
-    /// error behind it stays technical.
-    #[test]
-    fn invalid_effective_configuration_hides_the_core_error_text() {
-        const SENTINEL: &str = "SENTINEL-effective-config";
-        let source = || gat_core::config::ConfigError::InvalidMountGlobPattern {
-            name: SENTINEL.to_owned(),
-            field: "include",
-            pattern: SENTINEL.to_owned(),
-            source: Box::new(gat_core::globs::GatGlobPattern::parse("[").unwrap_err()),
-        };
-        for error in [
-            RepositoryError::InvalidEffectiveMounts(source()),
-            RepositoryError::InvalidEffectiveRoutes(source()),
-            RepositoryError::InvalidEffectiveSelections(source()),
-        ] {
-            let failure = Failure::from(error);
-            assert!(
-                failure
-                    .diagnostic()
-                    .summary()
-                    .ends_with("configuration is invalid")
-            );
-            assert!(!failure.diagnostic().hints().is_empty());
-            super::super::assert_sentinel_hidden(&failure, SENTINEL);
-        }
-    }
 
     #[test]
     fn repository_and_snapshot_preserve_config_io_and_version_failures() {

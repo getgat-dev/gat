@@ -50,17 +50,9 @@ pub(in crate::error::map) fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind
             SnapshotFailureKind::ConflictingRoutes { first, second } => {
                 super::super::repository::route_conflict_diagnostic(first.as_str(), second.as_str())
             }
-            SnapshotFailureKind::OverlappingMounts {
-                name,
-                target,
-                other_name,
-                other_target,
-            } => super::super::config::overlapping_mounts(
-                name.as_deref(),
-                target,
-                other_name,
-                other_target,
-            ),
+            SnapshotFailureKind::OverlappingMounts(overlap) => {
+                super::super::config::overlapping_mounts(overlap)
+            }
             SnapshotFailureKind::RemoteConfiguration => {
                 Diagnostic::new("The effective remote configuration is invalid")
             }

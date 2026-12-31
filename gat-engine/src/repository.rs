@@ -53,16 +53,16 @@ pub enum RepositoryError {
 
     /// The effective (merged) mount configuration is invalid.
     #[error("invalid effective mount configuration")]
-    InvalidEffectiveMounts(#[source] gat_core::config::ConfigError),
+    InvalidEffectiveMounts(#[source] gat_core::config::MountTargetOverlap),
 
     #[error("persisted configuration references an undefined remote")]
     UndefinedResourceRemote { name: gat_core::name::RemoteName },
 
     /// The effective (merged) route configuration is invalid.
     #[error("invalid effective route configuration")]
-    InvalidEffectiveRoutes(#[source] gat_core::config::ConfigError),
+    InvalidEffectiveRoutes(#[source] gat_core::config::RouteConflict),
     #[error("invalid effective selections")]
-    InvalidEffectiveSelections(#[source] gat_core::config::ConfigError),
+    InvalidEffectiveSelections(#[source] gat_core::config::UnknownDefaultSelection),
     /// The invocation names a selection the effective configuration lacks.
     #[error("unknown selection")]
     UnknownSelection { name: gat_core::name::SelectionName },

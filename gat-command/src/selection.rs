@@ -1,5 +1,5 @@
 //! Command-only policy. Engine reads always receive a resolved predicate.
-use gat_core::config::{Config, ConfigError, MountOwner};
+use gat_core::config::{Config, MountOwner, UnknownDefaultSelection};
 use gat_core::lexical_path::GatPathRef;
 use gat_core::name::SelectionName;
 use gat_core::selection::Selection;
@@ -90,7 +90,7 @@ pub(crate) fn resolve<'a>(
         RequestedSelection::Configured => (
             match &config.selections.default {
                 Some(name) => definition(name).ok_or_else(|| {
-                    RepositoryError::InvalidEffectiveSelections(ConfigError::UnknownSelection {
+                    RepositoryError::InvalidEffectiveSelections(UnknownDefaultSelection {
                         name: name.clone(),
                     })
                 })?,
@@ -213,7 +213,7 @@ mod tests {
         config.selections.default = Some("missing".into());
         assert!(matches!(
             error(RequestedSelection::Configured, config),
-            RepositoryError::InvalidEffectiveSelections(ConfigError::UnknownSelection { name })
+            RepositoryError::InvalidEffectiveSelections(UnknownDefaultSelection { name })
                 if name.as_str() == "missing"
         ));
     }

@@ -56,7 +56,7 @@ impl From<ConfigError> for Failure {
                 )
                 .with_subject(UserLine::config_key(key.as_str()))
                 .with_hint("Supply at least one value, or use `--unset` to restore inheritance.")),
-            ConfigError::Config(source) => source.into(),
+            ConfigError::Setting(source) => source.into(),
             ConfigError::Repository(source) => (*source).into(),
         }
     }
