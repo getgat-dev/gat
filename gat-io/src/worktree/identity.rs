@@ -673,7 +673,7 @@ mod tests {
         let names = crate::CheckoutSpellings::new(&store, None);
         let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
         for (old, new) in pairs {
-            let retired = checkout.retire(&client, &entry(&old).path, None).unwrap();
+            let retired = checkout.retire(&entry(&old).path, None).unwrap();
             assert!(matches!(
                 retired,
                 super::super::Retirement::Retired(Some(_))

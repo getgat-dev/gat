@@ -149,17 +149,10 @@ impl<'root> WorktreeClient<'root> {
     /// each path once its removal was attempted.
     pub fn remove_and_prune(
         &self,
-        cache: &crate::CacheClient,
         files: &[FileRemoval],
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<(), RemovePathError> {
-        remove_and_prune(
-            self.root,
-            cache.objects_dir(),
-            self.working_directory,
-            files,
-            progress,
-        )
+        remove_and_prune(self.root, self.working_directory, files, progress)
     }
 
     /// Read-only preview of the obstruction [`WorktreeCheckout::materialize`] would
@@ -314,7 +307,6 @@ impl WorktreeCheckout<'_> {
     /// paths differ only in case. A volume can support two such names.
     pub fn retire(
         &mut self,
-        cache: &crate::CacheClient,
         path: &GatPath,
         guard: Option<WorktreeGuard>,
     ) -> Result<Retirement, WorktreeMutationError> {
@@ -333,7 +325,7 @@ impl WorktreeCheckout<'_> {
                 }
             }
         }
-        if guard.is_some_and(|guard| !guard.matches(&old, cache.objects_dir())) {
+        if guard.is_some_and(|guard| !guard.matches(&old)) {
             // An earlier rematerialization may have replaced this very
             // entry under its new name. Retire only the old ledger row
             // when the entry is still desired. Never touch changed bytes.
@@ -410,36 +402,25 @@ impl WorktreeGuard {
         )
     }
 
-    fn matches(self, path: &Path, objects: &Path) -> bool {
+    fn matches(self, path: &Path) -> bool {
         match self.0 {
             // An absent destination only authorizes atomic no-clobber publication.
             Destination::Vacant => false,
             Destination::Regular(prior) => {
                 observe_regular_file_no_follow(path).is_some_and(|now| now.matches(&prior))
             }
-            Destination::ManagedLink(oid) => std::fs::read_link(path)
-                .is_ok_and(|link| managed_link_matches(&link, objects, &oid)),
+            Destination::ManagedLink(oid) => {
+                std::fs::read_link(path).is_ok_and(|link| cache::object_at(&link) == Some(oid))
+            }
         }
     }
-}
-
-/// Compare directory components lexically, without following a link. The
-/// raw target must end at the object name since `Path` drops trailing
-/// separators and `/.` even though both require a directory.
-fn managed_link_matches(link: &Path, objects: &Path, oid: &Oid) -> bool {
-    let target = cache::object::cache_path_oid(objects, oid);
-    link == target
-        && target.file_name().is_some_and(|name| {
-            link.as_os_str()
-                .as_encoded_bytes()
-                .ends_with(name.as_encoded_bytes())
-        })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Destination {
     Vacant,
     Regular(StatProof),
+    /// A link to this object, in the current cache or a former location.
     ManagedLink(Oid),
 }
 
@@ -602,13 +583,11 @@ fn materialize(
     #[cfg(unix)]
     checkout.before_mutation(&dest);
     let staged = stage(parent, &object, strategy, path)?;
-    Ok(
-        publish(staged, objects_dir, &dest, path, guard)?.map(|metadata| {
-            #[cfg(unix)]
-            checkout.update_link(&dest, identity::LinkChange::Published(&metadata));
-            crate::file_state::stat_proof_from_metadata(&metadata)
-        }),
-    )
+    Ok(publish(staged, &dest, path, guard)?.map(|metadata| {
+        #[cfg(unix)]
+        checkout.update_link(&dest, identity::LinkChange::Published(&metadata));
+        crate::file_state::stat_proof_from_metadata(&metadata)
+    }))
 }
 
 /// Check the authorization against the current leaf immediately before
@@ -616,7 +595,6 @@ fn materialize(
 /// it never vouches for what another process writes once the file is visible.
 fn publish(
     staged: Staged,
-    objects_dir: &Path,
     dest: &Path,
     path: &GatPath,
     guard: Option<WorktreeGuard>,
@@ -627,7 +605,7 @@ fn publish(
             let file = tempfile::NamedTempFile::from_parts((), file);
             crate::atomic::persist_new(file, dest).map_err(|failed| failed.error)
         }
-        Some(guard) if !guard.matches(dest, objects_dir) => return Ok(Err(Blocked::Changed)),
+        Some(guard) if !guard.matches(dest) => return Ok(Err(Blocked::Changed)),
         _ => replace(file, dest),
     };
     match published {
@@ -991,7 +969,7 @@ mod tests {
         let staged = stage(root.path(), &object, &mode, &path("file.bin")).unwrap();
         std::fs::write(&staged.file, b"a local edit").unwrap();
 
-        let published = publish(staged, cache.path(), &destination, &path("file.bin"), None)
+        let published = publish(staged, &destination, &path("file.bin"), None)
             .unwrap()
             .unwrap();
 

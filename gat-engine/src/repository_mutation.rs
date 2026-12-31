@@ -533,8 +533,12 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         &self,
         paths: &[GatPath],
     ) -> Result<gat_io::RemovalCheck, RepositoryMutationError> {
+        let cache = self
+            .repo
+            .resolved_cache_root_from(self.config)
+            .open_client();
         self.session
-            .check_removals(&self.cache_client(), &self.repo.recovery_source(), paths)
+            .check_removals(&cache, &self.repo.recovery_source(), paths)
             .map_err(|source| RepositoryMutationError::CheckEdits {
                 source: Box::new(source.into()),
             })
@@ -555,14 +559,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
     ) -> Result<(), crate::WorktreeRemoveError> {
         self.repo
             .worktree_client()
-            .remove_and_prune(&self.cache_client(), files, progress)
-    }
-
-    /// Working files need the cache's location, but none of its objects.
-    fn cache_client(&self) -> gat_io::CacheClient {
-        self.repo
-            .resolved_cache_root_from(self.config)
-            .open_client()
+            .remove_and_prune(files, progress)
     }
 
     /// Stop tracking the exact paths and everything at or below each prefix.

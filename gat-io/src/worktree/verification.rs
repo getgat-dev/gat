@@ -7,7 +7,7 @@ mod window;
 use super::{
     Access, Ancestry, Destination, WorktreeCheckout, WorktreeClient, WorktreeGuard,
     WorktreeMutationError, WorktreePathError, WorktreeSource, check_ancestors, confine_read,
-    managed_link_matches, resolve_worktree_path,
+    resolve_worktree_path,
 };
 use crate::cache::client::{CacheReuse, RecoveryHistory, ReuseChecks, VerificationGeneration};
 use crate::cache::object::{self, CacheProbe, CheckedIngest, LocalPublication};
@@ -375,7 +375,8 @@ pub enum WorktreeStatusKind {
     Matches,
     /// The file matches the desired content but the object still needs verification.
     MatchesPendingCache,
-    /// The previous content, when the desired object has changed.
+    /// Content Gat may replace: the previous version, or a link to where the
+    /// desired object used to be.
     MatchesPrior,
     Differs,
 }
@@ -442,7 +443,6 @@ impl WorktreeFileStatus {
     pub fn recognize_prior(
         &mut self,
         checkout: &WorktreeCheckout<'_>,
-        cache: &CacheClient,
         path: &GatPath,
         prior: &MaterializedRow,
     ) -> Result<bool> {
@@ -453,7 +453,7 @@ impl WorktreeFileStatus {
             FileEvidence::Mismatch(oid) if oid == prior.oid() => self.guard,
             FileEvidence::None if matches!(self.guard.0, Destination::Vacant) => {
                 let link = WorktreeGuard(Destination::ManagedLink(prior.oid()));
-                if !link.matches(&confine_read(checkout.root, path)?, cache.objects_dir()) {
+                if !link.matches(&confine_read(checkout.root, path)?) {
                     return Ok(false);
                 }
                 link
@@ -516,20 +516,14 @@ impl WorktreeClient<'_> {
             return Ok(false);
         };
         // Reject unrelated links before consulting the ledger. Only a
-        // canonical link to a regular or evicted object rules out children.
+        // link to a regular or evicted object rules out children.
         let Ok(link) = std::fs::read_link(ancestor) else {
             return Ok(false);
         };
-        let Some(target) = link
-            .file_name()
-            .and_then(|s| s.to_str())
-            .and_then(|s| Oid::from_hex(s).ok())
-        else {
+        let Some(target) = crate::cache::object_at(&link) else {
             return Ok(false);
         };
-        if !managed_link_matches(&link, cache.objects_dir(), &target)
-            || cache.presence().inspect_regular(&target).is_err()
-        {
+        if cache.presence().inspect_regular(&target).is_err() {
             return Ok(false);
         }
         spellings.has_owner(&parent, |path, oid| {
@@ -912,22 +906,23 @@ impl<'a> WorktreeCheck<'a> {
                         path: path.clone(),
                         source,
                     })?;
-                if managed_link_matches(&link, objects, &target) {
-                    destination = Destination::ManagedLink(target);
-                    // A link supplies no bytes of its own. Even a warm
-                    // match depends on the target, unless removing it.
-                    if desired {
-                        Kind::MatchesPendingCache
-                    } else {
-                        Kind::Matches
+                match crate::cache::object_at(&link) {
+                    Some(oid) if oid == target || Some(oid) == previous => {
+                        destination = Destination::ManagedLink(oid);
+                        if oid != target {
+                            Kind::MatchesPrior
+                        } else if !desired {
+                            Kind::Matches
+                        } else if link == object::cache_path_oid(objects, &oid) {
+                            // A link supplies no bytes of its own. Even a
+                            // warm match depends on its target.
+                            Kind::MatchesPendingCache
+                        } else {
+                            // The repository or its cache moved.
+                            Kind::MatchesPrior
+                        }
                     }
-                } else if let Some(oid) = previous
-                    && managed_link_matches(&link, objects, &oid)
-                {
-                    destination = Destination::ManagedLink(oid);
-                    Kind::MatchesPrior
-                } else {
-                    Kind::Differs
+                    _ => Kind::Differs,
                 }
             }
             File::Regular(file) => {

@@ -15,11 +15,9 @@ fn remove(layout: &RepositoryLayout, paths: &[&str]) -> Result<(), gat_io::Remov
         .iter()
         .map(|value| gat_io::FileRemoval::unchecked(path(value)))
         .collect();
-    layout.worktree_client().remove_and_prune(
-        &layout.resolve_cache_root(None).open_client(),
-        &files,
-        &gat_core::progress::ProgressHandle::default(),
-    )
+    layout
+        .worktree_client()
+        .remove_and_prune(&files, &gat_core::progress::ProgressHandle::default())
 }
 
 fn single_entry_lock(entry: &Entry) -> gat_io::ValidatedLock {
@@ -110,7 +108,7 @@ fn guarded_retirement_leaves_an_already_vacated_leaf_alone() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, Some(guard))
+                .retire(&entry.path, Some(guard))
                 .unwrap(),
             gat_io::WorktreeRetirement::Retired(None)
         ));
@@ -199,7 +197,7 @@ fn retirement_checks_the_exact_link_target_again_before_unlinking() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, Some(status.guard()))
+                .retire(&entry.path, Some(status.guard()))
                 .unwrap(),
             gat_io::WorktreeRetirement::Changed
         ));

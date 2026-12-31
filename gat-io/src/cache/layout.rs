@@ -67,15 +67,32 @@ pub(crate) fn set_object_path(path: &mut std::path::PathBuf, root: &std::path::P
     path.push(key);
 }
 
+/// The object `path` names by the storage key at its end, whichever directory
+/// holds the objects: the inverse of [`object_path`]. A trailing separator or
+/// `/.`, which `Path` comparisons ignore, names a directory and never an object.
+pub(crate) fn object_at(path: &std::path::Path) -> Option<Oid> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let (root, key) = bytes.split_last_chunk::<{ ObjectKey::LEN }>()?;
+    let is_separator = |byte: u8| std::path::is_separator(char::from(byte));
+    if !is_separator(*root.last()?) {
+        return None;
+    }
+    // Windows can return a link's target with its native separator.
+    let key = key.map(|byte| if is_separator(byte) { b'/' } else { byte });
+    parse_object_key(std::str::from_utf8(&key).ok()?)
+}
+
 /// Stack-owned canonical encoding shared by remote strings and local paths.
 /// The bytes are private and the constructor only emits ASCII.
-struct ObjectKey([u8; OBJECT_HASH_NAMESPACE.len() + 7 + 64]);
+struct ObjectKey([u8; Self::LEN]);
 
 impl ObjectKey {
+    const LEN: usize = OBJECT_HASH_NAMESPACE.len() + 7 + 64;
+
     fn new(oid: &Oid) -> Self {
         let namespace = OBJECT_HASH_NAMESPACE.len();
         let start = namespace + 7;
-        let mut bytes = [b'/'; OBJECT_HASH_NAMESPACE.len() + 7 + 64];
+        let mut bytes = [b'/'; Self::LEN];
         bytes[..namespace].copy_from_slice(OBJECT_HASH_NAMESPACE.as_bytes());
         hex::encode_into(oid.as_bytes(), &mut bytes[start..]);
         bytes.copy_within(start..start + 2, namespace + 1);
@@ -199,6 +216,24 @@ mod tests {
             format!("blake3/01/23/{}", oid.to_hex())
         );
         assert_eq!(OBJECT_HASH_NAMESPACE, "blake3");
+    }
+
+    #[test]
+    fn object_at_recovers_the_object_under_any_root() {
+        let oid = Oid::from_bytes([0xab; 32]);
+        for root in ["/repo/.gat/objects", "cache", "/"] {
+            let path = object_path(std::path::Path::new(root), &oid);
+            assert_eq!(object_at(&path), Some(oid), "{root}");
+            for directory in ["", "."] {
+                assert_eq!(object_at(&path.join(directory)), None, "{root}");
+            }
+        }
+        let key = object_key_oid(&oid);
+        let native = format!("/cache/{key}").replace('/', std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(object_at(std::path::Path::new(&native)), Some(oid));
+        for other in [key.clone(), format!("/cache/x{key}"), "/data/file".into()] {
+            assert_eq!(object_at(std::path::Path::new(&other)), None, "{other}");
+        }
     }
 
     #[test]

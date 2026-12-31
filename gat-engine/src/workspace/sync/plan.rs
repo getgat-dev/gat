@@ -477,7 +477,7 @@ fn classify(
         && let Some(view) = buffer.checkout
     {
         for old in view.spellings.previous(&entry.path)? {
-            if file.recognize_prior(checkout, buffer.validation.cache(), &entry.path, &old)? {
+            if file.recognize_prior(checkout, &entry.path, &old)? {
                 break;
             }
         }

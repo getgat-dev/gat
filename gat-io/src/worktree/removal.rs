@@ -56,7 +56,6 @@ pub enum RemovePathError {
 
 pub(super) fn remove_and_prune(
     root: &Path,
-    objects: &Path,
     working_directory: Option<&GatPath>,
     files: &[FileRemoval],
     progress: &gat_core::progress::ProgressHandle,
@@ -67,7 +66,7 @@ pub(super) fn remove_and_prune(
     let results: Vec<_> = files
         .par_iter()
         .map(|file| {
-            let removed = remove_managed_file(root, objects, file);
+            let removed = remove_managed_file(root, file);
             progress.inc(1);
             removed.map(|removed| removed.then_some(&file.path))
         })
@@ -146,13 +145,12 @@ pub(super) fn removal_destination(root: &Path, path: &GatPath) -> PathResult<Opt
 
 fn remove_managed_file(
     root: &Path,
-    objects: &Path,
     FileRemoval { path, guard }: &FileRemoval,
 ) -> Result<bool, RemovePathError> {
     let Some(dest) = removal_destination(root, path)? else {
         return Ok(false);
     };
-    if guard.is_some_and(|guard| !guard.matches(&dest, objects)) {
+    if guard.is_some_and(|guard| !guard.matches(&dest)) {
         return match super::entry_kind(&dest, path)? {
             EntryKind::Missing | EntryKind::Directory => Ok(false),
             _ => Err(RemovePathError::Changed { path: path.clone() }),
@@ -208,8 +206,7 @@ mod tests {
 
     /// Unlink one managed file as a checkout does.
     fn retire(root: &Path, file: &str) -> Option<RemovalReceipt> {
-        let cache = crate::CacheClient::open(root.join(".gat/objects"));
-        match WorktreeCheckout::new(root).retire(&cache, &path(file), None) {
+        match WorktreeCheckout::new(root).retire(&path(file), None) {
             Ok(Retirement::Retired(receipt)) => receipt,
             _ => panic!("an unguarded removal retires `{file}`"),
         }
@@ -227,11 +224,7 @@ mod tests {
         client: WorktreeClient<'_>,
         files: &[FileRemoval],
     ) -> Result<(), RemovePathError> {
-        client.remove_and_prune(
-            &crate::CacheClient::open(client.root.join(".gat/objects")),
-            files,
-            &gat_core::progress::ProgressHandle::default(),
-        )
+        client.remove_and_prune(files, &gat_core::progress::ProgressHandle::default())
     }
 
     #[test]
@@ -299,7 +292,6 @@ mod tests {
         std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o555)).unwrap();
 
         let result = WorktreeClient::new(root.path()).remove_and_prune(
-            &crate::CacheClient::open(root.path().join(".gat/objects")),
             &["protected/emptied/file", "other/file"]
                 .map(|file| FileRemoval::unchecked(path(file))),
             &gat_core::progress::ProgressHandle::default(),

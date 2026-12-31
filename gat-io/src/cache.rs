@@ -20,6 +20,7 @@ pub use client::{
     PreparedFreshVerification, VERIFY_WINDOW, VerifiedCacheEntry, VerifiedCacheObject,
 };
 pub use enumeration::{CacheEnumerationError, CacheSweepDecision, CacheSweepStats};
+pub(crate) use layout::object_at;
 pub use layout::{OBJECT_HASH_NAMESPACE, object_key_oid, parse_object_key};
 pub use lease::{CacheClaim, CacheLease};
 pub use maintenance::{CacheDatabaseHealth, CacheMaintenance, CacheMaintenanceError};

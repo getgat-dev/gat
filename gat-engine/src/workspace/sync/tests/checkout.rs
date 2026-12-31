@@ -599,6 +599,48 @@ fn symlink_mode_materializes_a_symlink() {
     );
 }
 
+/// Links hold absolute paths, so moving the repository breaks every one of
+/// them. None holds local edits that a sync would have to protect.
+#[test]
+#[cfg(unix)]
+fn a_sync_after_moving_the_repository_relinks_its_files() {
+    for remove_state in [false, true] {
+        let tmp = git_repo();
+        let parent = tempfile::tempdir().unwrap();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "symlink");
+        for (path, content) in [("kept", "one"), ("replaced", "two"), ("retired", "three")] {
+            track(&repo, path, content.as_bytes());
+        }
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let root = parent.path().join("moved");
+        std::fs::rename(tmp.path(), &root).unwrap();
+        if remove_state {
+            std::fs::remove_dir_all(root.join(".gat/state")).unwrap();
+        }
+
+        let repo = repository(&root);
+        if !remove_state {
+            track(&repo, "replaced", b"new");
+            untrack(&repo, "retired");
+        }
+        let outcome = previewed_sync(
+            &repo,
+            &SyncOptions::default(),
+            crate::limits::ExecutionLimits::default(),
+            "moved repository",
+        );
+
+        assert!(outcome.is_clean(), "{outcome:?}");
+        assert_eq!(std::fs::read(root.join("kept")).unwrap(), b"one");
+        let expected: &[u8] = if remove_state { b"two" } else { b"new" };
+        assert_eq!(std::fs::read(root.join("replaced")).unwrap(), expected);
+        assert_eq!(root.join("retired").is_symlink(), remove_state);
+        let warm = sync(&repo, &SyncOptions::default()).unwrap();
+        assert_eq!((warm.replaced, warm.materialized), (0, 0));
+    }
+}
+
 #[test]
 #[cfg(unix)]
 fn a_managed_link_requires_its_object_even_on_a_warm_sync() {

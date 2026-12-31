@@ -222,22 +222,20 @@ impl ExecutePlanSink<'_> {
                         .record_obstruction(publication.path(), obstruction);
                 }
             },
-            SyncAction::Remove { path, guard } => {
-                match self.checkout.retire(self.cache, &path, guard)? {
-                    WorktreeRetirement::Retired(receipt) => {
-                        self.pending.push_removal(
-                            StateMutation::remove_exact(path),
-                            receipt,
-                            self.outcome,
-                        );
-                    }
-                    WorktreeRetirement::Renamed(change) => {
-                        self.pending.push_removal(change, None, self.outcome);
-                    }
-                    WorktreeRetirement::Delegated => {}
-                    WorktreeRetirement::Changed => self.outcome.conflicts.push(path),
+            SyncAction::Remove { path, guard } => match self.checkout.retire(&path, guard)? {
+                WorktreeRetirement::Retired(receipt) => {
+                    self.pending.push_removal(
+                        StateMutation::remove_exact(path),
+                        receipt,
+                        self.outcome,
+                    );
                 }
-            }
+                WorktreeRetirement::Renamed(change) => {
+                    self.pending.push_removal(change, None, self.outcome);
+                }
+                WorktreeRetirement::Delegated => {}
+                WorktreeRetirement::Changed => self.outcome.conflicts.push(path),
+            },
             SyncAction::Forget(path) => {
                 self.pending
                     .push_removal(StateMutation::remove_exact(path), None, self.outcome);
