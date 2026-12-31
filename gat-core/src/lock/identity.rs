@@ -65,9 +65,10 @@ pub enum ShardContentIdentityDecodeError {
 ///
 /// Because XOR commutes and inverts itself, the value does not depend on the
 /// order in which shards are visited, and a change to `k` shards updates it
-/// with `k` pairs of [`Self::toggle_shard`] calls. Equal identities are taken
-/// as proof that two observations describe the same desired state, on the
-/// strength of BLAKE3's collision resistance.
+/// with `k` pairs of [`Self::toggle_shard`] calls. Two states that differ by
+/// accident have equal identities with negligible probability. The XOR of many
+/// components is not collision resistant, so equality proves nothing about a
+/// lock that was crafted to collide.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CanonicalDesiredIdentity([u8; 32]);
 
