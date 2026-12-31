@@ -4,6 +4,18 @@ use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{ObjectVerification, RecoverySources, RepositoryLayout, VerifiedCacheEntry};
 
+fn statuses(entries: Vec<VerifiedCacheEntry>) -> Vec<ObjectVerification> {
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            VerifiedCacheEntry::Valid(_) => ObjectVerification::Valid,
+            VerifiedCacheEntry::Missing => ObjectVerification::Missing,
+            VerifiedCacheEntry::Corrupt => ObjectVerification::Corrupt,
+            VerifiedCacheEntry::Deferred => panic!("the search was withdrawn"),
+        })
+        .collect()
+}
+
 #[test]
 fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_retry() {
     let tmp = tempfile::tempdir().unwrap();
@@ -83,7 +95,7 @@ fn withdrawing_a_search_between_pages_preserves_publications_and_allows_a_later_
         }
     };
     assert_eq!(
-        client.commit_verification(ticket).unwrap(),
+        statuses(client.commit_verified_objects(ticket).unwrap()),
         [ObjectVerification::Valid]
     );
 }
@@ -129,7 +141,7 @@ fn alternate_recovery_can_only_publish_to_the_cache_that_issued_the_ticket() {
         }
     };
     assert_eq!(
-        client.commit_verification(ticket).unwrap(),
+        statuses(client.commit_verified_objects(ticket).unwrap()),
         [
             ObjectVerification::Valid,
             ObjectVerification::Missing,
@@ -158,7 +170,7 @@ fn foreign_ticket_is_verified_against_the_receiving_cache() {
         .unwrap();
     let receiver = b.open_client();
     assert_eq!(
-        receiver.commit_verification(completed).unwrap(),
+        statuses(receiver.commit_verified_objects(completed).unwrap()),
         vec![ObjectVerification::Missing]
     );
     assert_eq!(
@@ -181,7 +193,7 @@ fn publication_invalidates_both_pending_and_memo_only_tickets() {
     client.record_publications(&[receipt]);
     for ticket in [pending, known] {
         assert_eq!(
-            client.commit_verification(ticket).unwrap(),
+            statuses(client.commit_verified_objects(ticket).unwrap()),
             vec![ObjectVerification::Valid]
         );
     }

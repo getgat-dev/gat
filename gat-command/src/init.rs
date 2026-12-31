@@ -1,8 +1,8 @@
 //! Pure `gat init` orchestration.
 
 use gat_engine::{
-    InitializationError, IntegrationStatus, ManagedHook, MergeAttributes, Repository,
-    ResolvedCacheLocation,
+    GitIntegrationStatus, HookInstallation, InitializationError, ManagedHook, MergeAttributes,
+    Repository, ResolvedCacheLocation,
 };
 
 /// What `gat init` writes as a repository's first `.gatignore`. Gat adds
@@ -101,6 +101,14 @@ pub struct InitRequest {
 pub enum InitHooksOutcome {
     Installed(Vec<ManagedHook>),
     AlreadyInstalled,
+    /// Git runs hooks from `hooks_dir`, so Gat installed none.
+    Overridden {
+        hooks_dir: std::path::PathBuf,
+    },
+    /// The hook at `path` cannot hold Gat's block, so Gat installed none.
+    Foreign {
+        path: std::path::PathBuf,
+    },
     Removed(Vec<ManagedHook>),
     AlreadyAbsent,
 }
@@ -166,18 +174,22 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
         installed_status(attributes)
     };
     let hooks = if request.no_hooks {
-        let changes = service.uninstall_hooks()?.changed;
+        let changes = service.uninstall_hooks()?;
         if changes.is_empty() {
             InitHooksOutcome::AlreadyAbsent
         } else {
             InitHooksOutcome::Removed(changes)
         }
     } else {
-        let changes = service.install_hooks()?.changed;
-        if changes.is_empty() {
-            InitHooksOutcome::AlreadyInstalled
-        } else {
-            InitHooksOutcome::Installed(changes)
+        match service.install_hooks()? {
+            HookInstallation::Installed(changes) if changes.is_empty() => {
+                InitHooksOutcome::AlreadyInstalled
+            }
+            HookInstallation::Installed(changes) => InitHooksOutcome::Installed(changes),
+            HookInstallation::Overridden { hooks_dir } => {
+                InitHooksOutcome::Overridden { hooks_dir }
+            }
+            HookInstallation::Foreign { path } => InitHooksOutcome::Foreign { path },
         }
     };
     let config = if request.example_config {
@@ -208,16 +220,16 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
     })
 }
 
-const fn installed_status(status: IntegrationStatus) -> InitGitIntegrationOutcome {
+const fn installed_status(status: GitIntegrationStatus) -> InitGitIntegrationOutcome {
     match status {
-        IntegrationStatus::Changed => InitGitIntegrationOutcome::Installed,
-        IntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyInstalled,
+        GitIntegrationStatus::Changed => InitGitIntegrationOutcome::Installed,
+        GitIntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyInstalled,
     }
 }
 
-const fn removed_status(status: IntegrationStatus) -> InitGitIntegrationOutcome {
+const fn removed_status(status: GitIntegrationStatus) -> InitGitIntegrationOutcome {
     match status {
-        IntegrationStatus::Changed => InitGitIntegrationOutcome::Removed,
-        IntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyAbsent,
+        GitIntegrationStatus::Changed => InitGitIntegrationOutcome::Removed,
+        GitIntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyAbsent,
     }
 }

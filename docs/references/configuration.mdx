@@ -261,7 +261,7 @@ remotes:
 ### Sync
 
 <ResponseField name="sync.trust_state" type="boolean">
-  Trust recorded materialized state without inspecting the working tree.
+  Trust recorded state for files whose tracked content is unchanged.
 
   **Default:** `false`
 
@@ -306,6 +306,15 @@ remotes:
 </ResponseField>
 
 ### Selections
+
+```yaml
+selections:
+  default: <value>
+  <name>:
+    path: <value>
+    include: <value>
+    exclude: <value>
+```
 
 <ResponseField name="selections.default" type="string">
   Optional default selection name. Inherits independently of named definitions. Without a default, operations select the whole repository. Adding a selection never chooses a default.

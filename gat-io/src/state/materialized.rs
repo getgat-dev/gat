@@ -4,11 +4,12 @@ use rusqlite::types::ValueRef;
 use std::collections::HashMap;
 
 use super::{
-    Connection, Entry, GatPath, Lock, MaterializedRow, Result, StatProof, StateMutation,
+    Connection, Entry, GatPath, MaterializedRow, Result, StatProof, StateMutation,
     StateMutationKind, StateResultExt, StateStore, StateStoreError, descendant_range,
-    encode_stat_proof, for_sql_chunks, load_materialized_rows, params_from_iter, sql_chunk_size,
-    sql_placeholders,
+    encode_stat_proof, for_sql_chunks, params_from_iter, sql_chunk_size, sql_placeholders,
 };
+#[cfg(any(test, feature = "test-support"))]
+use super::{Lock, load_materialized_rows};
 
 /// A bounded cursor over the selected ledger entries of a single snapshot.
 pub struct MaterializedRows<'a> {
@@ -196,38 +197,9 @@ fn clear_materialized_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) 
     Ok(())
 }
 
-/// Clear the materialized half of the row at `path` and every row
-/// nested under it (`path/...`) within an already-open transaction,
-/// returning the paths actually cleared. Used by
-/// [`StateStore::remove_prefix`], a test-only single-path
-/// convenience.
-#[cfg(any(test, feature = "test-support"))]
-fn remove_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Result<Vec<GatPath>> {
-    let path_text = path.as_str();
-    let (lower, upper) = descendant_range(path_text);
-    let removed: Vec<String> = tx
-        .prepare(
-            "SELECT path FROM state
-             WHERE materialized_oid IS NOT NULL
-               AND (path = ?1 OR (path >= ?2 AND path < ?3))",
-        )
-        .state_context("preparing materialized-state prefix query")?
-        .query_map((path_text, &lower, &upper), |row| row.get(0))
-        .state_context("querying materialized-state rows to remove")?
-        .collect::<rusqlite::Result<_>>()
-        .state_context("reading materialized-state rows to remove")?;
-    clear_materialized_prefix_tx(tx, path)?;
-    removed
-        .into_iter()
-        .map(|s| super::decode_path(s, "removed materialized-state row"))
-        .collect()
-}
-
 impl StateStore {
-    /// Load every materialized row, sorted by path -- the same order a
-    /// flat `gat.lock`-format file's rows were always written in. This is
-    /// the full-scan path for whole-repo operations; scoped reads should
-    /// prefer [`Self::with_materialized_rows`].
+    /// Every materialized entry in path order.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load_all(&self) -> Result<Lock> {
         Ok(Lock {
             entries: self
@@ -238,44 +210,14 @@ impl StateStore {
         })
     }
 
+    /// Every materialized row in path order.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load_all_raw(&self) -> Result<Vec<MaterializedRow>> {
         load_materialized_rows(
             &self.conn,
             "SELECT path, materialized_oid, materialized_proof
              FROM state WHERE materialized_oid IS NOT NULL ORDER BY path",
             [],
-        )
-    }
-
-    /// Load exactly the row at `scope` plus every row nested under it,
-    /// matching the same exact-file/subtree semantics as
-    /// [`gat_core::lexical_path::GatPath::is_or_under`] but expressed as the
-    /// lexical byte range from `descendant_range` so `SQLite` work scales
-    /// with rows in scope rather than total rows in the state table.
-    ///
-    /// Test-only `Entry`-typed counterpart to [`Self::load_all`]; production
-    /// reads use [`Self::with_materialized_rows`].
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn load_scope(&self, scope: &str) -> Result<Vec<Entry>> {
-        Ok(self
-            .load_scope_raw(scope)?
-            .into_iter()
-            .map(MaterializedRow::into_entry)
-            .collect())
-    }
-
-    /// Test-only collected form of a scoped [`Self::with_materialized_rows`]
-    /// scan.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn load_scope_raw(&self, scope: &str) -> Result<Vec<MaterializedRow>> {
-        let scope = scope.strip_suffix('/').unwrap_or(scope);
-        let (lower, upper) = descendant_range(scope);
-        load_materialized_rows(
-            &self.conn,
-            "SELECT path, materialized_oid, materialized_proof FROM state
-             WHERE materialized_oid IS NOT NULL AND (path = ?1 OR (path >= ?2 AND path < ?3))
-             ORDER BY path",
-            (scope, &lower, &upper),
         )
     }
 
@@ -420,6 +362,7 @@ impl StateStore {
         self.upsert_rows(&rows)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn upsert_rows(&mut self, rows: &[MaterializedRow]) -> Result<()> {
         if rows.is_empty() {
             return Ok(());
@@ -497,22 +440,6 @@ impl StateStore {
         clear_materialized_prefix_tx(&tx, path)?;
         tx.commit()
             .state_context("committing materialized-state removal")
-    }
-
-    /// Clear the materialized half of the row at `path` and every row
-    /// nested under it (`path/...`), returning the paths actually
-    /// cleared. See `descendant_range` for the lexical, case-sensitive
-    /// matching this uses instead of `LIKE`/`GLOB`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn remove_prefix(&mut self, path: &GatPath) -> Result<Vec<GatPath>> {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning materialized-state transaction")?;
-        let removed = remove_prefix_tx(&tx, path)?;
-        tx.commit()
-            .state_context("committing materialized-state removal")?;
-        Ok(removed)
     }
 
     /// Persist a bounded batch of materialized-state mutations, in one

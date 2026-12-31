@@ -13,7 +13,8 @@ pub(crate) const fn digit_value(byte: u8) -> Option<u8> {
 }
 
 /// Decodes one lowercase digit pair into its byte.
-pub(crate) const fn decode_pair(hi: u8, lo: u8) -> Option<u8> {
+#[must_use]
+pub const fn decode_pair(hi: u8, lo: u8) -> Option<u8> {
     match (digit_value(hi), digit_value(lo)) {
         (Some(hi), Some(lo)) => Some((hi << 4) | lo),
         _ => None,
@@ -21,7 +22,8 @@ pub(crate) const fn decode_pair(hi: u8, lo: u8) -> Option<u8> {
 }
 
 /// Decodes exactly `2 * N` lowercase hexadecimal bytes.
-pub(crate) fn decode<const N: usize>(hex: &[u8]) -> Option<[u8; N]> {
+#[must_use]
+pub fn decode<const N: usize>(hex: &[u8]) -> Option<[u8; N]> {
     let (pairs, []) = hex.as_chunks::<2>() else {
         return None;
     };
@@ -36,7 +38,8 @@ pub(crate) fn decode<const N: usize>(hex: &[u8]) -> Option<[u8; N]> {
 }
 
 /// The two lowercase digits spelling `byte`.
-pub(crate) const fn encode_byte(byte: u8) -> [u8; 2] {
+#[must_use]
+pub const fn encode_byte(byte: u8) -> [u8; 2] {
     [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]]
 }
 
@@ -46,7 +49,7 @@ pub(crate) const fn encode_byte(byte: u8) -> [u8; 2] {
 /// # Panics
 ///
 /// Panics if `out` is shorter than `2 * bytes.len()`.
-pub(crate) fn encode_into(bytes: &[u8], out: &mut [u8]) {
+pub fn encode_into(bytes: &[u8], out: &mut [u8]) {
     let pairs = out[..2 * bytes.len()].as_chunks_mut::<2>().0;
     for (pair, &byte) in pairs.iter_mut().zip(bytes) {
         *pair = encode_byte(byte);

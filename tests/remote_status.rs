@@ -3,7 +3,7 @@
 use gat_core::history::HistorySelection;
 use gat_core::name::RemoteName;
 use gat_core::selection::Selection;
-use gat_engine::{DesiredOperation, Repository as Repo};
+use gat_engine::{ObservedOperation, Repository as Repo};
 
 mod common;
 
@@ -65,7 +65,7 @@ fn current_state_remote_status_reports_the_one_unpushed_object() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     std::fs::write(tmp.path().join("a.bin"), b"a-content").unwrap();
@@ -97,7 +97,7 @@ fn current_state_remote_status_path_scope_restricts_the_selection() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     std::fs::create_dir_all(tmp.path().join("data")).unwrap();
@@ -128,7 +128,7 @@ fn remote_status_never_opens_a_remote_for_an_empty_selection() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
     // Deliberately no `gat add`: the selection has nothing to check.
 
@@ -155,7 +155,7 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
@@ -175,12 +175,12 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
             .unwrap();
     assert_eq!(current.missing.len(), 0);
 
-    let selection = gat_core::history::HistorySelection {
-        roots: vec![gat_core::history::HistoryRoot::Revision(
+    let selection = gat_core::history::HistorySelection::new(
+        vec![gat_core::history::HistoryRoot::Revision(
             "HEAD~1".to_string().into(),
         )],
-        ..Default::default()
-    };
+        gat_core::history::HistoryTraversal::Ancestors { per_root: None },
+    );
     let path_selection = Selection::root();
     let historical = gat_command::remote_status(
         &repo,
@@ -199,7 +199,7 @@ fn duplicate_oid_across_selected_rows_produces_one_selected_object() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     std::fs::write(tmp.path().join("a.bin"), b"same-content").unwrap();
@@ -227,19 +227,19 @@ fn remote_status_progress_reports_selection_resolution_and_remote_checks() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
     let progress = RecordingProgress::new();
-    let selection = gat_core::history::HistorySelection {
-        roots: vec![gat_core::history::HistoryRoot::Revision(
+    let selection = gat_core::history::HistorySelection::new(
+        vec![gat_core::history::HistoryRoot::Revision(
             "HEAD".to_string().into(),
         )],
-        ..Default::default()
-    };
+        gat_core::history::HistoryTraversal::Ancestors { per_root: None },
+    );
 
     let path_selection = Selection::root();
     let outcome = gat_command::remote_status(
@@ -277,7 +277,7 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
 
@@ -295,14 +295,13 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         add(&repo, &paths, &NoopProgress).unwrap();
         seeded = count;
 
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let config_loads_before = gat_engine::test_support::config_loads();
-        let mut desired_op =
-            DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
+        let mut observed = ObservedOperation::observe_with_limits(&repo, limits).unwrap();
         let selection = Selection::root();
-        let outcome = gat_command::test_support::remote_status_with_desired_operation(
-            &mut desired_op,
+        let outcome = gat_command::test_support::remote_status_with_operation(
+            &mut observed,
             request(&selection, None, None),
             &progress,
         )
@@ -345,7 +344,7 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_re
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
 
@@ -378,11 +377,10 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_re
         let _ = std::fs::remove_file(remote_dir.path().join(key));
     }
 
-    let mut desired_op =
-        DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
+    let mut observed = ObservedOperation::observe_with_limits(&repo, limits).unwrap();
     let selection = Selection::root();
-    let outcome = gat_command::test_support::remote_status_with_desired_operation(
-        &mut desired_op,
+    let outcome = gat_command::test_support::remote_status_with_operation(
+        &mut observed,
         request(&selection, None, None),
         &NoopProgress,
     )
@@ -421,7 +419,7 @@ fn remote_status_missing_output_preserves_selection_order_regardless_of_presence
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
 
@@ -482,7 +480,7 @@ fn remote_status_resolves_a_route_only_repository_with_no_default_remote() {
     remote_add_with_default(
         &repo,
         "routed",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
 
@@ -549,13 +547,13 @@ fn remote_status_same_oid_on_two_routes_produces_two_distinct_checks() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
+        test_support_git::file_remote_url(origin_dir.path()),
     )
     .unwrap();
     remote_add_with_default(
         &repo,
         "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
+        test_support_git::file_remote_url(backup_dir.path()),
     )
     .unwrap();
 
@@ -614,13 +612,13 @@ fn remote_status_never_opens_a_configured_remote_that_no_object_routes_to() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
+        test_support_git::file_remote_url(origin_dir.path()),
     )
     .unwrap();
     remote_add_with_default(
         &repo,
         "unused",
-        gat_io::remote_file_url_for_test(unused_dir.path()),
+        test_support_git::file_remote_url(unused_dir.path()),
     )
     .unwrap();
 
@@ -683,19 +681,19 @@ fn remote_status_explicit_name_overrides_both_paths_configured_routes() {
     remote_add_with_default(
         &repo,
         "route-a",
-        gat_io::remote_file_url_for_test(first_route_dir.path()),
+        test_support_git::file_remote_url(first_route_dir.path()),
     )
     .unwrap();
     remote_add_with_default(
         &repo,
         "route-b",
-        gat_io::remote_file_url_for_test(second_route_dir.path()),
+        test_support_git::file_remote_url(second_route_dir.path()),
     )
     .unwrap();
     remote_add_with_default(
         &repo,
         "override",
-        gat_io::remote_file_url_for_test(override_dir.path()),
+        test_support_git::file_remote_url(override_dir.path()),
     )
     .unwrap();
 
@@ -784,11 +782,10 @@ fn remote_status_reports_the_earlier_of_a_walk_and_a_presence_failure() {
     for in_flight in [1, 8] {
         let status = |files: &[&str]| {
             let fixture = common::precedence_repo(files);
-            let limits = gat_engine::ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let limits = gat_engine::ExecutionLimits::for_test(in_flight, 4096, 8, 4);
             let mut desired =
-                DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
-                    .unwrap();
-            gat_command::test_support::remote_status_with_desired_operation(
+                ObservedOperation::observe_with_limits(&fixture.repo, limits).unwrap();
+            gat_command::test_support::remote_status_with_operation(
                 &mut desired,
                 request(&selection, None, None),
                 &NoopProgress,

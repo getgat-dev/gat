@@ -18,7 +18,7 @@ impl From<OwnershipError> for Failure {
                 " to see how to change the mounted files.",
             )
         };
-        Self::expected(
+        Self::new(
             Diagnostic::new(ErrorCode::MountOwnedPath, summary)
                 .with_subject(UserLine::gat_path(&err.path))
                 .with_detail(UserLine::compose([

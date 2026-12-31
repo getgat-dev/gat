@@ -8,6 +8,9 @@ enum Interrupt {
     CtrlC,
     #[cfg(unix)]
     Terminate,
+    /// The console window closed. Windows ends the process after a few seconds.
+    #[cfg(windows)]
+    Close,
 }
 
 impl Interrupt {
@@ -16,6 +19,8 @@ impl Interrupt {
             Self::CtrlC => 130,
             #[cfg(unix)]
             Self::Terminate => 143,
+            #[cfg(windows)]
+            Self::Close => 129,
         }
     }
 }
@@ -85,16 +90,29 @@ impl Signals {
 }
 
 #[cfg(windows)]
-struct Signals(tokio::signal::windows::CtrlC);
+struct Signals {
+    ctrl_c: tokio::signal::windows::CtrlC,
+    ctrl_break: tokio::signal::windows::CtrlBreak,
+    close: tokio::signal::windows::CtrlClose,
+}
 
 #[cfg(windows)]
 impl Signals {
     fn new() -> std::io::Result<Self> {
-        tokio::signal::windows::ctrl_c().map(Self)
+        use tokio::signal::windows::{ctrl_break, ctrl_c, ctrl_close};
+        Ok(Self {
+            ctrl_c: ctrl_c()?,
+            ctrl_break: ctrl_break()?,
+            close: ctrl_close()?,
+        })
     }
 
     async fn recv(&mut self) -> Option<Interrupt> {
-        self.0.recv().await.map(|()| Interrupt::CtrlC)
+        tokio::select! {
+            signal = self.ctrl_c.recv() => signal.map(|()| Interrupt::CtrlC),
+            signal = self.ctrl_break.recv() => signal.map(|()| Interrupt::CtrlC),
+            signal = self.close.recv() => signal.map(|()| Interrupt::Close),
+        }
     }
 }
 

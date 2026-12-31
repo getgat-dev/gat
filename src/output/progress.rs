@@ -66,7 +66,6 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
         ProgressOperation::ApplyingChanges => "applying changes",
         ProgressOperation::Deleting => "deleting",
         ProgressOperation::InspectingCache => "inspecting cache",
-        ProgressOperation::Repairing => "repairing",
         ProgressOperation::GarbageCollecting => "collecting garbage",
         ProgressOperation::ComputingReachability => "computing reachability",
         ProgressOperation::SystemInspect => "inspecting",
@@ -127,7 +126,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::CheckingRemote => UserLine::authored("checking remote"),
         ProgressActivity::ClassifyingSelectors => UserLine::authored("classifying selectors"),
         ProgressActivity::ScanningDesiredState => UserLine::authored("scanning desired state"),
-        ProgressActivity::ScanningLock => UserLine::authored("scanning gat.lock"),
         ProgressActivity::MatchingSourcePath => UserLine::authored("matching source path"),
         ProgressActivity::CheckingDestination => UserLine::authored("checking destination"),
         ProgressActivity::LoadingMaterializedState => {
@@ -586,8 +584,8 @@ mod tests {
     #[test]
     fn compose_message_uses_operation_label_alone_when_no_activity() {
         assert_eq!(
-            compose_message(ProgressOperation::Repairing, None).as_str(),
-            "repairing"
+            compose_message(ProgressOperation::Pulling, None).as_str(),
+            "pulling"
         );
     }
 

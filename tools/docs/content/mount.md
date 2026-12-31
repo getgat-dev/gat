@@ -3,8 +3,9 @@ Gat-managed path below its <Tooltip tip="The destination subtree in your reposit
 Its stable name identifies the source independently of where the files are placed.
 
 Use `gat mount update NAME --target TARGET` to change the destination in
-place. Removing the mount also removes its tracked entries unless you pass
-`--detach-only`.
+place. The next sync replaces or removes the old files and keeps local edits.
+Removing the mount also removes its tracked entries unless you pass
+`--detach-only`. Its working files stay on disk, no longer managed by Gat.
 
 Adding or updating a mount records a <Tooltip tip="The imported paths and content IDs selected from the source repository. Recording the snapshot does not download its file bytes." cta="Pin an upstream version" href="/guides/consuming-gat-assets#pin-the-upstream-version">snapshot</Tooltip>;
 use {{command:pull}} to restore its working files. Follow

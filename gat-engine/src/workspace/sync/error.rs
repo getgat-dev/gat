@@ -8,7 +8,7 @@ use gat_io::DesiredRefreshError;
 use gat_io::FileStateError;
 use gat_io::LockError;
 use gat_io::StateStoreError;
-use gat_io::{PruneError, WorktreeMutationError, WorktreePathError};
+use gat_io::{WorktreeMutationError, WorktreePathError};
 
 pub type Result<T> = std::result::Result<T, SyncError>;
 
@@ -21,11 +21,10 @@ use crate::repository_access::{classify_cache_filesystem, classify_io, classify_
 pub enum CacheFailureKind {
     PermissionDenied,
     ObjectMissing,
-    StateUnavailable,
-    StateIncompatible,
-    StateCorrupt,
     StorageExhausted,
     Unavailable,
+    /// Garbage collection or a purge owns the cache.
+    InUse,
     Materialization(Vec<gat_core::config::MaterializationMode>),
 }
 
@@ -36,7 +35,6 @@ pub enum WorktreePathFailureKind {
     InfrastructurePath,
     UnsupportedFileType,
     Filesystem(FilesystemFailureKind),
-    Internal,
 }
 
 /// Semantic coherent-file-observation failure classes.
@@ -54,7 +52,6 @@ pub enum MutationAuthorityFailureKind {
     RepositoryLocked,
     Filesystem(FilesystemFailureKind),
     Configuration(Option<ConfigScope>, crate::ConfigAccessFailureKind),
-    InvalidArgument,
     Conflict,
 }
 
@@ -67,7 +64,7 @@ pub enum SyncErrorKind {
     Cache(CacheFailureKind),
     WorktreePath {
         kind: WorktreePathFailureKind,
-        path: Option<String>,
+        path: String,
     },
     FileState(FileStateFailureKind),
     WorktreeMutation {
@@ -75,7 +72,6 @@ pub enum SyncErrorKind {
         path: Option<String>,
     },
     GitIgnore(GitIgnoreFailureKind),
-    Prune(FilesystemFailureKind),
     MutationAuthority(MutationAuthorityFailureKind),
 }
 
@@ -146,8 +142,7 @@ impl std::fmt::Display for SyncError {
             SyncErrorKind::WorktreePath { .. } => "validate a working-tree path",
             SyncErrorKind::Filesystem(_)
             | SyncErrorKind::FileState(_)
-            | SyncErrorKind::WorktreeMutation { .. }
-            | SyncErrorKind::Prune(_) => "synchronize the working tree",
+            | SyncErrorKind::WorktreeMutation { .. } => "synchronize the working tree",
             SyncErrorKind::Lock(_) => "read or write gat.lock",
             SyncErrorKind::State(_) => "read or write local state",
             SyncErrorKind::Cache(_) => "access the local object cache",
@@ -199,23 +194,38 @@ const fn classify_access(
 
 use crate::repository_access::classify_lock_kind as classify_lock;
 
-fn classify_cache(source: &CacheError) -> CacheFailureKind {
-    use gat_io::CacheProofErrorKind;
+fn classify_cache_operation(source: &CacheError) -> SyncErrorKind {
+    match source {
+        CacheError::FileState(source) => SyncErrorKind::FileState(classify_file_state(source)),
+        source => SyncErrorKind::Cache(classify_cache(source)),
+    }
+}
 
+fn classify_cache(source: &CacheError) -> CacheFailureKind {
     match source {
         CacheError::EntryUnreadable { source, .. }
             if source.kind() == std::io::ErrorKind::NotFound =>
         {
             CacheFailureKind::ObjectMissing
         }
+        CacheError::InUse { .. } => CacheFailureKind::InUse,
         CacheError::MaterializationFailed { attempts, .. } => {
-            CacheFailureKind::Materialization(attempts.iter().map(|(mode, _)| *mode).collect())
+            // No other mode helps with a full volume or a missing object.
+            attempts
+                .iter()
+                .map(|(_, attempt)| classify_cache(attempt))
+                .find(|kind| {
+                    matches!(
+                        kind,
+                        CacheFailureKind::StorageExhausted | CacheFailureKind::ObjectMissing
+                    )
+                })
+                .unwrap_or_else(|| {
+                    CacheFailureKind::Materialization(
+                        attempts.iter().map(|(mode, _)| *mode).collect(),
+                    )
+                })
         }
-        CacheError::State(source) => match source.kind() {
-            CacheProofErrorKind::Unavailable => CacheFailureKind::StateUnavailable,
-            CacheProofErrorKind::Incompatible => CacheFailureKind::StateIncompatible,
-            CacheProofErrorKind::Corrupt => CacheFailureKind::StateCorrupt,
-        },
         _ => match classify_cache_filesystem(source) {
             FilesystemFailureKind::PermissionDenied => CacheFailureKind::PermissionDenied,
             FilesystemFailureKind::StorageExhausted => CacheFailureKind::StorageExhausted,
@@ -224,27 +234,23 @@ fn classify_cache(source: &CacheError) -> CacheFailureKind {
     }
 }
 
-fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKind, Option<String>) {
+fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKind, String) {
     match source {
         WorktreePathError::NotMaterializable { path }
         | WorktreePathError::NestedRepository { path }
-        | WorktreePathError::SymlinkAncestor { path, .. } => (
-            WorktreePathFailureKind::OutsideRepository,
-            Some(path.clone()),
-        ),
-        WorktreePathError::ForbiddenInfrastructurePath { path } => (
-            WorktreePathFailureKind::InfrastructurePath,
-            Some(path.clone()),
-        ),
-        WorktreePathError::UnsupportedLeafSymlink { path } => (
-            WorktreePathFailureKind::UnsupportedFileType,
-            Some(path.clone()),
-        ),
-        WorktreePathError::Io { source, .. } => (
+        | WorktreePathError::SymlinkAncestor { path, .. } => {
+            (WorktreePathFailureKind::OutsideRepository, path.clone())
+        }
+        WorktreePathError::ForbiddenInfrastructurePath { path } => {
+            (WorktreePathFailureKind::InfrastructurePath, path.clone())
+        }
+        WorktreePathError::UnsupportedLeafSymlink { path } => {
+            (WorktreePathFailureKind::UnsupportedFileType, path.clone())
+        }
+        WorktreePathError::Io { path, source, .. } => (
             WorktreePathFailureKind::Filesystem(classify_io(source)),
-            None,
+            path.to_string(),
         ),
-        WorktreePathError::Internal { .. } => (WorktreePathFailureKind::Internal, None),
     }
 }
 
@@ -265,7 +271,7 @@ fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
             SyncErrorKind::WorktreePath { kind, path }
         }
         WorktreeMutationError::State(source) => SyncErrorKind::State(classify_state(source)),
-        WorktreeMutationError::Cache(source) => SyncErrorKind::Cache(classify_cache(source)),
+        WorktreeMutationError::Cache(source) => classify_cache_operation(source),
         WorktreeMutationError::FileState(source) => {
             SyncErrorKind::FileState(classify_file_state(source))
         }
@@ -273,7 +279,6 @@ fn classify_worktree_mutation(source: &WorktreeMutationError) -> SyncErrorKind {
             kind: classify_io(source),
             path: Some(path.clone()),
         },
-        WorktreeMutationError::Prune(source) => SyncErrorKind::Prune(classify_io(&source.source)),
     }
 }
 
@@ -295,19 +300,13 @@ fn classify_repository(
     }
 }
 
-fn classify_mutation_authority(
-    source: &crate::repository_state::DesiredRevisionError,
+const fn classify_mutation_authority(
+    source: &crate::desired_revision::DesiredRevisionError,
 ) -> MutationAuthorityFailureKind {
-    use crate::repository::RepoError;
-    use crate::repository_state::DesiredRevisionError;
+    use crate::desired_revision::DesiredRevisionError;
 
     match source {
         DesiredRevisionError::Access(source) => classify_access(source.kind()),
-        DesiredRevisionError::Repository(source) => match source {
-            RepoError::Config(source) => classify_repository(source),
-            RepoError::Access(source) => classify_access(source.kind()),
-            RepoError::RemoteConfig(_) => MutationAuthorityFailureKind::InvalidArgument,
-        },
         DesiredRevisionError::Stale(_) => MutationAuthorityFailureKind::Conflict,
     }
 }
@@ -343,7 +342,7 @@ impl From<AtomicError> for SyncError {
 
 impl From<CacheError> for SyncError {
     fn from(source: CacheError) -> Self {
-        Self::new(SyncErrorKind::Cache(classify_cache(&source)), source)
+        Self::new(classify_cache_operation(&source), source)
     }
 }
 
@@ -376,15 +375,8 @@ impl From<GitIgnoreError> for SyncError {
     }
 }
 
-impl From<PruneError> for SyncError {
-    fn from(source: PruneError) -> Self {
-        let kind = SyncErrorKind::Prune(classify_io(&source.source));
-        Self::new(kind, source)
-    }
-}
-
-impl From<crate::repository_state::DesiredRevisionError> for SyncError {
-    fn from(source: crate::repository_state::DesiredRevisionError) -> Self {
+impl From<crate::desired_revision::DesiredRevisionError> for SyncError {
+    fn from(source: crate::desired_revision::DesiredRevisionError) -> Self {
         let kind = SyncErrorKind::MutationAuthority(classify_mutation_authority(&source));
         Self::new(kind, source)
     }
@@ -486,5 +478,49 @@ mod tests {
             &SyncErrorKind::Lock(LockFailureKind::RepositoryLocked)
         );
         assert!(error.flush_failed());
+    }
+
+    #[test]
+    fn materialization_reports_a_cause_that_no_other_mode_can_avoid() {
+        use gat_core::config::MaterializationMode::{Copy, Reflink};
+        let io = std::io::Error::from;
+        let unsupported = || CacheError::EntryUnreadable {
+            path: "object".into(),
+            source: io(std::io::ErrorKind::Unsupported),
+        };
+        let full = CacheError::CopyFailed {
+            from: "object".into(),
+            to: "file".into(),
+            source: io(std::io::ErrorKind::StorageFull),
+        };
+        let missing = CacheError::EntryUnreadable {
+            path: "object".into(),
+            source: io(std::io::ErrorKind::NotFound),
+        };
+        for (last, expected) in [
+            (full, CacheFailureKind::StorageExhausted),
+            (missing, CacheFailureKind::ObjectMissing),
+            (
+                unsupported(),
+                CacheFailureKind::Materialization(vec![Reflink, Copy]),
+            ),
+        ] {
+            let error = SyncError::from(CacheError::MaterializationFailed {
+                dest: "file".into(),
+                attempts: vec![(Reflink, Box::new(unsupported())), (Copy, Box::new(last))],
+            });
+            assert_eq!(error.kind(), &SyncErrorKind::Cache(expected));
+        }
+    }
+
+    #[test]
+    fn a_cached_object_changing_during_verification_is_a_conflict() {
+        let changed = CacheError::FileState(FileStateError::Observed {
+            path: "object".into(),
+        });
+        assert_eq!(
+            SyncError::from(changed).kind(),
+            &SyncErrorKind::FileState(FileStateFailureKind::Conflict)
+        );
     }
 }

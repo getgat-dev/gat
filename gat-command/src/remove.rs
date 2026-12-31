@@ -8,8 +8,8 @@ use gat_core::progress::{
 };
 use gat_core::selection::DesiredScope;
 use gat_engine::{
-    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, WorktreePathError,
-    WorktreeRemoveError, remove_and_prune, validate_mutation_paths,
+    FileRemoval, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
+    WorktreePathError, WorktreeRemoveError, validate_mutation_paths,
 };
 use std::collections::HashMap;
 
@@ -18,7 +18,17 @@ pub struct RemoveRequest {
     /// Resolved arguments: a tracked path or subtree, or a wildcard when
     /// nothing is tracked at that literal path.
     pub paths: Vec<Pathspec>,
-    pub cached: bool,
+    pub files: RemovedFiles,
+}
+
+/// What happens to the working files of removed paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemovedFiles {
+    Keep,
+    /// Fails before removing anything if a file holds local edits.
+    Delete,
+    /// Deletes local edits as well.
+    ForceDelete,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +43,9 @@ pub enum RemoveError {
     /// An argument selects no tracked file. Nothing was removed.
     #[error("`{path}` matches no tracked files")]
     NoMatch { path: GatSubpath },
+    /// Deleting these files would lose local edits. Nothing was removed.
+    #[error("{} selected files have local edits", .paths.len())]
+    LocalEdits { paths: Vec<GatPath> },
     #[error(transparent)]
     MountOwned(#[from] OwnershipError),
     #[error(transparent)]
@@ -50,11 +63,7 @@ pub enum RemoveError {
     #[error("working-tree cleanup failed after publishing removals")]
     Cleanup(#[source] Box<WorktreeRemoveError>),
     #[error("materialized ownership cleanup failed after publishing removals")]
-    ForgetMaterialized {
-        cached: bool,
-        #[source]
-        source: Box<RepositoryMutationError>,
-    },
+    ForgetMaterialized(#[source] Box<RepositoryMutationError>),
 }
 
 impl From<gat_engine::RepoSnapshotError> for RemoveError {
@@ -76,12 +85,13 @@ pub fn remove(
     request: RemoveRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoveOutcome> {
-    repo.with_desired_mutation(progress, |cfg, mut desired| {
-        let policy = MountOwnership::new(&cfg.mounts)?;
-        let plan = with_progress(
+    let cached = request.files == RemovedFiles::Keep;
+    repo.with_desired_mutation(progress, |pinned, mut desired| {
+        let policy = MountOwnership::new(&pinned.config().mounts)?;
+        let (plan, files) = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
-            |task| -> Result<RemovalPlan> {
+            |task| -> Result<(RemovalPlan, Vec<FileRemoval>)> {
                 task.set_activity(ProgressActivity::ClassifyingSelectors);
                 let mut selectors = Vec::with_capacity(request.paths.len());
                 for spec in &request.paths {
@@ -112,7 +122,7 @@ pub fn remove(
                 let mut removed_by_arg = vec![Vec::new(); selectors.len()];
                 let mut first_owned_match: Option<(usize, OwnershipError)> = None;
                 let scopes = selectors.iter().map(RemoveSelector::desired_scope);
-                desired.resolve_removals(scopes, |entry| {
+                desired.visit_desired(scopes, |entry| {
                     let path = entry.as_borrowed().path;
                     // Rows arrive in path order, but errors use selector
                     // order first. Only earlier selectors can replace it.
@@ -120,14 +130,13 @@ pub fn remove(
                         .as_ref()
                         .map_or(selectors.len(), |(first, _)| *first);
                     let Some(index) = matcher.first_match(path, end) else {
-                        return false;
+                        return;
                     };
                     if let Err(error) = assert_root_owned(&policy, path) {
                         first_owned_match = Some((index, error));
-                        return false;
+                        return;
                     }
                     removed_by_arg[index].push(entry.into_owned().path);
-                    true
                 })?;
                 if let Some((_, error)) = first_owned_match {
                     return Err(error.into());
@@ -150,51 +159,73 @@ pub fn remove(
                     }
                 }
                 let plan = RemovalPlan::new(selectors, removed_by_arg);
-                if !request.cached {
+                if !cached {
                     validate_mutation_paths(repo, &plan.paths)?;
                 }
-                Ok(plan)
+                let files = match request.files {
+                    RemovedFiles::Keep => Vec::new(),
+                    RemovedFiles::Delete => {
+                        task.set_activity(ProgressActivity::ValidatingWorkingTree);
+                        let checked = desired.check_removals(&plan.paths)?;
+                        if !checked.edited.is_empty() {
+                            return Err(RemoveError::LocalEdits {
+                                paths: checked.edited,
+                            });
+                        }
+                        checked.removable
+                    }
+                    RemovedFiles::ForceDelete => plan
+                        .paths
+                        .iter()
+                        .cloned()
+                        .map(FileRemoval::unchecked)
+                        .collect(),
+                };
+                Ok((plan, files))
             },
         )?;
 
+        let confirmed = pinned.confirm::<RemoveError>(repo)?;
         let removed = &plan.paths;
+        if cached {
+            // Relinquish the files while they are still tracked. Interrupted
+            // here, the next sync adopts them again. The other order would
+            // leave it owning untracked files, which it deletes.
+            desired.forget_materialized(&confirmed, removed)?;
+        }
         let published = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
             |_| {
                 let (exact, prefixes) = plan.publication();
-                desired.publish_removals(exact, prefixes)
+                desired.publish_removals(&confirmed, exact, prefixes)
             },
         )?;
-        if !request.cached {
+        if !cached {
             with_progress(
                 progress,
                 ProgressSpec::items(
                     ProgressOperation::Deleting,
                     ProgressUnit::Files,
-                    Some(removed.len() as u64),
+                    Some(files.len() as u64),
                 ),
-                |task| remove_and_prune(repo, removed, &task.handle()),
+                |task| desired.delete_files(&confirmed, &files, &task.handle()),
             )
             .map_err(|source| RemoveError::Cleanup(Box::new(source)))?;
+            // Forgotten last, so that the next sync finishes a deletion that
+            // was interrupted.
+            desired
+                .forget_materialized(&confirmed, removed)
+                .map_err(|source| RemoveError::ForgetMaterialized(Box::new(source)))?;
         }
         with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
-            |_| -> Result<()> {
-                desired.forget_materialized(removed).map_err(|source| {
-                    RemoveError::ForgetMaterialized {
-                        cached: request.cached,
-                        source: Box::new(source),
-                    }
-                })?;
-                desired.reconcile_gitignore(published, &[])?;
-                Ok(())
-            },
+            |_| desired.reconcile_gitignore(published, &[]),
         )?;
         Ok(RemoveOutcome {
             paths: plan.paths,
-            cached: request.cached,
+            cached,
         })
     })
 }

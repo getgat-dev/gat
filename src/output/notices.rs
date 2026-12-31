@@ -75,13 +75,13 @@ fn notice_line(notice: &Notice) -> UserLine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lifecycle::{LifecycleObserve, Surface};
+    use crate::lifecycle::Surface;
     use crate::output::{rendered, strip_ansi};
 
     #[test]
     fn registered_notices_fit_one_line_at_the_default_width() {
         for spec in crate::lifecycle::REGISTRY {
-            let Some(notice) = gat_core::lifecycle::notice_for(spec) else {
+            let Some(notice) = crate::lifecycle::notice_for(spec) else {
                 continue;
             };
             let text = rendered(Stream::Stderr, Default::default(), |output| {
@@ -90,7 +90,7 @@ mod tests {
             let plain = strip_ansi(&text);
             assert_eq!(plain.lines().count(), 1, "{plain}");
         }
-        let notice = gat_core::lifecycle::notice_for(
+        let notice = crate::lifecycle::notice_for(
             crate::lifecycle::find(Surface::Command("route")).unwrap(),
         )
         .unwrap();

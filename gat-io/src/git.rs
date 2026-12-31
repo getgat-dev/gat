@@ -30,20 +30,20 @@ pub use gitignore::{
     GitIgnoreFileError, GitIgnoreObservation, GitIgnoreUpdate, mutate_gitignore, read_gitignore,
 };
 pub(crate) use gitignore::{GitIgnoreVerification, verify_gitignore};
-pub use history::{GitHistoryError, GitHistoryErrorKind, HistoryStats, parse_cli_date};
+pub use history::{GitHistoryError, GitHistoryErrorKind, HistoryCoverage, parse_cli_date};
 pub use ignore_matcher::GitIgnoreMatcher;
 pub use integration::{
     GitIntegration, GitIntegrationError, GitIntegrationErrorKind, GitIntegrationStatus,
     MergeAttributes,
 };
 pub use location::{
-    GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind, GitProject,
-    GitProjectError, PrepareGitRepositoryError, PreparedGitRepository, parse_location,
+    CloneHistory, GitCloneError, GitCloneErrorKind, GitLocation, GitLocationError, GitLocationKind,
+    GitProject, GitProjectError, PrepareGitRepositoryError, PreparedGitRepository, parse_location,
     prepare_bare_repository, prepare_git_repository,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lock_snapshot::test_support as lock_snapshot_test_support;
-pub use lock_snapshot::{LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, SnapshotShard};
+pub use lock_snapshot::{LockSnapshot, LockSnapshotError, SnapshotComparisonError, SnapshotShard};
 
 /// Git's own `core.deltaBaseCacheLimit` default.
 const DELTA_BASE_CACHE_BYTES: usize = 96 * 1024 * 1024;
@@ -104,11 +104,16 @@ impl GitReader {
         })?;
         // Successive lock versions are stored as delta chains; without a
         // delta-base cache every version read re-expands its whole chain.
-        repo.objects.set_pack_cache(|| {
-            Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
-                DELTA_BASE_CACHE_BYTES,
-            ))
-        });
+        // Only this handle gets one. Handles made for worker threads read a
+        // single version of each file, so they would only multiply its memory.
+        let cache_bytes = delta_base_cache_bytes(&repo);
+        if cache_bytes > 0 {
+            repo.objects.set_pack_cache(move || {
+                Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
+                    cache_bytes,
+                ))
+            });
+        }
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_repository_open();
         Ok(Self {
@@ -154,23 +159,6 @@ impl GitReader {
         Ok((before, after))
     }
 
-    /// Visits each selected commit exactly once in deterministic ID order.
-    ///
-    /// # Errors
-    ///
-    /// Returns the visitor's error, or a [`GitHistoryError`] converted into
-    /// `E` when the selection cannot be resolved or traversed.
-    pub fn visit_history_commits<E>(
-        &self,
-        selection: &HistorySelection,
-        visit: impl FnMut(GitCommitId) -> Result<(), E>,
-    ) -> Result<HistoryStats, E>
-    where
-        E: From<GitHistoryError>,
-    {
-        history::visit_history_commits_with(&self.repo, selection, visit)
-    }
-
     /// Lend each validated lock file or shard reachable from the selected commits.
     ///
     /// Each distinct lock blob is read and certified once per call. History
@@ -186,12 +174,21 @@ impl GitReader {
         &self,
         selection: &HistorySelection,
         visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
-    ) -> Result<HistoryStats, E>
+    ) -> Result<HistoryCoverage, E>
     where
-        E: From<GitHistoryError> + From<gat_core::lock::LockError>,
+        E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
     {
         history::visit_history_lock_files_with(&self.repo, selection, visit)
     }
+}
+
+/// Gix reads `core.deltaBaseCacheLimit` only in builds with a feature that
+/// Gat does not enable, so apply the user's limit here.
+fn delta_base_cache_bytes(repo: &gix::Repository) -> usize {
+    repo.config_snapshot()
+        .integer("core.deltaBaseCacheLimit")
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .unwrap_or(DELTA_BASE_CACHE_BYTES)
 }
 
 /// Failure to open a Git repository for structural path discovery.
@@ -236,7 +233,6 @@ fn open_isolated(root: &Path) -> Result<gix::Repository, GitOpenError> {
 /// Semantic stage at which strict commit resolution failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveCommitErrorKind {
-    OpenRepository,
     ResolveRevision,
     UnsupportedHashKind,
 }
@@ -245,7 +241,6 @@ pub enum ResolveCommitErrorKind {
 #[derive(Debug)]
 pub struct ResolveCommitError {
     kind: ResolveCommitErrorKind,
-    root: PathBuf,
     revision: String,
     source: Option<BoxedSource>,
 }
@@ -267,13 +262,6 @@ impl ResolveCommitError {
 impl std::fmt::Display for ResolveCommitError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.kind {
-            ResolveCommitErrorKind::OpenRepository => {
-                write!(
-                    f,
-                    "could not open the git repository at `{}`",
-                    self.root.display()
-                )
-            }
             ResolveCommitErrorKind::ResolveRevision => {
                 write!(f, "could not resolve revision `{}`", self.revision)
             }
@@ -316,39 +304,13 @@ fn resolve_commit_object<'repo>(
         .map_err(|source| Box::new(source) as BoxedSource)
 }
 
-/// Strictly resolves `revision` to a commit and returns its semantic ID.
-///
-/// The repository, revision object, commit, and concrete Gix errors remain
-/// private to this operation.
-///
-/// # Errors
-///
-/// Returns [`ResolveCommitError`] when the repository cannot be opened, the
-/// revision does not resolve to a commit, or the commit uses an unsupported
-/// hash kind.
-pub fn resolve_commit(
-    layout: &RepositoryLayout,
-    revision: &GitRevisionSpec,
-) -> Result<GitCommitId, ResolveCommitError> {
-    let root = layout.root_path();
-    let revision_text = revision.as_str();
-    let repo = gix::open(root).map_err(|source| ResolveCommitError {
-        kind: ResolveCommitErrorKind::OpenRepository,
-        root: root.to_path_buf(),
-        revision: revision_text.to_string(),
-        source: Some(Box::new(source)),
-    })?;
-    resolve_commit_with(&repo, root, revision.as_str()).map(|(id, _)| id)
-}
-
-fn resolve_commit_with<'repo>(
+/// Strictly resolves `revision` to a commit and its semantic ID.
+fn resolve_commit<'repo>(
     repo: &'repo gix::Repository,
-    root: &Path,
     revision: &str,
 ) -> Result<(GitCommitId, gix::Commit<'repo>), ResolveCommitError> {
     let error = |kind, source| ResolveCommitError {
         kind,
-        root: root.to_path_buf(),
         revision: revision.to_owned(),
         source,
     };
@@ -411,11 +373,26 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_delta_base_cache_limit_replaces_the_default() {
+        let tmp = test_support_git::empty_git_repo();
+        let bytes = || delta_base_cache_bytes(&gix::open(tmp.path()).unwrap());
+        assert_eq!(bytes(), DELTA_BASE_CACHE_BYTES);
+        for (configured, expected) in [("2k", 2048), ("0", 0)] {
+            test_support_git::run_git(
+                tmp.path(),
+                &["config", "core.deltaBaseCacheLimit", configured],
+            );
+            assert_eq!(bytes(), expected);
+            GitReader::open_at_path(tmp.path()).unwrap();
+        }
+    }
+
+    #[test]
     fn resolve_commit_classifies_an_unborn_head_without_exposing_gix_types() {
         let tmp = test_support_git::empty_git_repo();
-        let layout = RepositoryLayout::at(tmp.path().to_path_buf());
+        let repo = gix::open(tmp.path()).unwrap();
 
-        let err = resolve_commit(&layout, &GitRevisionSpec::from("HEAD")).unwrap_err();
+        let err = resolve_commit(&repo, "HEAD").unwrap_err();
 
         assert_eq!(err.kind(), ResolveCommitErrorKind::ResolveRevision);
         assert_eq!(err.revision(), "HEAD");

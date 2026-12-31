@@ -11,11 +11,16 @@ pub enum RemoteOpenFailureKind {
     MissingVariable {
         name: crate::EnvironmentName,
     },
+    AmbiguousVariable {
+        name: crate::EnvironmentName,
+    },
     MalformedUrl,
     UnsupportedBackend,
     InvalidFileRemote {
         reason: gat_io::InvalidFileRemoteReason,
     },
+    /// The directory of a file remote does not exist.
+    MissingFileRoot,
     FileOnlyOption,
     DisallowedScheme,
     UnsupportedCapability,
@@ -62,12 +67,16 @@ impl RemoteOpenError {
             OpenRemoteError::Interpolate(InterpolateError::MissingVariable { name }) => {
                 RemoteOpenFailureKind::MissingVariable { name: name.clone() }
             }
+            OpenRemoteError::Interpolate(InterpolateError::AmbiguousVariable { name }) => {
+                RemoteOpenFailureKind::AmbiguousVariable { name: name.clone() }
+            }
             OpenRemoteError::Remote(remote) => match remote {
                 RemoteError::MalformedUrl { .. } => RemoteOpenFailureKind::MalformedUrl,
                 RemoteError::UnsupportedScheme { .. } => RemoteOpenFailureKind::UnsupportedBackend,
                 RemoteError::InvalidFileRemote { reason } => {
                     RemoteOpenFailureKind::InvalidFileRemote { reason: *reason }
                 }
+                RemoteError::MissingFileRoot => RemoteOpenFailureKind::MissingFileRoot,
                 RemoteError::FileOnlyOption => RemoteOpenFailureKind::FileOnlyOption,
                 RemoteError::DisallowedScheme => RemoteOpenFailureKind::DisallowedScheme,
                 RemoteError::UnsupportedCapability { .. } => {
@@ -89,6 +98,7 @@ impl RemoteOpenError {
                 },
                 RemoteError::OperationFailed { .. }
                 | RemoteError::CleanupTimedOut
+                | RemoteError::SourceSizeChanged
                 | RemoteError::PayloadLimitExceeded { .. } => {
                     RemoteOpenFailureKind::OperationFailed
                 }

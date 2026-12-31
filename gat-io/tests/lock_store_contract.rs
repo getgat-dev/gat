@@ -249,7 +249,7 @@ fn reads_and_refreshes_identify_the_same_invalid_utf8_file() {
         let mut store = StateStore::open(&layout).unwrap();
         let row = entry("a", 1);
         let id = gat_core::lock::LockShardId::for_path(&row.path, levels);
-        let path = temp.path().join(id.to_canonical_string());
+        let path = temp.path().join(id.to_string());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, [0xff]).unwrap();
 
@@ -290,7 +290,7 @@ fn malformed_shard_identity_retains_the_physical_path_and_semantic_source() {
 }
 
 #[test]
-fn a_duplicate_across_changed_shards_takes_precedence_over_misplacement() {
+fn a_path_in_two_shards_is_reported_as_misplaced() {
     use gat_io::{DesiredQuery, DesiredRefreshError, LockDomainError, LockError, StateStore};
 
     let temp = tempfile::tempdir().unwrap();
@@ -305,17 +305,17 @@ fn a_duplicate_across_changed_shards_takes_precedence_over_misplacement() {
         std::fs::write(dir.join(name), lock.to_string()).unwrap();
     }
 
-    let assert_duplicate = |error| {
+    let assert_misplaced = |error| {
         assert!(matches!(
             error,
-            LockError::Domain(LockDomainError::PathInMultipleShards { path }) if path == "shared.bin"
+            LockError::Domain(LockDomainError::MisplacedShardRow { path, .. }) if path == "shared.bin"
         ));
     };
-    assert_duplicate(LockStore::read_repository(&layout).unwrap_err());
+    assert_misplaced(LockStore::read_repository(&layout).unwrap_err());
     let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
         panic!("refresh accepted duplicate rows or reported the wrong error");
     };
-    assert_duplicate(error);
+    assert_misplaced(error);
     assert_eq!(store.desired_count(DesiredQuery::all()).unwrap(), 0);
 }
 
@@ -333,7 +333,7 @@ fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
             let write_shard = |path| {
                 let row = entry(path, 1);
                 let id = LockShardId::for_path(&row.path, LockShardLevels::new(1).unwrap());
-                let shard = temp.path().join(id.to_canonical_string());
+                let shard = temp.path().join(id.to_string());
                 assert!(!shard.exists(), "fixture needs distinct shards");
                 std::fs::write(shard, Lock { entries: vec![row] }.to_string()).unwrap();
             };

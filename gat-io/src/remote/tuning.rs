@@ -1,5 +1,4 @@
-//! Transfer-tuning constants and buffers for local streaming and size-aware
-//! network uploads.
+//! Tuning constants for size-aware network uploads.
 //!
 //! These are internal constants, not user-facing configuration: no `gat.yaml`
 //! field or CLI flag changes any of them.
@@ -12,11 +11,8 @@
 //! HTTP requests across all operators, while the logical object-job budget
 //! caps how many transfer jobs may be active.
 
-/// Size of the local `Read`/`Write` stream buffer shared by local streaming
-/// copy/hash loops such as cache ingest. Amortizes local I/O syscall
-/// overhead; unrelated to `NETWORK_CHUNK_SIZE`, which governs how opendal
-/// chunks a *remote* multipart transfer.
-pub(crate) const STREAM_BUFFER_SIZE: usize = 1024 * 1024;
+use gat_core::endpoint::RemoteScheme;
+use std::num::NonZeroU64;
 
 /// Bound upload buffers while retaining a byte to detect growth of tiny sources.
 pub(crate) fn upload_buffer_bytes(size: u64) -> usize {
@@ -25,51 +21,8 @@ pub(crate) fn upload_buffer_bytes(size: u64) -> usize {
         .min(super::TRANSFER_CHUNK_SIZE)
 }
 
-thread_local! {
-    // Worker-local, not shared: each blocking worker thread gets its own
-    // scratch buffer, so sequential streaming jobs executed on the same
-    // thread (e.g. tokio's blocking pool reusing a thread across
-    // `spawn_blocking` calls) reuse one allocation instead of a fresh
-    // `vec![0; STREAM_BUFFER_SIZE]` per job.
-    static STREAM_BUFFER: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` with a worker-local scratch buffer at least
-/// `min(size_hint, STREAM_BUFFER_SIZE)` bytes long (and at least 1 byte,
-/// so a zero-size object still gets a usable buffer to detect EOF with).
-/// `size_hint` is the object's known size, or `None` when streaming from
-/// a source of unknown length (in which case the full
-/// [`STREAM_BUFFER_SIZE`] is used).
-///
-/// Shared by every local streaming copy/hash loop instead of each
-/// allocating (and zeroing) its own
-/// `vec![0; STREAM_BUFFER_SIZE]`. The buffer only ever grows to the
-/// largest size a worker thread has needed so far -- it is never shrunk
-/// back down for a smaller object, since keeping the larger allocation
-/// around is strictly cheaper than reallocating later.
-pub(crate) fn with_stream_buffer<T>(size_hint: Option<u64>, f: impl FnOnce(&mut [u8]) -> T) -> T {
-    let wanted = size_hint
-        .map_or(STREAM_BUFFER_SIZE, |size| {
-            usize::try_from(size)
-                .unwrap_or(usize::MAX)
-                .min(STREAM_BUFFER_SIZE)
-        })
-        .max(1);
-    STREAM_BUFFER.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        if buf.len() < wanted {
-            // Geometric Vec growth can retain more than the transfer budget
-            // when a worker first sees an intermediate-sized object.
-            let additional = wanted - buf.len();
-            buf.reserve_exact(additional);
-            buf.resize(wanted, 0);
-        }
-        f(&mut buf[..wanted])
-    })
-}
-
-/// Multipart upload target, clamped to the backend's effective minimum and
-/// maximum. Its effective value also determines the payload reservation.
+/// Multipart part size, raised only as far as the provider's part limit
+/// requires and clamped to the backend's effective bounds. The effective value also determines the payload reservation.
 const NETWORK_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 
 /// Uploads at or above this size use opendal's multipart-concurrent
@@ -86,22 +39,44 @@ const LARGE_OBJECT_THRESHOLD: u64 = 64 * 1024 * 1024;
 /// operation-scoped remote request budget.
 const PART_CONCURRENCY: usize = 4;
 
-/// Select a positive chunk size within the backend's effective bounds.
-fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, super::RemoteError> {
+/// The most parts `scheme` accepts in one upload. Gat's conditional GCS writes
+/// use a resumable upload, which has no part limit.
+pub(super) const fn max_upload_parts(scheme: RemoteScheme) -> Option<NonZeroU64> {
+    match scheme {
+        RemoteScheme::S3 | RemoteScheme::Oss => NonZeroU64::new(10_000),
+        RemoteScheme::Azblob => NonZeroU64::new(50_000),
+        RemoteScheme::Gcs | RemoteScheme::File => None,
+    }
+}
+
+/// Select a positive chunk size that fits `size` bytes into `max_parts` parts
+/// within the backend's effective bounds.
+fn multipart_chunk(
+    size: u64,
+    cap: opendal::Capability,
+    max_parts: Option<NonZeroU64>,
+) -> Result<usize, super::RemoteError> {
     // A limit beyond the address space cannot constrain an in-memory chunk.
-    let limit =
-        |limit: Option<u64>| limit.map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
-    let min = limit(cap.write_multi_min_size()).unwrap_or(1);
-    let max = limit(cap.write_multi_max_size()).unwrap_or(usize::MAX);
+    let bytes = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+    let min = cap.write_multi_min_size().map_or(1, bytes);
+    let max = cap.write_multi_max_size().map_or(usize::MAX, bytes);
     if min > max {
         return Err(super::RemoteError::UnsupportedCapability {
             capability: super::RemoteCapability::MultipartChunkBounds,
         });
     }
-    Ok(
-        std::num::NonZeroUsize::new(NETWORK_CHUNK_SIZE.clamp(min, max))
-            .expect("validated bounds require a positive chunk"),
-    )
+    let required = max_parts.map_or(1, |parts| bytes(size.div_ceil(parts.get())));
+    if required > max {
+        return Err(super::RemoteError::PayloadLimitExceeded {
+            required_bytes: required,
+            limit_bytes: max,
+        });
+    }
+    // Some providers accept only parts of whole 256 KiB units.
+    let aligned = required
+        .checked_next_multiple_of(super::TRANSFER_CHUNK_SIZE)
+        .unwrap_or(usize::MAX);
+    Ok(NETWORK_CHUNK_SIZE.max(aligned).clamp(min, max))
 }
 
 /// Decides the [`opendal::options::WriteOptions`] gat's push path should
@@ -112,16 +87,17 @@ fn multipart_chunk(cap: opendal::Capability) -> Result<std::num::NonZeroUsize, s
 /// [`LARGE_OBJECT_THRESHOLD`] get the sequential default (`concurrent: 1`):
 /// object-level parallelism already runs many small objects, one stream
 /// each, without paying multipart overhead. Objects at/above the threshold request
-/// `NETWORK_CHUNK_SIZE` (clamped to the operator's
-/// `write_multi_min_size`/`write_multi_max_size`) with
+/// parts of at least `NETWORK_CHUNK_SIZE` (see `multipart_chunk`) with
 /// [`PART_CONCURRENCY`] parts -- falling back to sequential if the
 /// operator doesn't support multipart writes at all, rather than
 /// attempting unsupported behavior. Every streaming upload receives a positive,
 /// bounded chunk size; whole-object writes leave chunking unset.
-/// Inconsistent backend chunk bounds return a capability error.
+/// Inconsistent backend chunk bounds return a capability error, and an object
+/// too large for the provider's part count and size a payload limit.
 pub(super) fn upload_write_options(
     size: u64,
     cap: opendal::Capability,
+    max_parts: Option<NonZeroU64>,
 ) -> Result<opendal::options::WriteOptions, super::RemoteError> {
     Ok(opendal::options::WriteOptions {
         concurrent: if size >= LARGE_OBJECT_THRESHOLD && cap.write_can_multi() {
@@ -130,7 +106,7 @@ pub(super) fn upload_write_options(
             1
         },
         chunk: if size > super::TRANSFER_CHUNK_SIZE as u64 {
-            Some(multipart_chunk(cap)?.get())
+            Some(multipart_chunk(size, cap, max_parts)?)
         } else {
             None
         },
@@ -141,105 +117,6 @@ pub(super) fn upload_write_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn stream_buffer_is_sized_to_the_hint_when_smaller_than_the_cap() {
-        with_stream_buffer(Some(4096), |buf| {
-            assert_eq!(buf.len(), 4096);
-        });
-    }
-
-    #[test]
-    fn stream_buffer_caps_at_stream_buffer_size_for_a_larger_hint() {
-        with_stream_buffer(Some(u64::MAX), |buf| {
-            assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
-        });
-    }
-
-    #[test]
-    fn stream_buffer_uses_the_full_cap_with_no_hint() {
-        with_stream_buffer(None, |buf| {
-            assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
-        });
-    }
-
-    #[test]
-    fn stream_buffer_never_shrinks_below_a_prior_larger_call_on_the_same_thread() {
-        with_stream_buffer(Some(STREAM_BUFFER_SIZE as u64), |buf| {
-            assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
-        });
-        // Reusing the worker-local buffer for a small object must not
-        // reallocate: the returned slice is still only as long as this
-        // call asked for, but the underlying allocation stays put.
-        with_stream_buffer(Some(64), |buf| {
-            assert_eq!(buf.len(), 64);
-        });
-        let retained_capacity = STREAM_BUFFER.with(|cell| cell.borrow().capacity());
-        assert!(retained_capacity >= STREAM_BUFFER_SIZE);
-    }
-
-    #[test]
-    fn stream_buffer_gives_at_least_one_byte_for_a_zero_size_hint() {
-        with_stream_buffer(Some(0), |buf| {
-            assert_eq!(buf.len(), 1);
-        });
-    }
-
-    #[test]
-    fn stream_buffer_reuses_capacity_across_repeated_calls_without_exceeding_the_cap() {
-        // Repeated calls with a variety of hints (including ones above the
-        // cap and unknown-size `None`) must never grow the underlying
-        // allocation past `STREAM_BUFFER_SIZE`, and once the buffer has
-        // reached the cap it must be reused verbatim (no further
-        // reallocation) for every later call on this thread.
-        let hints = [
-            Some(1u64),
-            Some(4096),
-            None,
-            Some(STREAM_BUFFER_SIZE as u64 * 8),
-            Some(64),
-            None,
-            Some(STREAM_BUFFER_SIZE as u64),
-        ];
-        for hint in hints {
-            with_stream_buffer(hint, |buf| {
-                assert!(buf.len() <= STREAM_BUFFER_SIZE);
-            });
-            let capacity = STREAM_BUFFER.with(|cell| cell.borrow().capacity());
-            assert!(
-                capacity <= STREAM_BUFFER_SIZE,
-                "retained capacity {capacity} exceeded STREAM_BUFFER_SIZE"
-            );
-        }
-        let final_capacity = STREAM_BUFFER.with(|cell| cell.borrow().capacity());
-        assert_eq!(
-            final_capacity, STREAM_BUFFER_SIZE,
-            "the largest hint seen (a full-cap request) must have grown the buffer to \
-             exactly STREAM_BUFFER_SIZE and no later smaller call may shrink it back down"
-        );
-    }
-
-    #[test]
-    fn stream_buffer_growth_from_intermediate_sizes_stays_within_budget() {
-        std::thread::spawn(|| {
-            let intermediate = STREAM_BUFFER_SIZE * 3 / 4;
-            with_stream_buffer(Some(intermediate as u64), |buf| {
-                assert_eq!(buf.len(), intermediate);
-            });
-            let allocation = with_stream_buffer(None, |buf| {
-                assert_eq!(buf.len(), STREAM_BUFFER_SIZE);
-                buf.as_ptr() as usize
-            });
-            STREAM_BUFFER.with(|cell| {
-                assert_eq!(cell.borrow().capacity(), STREAM_BUFFER_SIZE);
-            });
-            with_stream_buffer(Some(7), |buf| {
-                assert_eq!(buf.as_ptr() as usize, allocation);
-            });
-        })
-        .join()
-        .unwrap();
-    }
 
     fn cap_with_multi(min: Option<u64>, max: Option<u64>) -> opendal::Capability {
         opendal::Capability::new()
@@ -252,7 +129,7 @@ mod tests {
     #[test]
     fn upload_options_use_concurrency_one_below_the_large_object_threshold() {
         let cap = cap_with_multi(None, None);
-        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD - 1, cap).unwrap();
+        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD - 1, cap, None).unwrap();
         assert_eq!(opts.concurrent, 1);
         assert_eq!(opts.chunk, Some(NETWORK_CHUNK_SIZE));
     }
@@ -260,7 +137,7 @@ mod tests {
     #[test]
     fn upload_options_use_multipart_at_the_large_object_threshold() {
         let cap = cap_with_multi(None, None);
-        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap).unwrap();
+        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap, None).unwrap();
         assert_eq!(opts.chunk, Some(NETWORK_CHUNK_SIZE));
         assert_eq!(opts.concurrent, PART_CONCURRENCY);
     }
@@ -268,7 +145,7 @@ mod tests {
     #[test]
     fn upload_options_fall_back_to_sequential_without_multipart_support() {
         let cap = opendal::Capability::new().with_write(true);
-        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD * 2, cap).unwrap();
+        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD * 2, cap, None).unwrap();
         assert_eq!(
             opts.concurrent, 1,
             "must not attempt multipart writes the operator doesn't support"
@@ -284,19 +161,23 @@ mod tests {
                 LARGE_OBJECT_THRESHOLD,
             ] {
                 assert!(matches!(
-                    upload_write_options(size, cap),
+                    upload_write_options(size, cap, None),
                     Err(super::super::RemoteError::UnsupportedCapability {
                         capability: super::super::RemoteCapability::MultipartChunkBounds
                     })
                 ));
             }
             // Whole-object writes never use multipart chunk bounds.
-            assert_eq!(upload_write_options(1, cap).unwrap().chunk, None);
+            assert_eq!(upload_write_options(1, cap, None).unwrap().chunk, None);
         }
         assert_eq!(
-            upload_write_options(LARGE_OBJECT_THRESHOLD, cap_with_multi(Some(0), Some(1)))
-                .unwrap()
-                .chunk,
+            upload_write_options(
+                LARGE_OBJECT_THRESHOLD,
+                cap_with_multi(Some(0), Some(1)),
+                None
+            )
+            .unwrap()
+            .chunk,
             Some(1)
         );
     }
@@ -307,14 +188,52 @@ mod tests {
         // requested NETWORK_CHUNK_SIZE.
         let small_max = NETWORK_CHUNK_SIZE / 2;
         let cap = cap_with_multi(None, Some(small_max as u64));
-        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap).unwrap();
+        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap, None).unwrap();
         assert_eq!(opts.chunk, Some(small_max));
 
         // Operator requires a minimum multipart chunk larger than gat's
         // requested NETWORK_CHUNK_SIZE.
         let large_min = NETWORK_CHUNK_SIZE * 2;
         let cap = cap_with_multi(Some(large_min as u64), None);
-        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap).unwrap();
+        let opts = upload_write_options(LARGE_OBJECT_THRESHOLD, cap, None).unwrap();
         assert_eq!(opts.chunk, Some(large_min));
+    }
+
+    #[test]
+    fn upload_parts_grow_to_fit_the_provider_part_limit() {
+        const GIB: u64 = 1024 * 1024 * 1024;
+        let cap = cap_with_multi(Some(5 * 1024 * 1024), Some(5 * GIB));
+        for scheme in [RemoteScheme::S3, RemoteScheme::Oss, RemoteScheme::Azblob] {
+            let max_parts = max_upload_parts(scheme).unwrap();
+            // The largest object that fits parts of the default size.
+            let default = max_parts.get() * NETWORK_CHUNK_SIZE as u64;
+            for size in [LARGE_OBJECT_THRESHOLD, default, default + 1, 410 * GIB] {
+                let chunk = upload_write_options(size, cap, Some(max_parts))
+                    .unwrap()
+                    .chunk
+                    .unwrap();
+                assert!(size.div_ceil(chunk as u64) <= max_parts.get(), "{size}");
+                assert_eq!(chunk % (1024 * 1024), 0);
+                assert_eq!(chunk == NETWORK_CHUNK_SIZE, size <= default, "{size}");
+            }
+        }
+        assert_eq!(max_upload_parts(RemoteScheme::Gcs), None);
+    }
+
+    #[test]
+    fn an_object_beyond_the_largest_part_and_part_count_fails_before_upload() {
+        let max = 16 * 1024 * 1024;
+        let cap = cap_with_multi(None, Some(max));
+        let parts = NonZeroU64::new(10).unwrap();
+        assert_eq!(
+            upload_write_options(10 * max, cap, Some(parts))
+                .unwrap()
+                .chunk,
+            usize::try_from(max).ok()
+        );
+        assert!(matches!(
+            upload_write_options(10 * max + 1, cap, Some(parts)),
+            Err(super::super::RemoteError::PayloadLimitExceeded { .. })
+        ));
     }
 }

@@ -1,5 +1,4 @@
-//! Helpers shared by gat-io integration tests that build without the
-//! `test-support` feature.
+//! Helpers shared by gat-io integration tests.
 
 use gat_core::lock::{Lock, LockShardLevels};
 use gat_io::{DesiredPublicationError, RepositoryLayout, StateStore};
@@ -11,5 +10,5 @@ pub fn publish(
     lock: &Lock,
     levels: LockShardLevels,
 ) -> Result<(), DesiredPublicationError> {
-    StateStore::open(layout)?.publish_desired_complete(layout, lock, levels)
+    StateStore::publish_repository_for_test(layout, lock, levels)
 }

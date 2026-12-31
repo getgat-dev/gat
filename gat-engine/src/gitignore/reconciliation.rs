@@ -88,7 +88,7 @@ impl<'a> Reconciliation<'a> {
     }
 
     /// Settle the rules in a single walk, except when an uncovered path
-    /// needs a surrogate `?` for LF or NUL. Such a rule can make another
+    /// needs a surrogate `?` for LF. Such a rule can make another
     /// file's exact rule redundant, even one visited earlier. Apply the
     /// same coverage policy now so the next sync sees a stable block.
     pub fn reconcile(
@@ -153,7 +153,7 @@ impl<'a> Reconciliation<'a> {
         if let Some(&candidate) = self.named.get(text) {
             self.used[candidate] = true;
         } else {
-            self.approximated |= text.contains(['\n', '\0']);
+            self.approximated |= text.contains('\n');
             self.uncovered.push(GitIgnoreRule::path(path));
         }
         DesiredWalk::Next
@@ -350,7 +350,7 @@ mod tests {
 
     #[test]
     fn fallback_wildcards_absorb_redundant_rules_on_the_first_sync() {
-        for tracked in [["a\nb", "axb"], ["axb", "a\0b"], ["a\nb", "axb/nested"]] {
+        for tracked in [["a\nb", "axb"], ["axb", "a\nb"], ["a\nb", "axb/nested"]] {
             assert_eq!(reconcile(&[], &tracked), ["/a?b"]);
             assert_eq!(reconcile(&["/a?b"], &tracked), ["/a?b"]);
         }

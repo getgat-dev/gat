@@ -199,7 +199,7 @@ impl<'a> CopyQuery<'a> {
                     break;
                 }
                 #[cfg(any(test, feature = "test-support"))]
-                super::test_support::record_candidate_row_visited();
+                crate::state::test_support::record_candidate_row_visited();
                 if self.selection.matches_str(name) && !visit(name, row)? {
                     return Ok(());
                 }
@@ -473,7 +473,7 @@ mod tests {
         let mut earlier = EarlierCopies::new(&store, &selection);
         earlier.remember(&oid);
         assert!(earlier.recorded.may_contain(&other));
-        let before = crate::state::test_support::snapshot().3;
+        let before = crate::state::test_support::snapshot().candidate_rows;
         let mut found = Vec::new();
         for id in [oid, other] {
             earlier
@@ -488,7 +488,7 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(found, [path("skip0")]);
-        assert!(crate::state::test_support::snapshot().3 - before <= 3);
+        assert!(crate::state::test_support::snapshot().candidate_rows - before <= 3);
     }
 
     #[test]
@@ -519,7 +519,7 @@ mod tests {
             ("m", Some(path("m/b")), vec![path("m/z")]),
             ("m.bin", Some(path("m.bin")), Vec::new()),
         ] {
-            let before = crate::state::test_support::snapshot().3;
+            let before = crate::state::test_support::snapshot().candidate_rows;
             let mut paths = Vec::new();
             CopyQuery::new(&store, &selection(scope))
                 .visit(oid, None, after.as_ref(), |p, _| {
@@ -529,7 +529,7 @@ mod tests {
                 .unwrap();
             assert_eq!(paths, expected);
             assert_eq!(
-                crate::state::test_support::snapshot().3 - before,
+                crate::state::test_support::snapshot().candidate_rows - before,
                 paths.len()
             );
         }
@@ -629,7 +629,7 @@ mod tests {
                 Vec::new(),
             );
             let query = CopyQuery::new(&store, &selection);
-            let before = crate::state::test_support::snapshot().3;
+            let before = crate::state::test_support::snapshot().candidate_rows;
             let mut found = Vec::new();
             loop {
                 let mut next = None;
@@ -650,7 +650,7 @@ mod tests {
                     .map(|&i: &usize| entries[i].path.clone())
                     .collect::<Vec<_>>()
             );
-            let visited = crate::state::test_support::snapshot().3 - before;
+            let visited = crate::state::test_support::snapshot().candidate_rows - before;
             // All pages reuse the same restricted scan. No row in the
             // gaps between the includes should enter the lookup.
             assert_eq!(visited, expected.len());

@@ -1,40 +1,23 @@
-//! The pure semantic identity of a `gat.lock` shard: which fan-out depth
-//! it lives at and the hash-derived bytes that pin it to a specific leaf,
-//! entirely independent of how that identity is later encoded into a
-//! filesystem path, a `SQLite` `TEXT` column, or a Git tree/index path.
-//! Those encodings (and their own error types) live at their respective
-//! I/O boundaries in `gat-io`: lock persistence for the physical
-//! shard-file layout, state persistence for `SQLite`, and Git snapshots for
-//! tree/index paths. Those owners call into this module only through
-//! [`LockShardId::parse_canonical`]/
-//! [`LockShardId::to_canonical_string`]/[`LockShardId::write_canonical`].
+//! Which `gat.lock` shard a path belongs to: the fan-out depth and the
+//! hash-derived bytes naming one leaf. Physical paths and stored text are
+//! derived from [`LockShardId::canonical`] at their I/O boundaries.
 
-/// Fixed-capacity buffer for building the canonical shard-ID spelling
-/// (`"gat.lock"` or `"gat.lock/xx/.../yy.tsv"`) without a heap
-/// allocation. The longest possible canonical spelling
-/// (`"gat.lock/xx/xx/xx/xx.tsv"` at [`LockShardLevels::MAX`]) is well
-/// under this capacity.
-struct CanonicalIdBuf {
-    buf: [u8; 32],
+/// A shard's canonical spelling, `gat.lock` or `gat.lock/xx/.../yy.tsv`, held
+/// without a heap allocation.
+pub struct CanonicalShardId {
+    // The longest spelling, `gat.lock/xx/xx/xx/xx.tsv`, takes 24 bytes.
+    buf: [u8; 24],
     len: usize,
 }
 
-impl CanonicalIdBuf {
-    const fn new() -> Self {
-        Self {
-            buf: [0; 32],
-            len: 0,
-        }
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.buf[..self.len]
-    }
-
-    fn as_str(&self) -> &str {
-        // Only ASCII bytes (`gat.lock`, `/`, `.`, hex digits, `tsv`) are
-        // ever written by `LockShardId::write_canonical`.
-        std::str::from_utf8(self.as_bytes()).expect("canonical shard id is always ASCII")
+impl CanonicalShardId {
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "`LockShardId::canonical` writes only ASCII"
+    )]
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        std::str::from_utf8(&self.buf[..self.len]).expect("canonical shard id is always ASCII")
     }
 }
 
@@ -121,17 +104,10 @@ impl<'de> serde::Deserialize<'de> for LockShardLevels {
     }
 }
 
-/// Compact, `Copy` identity for one `gat.lock` shard: which fan-out depth
-/// it lives at (`0` for the flat, single-file `gat.lock` sentinel; one through
-/// [`LockShardLevels::MAX`] for a sharded `gat.lock/` leaf), and the
-/// leading bytes of `blake3(path)` that depth's hash placement keys on.
-///
-/// This is the in-memory replacement for the textual `"gat.lock"` /
-/// `"gat.lock/ab/cd.tsv"` shard-ID strings. `LockShardId` is deliberately kept
-/// separate from any physical lock-file path: converting one to a
-/// filesystem path (by `gat-io`'s private lock persistence adapter) or a
-/// `SQLite` `TEXT` value is always an explicit, on-demand step at the I/O
-/// boundary, never implied by equality/ordering/hashing here.
+/// Identity of one `gat.lock` shard: which fan-out depth it lives at (`0`
+/// for the flat, single-file `gat.lock` sentinel; one through
+/// [`LockShardLevels::MAX`] for a sharded `gat.lock/` leaf), and the leading
+/// bytes of `blake3(path)` that depth's hash placement keys on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LockShardId {
     depth: LockShardLevels,
@@ -203,10 +179,8 @@ impl LockShardId {
     }
 
     /// This shard's hash-derived prefix bytes, one per fan-out level
-    /// (`&[]` for the flat sentinel) -- the same bytes
-    /// [`Self::write_canonical`] renders as lowercase hex. Exposed so
-    /// filesystem/I/O boundaries can build a physical path without reaching
-    /// into this type's private representation.
+    /// (`&[]` for the flat sentinel) -- the bytes [`Self::canonical`] spells
+    /// as lowercase hex.
     #[must_use]
     pub fn prefix_bytes(&self) -> &[u8] {
         &self.prefix[..usize::from(self.depth.get())]
@@ -220,8 +194,21 @@ impl LockShardId {
     /// validated [`LockShardLevels`], so there is no depth to reject and
     /// no truncation to perform.
     #[must_use]
-    pub fn for_path(path: &crate::lexical_path::GatPath, shard_levels: LockShardLevels) -> Self {
-        Self::for_validated_path(path.as_str(), shard_levels)
+    pub fn for_path<'p>(
+        path: impl Into<crate::lexical_path::GatPathRef<'p>>,
+        shard_levels: LockShardLevels,
+    ) -> Self {
+        if shard_levels.is_flat() {
+            return Self::flat();
+        }
+        let hash = blake3::hash(path.into().as_str().as_bytes());
+        let mut prefix = [0u8; 4];
+        let levels = usize::from(shard_levels.get());
+        prefix[..levels].copy_from_slice(&hash.as_bytes()[..levels]);
+        Self {
+            depth: shard_levels,
+            prefix,
+        }
     }
 
     /// Checks that a canonical lock row belongs to this shard.
@@ -231,30 +218,15 @@ impl LockShardId {
     /// Returns [`super::LockDomainError::MisplacedShardRow`] if the path
     /// hashes to a different shard at the same depth.
     pub fn validate_path(self, path: crate::lexical_path::GatPathRef<'_>) -> super::Result<()> {
-        let expected = Self::for_validated_path(path.as_str(), self.levels());
+        let expected = Self::for_path(path, self.levels());
         if self != expected {
             return Err(super::LockDomainError::MisplacedShardRow {
                 path: path.as_str().to_owned(),
-                actual: self.to_canonical_string(),
-                expected: expected.to_canonical_string(),
-            }
-            .into());
+                actual: self.to_string(),
+                expected: expected.to_string(),
+            });
         }
         Ok(())
-    }
-
-    pub(crate) fn for_validated_path(path: &str, shard_levels: LockShardLevels) -> Self {
-        if shard_levels.is_flat() {
-            return Self::flat();
-        }
-        let hash = blake3::hash(path.as_bytes());
-        let mut prefix = [0u8; 4];
-        let levels = shard_levels.get() as usize;
-        prefix[..levels].copy_from_slice(&hash.as_bytes()[..levels]);
-        Self {
-            depth: shard_levels,
-            prefix,
-        }
     }
 
     /// Strictly parse one of the canonical spellings
@@ -305,72 +277,42 @@ impl LockShardId {
         })
     }
 
-    /// Write this shard's canonical spelling (`"gat.lock"` or
-    /// `"gat.lock/xx/.../yy.tsv"`) into `out` directly, with no
-    /// intermediate `String` allocation.
-    pub fn write_canonical(&self, out: &mut impl std::fmt::Write) -> std::fmt::Result {
-        out.write_str(self.canonical_buffer().as_str())
-    }
-
-    fn canonical_buffer(&self) -> CanonicalIdBuf {
-        let mut out = CanonicalIdBuf::new();
-        out.buf[..8].copy_from_slice(b"gat.lock");
-        out.len = 8;
+    /// This shard's canonical spelling (`"gat.lock"` or
+    /// `"gat.lock/xx/.../yy.tsv"`).
+    #[must_use]
+    pub fn canonical(&self) -> CanonicalShardId {
+        let mut out = CanonicalShardId {
+            buf: [0; 24],
+            len: 0,
+        };
+        let mut push = |text: &[u8]| {
+            out.buf[out.len..out.len + text.len()].copy_from_slice(text);
+            out.len += text.len();
+        };
+        push(b"gat.lock");
         for &byte in self.prefix_bytes() {
             let [hi, lo] = crate::hex::encode_byte(byte);
-            out.buf[out.len..out.len + 3].copy_from_slice(&[b'/', hi, lo]);
-            out.len += 3;
+            push(&[b'/', hi, lo]);
         }
         if !self.is_flat() {
-            out.buf[out.len..out.len + 4].copy_from_slice(b".tsv");
-            out.len += 4;
+            push(b".tsv");
         }
         out
     }
 
-    /// The canonical spelling as an owned `String`, for callers that
-    /// genuinely need one (`SQLite` `TEXT` binding, error messages,
-    /// display). Prefer [`Self::write_canonical`]/[`Self::hash_into`] on
-    /// any path that doesn't otherwise need an owned `String`.
-    #[allow(clippy::wrong_self_convention)]
-    #[must_use]
-    pub fn to_canonical_string(&self) -> String {
-        let buf = self.canonical_buffer();
-        buf.as_str().to_string()
-    }
-
-    /// Feed the length-prefixed canonical spelling into `hasher` without
-    /// allocating an intermediate string. This encoding is part of the
-    /// [`super::CanonicalDesiredIdentity`] contract.
-    pub fn hash_into(&self, hasher: &mut blake3::Hasher) {
-        let buf = self.canonical_buffer();
-        hasher.update(&(buf.len as u64).to_le_bytes());
-        hasher.update(buf.as_bytes());
+    /// Feed the length-prefixed canonical spelling into `hasher`. This
+    /// encoding is part of the [`super::CanonicalDesiredIdentity`] contract.
+    pub(super) fn hash_into(&self, hasher: &mut blake3::Hasher) {
+        let canonical = self.canonical();
+        let text = canonical.as_str();
+        hasher.update(&(text.len() as u64).to_le_bytes());
+        hasher.update(text.as_bytes());
     }
 }
 
 impl std::fmt::Display for LockShardId {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.write_canonical(f)
-    }
-}
-
-impl PartialEq<str> for LockShardId {
-    fn eq(&self, other: &str) -> bool {
-        let buf = self.canonical_buffer();
-        buf.as_str() == other
-    }
-}
-
-impl PartialEq<&str> for LockShardId {
-    fn eq(&self, other: &&str) -> bool {
-        self == *other
-    }
-}
-
-impl PartialEq<LockShardId> for str {
-    fn eq(&self, other: &LockShardId) -> bool {
-        other == self
+        f.write_str(self.canonical().as_str())
     }
 }
 
@@ -391,7 +333,7 @@ mod tests {
         let flat = LockShardId::flat();
         assert!(flat.is_flat());
         assert_eq!(flat.levels(), LockShardLevels::FLAT);
-        assert_eq!(flat.to_canonical_string(), "gat.lock");
+        assert_eq!(flat.to_string(), "gat.lock");
     }
 
     #[test]
@@ -409,24 +351,8 @@ mod tests {
     #[test]
     fn parse_canonical_round_trips_for_path() {
         let id = LockShardId::for_path(&gp("some/tracked/file.bin"), levels(2));
-        let text = id.to_canonical_string();
+        let text = id.to_string();
         assert_eq!(LockShardId::parse_canonical(&text).unwrap(), id);
-    }
-
-    #[test]
-    fn canonical_writer_matches_owned_format_without_intermediate_text() {
-        for raw in [
-            "gat.lock",
-            "gat.lock/00.tsv",
-            "gat.lock/ab/cd.tsv",
-            "gat.lock/ab/cd/ef/01.tsv",
-        ] {
-            let id = LockShardId::parse_canonical(raw).unwrap();
-            let mut out = String::new();
-            id.write_canonical(&mut out).unwrap();
-            assert_eq!(out, raw);
-            assert_eq!(out, id.to_canonical_string());
-        }
     }
 
     #[test]
@@ -444,8 +370,7 @@ mod tests {
                 let id = LockShardId::parse_canonical(&raw).unwrap();
                 assert_eq!(id.levels(), levels(depth));
                 assert_eq!(id.to_string(), raw);
-                assert_eq!(id.to_canonical_string(), raw);
-                assert_eq!(id, raw.as_str());
+                assert_eq!(id.canonical().as_str(), raw);
                 let mut actual = blake3::Hasher::new();
                 id.hash_into(&mut actual);
                 let mut expected = blake3::Hasher::new();
@@ -493,10 +418,7 @@ mod tests {
             .map(|s| LockShardId::parse_canonical(s).unwrap())
             .collect();
         ids.sort();
-        let sorted_strings: Vec<String> = ids
-            .iter()
-            .map(super::LockShardId::to_canonical_string)
-            .collect();
+        let sorted_strings: Vec<String> = ids.iter().map(ToString::to_string).collect();
         let mut expected: Vec<&str> = cases.to_vec();
         expected.sort_unstable();
         assert_eq!(sorted_strings, expected);

@@ -11,17 +11,21 @@ use super::{
     StateStore, StateStoreError,
 };
 use crate::GatIgnore;
-use crate::cache::client::CacheReuse;
+use crate::cache::client::{CacheReuse, VERIFY_WINDOW};
 use crate::git::{AddExclusion, GitDiscovery, GitDiscoveryError, GitIgnoreVerification};
 use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard};
 use crate::repository_layout::RepositoryLayout;
-use crate::worktree::{ReplacementCheckpoint, WorktreeMutationError};
+use crate::worktree::{
+    FileRemoval, RecoveryMode, ReplacementCheckpoint, WorktreeCheck, WorktreeMutationError,
+    WorktreeSource, WorktreeStatusKind, WorktreeValidation,
+};
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{Entry, EntryRef, Lock, LockEntry};
+#[cfg(any(test, feature = "test-support"))]
+use gat_core::lock::Lock;
+use gat_core::lock::{CanonicalDesiredIdentity, Entry, EntryRef, LockEntry};
 use gat_core::selection::DesiredScope;
-use rayon::prelude::*;
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 
 mod add;
 
@@ -73,7 +77,9 @@ impl StateStore {
         lock: &Lock,
         shard_levels: LockShardLevels,
     ) -> Result<(), DesiredPublicationError> {
-        Self::open(layout)?.publish_desired_complete(layout, lock, shard_levels)
+        let _guard = crate::atomic::RepoLock::acquire_repository(layout)?;
+        let evidence = LockStore::publish_complete_with_evidence(layout, lock, shard_levels)?;
+        Ok(Self::open(layout)?.apply_full_lock_evidence(evidence)?)
     }
 }
 
@@ -168,8 +174,12 @@ pub struct PinnedDesired {
 }
 
 impl PinnedDesired {
-    /// Pin the SQLite read snapshot before releasing the refresh guard.
+    /// Pin the SQLite read snapshot before releasing the repository lock.
+    /// Opening under the same lock keeps this connection's sidecars away from
+    /// a database that maintenance is replacing.
     pub fn open(layout: &RepositoryLayout) -> Result<Self, DesiredStateOpenError> {
+        let _lock = crate::atomic::RepoLock::acquire_repository(layout)
+            .map_err(|source| DesiredStateOpenError::Refresh(source.into()))?;
         let mut store = StateStore::open(layout).map_err(DesiredStateOpenError::Open)?;
         let refresh = store
             .refresh_and_pin_desired_state(layout)
@@ -269,7 +279,7 @@ impl<'repo> DesiredStateSession<'repo> {
         target: LockShardLevels,
     ) -> Result<DesiredMutationSession<'repo>, DesiredMutationOpenError> {
         let identity = self.refresh.identity();
-        let shape_lock = if identity == crate::lock::CanonicalDesiredIdentity::empty() {
+        let shape_lock = if identity == CanonicalDesiredIdentity::empty() {
             LockStore::acquire_current_or_target_shape(self.layout, target)
         } else {
             LockStore::acquire_matching_shape(self.layout, target)
@@ -289,9 +299,9 @@ impl<'repo> DesiredStateSession<'repo> {
         let ledger = self
             .store
             .release_snapshot()
-            .and_then(|()| self.store.desired_fingerprint())
+            .and_then(|()| self.store.desired_identity())
             .map_err(DesiredMutationOpenError::Open)?;
-        if current != identity || ledger != *identity.as_bytes() {
+        if current != identity || ledger != identity {
             return Err(DesiredMutationOpenError::Stale);
         }
         Ok(DesiredMutationSession {
@@ -299,7 +309,6 @@ impl<'repo> DesiredStateSession<'repo> {
             store: self.store,
             shape_lock,
             target,
-            full_lock: None,
         })
     }
 }
@@ -315,7 +324,6 @@ pub struct DesiredMutationSession<'repo> {
     store: StateStore,
     shape_lock: LockWriteGuard,
     target: LockShardLevels,
-    full_lock: Option<Lock>,
 }
 
 /// A move bound to the session whose repository lock protects its source rows.
@@ -339,28 +347,8 @@ impl PreparedRepositoryMove<'_, '_> {
     /// leaves the old lock intact so the caller can roll back its rename.
     pub fn publish(self) -> Result<(), DesiredPublicationError> {
         let Self {
-            session,
-            movement,
-            collisions,
+            session, movement, ..
         } = self;
-        if let Some(lock) = session.full_lock.as_mut() {
-            let collisions: HashSet<&str> =
-                collisions.iter().map(|entry| entry.path.as_str()).collect();
-            lock.entries = std::mem::take(&mut lock.entries)
-                .into_par_iter()
-                .filter_map(|mut entry| {
-                    if collisions.contains(entry.path.as_str()) {
-                        return None;
-                    }
-                    if entry.path.is_or_under(&movement.src) {
-                        entry.path = entry
-                            .path
-                            .with_replaced_prefix(&movement.src, &movement.dst);
-                    }
-                    Some(entry)
-                })
-                .collect();
-        }
         session.publish_rows(|write, levels| movement.apply(write, levels))
     }
 }
@@ -381,7 +369,6 @@ impl<'repo> DesiredMutationSession<'repo> {
             store,
             shape_lock,
             target,
-            full_lock: None,
         })
     }
 
@@ -400,14 +387,7 @@ impl<'repo> DesiredMutationSession<'repo> {
     ) -> Result<(), DesiredPublicationError> {
         self.store.desired_write(|write| {
             let touched = stage(write, self.target)?;
-            if let Some(lock) = &self.full_lock {
-                let evidence =
-                    LockStore::publish_complete_with_evidence(self.layout, lock, self.target)?;
-                super::reconciliation::apply_full_lock_evidence_tx(&write.tx, evidence)?;
-                Ok(())
-            } else {
-                write.publish_touched(self.layout, &self.shape_lock, &touched)
-            }
+            write.publish(self.layout, &self.shape_lock, self.target, &touched)
         })
     }
 
@@ -415,19 +395,12 @@ impl<'repo> DesiredMutationSession<'repo> {
         &mut self,
         entries: Vec<PreparedMaterialization>,
     ) -> Result<(), DesiredPublicationError> {
-        if self.shape_lock.can_publish_incrementally() {
-            self.store.check_new_paths(
-                entries
-                    .iter()
-                    .filter(|item| matches!(item.preparation, Preparation::New))
-                    .map(|item| &item.entry.path),
-            )?;
-        } else {
-            // A complete rewrite validates the merged lock before publication.
-            let mut lock = self.store.load_desired_as_lock()?;
-            lock.upsert_many(entries.iter().map(|item| item.entry.clone()));
-            self.full_lock = Some(lock);
-        }
+        self.store.check_new_paths(
+            entries
+                .iter()
+                .filter(|item| matches!(item.preparation, Preparation::New))
+                .map(|item| &item.entry.path),
+        )?;
         // Release the preparation window before rendering the new lock.
         self.publish_rows(move |write, levels| write.stage_add(&entries, levels))
     }
@@ -443,28 +416,15 @@ impl<'repo> DesiredMutationSession<'repo> {
         if !movement.has_tracked_source() {
             return Ok(None);
         }
-        let collisions = if self.shape_lock.can_publish_incrementally() {
-            let mut collisions = Vec::new();
-            self.store
-                .with_desired_rows(DesiredQuery::scope(dst), |rows| {
-                    rows.for_each(|entry| {
-                        if !entry.as_borrowed().path.is_or_under(src) {
-                            collisions.push(entry.into_owned());
-                        }
-                    })
-                })?;
-            collisions
-        } else {
-            let lock = self.store.load_desired_as_lock()?;
-            let collisions = lock
-                .entries
-                .iter()
-                .filter(|entry| entry.path.is_or_under(dst) && !entry.path.is_or_under(src))
-                .cloned()
-                .collect();
-            self.full_lock = Some(lock);
-            collisions
-        };
+        let mut collisions = Vec::new();
+        self.store
+            .with_desired_rows(DesiredQuery::scope(dst), |rows| {
+                rows.for_each(|entry| {
+                    if !entry.as_borrowed().path.is_or_under(src) {
+                        collisions.push(entry.into_owned());
+                    }
+                })
+            })?;
         // A move replaces the entire destination and preserves the source
         // subtree's internal shape. An occupied destination or overlapping
         // source already proves no surviving file can be its parent.
@@ -478,61 +438,77 @@ impl<'repo> DesiredMutationSession<'repo> {
         }))
     }
 
-    pub fn resolve_removals<'a>(
-        &mut self,
+    /// Visit the desired rows in any of `scopes`, once each in path order.
+    pub fn visit_desired<'a>(
+        &self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        mut remove: impl FnMut(LockEntry<'_>) -> bool,
+        visit: impl FnMut(LockEntry<'_>),
     ) -> Result<(), StateStoreError> {
-        if !self.shape_lock.can_publish_incrementally() {
-            let mut lock = self.store.load_desired_as_lock()?;
-            lock.entries
-                .retain(|entry| !remove(entry.as_borrowed().into()));
-            self.full_lock = Some(lock);
-            return Ok(());
-        }
-
         let bounds = scopes.into_iter().map(|scope| match scope {
             DesiredScope::Any => CandidateBound::Any,
-            DesiredScope::Subtree(path) => CandidateBound::scope(path.as_str()),
+            DesiredScope::Subtree(path) => CandidateBound::Scope(path),
             DesiredScope::Prefix(prefix) => CandidateBound::prefix(prefix),
             DesiredScope::Exact(path) => CandidateBound::exact(path),
         });
         self.store
             .with_desired_rows(DesiredQuery::from_candidate_bounds(bounds), |rows| {
-                rows.for_each(|row| {
-                    remove(row);
-                })
+                rows.for_each(visit)
             })
     }
 
+    /// Check whether the files of tracked `paths` can be deleted without losing
+    /// local edits, keeping the given order. Reads only files that their
+    /// recorded stats cannot prove, and never needs a cached object.
+    pub fn check_removals(
+        &self,
+        cache: &crate::CacheClient,
+        source: &WorktreeSource,
+        paths: &[GatPath],
+    ) -> Result<RemovalCheck, WorktreeMutationError> {
+        let mut validation =
+            WorktreeValidation::begin(cache, Some(&self.store), RecoveryMode::Preview, false)?;
+        let mut checked = RemovalCheck::default();
+        for window in paths.chunks(VERIFY_WINDOW) {
+            let mut candidates = self.store.reuse_candidates(window)?;
+            let rows: Vec<_> = window
+                .iter()
+                .filter_map(|path| candidates.remove_entry(path))
+                .map(|(path, row)| (Entry { path, oid: row.oid }, row.prior))
+                .collect();
+            let checks: Vec<_> = rows
+                .iter()
+                .map(|(entry, prior)| WorktreeCheck::Untracked {
+                    entry,
+                    prior: prior.as_ref(),
+                })
+                .collect();
+            let batch = validation.verify_files(source, &checks, || {});
+            if let Some(error) = batch.state_error {
+                return Err(error.into());
+            }
+            for ((entry, _), file) in rows.into_iter().zip(batch.files) {
+                let file = file?;
+                match file.kind() {
+                    WorktreeStatusKind::Absent => {}
+                    WorktreeStatusKind::Differs => checked.edited.push(entry.path),
+                    WorktreeStatusKind::Matches
+                    | WorktreeStatusKind::MatchesPendingCache
+                    | WorktreeStatusKind::MatchesPrior => checked
+                        .removable
+                        .push(FileRemoval::checked(entry.path, file.guard())),
+                }
+            }
+        }
+        Ok(checked)
+    }
+
+    /// Stop tracking the exact paths and everything at or below each prefix.
     pub fn publish_removals(
         &mut self,
-        exact_paths: &[GatPath],
+        exact: &[GatPath],
         prefixes: &[GatPath],
     ) -> Result<(), DesiredPublicationError> {
-        if let Some(lock) = self.full_lock.as_ref() {
-            return self
-                .store
-                .publish_desired_complete::<DesiredPublicationError>(
-                    self.layout,
-                    lock,
-                    self.target,
-                );
-        }
-
-        let mut removals = prefixes
-            .iter()
-            .map(super::desired::DesiredRemoval::Prefix)
-            .collect::<Vec<_>>();
-        if !exact_paths.is_empty() {
-            removals.push(super::desired::DesiredRemoval::Exact(exact_paths));
-        }
-        self.store
-            .publish_desired_removals::<DesiredPublicationError>(
-                self.layout,
-                &self.shape_lock,
-                &removals,
-            )
+        self.publish_rows(|write, _| write.stage_removals(exact, prefixes))
     }
 
     pub fn forget_materialized(&mut self, paths: &[GatPath]) -> Result<(), StateStoreError> {
@@ -542,11 +518,18 @@ impl<'repo> DesiredMutationSession<'repo> {
     /// The desired paths and `.gitignore` record of this session's state,
     /// reflecting every publication already made through it.
     pub const fn gitignore_state(&mut self) -> GitIgnoreState<'_> {
-        GitIgnoreState {
-            store: &mut self.store,
-            full_lock: self.full_lock.as_ref(),
-        }
+        self.store.gitignore_state()
     }
+}
+
+/// Which files can be deleted, as [`DesiredMutationSession::check_removals`]
+/// found them. A path without a file is in neither list.
+#[derive(Debug, Default)]
+pub struct RemovalCheck {
+    pub removable: Vec<FileRemoval>,
+    /// Files whose content is neither the desired one nor the one Gat last
+    /// placed there.
+    pub edited: Vec<GatPath>,
 }
 
 /// What [`GitIgnoreState::prove`] found of the reconciliation on record.
@@ -565,13 +548,12 @@ pub enum GitIgnoreProof {
 /// through one path, without exposing their store or publication shape.
 pub struct GitIgnoreState<'a> {
     store: &'a mut StateStore,
-    full_lock: Option<&'a Lock>,
 }
 
 impl GitIgnoreState<'_> {
-    /// See [`StateStore::desired_fingerprint`].
-    pub fn desired_fingerprint(&self) -> Result<[u8; 32], StateStoreError> {
-        self.store.desired_fingerprint()
+    /// See [`StateStore::desired_identity`].
+    pub fn desired_identity(&self) -> Result<CanonicalDesiredIdentity, StateStoreError> {
+        self.store.desired_identity()
     }
 
     /// Check, as cheaply as it can be told, whether the reconciliation on
@@ -586,17 +568,20 @@ impl GitIgnoreState<'_> {
     where
         E: From<StateStoreError> + From<crate::git::GitIgnoreFileError>,
     {
-        let record = self.store.gitignore_record()?;
-        if record.fingerprint() != Some(fingerprint) {
+        let Some(record) = self
+            .store
+            .gitignore_record()?
+            .filter(|record| record.fingerprint == fingerprint)
+        else {
             return Ok(GitIgnoreProof::Stale(None));
-        }
+        };
         Ok(match crate::git::verify_gitignore(layout, &record)? {
             GitIgnoreVerification::Current(refreshed) => {
                 if let Some(proof) = refreshed {
                     self.store.refresh_gitignore_proof(proof)?;
                 }
                 GitIgnoreProof::Current {
-                    count: record.count(),
+                    count: record.count,
                 }
             }
             GitIgnoreVerification::Stale(observation) => GitIgnoreProof::Stale(Some(observation)),
@@ -614,8 +599,7 @@ impl GitIgnoreState<'_> {
             .record_gitignore_output(fingerprint, count, update)
     }
 
-    /// Walk the desired paths from the already-available semantic source:
-    /// the lock a full-fallback mutation retained, else the store.
+    /// See [`StateStore::walk_desired_paths`].
     pub fn walk_desired_paths<E>(
         &self,
         visit: impl FnMut(GatPathRef<'_>) -> Result<super::DesiredWalk, E>,
@@ -623,23 +607,14 @@ impl GitIgnoreState<'_> {
     where
         E: From<StateStoreError>,
     {
-        match self.full_lock {
-            Some(lock) => super::DesiredWalk::over_paths(
-                lock.entries.iter().map(|entry| entry.path.as_borrowed()),
-                visit,
-            ),
-            None => self.store.walk_desired_paths(visit),
-        }
+        self.store.walk_desired_paths(visit)
     }
 }
 
 impl StateStore {
     /// This store's desired paths and `.gitignore` record.
     pub const fn gitignore_state(&mut self) -> GitIgnoreState<'_> {
-        GitIgnoreState {
-            store: self,
-            full_lock: None,
-        }
+        GitIgnoreState { store: self }
     }
 }
 
@@ -729,87 +704,58 @@ impl<'repo> MountMutationSession<'repo> {
             })
     }
 
-    /// Delete every desired row under `target`, publishing each affected shard
-    /// once in bounded groups.
-    ///
-    /// Derived materialized state is cleared by prefix after desired
-    /// publication, including when an earlier recovery attempt already
-    /// removed every desired row.
-    ///
-    /// # Panics
-    /// Panics if `window_size` is zero.
-    pub fn delete_subtree_windowed(
-        &mut self,
-        target: &GatPath,
-        window_size: usize,
-    ) -> Result<usize, DesiredPublicationError> {
-        assert!(window_size > 0, "mount deletion window must be non-zero");
-        let removed = if self.shape_lock.can_publish_incrementally() {
-            self.store
-                .publish_desired_prefix_removal::<DesiredPublicationError>(
-                    self.layout,
-                    &self.shape_lock,
-                    target,
-                    window_size,
-                )?
-        } else {
-            let mut lock = self.store.load_desired_as_lock()?;
-            let before = lock.entries.len();
-            lock.entries.retain(|entry| !entry.path.is_or_under(target));
-            let removed = before - lock.entries.len();
+    /// Delete every desired row under `target` and return their number. The
+    /// files stay Gat's: the next sync replaces or removes unedited ones.
+    pub fn delete_subtree(&mut self, target: &GatPath) -> Result<usize, DesiredPublicationError> {
+        self.store.desired_write(|write| {
+            let mut touched = BTreeSet::new();
+            let removed = write.stage_subtree_removal(target, &mut touched)?;
             if removed != 0 {
-                self.store
-                    .publish_desired_complete::<DesiredPublicationError>(
-                        self.layout,
-                        &lock,
-                        self.target,
-                    )?;
+                write.publish(self.layout, &self.shape_lock, self.target, &touched)?;
             }
-            removed
-        };
-        self.store.clear_materialized_prefix(target)?;
-        Ok(removed)
+            Ok(removed)
+        })
     }
 
-    /// Replay bounded entry windows using the appropriate private
-    /// publication strategy. Rows share one transaction, and each affected
-    /// shard is published once after all input windows have been applied.
+    /// Give up the files Gat placed under `target`, so that no later sync
+    /// removes them.
+    pub fn disown_subtree(&mut self, target: &GatPath) -> Result<(), StateStoreError> {
+        self.store.clear_materialized_prefix(target)
+    }
+
+    /// Import bounded windows of entries. They share one transaction, and
+    /// each affected shard is published once after the last window.
+    ///
+    /// `after_publish` runs before the transaction commits and
+    /// `after_commit` after it, neither of them for an empty import.
     pub fn replay_windows<E>(
         &mut self,
-        mut next_window: impl FnMut() -> std::result::Result<Option<Vec<Entry>>, E>,
+        mut next_window: impl FnMut() -> Result<Option<Vec<Entry>>, E>,
         result: &mut MountReplayResult,
-        mut after_commit: impl FnMut() -> std::result::Result<(), E>,
-        after_publish: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E>
+        after_publish: impl FnOnce() -> Result<(), E>,
+        after_commit: impl FnOnce() -> Result<(), E>,
+    ) -> Result<(), E>
     where
-        E: From<StateStoreError> + From<LockError> + From<crate::atomic::AtomicError>,
+        E: From<StateStoreError> + From<DesiredPublicationError>,
     {
-        if !self.shape_lock.can_publish_incrementally() {
-            let mut all = Vec::new();
-            while let Some(window) = next_window()? {
-                all.extend(window);
+        let imported = self.store.desired_write(|write| -> Result<_, E> {
+            let mut imported = 0;
+            let mut touched = BTreeSet::new();
+            while let Some(entries) = next_window()? {
+                write.stage_entries(&entries, self.target, &mut touched)?;
+                imported += entries.len();
             }
-            if all.is_empty() {
-                return Ok(());
+            if imported != 0 {
+                result.publication_may_have_landed = true;
+                write.publish(self.layout, &self.shape_lock, self.target, &touched)?;
+                after_publish()?;
             }
-            result.imported = all.len();
-            let mut lock = self.store.load_desired_as_lock().map_err(E::from)?;
-            lock.upsert_many(all);
-            result.publication_may_have_landed = true;
-            self.store
-                .publish_desired_complete::<E>(self.layout, &lock, self.target)?;
+            Ok(imported)
+        })?;
+        if imported != 0 {
+            result.imported += imported;
             after_commit()?;
-            return Ok(());
         }
-
-        self.store.publish_desired_upsert_windows(
-            self.layout,
-            &self.shape_lock,
-            &mut next_window,
-            result,
-            &mut after_commit,
-            after_publish,
-        )?;
         Ok(())
     }
 
@@ -1056,7 +1002,7 @@ mod tests {
     fn edit_has_proof(layout: &RepositoryLayout) -> bool {
         StateStore::open(layout)
             .unwrap()
-            .load_scope_raw("edit")
+            .materialized_rows_for([&GatPath::parse_canonical("edit").unwrap()])
             .unwrap()[0]
             .proof()
             .is_some()
@@ -1452,9 +1398,7 @@ mod tests {
         #[error(transparent)]
         State(#[from] StateStoreError),
         #[error(transparent)]
-        Lock(#[from] LockError),
-        #[error(transparent)]
-        Atomic(#[from] crate::atomic::AtomicError),
+        Publication(#[from] DesiredPublicationError),
         #[error("injected after filesystem publication")]
         InjectedAfterPublish,
     }
@@ -1518,7 +1462,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_sessions_walk_the_desired_paths_of_either_source() {
+    fn mutation_sessions_walk_desired_paths_past_skipped_directories() {
         for depth in [0, 2] {
             let (_temp, layout) = layout();
             let target = LockShardLevels::new(depth).unwrap();
@@ -1548,13 +1492,9 @@ mod tests {
                 visited
             };
             let sought = ["data/a", "data0/c", "keep"];
-            {
-                let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
-                assert_eq!(walk(session.gitignore_state()), sought);
-                // A retained lock is walked in memory, with the same skips.
-                session.full_lock = Some(lock);
-                assert_eq!(walk(session.gitignore_state()), sought);
-            }
+            let mut session = DesiredMutationSession::acquire(&layout, target).unwrap();
+            assert_eq!(walk(session.gitignore_state()), sought);
+            drop(session);
             let mut session = MountMutationSession::acquire(&layout, target).unwrap();
             assert_eq!(walk(session.gitignore_state()), sought);
         }
@@ -1594,8 +1534,12 @@ mod tests {
             assert_eq!(test_support::snapshot(), before);
             session.store.reuse_candidates(&candidates).unwrap();
             let after = test_support::snapshot();
-            assert_eq!(after.0 - before.0, 1, "{pattern}");
-            assert_eq!(after.3 - before.3, stored, "{pattern}");
+            assert_eq!(after.statements - before.statements, 1, "{pattern}");
+            assert_eq!(
+                after.candidate_rows - before.candidate_rows,
+                stored,
+                "{pattern}"
+            );
         }
     }
 
@@ -1702,14 +1646,12 @@ mod tests {
             let mut mutation = DesiredMutationSession::acquire(&layout, target).unwrap();
             let mut paths = Vec::new();
             mutation
-                .resolve_removals([DesiredScope::Any], |entry| {
+                .visit_desired([DesiredScope::Any], |entry| {
                     assert!(matches!(entry, LockEntry::Borrowed(_)));
                     paths.push(entry.into_owned().path);
-                    true
                 })
                 .unwrap();
             assert_eq!(paths.len(), 129);
-            assert!(mutation.full_lock.is_none());
             mutation.publish_removals(&paths, &[]).unwrap();
             assert!(
                 LockStore::load_all(layout.root_path())
@@ -1720,8 +1662,159 @@ mod tests {
         }
     }
 
+    /// Publish `entries` in one shape and open a mutation that calls for another.
+    fn published_mutation<'repo>(
+        layout: &'repo RepositoryLayout,
+        entries: &[Entry],
+        (current, target): (u8, u8),
+    ) -> DesiredMutationSession<'repo> {
+        let lock = Lock {
+            entries: entries.to_vec(),
+        };
+        let levels = |depth| LockShardLevels::new(depth).unwrap();
+        StateStore::publish_repository_for_test(layout, &lock, levels(current)).unwrap();
+        DesiredMutationSession::acquire(layout, levels(target)).unwrap()
+    }
+
+    fn published_entries(session: &DesiredMutationSession<'_>) -> Vec<Entry> {
+        let mut published = LockStore::load_all(session.layout.root_path())
+            .unwrap()
+            .entries;
+        published.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            session.store.load_desired_as_lock().unwrap().entries,
+            published
+        );
+        published
+    }
+
+    const SHAPES: [(u8, u8); 4] = [(0, 0), (2, 2), (0, 2), (2, 0)];
+
+    fn entries<const N: usize>(rows: [(&str, char); N]) -> [Entry; N] {
+        rows.map(|(path, content)| Entry {
+            path: gp(path),
+            oid: oid(content),
+        })
+    }
+
     #[test]
-    fn mount_session_deletes_in_windows_and_repeats_idempotently() {
+    fn a_removal_combines_exact_paths_and_prefixes_in_every_shape() {
+        for shape in SHAPES {
+            let (_temp, layout) = layout();
+            let rows = entries([
+                ("exact", 'a'),
+                ("keep", 'b'),
+                ("tree/a", 'c'),
+                ("tree/b", 'd'),
+            ]);
+            let mut session = published_mutation(&layout, &rows, shape);
+            session
+                .publish_removals(&[gp("exact")], &[gp("tree")])
+                .unwrap();
+            assert_eq!(published_entries(&session), [rows[1].clone()], "{shape:?}");
+            assert_eq!(
+                LockStore::current_repository_shard_levels(&layout).unwrap(),
+                Some(LockShardLevels::new(shape.1).unwrap())
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_state_write_leaves_the_lock_intact_in_every_shape() {
+        for shape in SHAPES {
+            let (_temp, layout) = layout();
+            let rows = entries([("keep", 'a'), ("removed", 'b')]);
+            let mut session = published_mutation(&layout, &rows, shape);
+            session
+                .store
+                .conn
+                .execute_batch(
+                    "CREATE TEMP TRIGGER reject_removal BEFORE DELETE ON state
+                     BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+                )
+                .unwrap();
+            assert!(matches!(
+                session.publish_removals(&[gp("removed")], &[]),
+                Err(DesiredPublicationError::State(_))
+            ));
+            assert_eq!(published_entries(&session), rows, "{shape:?}");
+        }
+    }
+
+    #[test]
+    fn a_flat_move_streams_every_row_once_from_the_ledger() {
+        let (_temp, layout) = layout();
+        let rows = entries([("keep", 'a'), ("source/a", 'b'), ("target/stale", 'c')]);
+        let mut session = published_mutation(&layout, &rows, (0, 0));
+        let plan = session
+            .prepare_move(&gp("source"), &gp("target"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(plan.collisions(), [rows[2].clone()]);
+        lock::flat_publish_test_support::reset_flat_shard_publish_counters();
+        let owned = gat_core::lock::test_probes::owned_entries();
+        plan.publish().unwrap();
+        assert_eq!(gat_core::lock::test_probes::owned_entries(), owned);
+        assert_eq!(
+            lock::flat_publish_test_support::flat_shard_publish_calls(),
+            1
+        );
+        assert_eq!(
+            lock::flat_publish_test_support::max_retained_flat_publish_rows(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_move_replaces_the_destination_and_keeps_overlapping_rows_in_every_shape() {
+        for shape in SHAPES {
+            for (src, dst, expected) in [
+                ("tree", "new", ["new/a", "new/sub/b", "outside"].as_slice()),
+                (
+                    "tree",
+                    "tree/sub",
+                    &["outside", "tree/sub/a", "tree/sub/sub/b"],
+                ),
+                ("tree/sub", "tree", &["outside", "tree/b"]),
+                ("tree/a", "outside", &["outside", "tree/sub/b"]),
+                ("tree", "tree", &["outside", "tree/a", "tree/sub/b"]),
+            ] {
+                let (_temp, layout) = layout();
+                let rows = entries([("outside", 'a'), ("tree/a", 'b'), ("tree/sub/b", 'c')]);
+                let mut session = published_mutation(&layout, &rows, shape);
+                let plan = session.prepare_move(&gp(src), &gp(dst)).unwrap().unwrap();
+                plan.publish().unwrap();
+                let published = published_entries(&session);
+                let paths: Vec<_> = published.iter().map(|entry| entry.path.as_str()).collect();
+                assert_eq!(paths, expected, "{shape:?}: {src} -> {dst}");
+                for entry in &published {
+                    let source = if entry.path.is_or_under(&gp(dst)) {
+                        entry.path.with_replaced_prefix(&gp(dst), &gp(src))
+                    } else {
+                        entry.path.clone()
+                    };
+                    let original = rows.iter().find(|row| row.path == source).unwrap();
+                    assert_eq!(entry.oid, original.oid);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_move_of_an_untracked_source_has_no_plan() {
+        let (_temp, layout) = layout();
+        let rows = entries([("tree/a", 'a')]);
+        let mut session = published_mutation(&layout, &rows, (0, 0));
+        assert!(
+            session
+                .prepare_move(&gp("missing"), &gp("tree"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn mount_session_deletes_a_subtree_and_repeats_idempotently() {
         for depth in [0, 1, 2] {
             let (_temp, layout) = layout();
             let target_shape = LockShardLevels::new(depth).unwrap();
@@ -1748,15 +1841,15 @@ mod tests {
 
             let mut session = MountMutationSession::acquire(&layout, target_shape).unwrap();
             assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 23);
-            assert_eq!(
-                session.delete_subtree_windowed(&gp("mounted"), 5).unwrap(),
-                23
-            );
+            assert_eq!(session.delete_subtree(&gp("mounted")).unwrap(), 23);
             assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 0);
+            assert_eq!(session.delete_subtree(&gp("mounted")).unwrap(), 0);
+            // The files are still there to replace.
             assert_eq!(
-                session.delete_subtree_windowed(&gp("mounted"), 5).unwrap(),
-                0
+                load_materialized_for_test(&layout).unwrap().entries.len(),
+                entries.len()
             );
+            session.disown_subtree(&gp("mounted")).unwrap();
             assert_eq!(
                 load_materialized_for_test(&layout).unwrap().entries,
                 vec![neighbor.clone()]
@@ -1769,7 +1862,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_session_clears_stale_materialized_prefix_without_desired_rows() {
+    fn mount_session_disowns_files_without_desired_rows() {
         let (_temp, layout) = layout();
         let target_shape = LockShardLevels::new(0).unwrap();
         let entries = vec![Entry {
@@ -1779,10 +1872,7 @@ mod tests {
         record_materialized_for_test(&layout, &entries).unwrap();
 
         let mut session = MountMutationSession::acquire(&layout, target_shape).unwrap();
-        assert_eq!(
-            session.delete_subtree_windowed(&gp("mounted"), 4).unwrap(),
-            0
-        );
+        session.disown_subtree(&gp("mounted")).unwrap();
         assert!(
             load_materialized_for_test(&layout)
                 .unwrap()
@@ -1814,11 +1904,11 @@ mod tests {
                 .replay_windows::<PublishError>(
                     || Ok(windows.pop_front()),
                     &mut result,
+                    || Ok(()),
                     || {
                         publications += 1;
                         Ok(())
                     },
-                    || Ok(()),
                 )
                 .unwrap();
 
@@ -1878,7 +1968,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_deletion_recovers_after_a_later_publication_group_fails() {
+    fn mount_deletion_recovers_after_a_shard_fails_to_publish() {
         let (_temp, layout) = layout();
         let levels = LockShardLevels::new(1).unwrap();
         let mut entries = ["mounted/first", "mounted/second"].map(|path| Entry {
@@ -1900,13 +1990,11 @@ mod tests {
         .unwrap();
         record_materialized_for_test(&layout, &entries).unwrap();
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
-        let blocked = layout
-            .root_path()
-            .join(crate::state::CanonicalShardIdBuf::encode(shards[1]).as_str());
+        let blocked = layout.root_path().join(shards[1].canonical().as_str());
         let original = std::fs::read(&blocked).unwrap();
         std::fs::remove_file(&blocked).unwrap();
         std::fs::create_dir(&blocked).unwrap();
-        assert!(session.delete_subtree_windowed(&gp("mounted"), 1).is_err());
+        assert!(session.delete_subtree(&gp("mounted")).is_err());
         assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 2);
         assert_eq!(
             load_materialized_for_test(&layout).unwrap().entries.len(),
@@ -1915,17 +2003,15 @@ mod tests {
         assert!(
             !layout
                 .root_path()
-                .join(crate::state::CanonicalShardIdBuf::encode(shards[0]).as_str(),)
+                .join(shards[0].canonical().as_str(),)
                 .exists()
         );
         drop(session);
         std::fs::remove_dir(&blocked).unwrap();
         std::fs::write(&blocked, original).unwrap();
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
-        assert_eq!(
-            session.delete_subtree_windowed(&gp("mounted"), 1).unwrap(),
-            1
-        );
+        assert_eq!(session.delete_subtree(&gp("mounted")).unwrap(), 1);
+        session.disown_subtree(&gp("mounted")).unwrap();
         assert!(
             LockStore::load_all(layout.root_path())
                 .unwrap()
@@ -1941,7 +2027,7 @@ mod tests {
     }
 
     #[test]
-    fn mount_replay_recovers_after_a_later_publication_group_fails() {
+    fn mount_replay_recovers_after_an_obstructed_shard() {
         let (_temp, layout) = layout();
         let levels = LockShardLevels::new(1).unwrap();
         let mut entries = ["mounted/first", "mounted/second"].map(|path| Entry {
@@ -1954,9 +2040,7 @@ mod tests {
             .map(|entry| LockShardId::for_path(&entry.path, levels));
         assert_ne!(shards[0], shards[1]);
         let mut session = MountMutationSession::acquire(&layout, levels).unwrap();
-        let blocked = layout
-            .root_path()
-            .join(crate::state::CanonicalShardIdBuf::encode(shards[1]).as_str());
+        let blocked = layout.root_path().join(shards[1].canonical().as_str());
         std::fs::create_dir_all(&blocked).unwrap();
         let mut windows = entries.chunks(1);
         let mut result = MountReplayResult::default();
@@ -1973,11 +2057,12 @@ mod tests {
         assert!(result.publication_may_have_landed);
         assert_eq!(result.imported, 0);
         assert_eq!(session.desired_count_subtree(&gp("mounted")).unwrap(), 0);
+        // The obstruction is found while staging, before any shard lands.
         assert!(
-            layout
+            !layout
                 .root_path()
-                .join(crate::state::CanonicalShardIdBuf::encode(shards[0]).as_str(),)
-                .is_file()
+                .join(shards[0].canonical().as_str())
+                .exists()
         );
         drop(session);
         std::fs::remove_dir(blocked).unwrap();
@@ -2018,8 +2103,8 @@ mod tests {
             let outcome = session.replay_windows::<PublishError>(
                 || Ok(windows.take()),
                 &mut result,
-                || Ok(()),
                 || Err(PublishError::InjectedAfterPublish),
+                || Ok(()),
             );
 
             assert!(matches!(outcome, Err(PublishError::InjectedAfterPublish)));
@@ -2091,6 +2176,38 @@ mod tests {
         assert_eq!(LockStore::load_all(layout.root_path()).unwrap(), lock);
     }
 
+    /// Maintenance replaces the database under the repository lock. A
+    /// connection opened before that leaves its WAL beside the replacement.
+    #[test]
+    fn pinning_opens_the_database_only_under_the_repository_lock() {
+        let (_temp, layout) = layout();
+        let database = layout.root_path().join(".gat/state/state.sqlite3");
+        let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
+        let (start_tx, start_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let layout = &layout;
+            let reader = scope.spawn(move || {
+                start_rx.recv().unwrap();
+                PinnedDesired::open(layout).map(drop)
+            });
+            crate::atomic::test_support::with_acquire_attempt_hook(
+                reader.thread().id(),
+                attempted_tx,
+                || {
+                    let lock = crate::atomic::RepoLock::acquire_repository(layout).unwrap();
+                    start_tx.send(()).unwrap();
+                    attempted_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("pinning must reach the repository lock");
+                    assert!(!database.exists());
+                    drop(lock);
+                    reader.join().unwrap().unwrap();
+                },
+            );
+        });
+        assert!(database.exists());
+    }
+
     #[test]
     fn add_rejects_an_intervening_refresh_even_if_the_lock_was_restored() {
         for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
@@ -2145,7 +2262,7 @@ mod tests {
         let touched_paths = ["file-0000.bin", "file-0001.bin"];
         let touched_shards = touched_paths
             .iter()
-            .map(|path| LockShardId::for_path(&gp(path), target).to_canonical_string())
+            .map(|path| LockShardId::for_path(&gp(path), target).to_string())
             .collect::<BTreeSet<_>>();
         let mut untouched_before = Vec::new();
         for entry in std::fs::read_dir(layout.root_path().join("gat.lock")).unwrap() {
@@ -2329,12 +2446,10 @@ mod add_snapshot_tests {
             // window must still render the shared shard only once.
             let entries: Vec<_> = (0..)
                 .map(|index| format!("data/{index}.bin"))
-                // Generated ASCII paths are canonical by construction. Avoid
-                // parsing the roughly 255 rejected candidates per retained row.
-                .filter(|path| gat_core::lock::validated::shard_id_for_path(path, target) == shard)
+                .map(|path| GatPath::from_canonical_string(path).unwrap())
+                .filter(|path| LockShardId::for_path(path, target) == shard)
                 .take(4097)
                 .map(|path| {
-                    let path = GatPath::parse_canonical(&path).unwrap();
                     PreparedMaterialization::new(
                         Entry {
                             path,
@@ -2361,20 +2476,13 @@ mod add_snapshot_tests {
         let tmp = tempfile::tempdir().unwrap();
         let layout = RepositoryLayout::at(tmp.path().to_path_buf());
         let session = DesiredStateSession::open(&layout).unwrap();
-        let mut changed = StateStore::open(&layout).unwrap();
         let lock = Lock {
             entries: vec![Entry {
                 path: GatPath::parse_canonical("other.bin").unwrap(),
                 oid: Oid::from_bytes([7; 32]),
             }],
         };
-        changed
-            .publish_desired_complete::<DesiredPublicationError>(
-                &layout,
-                &lock,
-                LockShardLevels::FLAT,
-            )
-            .unwrap();
+        StateStore::publish_repository_for_test(&layout, &lock, LockShardLevels::FLAT).unwrap();
         assert!(matches!(
             session.into_mutation(LockShardLevels::FLAT),
             Err(DesiredMutationOpenError::Stale)

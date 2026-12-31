@@ -6,7 +6,7 @@
 
 use super::{
     FileCredits, PathDisposition, PlanSink, PlanTarget, Result, SyncAction, SyncOptions,
-    SyncOutcome, SyncProgress, Unresolved, execute, plan, set_phase,
+    SyncOutcome, SyncProgress, Unresolved, plan, set_phase,
 };
 use crate::Operation;
 use gat_core::progress::{ProgressActivity, ProgressHandle};
@@ -50,17 +50,14 @@ impl<'a> SyncPass<'a> {
         files: &'a ProgressHandle,
     ) -> Result<Self> {
         let progress = SyncProgress::new(files, transfers);
-        let prepare = !options.dry_run
-            && options.policy.rematerialize()
-            && (transfers.fetch || transfers.repair);
+        let prepare = options.policy.rematerialize() && (transfers.fetch || transfers.repair);
         let (first, next, fetch_credits) = if prepare {
             let (outcome, credited) = prepare_cache(operation, &options, files)?;
             (outcome, Continuation::Rematerialize { credited }, None)
         } else {
-            let (outcome, credited) = super::sync_local(operation, &options, Some(progress))?;
-            let retry = !options.dry_run
-                && ((transfers.fetch && !outcome.missing.is_empty())
-                    || (transfers.repair && !outcome.corrupted.is_empty()));
+            let (outcome, credited) = super::apply_sync(operation, &options, Some(progress), 0)?;
+            let retry = (transfers.fetch && !outcome.missing.is_empty())
+                || (transfers.repair && !outcome.corrupted.is_empty());
             let next = if retry {
                 Continuation::Retry
             } else {
@@ -77,7 +74,7 @@ impl<'a> SyncPass<'a> {
         })
     }
 
-    /// Cache needs and work confirmed before transfers, or a read-only preview.
+    /// Cache needs and work confirmed before transfers.
     #[must_use]
     pub const fn outcome(&self) -> &SyncOutcome {
         &self.first
@@ -95,7 +92,10 @@ impl<'a> SyncPass<'a> {
             crate::Downloader<'_>,
             &crate::TransferFiles<'_>,
         ) -> std::result::Result<T, E>,
-    ) -> std::result::Result<T, E> {
+    ) -> std::result::Result<T, E>
+    where
+        E: From<crate::SyncError>,
+    {
         let progress = self.progress.files.counts_only();
         let credited = |index| {
             self.fetch_credits
@@ -103,7 +103,7 @@ impl<'a> SyncPass<'a> {
                 .is_some_and(|c| c.contains(index))
         };
         let files = crate::TransferFiles::with_credits(&self.first.missing, &progress, credited);
-        let downloader = operation.downloader(progress.clone()).for_files(&files);
+        let downloader = operation.downloader(progress.clone())?.for_files(&files);
         let result = fetch(downloader, &files);
         self.fetch_credits = (result.is_err() && progress.is_enabled()).then(|| {
             files
@@ -127,10 +127,10 @@ impl<'a> SyncPass<'a> {
                 operation,
                 &self.options,
                 self.first,
-                Some(super::follow_up::RetryProgress {
+                super::follow_up::RetryProgress {
                     files: self.progress.files,
                     fetch: self.fetch_credits.as_ref(),
-                }),
+                },
             ),
             Continuation::Rematerialize { credited } => {
                 if let Some(credits) = self.fetch_credits {
@@ -199,7 +199,7 @@ impl PlanSink for Preparation<'_> {
         match action {
             SyncAction::Unresolved(
                 need @ (Unresolved::MissingObject { .. } | Unresolved::Corrupted { .. }),
-            ) => Ok(execute::record_unresolved(&mut self.outcome, need)),
+            ) => Ok(self.outcome.record_unresolved(need)),
             _ => Ok(PathDisposition::Complete),
         }
     }
@@ -214,10 +214,9 @@ fn prepare_cache(
     opts: &SyncOptions,
     progress: &ProgressHandle,
 ) -> Result<(SyncOutcome, FileCredits)> {
-    let mut guard = operation.mutate()?;
-    let store = super::open_revalidated_store(&guard, Some(progress))?;
-    let (repo, snapshot, session) = guard.operation_mut().split_for_sync();
-    let window = session.limits().sync.merge_window;
+    let guard = operation.mutate(Some(progress))?;
+    let (repo, config, session) = guard.operation.split_for_sync();
+    let window = session.limits.sync.merge_window;
     let mut sink = Preparation {
         progress: progress.is_enabled().then_some(progress),
         outcome: SyncOutcome::default(),
@@ -226,17 +225,16 @@ fn prepare_cache(
     };
     set_phase(Some(progress), ProgressActivity::ValidatingWorkingTree);
     let result = session
-        .cache_session_mut()
-        .sync_scoped_cache(snapshot.cache_root(), |cache| {
+        .cache
+        .sync_scoped_cache(config.cache_root(), |cache| {
             plan::plan_into_sink(
                 repo,
                 cache,
                 plan::DesiredSource::Store(&plan::Checkout::new(
-                    &store,
+                    &guard.store,
                     &opts.selection,
-                    opts.policy.validation(),
+                    None,
                 )),
-                &opts.selection,
                 opts.policy,
                 window,
                 &mut PlanTarget {
@@ -262,8 +260,11 @@ fn prepare_cache(
 mod tests {
     use super::*;
     use crate::limits::ExecutionLimits;
-    use crate::workspace::sync::test_fixtures::{edit_preserving_stat, set_strategy, track};
-    use crate::workspace::sync::{ReconciliationPolicy, sync, sync_with_limits, test_operation};
+    use crate::workspace::sync::ReconciliationPolicy;
+    use crate::workspace::sync::test_fixtures::{
+        edit_preserving_stat, preview, preview_with_limits, set_strategy, sync,
+        sync_or_preview_with_limits, sync_with_limits, test_operation, track, untrack,
+    };
 
     #[test]
     fn recovering_a_changed_target_checks_the_previous_checkout_before_replacement() {
@@ -282,14 +283,14 @@ mod tests {
                 std::fs::remove_file(cache.object_path_for_test(&updated.oid)).unwrap();
                 let path = tmp.path().join(destination);
                 edit_preserving_stat(&path, b"new");
-                let limits = ExecutionLimits::for_test(8, 8, window, 8, 4);
+                let limits = ExecutionLimits::for_test(8, window, 8, 4);
                 for dry_run in [true, false] {
                     let options = SyncOptions {
-                        dry_run,
                         policy: ReconciliationPolicy::Validate { rematerialize },
                         ..SyncOptions::default()
                     };
-                    let outcome = sync_with_limits(&repo, &options, limits).unwrap();
+                    let outcome =
+                        sync_or_preview_with_limits(dry_run, &repo, &options, limits).unwrap();
                     assert_eq!(outcome.conflicts, std::slice::from_ref(&updated.path));
                     // A normal warm sync has no remaining demand for the
                     // missing object once the replacement is a conflict.
@@ -376,7 +377,7 @@ mod tests {
             let hook = gat_io::cache_race_test_hooks::install(unavailable.clone(), |file| {
                 std::fs::rename(file, file.with_extension("aside")).unwrap();
             });
-            let limits = ExecutionLimits::for_test(8, 8, window, 8, 4);
+            let limits = ExecutionLimits::for_test(8, window, 8, 4);
             let error = sync_with_limits(&repo, &options, limits).unwrap_err();
             drop(hook);
             std::fs::rename(unavailable.with_extension("aside"), &unavailable).unwrap();
@@ -391,12 +392,8 @@ mod tests {
                 ..SyncOptions::default()
             };
             assert!(sync(&repo, &selected).unwrap().is_clean());
-            let preview = SyncOptions {
-                dry_run: true,
-                ..SyncOptions::default()
-            };
             assert_eq!(
-                sync(&repo, &preview).unwrap().conflicts,
+                preview(&repo, &SyncOptions::default()).unwrap().conflicts,
                 std::slice::from_ref(&edited.path)
             );
             let retry = sync(&repo, &options).unwrap();
@@ -413,8 +410,6 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn a_published_link_can_precede_its_ledger_write_in_every_pass() {
-        use crate::workspace::sync::test_fixtures::untrack;
-
         let tmp = crate::test_harness::git_repo();
         let repo = crate::test_harness::repository(tmp.path());
         set_strategy(&repo, "symlink");
@@ -428,17 +423,15 @@ mod tests {
         let target = cache.object_path_for_test(&desired.oid);
         std::os::unix::fs::symlink(&target, &parent).unwrap();
 
-        let mut options = SyncOptions {
-            dry_run: true,
-            ..SyncOptions::default()
-        };
-        let preview = sync(&repo, &options).unwrap();
+        let preview = preview(&repo, &SyncOptions::default()).unwrap();
         assert!(preview.is_clean());
         assert_eq!(preview.removed, 1);
 
-        options.dry_run = false;
-        options.policy = ReconciliationPolicy::Validate {
-            rematerialize: true,
+        let options = SyncOptions {
+            policy: ReconciliationPolicy::Validate {
+                rematerialize: true,
+            },
+            ..SyncOptions::default()
         };
         let mut operation = test_operation(&repo, crate::session::Session::for_test());
         let files = ProgressHandle::default();
@@ -476,17 +469,10 @@ mod tests {
             cache.make_object_writable_for_test(&source.oid).unwrap();
             let object = cache.object_path_for_test(&source.oid);
             std::fs::remove_file(&object).unwrap();
-            let limits = ExecutionLimits::for_test(8, 8, 1, 8, 4);
+            let limits = ExecutionLimits::for_test(8, 1, 8, 4);
             let run = |dry_run| {
-                sync_with_limits(
-                    &repo,
-                    &SyncOptions {
-                        dry_run,
-                        ..SyncOptions::default()
-                    },
-                    limits,
-                )
-                .unwrap()
+                sync_or_preview_with_limits(dry_run, &repo, &SyncOptions::default(), limits)
+                    .unwrap()
             };
             let preview = run(true);
             assert!(!first.exists() && !object.exists());
@@ -523,16 +509,15 @@ mod tests {
         cache.make_object_writable_for_test(&edited.oid).unwrap();
         let object = cache.object_path_for_test(&edited.oid);
         std::fs::remove_file(&object).unwrap();
-        let limits = ExecutionLimits::for_test(8, 8, 1, 8, 4);
+        let limits = ExecutionLimits::for_test(8, 1, 8, 4);
         for dry_run in [true, false] {
             let options = SyncOptions {
-                dry_run,
                 policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
                 ..SyncOptions::default()
             };
-            let outcome = sync_with_limits(&repo, &options, limits).unwrap();
+            let outcome = sync_or_preview_with_limits(dry_run, &repo, &options, limits).unwrap();
             assert_eq!(outcome.conflicts, std::slice::from_ref(&edited.path));
             assert_eq!(outcome.recovered, 1);
             assert_eq!(object.exists(), !dry_run);
@@ -568,7 +553,7 @@ mod tests {
         std::fs::remove_dir_all(cache.display_path()).unwrap();
 
         // Fix source order. The good copy can win in this or an earlier window.
-        let limits = ExecutionLimits::for_test(8, 8, window, 8, 4);
+        let limits = ExecutionLimits::for_test(8, window, 8, 4);
         let worker = rayon::ThreadPoolBuilder::new()
             .num_threads(1)
             .build()
@@ -588,17 +573,7 @@ mod tests {
                 .unwrap()
         };
         let original = ledger();
-        let preview = worker.install(|| {
-            sync_with_limits(
-                &repo,
-                &SyncOptions {
-                    dry_run: true,
-                    ..opts.clone()
-                },
-                limits,
-            )
-            .unwrap()
-        });
+        let preview = worker.install(|| preview_with_limits(&repo, &opts, limits).unwrap());
         assert_eq!(preview.conflicts, std::slice::from_ref(&edited.path));
         assert_eq!(ledger(), original);
 

@@ -3,14 +3,14 @@
 use gat_core::progress::{
     ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
-use gat_engine::{LockRepairRequest, MaintenanceError, Repository};
+use gat_engine::{MaintenanceError, Repository};
 
 pub use gat_engine::{
-    CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbUnreadableReason, GitClean, GitIgnoreClean, GitIgnoreInspect, GitInspect, GitRepair,
+    CacheClean, CacheDbState, CacheInspect, CachePurge, CacheRepair, CandidateInvalidReason,
+    CandidateOutcome, DbUnreadableReason, GitIgnoreClean, GitIgnoreInspect, GitRepair,
     LiveLockInvalidReason, LiveLockState, LockClean, LockMaintenanceState as LockState, LockRepair,
-    PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean, StateDbState,
-    StateInspect, StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
+    LockRepairRequest, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure, StateClean,
+    StateDbState, StateInspect, StateRepair, TemporaryCleanOutcome, TransactionKind,
     TransactionState,
 };
 
@@ -30,41 +30,65 @@ pub enum SystemVerb {
     Clean,
 }
 
-/// Raw maintenance input. Execution accepts only the private validated form,
-/// constructed before repository work.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SystemRequest {
-    Inspect {
-        scope: SystemScope,
-    },
-    Repair {
-        scope: SystemScope,
-        transaction: Option<String>,
-        recovery: Option<RecoveryChoice>,
-    },
-    Clean {
-        scope: SystemScope,
-        purge_temporary: bool,
-        purge_objects: bool,
-    },
+    Inspect(SystemScope),
+    Repair(RepairTarget),
+    Clean(CleanTarget),
 }
 
+/// What to repair. Only a repair of the lock alone can choose how to recover
+/// an interrupted reshape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RepairTarget {
+    Lock(LockRepairRequest),
+    State,
+    Cache,
+    Git,
+    All,
+}
+
+impl RepairTarget {
+    const fn scope(&self) -> SystemScope {
+        match self {
+            Self::Lock(_) => SystemScope::Lock,
+            Self::State => SystemScope::State,
+            Self::Cache => SystemScope::Cache,
+            Self::Git => SystemScope::Git,
+            Self::All => SystemScope::All,
+        }
+    }
+}
+
+/// What to clean. Only targets that include the cache can purge it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CleanTarget {
+    Lock,
+    State,
+    Cache(CachePurge),
+    Git,
+    All(CachePurge),
+}
+
+impl CleanTarget {
+    const fn scope(self) -> SystemScope {
+        match self {
+            Self::Lock => SystemScope::Lock,
+            Self::State => SystemScope::State,
+            Self::Cache(_) => SystemScope::Cache,
+            Self::Git => SystemScope::Git,
+            Self::All(_) => SystemScope::All,
+        }
+    }
+}
+
+/// A domain failed after zero or more completed repairs or cleanups.
+/// No effects are inferred for the domain that failed.
 #[derive(Debug, thiserror::Error)]
-pub enum SystemError {
-    #[error("a transaction id requires an explicit recovery choice")]
-    TransactionChoiceRequired,
-    #[error("an explicit recovery choice is only valid for lock repair")]
-    RecoveryChoiceOnlyForLock,
-    #[error("cache purge options are only valid for cache or all scope")]
-    CachePurgeOnlyForCacheScope,
-    /// A domain failed after zero or more completed repairs or cleanups.
-    /// No effects are inferred for the domain that failed.
-    #[error("{source}")]
-    Maintenance {
-        #[source]
-        source: MaintenanceError,
-        completed: Vec<DomainFact>,
-    },
+#[error("{source}")]
+pub struct SystemError {
+    pub source: MaintenanceError,
+    pub completed: Vec<DomainFact>,
 }
 
 #[derive(Debug)]
@@ -98,9 +122,9 @@ pub enum CacheFact {
 
 #[derive(Debug)]
 pub enum GitFact {
-    Inspect(GitInspect),
+    Inspect(GitIgnoreInspect),
     Repair(GitRepair),
-    Clean(GitClean),
+    Clean(GitIgnoreClean),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -167,10 +191,10 @@ pub fn system(
     request: SystemRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
-    match ValidatedSystemRequest::try_from(request)? {
-        ValidatedSystemRequest::Inspect(scope) => inspect(repo, scope, progress),
-        ValidatedSystemRequest::Repair(request) => repair(repo, request, progress),
-        ValidatedSystemRequest::Clean(request) => clean(repo, request, progress),
+    match request {
+        SystemRequest::Inspect(scope) => inspect(repo, scope, progress),
+        SystemRequest::Repair(target) => repair(repo, target, progress),
+        SystemRequest::Clean(target) => clean(repo, target, progress),
     }
 }
 
@@ -192,13 +216,17 @@ fn inspect(
 
 fn repair(
     repo: &Repository,
-    request: ValidatedRepair,
+    target: RepairTarget,
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
-    let ValidatedRepair {
-        scope,
-        lock_request,
-    } = request;
+    let scope = target.scope();
+    let lock_request = match target {
+        RepairTarget::Lock(request) => request,
+        _ => LockRepairRequest {
+            choice: None,
+            transaction: None,
+        },
+    };
     let maintenance = repo.maintenance();
     run_domains(scope, SystemVerb::Repair, progress, |domain, files| {
         Ok(match domain {
@@ -214,89 +242,22 @@ fn repair(
 
 fn clean(
     repo: &Repository,
-    request: ValidatedClean,
+    target: CleanTarget,
     progress: &dyn ProgressReporter,
 ) -> Result<SystemOutcome, SystemError> {
-    let ValidatedClean {
-        scope,
-        purge_temporary,
-        purge_objects,
-    } = request;
+    let purge = match target {
+        CleanTarget::Cache(purge) | CleanTarget::All(purge) => purge,
+        CleanTarget::Lock | CleanTarget::State | CleanTarget::Git => CachePurge::default(),
+    };
     let maintenance = repo.maintenance();
-    run_domains(scope, SystemVerb::Clean, progress, |domain, _| {
+    run_domains(target.scope(), SystemVerb::Clean, progress, |domain, _| {
         Ok(match domain {
             Domain::Lock => DomainFact::Lock(LockFact::Clean(maintenance.clean_lock()?)),
             Domain::State => DomainFact::State(StateFact::Clean(maintenance.clean_state()?)),
-            Domain::Cache => DomainFact::Cache(CacheFact::Clean(
-                maintenance.clean_cache(purge_temporary, purge_objects)?,
-            )),
+            Domain::Cache => DomainFact::Cache(CacheFact::Clean(maintenance.clean_cache(purge)?)),
             Domain::Git => DomainFact::Git(GitFact::Clean(maintenance.clean_git()?)),
         })
     })
-}
-
-// These private types are the executable boundary. Only this conversion creates
-// them; maintenance dispatch never accepts raw dependent option combinations.
-enum ValidatedSystemRequest {
-    Inspect(SystemScope),
-    Repair(ValidatedRepair),
-    Clean(ValidatedClean),
-}
-
-struct ValidatedRepair {
-    scope: SystemScope,
-    lock_request: LockRepairRequest,
-}
-
-struct ValidatedClean {
-    scope: SystemScope,
-    purge_temporary: bool,
-    purge_objects: bool,
-}
-
-impl TryFrom<SystemRequest> for ValidatedSystemRequest {
-    type Error = SystemError;
-
-    fn try_from(request: SystemRequest) -> Result<Self, Self::Error> {
-        match request {
-            SystemRequest::Inspect { scope } => Ok(Self::Inspect(scope)),
-            SystemRequest::Repair {
-                scope,
-                transaction,
-                recovery,
-            } => {
-                if transaction.is_some() && recovery.is_none() {
-                    return Err(SystemError::TransactionChoiceRequired);
-                }
-                if recovery.is_some() && scope != SystemScope::Lock {
-                    return Err(SystemError::RecoveryChoiceOnlyForLock);
-                }
-                Ok(Self::Repair(ValidatedRepair {
-                    scope,
-                    lock_request: LockRepairRequest {
-                        choice: recovery,
-                        transaction,
-                    },
-                }))
-            }
-            SystemRequest::Clean {
-                scope,
-                purge_temporary,
-                purge_objects,
-            } => {
-                if (purge_temporary || purge_objects)
-                    && !matches!(scope, SystemScope::Cache | SystemScope::All)
-                {
-                    return Err(SystemError::CachePurgeOnlyForCacheScope);
-                }
-                Ok(Self::Clean(ValidatedClean {
-                    scope,
-                    purge_temporary,
-                    purge_objects,
-                }))
-            }
-        }
-    }
 }
 
 const fn resolve_domains(scope: SystemScope) -> &'static [Domain] {
@@ -342,7 +303,7 @@ fn run_domains(
                 if let Some(repair) = source.take_completed_cache_repair() {
                     facts.push(DomainFact::Cache(CacheFact::Repair(repair)));
                 }
-                return Err(SystemError::Maintenance {
+                return Err(SystemError {
                     source,
                     completed: if verb == SystemVerb::Inspect {
                         Vec::new()
@@ -367,141 +328,21 @@ fn run_domains(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gat_core::progress::{
-        ActivityBackend, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
-        ProgressTask,
-    };
-    use std::sync::Arc;
-    use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use gat_core::progress::ProgressOperation;
+    use gat_core::progress::test_support::RecordingProgress;
 
-    #[derive(Default)]
-    struct RecordingBackend {
-        position: AtomicU64,
-        finishes: AtomicU64,
-    }
-
-    impl ActivityBackend for RecordingBackend {
-        fn inc(&self, delta: u64) {
-            self.position.fetch_add(delta, Ordering::SeqCst);
-        }
-
-        fn set_activity(&self, _activity: &ProgressActivity) {}
-
-        fn finish(&self) {
-            self.finishes.fetch_add(1, Ordering::SeqCst);
-        }
-    }
-
-    #[derive(Default)]
-    struct RecordingProgress {
-        specs: Mutex<Vec<(ProgressOperation, Option<u64>)>>,
-        backend: Arc<RecordingBackend>,
-    }
-
-    impl RecordingProgress {
-        fn only(&self, operation: ProgressOperation) -> (Option<u64>, u64, u64) {
-            let specs = self.specs.lock().unwrap();
-            let matching = specs
-                .iter()
-                .filter(|(candidate, _)| *candidate == operation)
-                .collect::<Vec<_>>();
-            assert_eq!(matching.len(), 1);
-            (
-                matching[0].1,
-                self.backend.position.load(Ordering::SeqCst),
-                self.backend.finishes.load(Ordering::SeqCst),
-            )
-        }
-    }
-
-    impl ProgressReporter for RecordingProgress {
-        fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-            self.specs
-                .lock()
-                .unwrap()
-                .push((spec.operation(), spec.total()));
-            ProgressTask::from_backend(Arc::clone(&self.backend) as Arc<dyn ActivityBackend>)
-        }
-    }
-
-    #[test]
-    fn repair_validation_preserves_scope_rules_and_error_precedence() {
-        for scope in [
-            SystemScope::Lock,
-            SystemScope::State,
-            SystemScope::Cache,
-            SystemScope::Git,
-            SystemScope::All,
-        ] {
-            for transaction in [None, Some("txn".to_string())] {
-                for recovery in [
-                    None,
-                    Some(RecoveryChoice::RestoreBackup),
-                    Some(RecoveryChoice::PromoteStaged),
-                ] {
-                    let result = ValidatedSystemRequest::try_from(SystemRequest::Repair {
-                        scope,
-                        transaction: transaction.clone(),
-                        recovery,
-                    });
-                    if transaction.is_some() && recovery.is_none() {
-                        assert!(matches!(
-                            result,
-                            Err(SystemError::TransactionChoiceRequired)
-                        ));
-                    } else if recovery.is_some() && scope != SystemScope::Lock {
-                        assert!(matches!(
-                            result,
-                            Err(SystemError::RecoveryChoiceOnlyForLock)
-                        ));
-                    } else {
-                        let Ok(ValidatedSystemRequest::Repair(request)) = result else {
-                            panic!("valid repair request rejected")
-                        };
-                        assert_eq!(request.scope, scope);
-                        assert_eq!(request.lock_request.choice, recovery);
-                        assert_eq!(request.lock_request.transaction, transaction);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn clean_validation_keeps_purge_choices_only_for_cache_and_all() {
-        for scope in [
-            SystemScope::Lock,
-            SystemScope::State,
-            SystemScope::Cache,
-            SystemScope::Git,
-            SystemScope::All,
-        ] {
-            for purge_temporary in [false, true] {
-                for purge_objects in [false, true] {
-                    let result = ValidatedSystemRequest::try_from(SystemRequest::Clean {
-                        scope,
-                        purge_temporary,
-                        purge_objects,
-                    });
-                    if (purge_temporary || purge_objects)
-                        && !matches!(scope, SystemScope::Cache | SystemScope::All)
-                    {
-                        assert!(matches!(
-                            result,
-                            Err(SystemError::CachePurgeOnlyForCacheScope)
-                        ));
-                    } else {
-                        let Ok(ValidatedSystemRequest::Clean(request)) = result else {
-                            panic!("valid clean request rejected")
-                        };
-                        assert_eq!(request.scope, scope);
-                        assert_eq!(request.purge_temporary, purge_temporary);
-                        assert_eq!(request.purge_objects, purge_objects);
-                    }
-                }
-            }
-        }
+    /// The one task for `operation` finished with this total and position.
+    fn assert_progress(
+        progress: &RecordingProgress,
+        operation: ProgressOperation,
+        total: Option<u64>,
+        position: u64,
+    ) {
+        let task = progress.only(operation);
+        assert_eq!(
+            (task.total, task.position, task.finished),
+            (total, position, true)
+        );
     }
 
     #[test]
@@ -523,9 +364,7 @@ mod tests {
 
         system(
             &repo,
-            SystemRequest::Inspect {
-                scope: SystemScope::Cache,
-            },
+            SystemRequest::Inspect(SystemScope::Cache),
             &gat_core::progress::NoopProgress,
         )
         .unwrap();
@@ -545,19 +384,9 @@ mod tests {
             .repository_at(tmp.path().to_path_buf());
         let progress = RecordingProgress::default();
 
-        system(
-            &repo,
-            SystemRequest::Inspect {
-                scope: SystemScope::All,
-            },
-            &progress,
-        )
-        .unwrap();
+        system(&repo, SystemRequest::Inspect(SystemScope::All), &progress).unwrap();
 
-        assert_eq!(
-            progress.only(ProgressOperation::SystemInspect),
-            (Some(4), 4, 1)
-        );
+        assert_progress(&progress, ProgressOperation::SystemInspect, Some(4), 4);
     }
 
     #[test]
@@ -570,19 +399,9 @@ mod tests {
             .repository_at(tmp.path().to_path_buf());
         let progress = RecordingProgress::default();
 
-        system(
-            &repo,
-            SystemRequest::Inspect {
-                scope: SystemScope::Cache,
-            },
-            &progress,
-        )
-        .unwrap();
+        system(&repo, SystemRequest::Inspect(SystemScope::Cache), &progress).unwrap();
 
-        assert_eq!(
-            progress.only(ProgressOperation::SystemInspect),
-            (Some(1), 1, 1)
-        );
+        assert_progress(&progress, ProgressOperation::SystemInspect, Some(1), 1);
     }
 
     #[test]
@@ -600,17 +419,8 @@ mod tests {
         })
         .unwrap();
         let progress = RecordingProgress::default();
-        system(
-            &repo,
-            SystemRequest::Repair {
-                scope: SystemScope::Cache,
-                transaction: None,
-                recovery: None,
-            },
-            &progress,
-        )
-        .unwrap();
-        assert_eq!(progress.only(ProgressOperation::SystemRepair), (None, 3, 1));
+        system(&repo, SystemRequest::Repair(RepairTarget::Cache), &progress).unwrap();
+        assert_progress(&progress, ProgressOperation::SystemRepair, None, 3);
     }
 
     #[test]
@@ -623,19 +433,9 @@ mod tests {
             .repository_at(tmp.path().to_path_buf());
         let progress = RecordingProgress::default();
 
-        system(
-            &repo,
-            SystemRequest::Inspect {
-                scope: SystemScope::All,
-            },
-            &progress,
-        )
-        .unwrap_err();
+        system(&repo, SystemRequest::Inspect(SystemScope::All), &progress).unwrap_err();
 
-        assert_eq!(
-            progress.only(ProgressOperation::SystemInspect),
-            (Some(4), 3, 1)
-        );
+        assert_progress(&progress, ProgressOperation::SystemInspect, Some(4), 3);
     }
 
     #[test]
@@ -648,20 +448,8 @@ mod tests {
             .repository_at(tmp.path().to_path_buf());
         let progress = RecordingProgress::default();
 
-        system(
-            &repo,
-            SystemRequest::Repair {
-                scope: SystemScope::All,
-                transaction: None,
-                recovery: None,
-            },
-            &progress,
-        )
-        .unwrap_err();
+        system(&repo, SystemRequest::Repair(RepairTarget::All), &progress).unwrap_err();
 
-        assert_eq!(
-            progress.only(ProgressOperation::SystemRepair),
-            (Some(4), 3, 1)
-        );
+        assert_progress(&progress, ProgressOperation::SystemRepair, Some(4), 3);
     }
 }

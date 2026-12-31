@@ -8,7 +8,7 @@ use crate::remote_catalog::RemoteId;
 use crate::repository::Repository as Repo;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{EntryRef, LockEntry, LockError};
+use gat_core::lock::{EntryRef, LockDomainError, LockEntry};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::collections::hash_map::Entry;
@@ -21,6 +21,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// snapshots have no such index and can revisit paths in any order.
 pub struct ObjectDemand<'a, K> {
     earlier: Option<gat_io::EarlierCopies<'a>>,
+    /// Whether repeated paths of the current selection earn file credits.
+    current: bool,
     first: HashMap<Oid, K>,
     recent: HashSet<(Oid, K)>,
     overflow_objects: usize,
@@ -36,7 +38,21 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
     #[must_use]
     pub fn new(current: Option<DesiredView<'a>>, selection: &'a Selection) -> Self {
         Self {
+            current: current.is_some(),
             earlier: current.map(|view| view.earlier_copies(selection)),
+            first: HashMap::new(),
+            recent: HashSet::new(),
+            overflow_objects: 0,
+        }
+    }
+
+    /// For current paths without an index of the ledger. Remembers every
+    /// admitted object instead.
+    #[must_use]
+    pub fn unindexed() -> Self {
+        Self {
+            earlier: None,
+            current: true,
             first: HashMap::new(),
             recent: HashSet::new(),
             overflow_objects: 0,
@@ -130,7 +146,7 @@ impl ObjectDemand<'_, RemoteId> {
                 object.into_owned().path,
                 remote,
             )))
-        } else if self.earlier.is_some() {
+        } else if self.current {
             Ok(CopyRequest::SharedPath {
                 oid: entry.oid,
                 destination,
@@ -180,7 +196,7 @@ pub fn visit_transfer_entries<E>(
     mut visit: impl FnMut(LockEntry<'_>) -> Result<(), E>,
 ) -> Result<bool, E>
 where
-    E: From<HistoryError> + From<LockError> + From<crate::RepositoryStateError>,
+    E: From<HistoryError> + From<LockDomainError> + From<crate::RepositoryStateError>,
 {
     if let Some(history) = history {
         visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
@@ -199,15 +215,15 @@ pub fn visit_history_entries<E>(
     mut sink: impl FnMut(EntryRef<'_>) -> Result<(), E>,
 ) -> Result<bool, E>
 where
-    E: From<HistoryError> + From<LockError>,
+    E: From<HistoryError> + From<LockDomainError>,
 {
-    let stats = repo.visit_history_lock_files::<E>(history, |file| {
+    let coverage = repo.visit_history_lock_files::<E>(history, |file| {
         for entry in file.selected_entries(Some(selection)) {
             sink(entry)?;
         }
         Ok(())
     })?;
-    Ok(stats.shallow)
+    Ok(coverage.is_shallow())
 }
 
 /// A sync fetch or repair can satisfy many paths with a single transfer.
@@ -335,7 +351,7 @@ mod tests {
         let remotes = ["one", "two"].map(|name| {
             (
                 name,
-                gat_io::remote_file_url_for_test(&storage.path().join(name)),
+                test_support_git::file_remote_url(&storage.path().join(name)),
             )
         });
         let (_tmp, repo) = fixtures::repository(&remotes);

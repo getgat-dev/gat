@@ -1,7 +1,11 @@
+mod common;
+
+use common::repository;
 use gat_command::{
     AddError, AddOutcome, AddRequest, MoveError, MoveOutcome, MoveRequest, RemoveError,
-    RemoveOutcome, RemoveRequest,
+    RemoveOutcome, RemoveRequest, RemovedFiles,
 };
+use gat_core::config::ConfigScope;
 use gat_core::lexical_path::GatPath;
 use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::NoopProgress;
@@ -26,14 +30,8 @@ fn remove(repo: &Repository, request: RemoveRequest) -> Result<RemoveOutcome, Re
     gat_command::remove(repo, request, &NoopProgress)
 }
 
-fn repository() -> (tempfile::TempDir, Repository) {
-    let tmp = test_support_git::empty_git_repo();
-    let repo = gat_engine::test_support::repository(tmp.path());
-    (tmp, repo)
-}
-
-fn configure_mount(repo: &Repository, target: &str) {
-    let mut config = repo.load_config().unwrap();
+fn configure_mount(repo: &Repository, target: &str, scope: ConfigScope) {
+    let mut config = repo.load_config_scoped(scope).unwrap();
     config.mounts.by_name.insert(
         "mounted".into(),
         gat_core::config::MountConfig {
@@ -46,7 +44,7 @@ fn configure_mount(repo: &Repository, target: &str) {
             exclude: Vec::new(),
         },
     );
-    repo.write_config_fixture(&config).unwrap();
+    repo.write_scoped_config_fixture(&config, scope).unwrap();
 }
 
 #[test]
@@ -81,7 +79,7 @@ fn typed_mutation_requests_share_one_authoritative_repository_path() {
         &repo,
         RemoveRequest {
             paths: vec![spec("b.bin")],
-            cached: false,
+            files: RemovedFiles::Delete,
         },
     )
     .unwrap();
@@ -219,7 +217,8 @@ fn move_reports_the_typed_destination_collision_without_mutating_files() {
 
     assert!(matches!(
         error,
-        gat_command::MoveError::DestinationExists { .. }
+        MoveError::Worktree(error)
+            if matches!(*error, gat_engine::WorktreeMoveError::DestinationExists { .. })
     ));
     assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"source");
     assert_eq!(
@@ -718,7 +717,11 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
                     .iter()
                     .map(spec)
                     .collect(),
-                cached,
+                files: if cached {
+                    RemovedFiles::Keep
+                } else {
+                    RemovedFiles::Delete
+                },
             },
         )
         .unwrap();
@@ -738,7 +741,7 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
             &repo,
             RemoveRequest {
                 paths: vec![spec(".")],
-                cached: true,
+                files: RemovedFiles::Keep,
             },
         )
         .unwrap();
@@ -750,7 +753,11 @@ fn remove_mixed_selectors_preserves_argument_order_and_unselected_files() {
 fn add_rechecks_mount_ownership_after_unlocked_preparation() {
     let (tmp, repo) = repository();
     let file = tmp.path().join("root");
-    std::fs::write(&file, b"local").unwrap();
+    // Only a large file uses the configured strategy that add reports.
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(gat_engine::test_support::LARGE_FILE_INGEST_THRESHOLD + 1)
+        .unwrap();
     let request = AddRequest {
         paths: vec![spec("root")],
         force: false,
@@ -759,7 +766,7 @@ fn add_rechecks_mount_ownership_after_unlocked_preparation() {
     // The ingest observation runs after preparation, before publication.
     // An empty mount changes ownership without changing the lock or ledger.
     let error = gat_command::add(&repo, request.clone(), &NoopProgress, &|_| {
-        configure_mount(&repo, "root/vendor");
+        configure_mount(&repo, "root/vendor", ConfigScope::Project);
     })
     .unwrap_err();
     assert!(matches!(
@@ -773,14 +780,14 @@ fn add_rechecks_mount_ownership_after_unlocked_preparation() {
             .entries
             .is_empty()
     );
-    assert_eq!(std::fs::read(file).unwrap(), b"local");
+    assert!(file.is_file());
     assert!(matches!(add(&repo, request), Err(AddError::MountOwned(_))));
 }
 
 #[test]
 fn add_keeps_parent_directories_available_for_an_empty_mount() {
     let (tmp, repo) = repository();
-    configure_mount(&repo, "root/vendor");
+    configure_mount(&repo, "root/vendor", ConfigScope::Project);
     let root = tmp.path().join("root");
     std::fs::write(&root, b"blocking file").unwrap();
     let request = |path| AddRequest {
@@ -805,7 +812,7 @@ fn add_keeps_parent_directories_available_for_an_empty_mount() {
 #[test]
 fn move_checks_the_projected_files_under_an_empty_mount() {
     let (tmp, repo) = repository();
-    configure_mount(&repo, "root/vendor");
+    configure_mount(&repo, "root/vendor", ConfigScope::Project);
     let source = tmp.path().join("source");
     std::fs::create_dir_all(source.join("vendor")).unwrap();
     std::fs::write(source.join("vendor/file"), b"nested").unwrap();
@@ -863,14 +870,14 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
         },
     )
     .unwrap();
-    configure_mount(&repo, "mounted");
+    configure_mount(&repo, "mounted", ConfigScope::Project);
 
     let before = gat_core::lock::test_probes::owned_entries();
     let error = remove(
         &repo,
         RemoveRequest {
             paths: ["**/*.log", "**/*.bin"].into_iter().map(spec).collect(),
-            cached: true,
+            files: RemovedFiles::Keep,
         },
     )
     .unwrap_err();
@@ -881,15 +888,144 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     // The error owns its path. No candidate needs a complete owned entry.
     assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
     let mut remaining = Vec::new();
-    gat_command::visit_ls_files(
-        &repo,
-        gat_command::LsFilesRequest { selection: None },
-        &NoopProgress,
-        |entry| remaining.push(entry.into_owned().path),
-    )
+    gat_command::visit_ls_files(&repo, None, &NoopProgress, |entry| {
+        remaining.push(entry.into_owned().path);
+    })
     .unwrap();
     assert_eq!(
         remaining.iter().map(GatPath::as_str).collect::<Vec<_>>(),
         paths
     );
+}
+
+/// Claims `target` for a mount in the shared global scope, as a command in
+/// another repository can, once a mutation has read its configuration.
+struct MountsMeanwhile<'a>(&'a Repository, &'a str);
+
+impl gat_core::progress::ProgressReporter for MountsMeanwhile<'_> {
+    fn begin(&self, spec: gat_core::progress::ProgressSpec) -> gat_core::progress::ProgressTask {
+        if spec.operation() == gat_core::progress::ProgressOperation::ResolvingSelection {
+            configure_mount(self.0, self.1, ConfigScope::Global);
+        }
+        NoopProgress.begin(spec)
+    }
+}
+
+#[test]
+fn moves_and_removals_refuse_a_global_mount_that_appears_while_they_prepare() {
+    for target in ["file.bin", "moved.bin"] {
+        let home = tempfile::tempdir().unwrap();
+        let (tmp, _) = repository();
+        let repo = gat_engine::test_support::repository_with_home(tmp.path(), home.path());
+        let file = tmp.path().join("file.bin");
+        std::fs::write(&file, b"payload").unwrap();
+        common::add_paths(&repo, &["file.bin".into()]);
+        let lock = std::fs::read(tmp.path().join("gat.lock")).unwrap();
+        let progress = MountsMeanwhile(&repo, target);
+
+        let stale = if target == "file.bin" {
+            let request = RemoveRequest {
+                paths: vec![spec("file.bin")],
+                files: RemovedFiles::Delete,
+            };
+            match gat_command::remove(&repo, request, &progress) {
+                Err(RemoveError::RepositoryMutation(error)) => error,
+                result => panic!("expected a stale removal, got {result:?}"),
+            }
+        } else {
+            let request = MoveRequest {
+                src: GatPath::parse_canonical("file.bin").unwrap(),
+                dst: GatPath::parse_canonical("moved.bin").unwrap(),
+                force: false,
+            };
+            match gat_command::move_path(&repo, request, &progress) {
+                Err(MoveError::RepositoryMutation(error)) => error,
+                result => panic!("expected a stale move, got {result:?}"),
+            }
+        };
+        assert!(matches!(*stale, RepositoryMutationError::Stale));
+        assert_eq!(std::fs::read(&file).unwrap(), b"payload");
+        assert_eq!(std::fs::read(tmp.path().join("gat.lock")).unwrap(), lock);
+    }
+}
+
+fn remove_file(repo: &Repository, path: &str, files: RemovedFiles) -> Result<(), RemoveError> {
+    let paths = vec![spec(path)];
+    remove(repo, RemoveRequest { paths, files }).map(|_| ())
+}
+
+#[test]
+fn removal_refuses_to_lose_local_edits_before_it_changes_anything() {
+    let (tmp, repo) = repository();
+    let file = |name: &str| tmp.path().join("data").join(name);
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    for name in ["clean", "gone", "resized", "rewritten"] {
+        std::fs::write(file(name), b"payload").unwrap();
+    }
+    common::add_paths(&repo, &["data".into()]);
+    std::fs::remove_file(file("gone")).unwrap();
+    std::fs::write(file("resized"), b"longer payload").unwrap();
+    std::fs::write(file("rewritten"), b"PAYLOAD").unwrap();
+    let lock = std::fs::read(tmp.path().join("gat.lock")).unwrap();
+
+    match remove_file(&repo, "data", RemovedFiles::Delete) {
+        Err(RemoveError::LocalEdits { paths }) => assert_eq!(
+            paths.iter().map(GatPath::as_str).collect::<Vec<_>>(),
+            ["data/resized", "data/rewritten"]
+        ),
+        result => panic!("expected a refusal, got {result:?}"),
+    }
+    assert_eq!(std::fs::read(tmp.path().join("gat.lock")).unwrap(), lock);
+    assert_eq!(std::fs::read(file("clean")).unwrap(), b"payload");
+    assert_eq!(std::fs::read(file("rewritten")).unwrap(), b"PAYLOAD");
+
+    // Unedited and missing files need no force.
+    remove_file(&repo, "data/clean", RemovedFiles::Delete).unwrap();
+    remove_file(&repo, "data/gone", RemovedFiles::Delete).unwrap();
+    remove_file(&repo, "data/resized", RemovedFiles::Keep).unwrap();
+    assert_eq!(std::fs::read(file("resized")).unwrap(), b"longer payload");
+    remove_file(&repo, "data/rewritten", RemovedFiles::ForceDelete).unwrap();
+    assert!(!file("rewritten").exists());
+}
+
+/// A lock from Git can be ahead of the files the last sync placed.
+#[test]
+fn removal_accepts_both_the_locked_and_the_last_placed_content() {
+    let (tmp, repo) = repository();
+    let file = tmp.path().join("file.bin");
+    let lock = tmp.path().join("gat.lock");
+    let track = |bytes: &[u8]| {
+        std::fs::write(&file, bytes).unwrap();
+        common::add_paths(&repo, &["file.bin".into()]);
+    };
+    track(b"newer");
+    let newer = std::fs::read(&lock).unwrap();
+    for (content, accepted) in [(b"older", true), (b"newer", true), (b"mine!", false)] {
+        track(b"older");
+        std::fs::write(&lock, &newer).unwrap();
+        std::fs::write(&file, content).unwrap();
+        let result = remove_file(&repo, "file.bin", RemovedFiles::Delete);
+        assert_eq!(result.is_ok(), accepted, "{result:?}");
+        assert_eq!(file.exists(), !accepted);
+    }
+}
+
+/// The answer depends on the files alone, not on what the cache still holds.
+#[test]
+fn removal_detects_edits_without_cached_objects() {
+    let (tmp, repo) = repository();
+    for name in ["a", "b"] {
+        std::fs::write(tmp.path().join(name), b"shared").unwrap();
+    }
+    common::add_paths(&repo, &["a".into(), "b".into()]);
+    std::fs::remove_dir_all(tmp.path().join(".gat/objects")).unwrap();
+    std::fs::write(tmp.path().join("b"), b"edited").unwrap();
+    match remove_file(&repo, ".", RemovedFiles::Delete) {
+        Err(RemoveError::LocalEdits { paths }) => {
+            assert_eq!(paths, [GatPath::normalize("b").unwrap()]);
+        }
+        result => panic!("expected a refusal, got {result:?}"),
+    }
+    assert!(!tmp.path().join(".gat/objects").exists());
+    remove_file(&repo, "a", RemovedFiles::Delete).unwrap();
 }

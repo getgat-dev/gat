@@ -23,6 +23,19 @@ If the project has no `.gatignore`, init writes a starter file that keeps secret
 and dependency directories out of a broad `gat add .`. Edit it to fit the project
 and commit it.
 
+<Accordion title="Existing Git hooks">
+  Gat adds its block at the top of an existing shell hook and leaves the rest
+  alone. A failing sync does not keep your own hook code from running.
+
+  If one of these hooks is written in another language or compiled, init names
+  it, installs no hooks and completes the remaining setup. Run `gat sync` from
+  your own `post-checkout`, `post-merge` and `post-rewrite` hooks instead.
+
+  If `core.hooksPath` points Git at another directory, as Husky does, init
+  reports it and installs no hooks. Run `gat sync` from the `post-checkout`,
+  `post-merge` and `post-rewrite` hooks in that directory instead.
+</Accordion>
+
 <Accordion title="Git configuration is locked">
   Wait for the Git process to finish. Gat leaves an existing configuration lock
   intact; remove a stale lock only after confirming that no process owns it.

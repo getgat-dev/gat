@@ -29,6 +29,12 @@ pub(super) fn lexical_path_diagnostic(err: &LexicalPathError) -> Diagnostic {
         )
         .with_subject(UserLine::path_text(input))
         .with_hint("Remove the `..` component; Gat paths must stay inside the repository."),
+        LexicalPathError::Nul { input } => Diagnostic::new(
+            ErrorCode::InvalidPath,
+            "This path contains a NUL character",
+        )
+        .with_subject(UserLine::path_text(input))
+        .with_hint("Remove the NUL character; no supported filesystem can store it."),
         LexicalPathError::OutsideRepository { input } => Diagnostic::new(
             ErrorCode::PathOutsideRepository,
             "This path is outside the repository",
@@ -46,7 +52,7 @@ pub(super) fn lexical_path_diagnostic(err: &LexicalPathError) -> Diagnostic {
 
 impl From<LexicalPathError> for Failure {
     fn from(err: LexicalPathError) -> Self {
-        Self::expected(lexical_path_diagnostic(&err))
+        Self::new(lexical_path_diagnostic(&err))
     }
 }
 

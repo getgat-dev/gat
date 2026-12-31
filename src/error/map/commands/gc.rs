@@ -3,9 +3,7 @@
 use super::super::super::{Diagnostic, ErrorCode, Failure};
 use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
-use gat_command::{
-    GcEngineError, GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
-};
+use gat_command::{GcError, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue};
 
 /// Authors one safe, single-line CLI problem statement for a
 /// repository's failure reason -- explicitly matched so that adding a new
@@ -32,9 +30,7 @@ const fn repository_problem(kind: GcRepositoryFailureKind) -> &'static str {
 /// rendered line.
 fn repository_detail_line(issue: &GcRepositoryIssue) -> UserLine {
     UserLine::compose([
-        UserLine::redacted_url(&crate::redaction::RedactedUrl::render(
-            issue.location().as_location_str(),
-        )),
+        UserLine::git_location(issue.location()),
         UserLine::authored(": "),
         UserLine::authored(repository_problem(issue.kind())),
     ])
@@ -52,32 +48,27 @@ const LOCAL_SWEEP_WARNING: &str = "Some cached objects may already have been del
 
 impl From<GcError> for Failure {
     fn from(err: GcError) -> Self {
-        let GcError::Engine(engine) = err;
-        match engine {
-            GcEngineError::Repository(source) => source.into(),
-            GcEngineError::RemoteCatalog(source) => source.into(),
-            GcEngineError::History(source) => source.into(),
-            GcEngineError::Lock(source) => source.into(),
-            GcEngineError::Cancelled => {
-                Self::expected(super::super::cancelled("Garbage collection cancelled"))
+        match err {
+            GcError::Config(source) => (*source).into(),
+            GcError::Snapshot(source) => source.into(),
+            GcError::RemoteCatalog(source) => source.into(),
+            GcError::History(source) => source.into(),
+            GcError::Lock(source) => source.into(),
+            GcError::Cancelled => {
+                Self::new(super::super::cancelled("Garbage collection cancelled"))
             }
-            GcEngineError::LocalSweepCancelled => Self::expected(
-                super::super::cancelled("Local garbage collection cancelled")
-                    .with_detail(LOCAL_SWEEP_WARNING),
-            ),
-            GcEngineError::RemoteSweepCancelled { confirmed } => Self::expected(
-                super::super::cancelled("Remote garbage collection cancelled")
-                    .with_detail(confirmed_deletions(confirmed)),
-            ),
-            GcEngineError::RemoteOpen(ref source) => match source {
+            GcError::LocalSweepCancelled => Self::new(super::super::cancelled("Local garbage collection cancelled")
+                    .with_detail(LOCAL_SWEEP_WARNING)),
+            GcError::RemoteSweepCancelled { confirmed } => Self::new(super::super::cancelled("Remote garbage collection cancelled")
+                    .with_detail(confirmed_deletions(confirmed))),
+            GcError::RemoteOpen(ref source) => match source {
                 gat_engine::RemoteSessionError::Identity(identity) => (*identity).into(),
                 gat_engine::RemoteSessionError::Open { source } => {
                     let diagnostic = remote_open_diagnostic(source.kind(), source.template());
-                    Self::with_source(diagnostic, GcError::Engine(engine))
+                    Self::new(diagnostic)
                 }
             },
-            GcEngineError::RemoteDeletionRequiresUnsafe { name } => Self::expected(
-                Diagnostic::new(
+            GcError::RemoteDeletionRequiresUnsafe { name } => Self::new(Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "Deleting remote objects requires `--unsafe`",
                 )
@@ -85,9 +76,8 @@ impl From<GcError> for Failure {
                 .with_hint(
                     "Preview the same remote and history with `--dry-run`. Supply `--repository` for every other \
                      repository that shares this storage.",
-                ),
-            ),
-            GcEngineError::Failure(ref failure) => {
+                )),
+            GcError::Failure(ref failure) => {
                 let diagnostic = match failure.kind() {
                     GcFailureKind::CachePreview => Diagnostic::new(
                         ErrorCode::CacheUnavailable,
@@ -97,6 +87,15 @@ impl From<GcError> for Failure {
                         ErrorCode::CacheUnavailable,
                         "Could not update the local object cache during garbage collection",
                     ).with_detail(LOCAL_SWEEP_WARNING),
+                    GcFailureKind::CacheInUse => super::super::cache_in_use_diagnostic(),
+                    GcFailureKind::CacheLock => Diagnostic::new(
+                        ErrorCode::CacheUnavailable,
+                        "Could not lock the local object cache for garbage collection",
+                    )
+                    .with_detail("No cached objects were deleted.")
+                    .with_hint(super::super::problem::cache_write_hint(
+                        gat_engine::FilesystemFailureKind::Unavailable,
+                    )),
                     GcFailureKind::RemoteListing => Diagnostic::new(
                         ErrorCode::RemoteUnavailable,
                         "Could not list remote objects during garbage collection",
@@ -112,9 +111,9 @@ impl From<GcError> for Failure {
                         "Gat stopped at the first failed deletion. Later objects were left untouched."
                     }),
                 };
-                Self::with_source(diagnostic, GcError::Engine(engine))
+                Self::new(diagnostic)
             }
-            GcEngineError::IncompleteKeepSet { scope, ref issues } => {
+            GcError::IncompleteKeepSet { scope, ref issues } => {
                 let diagnostic = Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
@@ -137,10 +136,9 @@ impl From<GcError> for Failure {
                     .iter()
                     .map(repository_detail_line)
                     .fold(diagnostic, Diagnostic::with_detail);
-                Self::with_source(diagnostic, GcError::Engine(engine))
+                Self::new(diagnostic)
             }
-            GcEngineError::ShallowHistory { scope } => Self::expected(
-                Diagnostic::new(
+            GcError::ShallowHistory { scope } => Self::new(Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     UserLine::compose([
                         UserLine::authored("Cannot delete objects from the "),
@@ -155,8 +153,7 @@ impl From<GcError> for Failure {
                     UserLine::authored("Fetch the full history with "),
                     UserLine::command("git fetch --unshallow"),
                     UserLine::authored(" and repeat with `--dry-run` to review the result."),
-                ])),
-            ),
+                ]))),
         }
     }
 }
@@ -164,6 +161,7 @@ impl From<GcError> for Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::map::assert_sentinel_hidden;
     use std::io;
 
     #[test]
@@ -180,10 +178,10 @@ mod tests {
             ),
             (
                 None,
-                HistoryRequest::Selected(HistorySelection {
-                    roots: vec![HistoryRoot::Revision("absent-revision".into())],
-                    ..Default::default()
-                }),
+                HistoryRequest::Selected(HistorySelection::new(
+                    vec![HistoryRoot::Revision("absent-revision".into())],
+                    gat_core::history::HistoryTraversal::Ancestors { per_root: None },
+                )),
                 ErrorCode::InvalidArgumentValue,
                 "absent-revision",
             ),
@@ -212,7 +210,7 @@ mod tests {
                 unconfirmed_batch,
                 io::Error::other("SENTINEL_SECRET"),
             );
-            let failure: Failure = GcError::Engine(error).into();
+            let failure: Failure = error.into();
             let diagnostic = failure.diagnostic();
             let detail = diagnostic.detail().unwrap();
             assert!(detail.contains("17 remote object deletions confirmed"));
@@ -226,20 +224,16 @@ mod tests {
             );
             assert!(!detail.contains("SENTINEL_SECRET"));
             assert!(!diagnostic.summary().contains("SENTINEL_SECRET"));
-            assert!(failure.technical_source().is_some());
         }
     }
 
     #[test]
     fn only_a_destructive_local_sweep_warns_about_possible_deletions() {
         for (error, warning) in [
-            (GcEngineError::Cancelled, None),
-            (
-                GcEngineError::LocalSweepCancelled,
-                Some(LOCAL_SWEEP_WARNING),
-            ),
+            (GcError::Cancelled, None),
+            (GcError::LocalSweepCancelled, Some(LOCAL_SWEEP_WARNING)),
         ] {
-            let failure = Failure::from(GcError::Engine(error));
+            let failure = Failure::from(error);
             let diagnostic = failure.diagnostic();
             assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
             assert_eq!(diagnostic.detail().as_deref(), warning);
@@ -248,9 +242,7 @@ mod tests {
 
     #[test]
     fn cancelled_remote_sweep_keeps_confirmed_deletions_and_interruption_status() {
-        let failure = Failure::from(GcError::Engine(GcEngineError::RemoteSweepCancelled {
-            confirmed: 1,
-        }));
+        let failure = Failure::from(GcError::RemoteSweepCancelled { confirmed: 1 });
         let diagnostic = failure.diagnostic();
         assert_eq!(diagnostic.code(), ErrorCode::Interrupted);
         assert_eq!(
@@ -259,64 +251,21 @@ mod tests {
         );
     }
 
-    /// A synthetic `IncompleteKeepSet` containing a source-bearing
-    /// repository issue must survive intact as `Failure::technical_source`
-    /// -- not just its inner reason/source -- so the retained source
-    /// chain can still be walked internally (tests/support tooling) all
-    /// the way down to the original nested technical source.
     #[test]
-    fn incomplete_keep_set_retains_the_complete_gc_error_as_its_technical_source() {
+    fn incomplete_keep_set_names_the_repository_without_its_technical_cause() {
         let sentinel = "SENTINEL_REPOSITORY_INSPECTION_FAILURE";
-        let issue = gat_engine::test_support::repository_issue(
-            "peer".into(),
-            GcRepositoryFailureKind::Inspection,
-            io::Error::other(sentinel),
-        );
-        let err = GcError::Engine(GcEngineError::IncompleteKeepSet {
+        let failure = Failure::from(GcError::IncompleteKeepSet {
             scope: "local shared-cache",
-            issues: vec![issue],
+            issues: vec![gat_engine::test_support::repository_issue(
+                "peer".into(),
+                GcRepositoryFailureKind::Inspection,
+                io::Error::other(sentinel),
+            )],
         });
-        let failure: Failure = err.into();
-
-        let source = failure
-            .technical_source()
-            .expect("IncompleteKeepSet must retain a technical source");
-        let gc_err = source
-            .downcast_ref::<GcError>()
-            .expect("retained source must downcast to the complete GcError");
-        let GcError::Engine(GcEngineError::IncompleteKeepSet { issues, .. }) = gc_err else {
-            panic!("expected IncompleteKeepSet, got {gc_err:?}");
-        };
-
-        // Walk the retained source chain: GcError -> GcRepositoryIssue ->
-        // technical source, confirming the
-        // original nested technical source is still reachable.
-        let mut chain: Vec<String> = Vec::new();
-        let mut current: &(dyn std::error::Error + 'static) = &issues[0];
-        loop {
-            chain.push(current.to_string());
-            match current.source() {
-                Some(next) => current = next,
-                None => break,
-            }
-        }
-        assert!(
-            chain.iter().any(|s| s.contains(sentinel)),
-            "retained source chain must still reach the original nested technical source: \
-             {chain:?}"
+        assert_sentinel_hidden(&failure, sentinel);
+        assert_eq!(
+            failure.diagnostic().detail().as_deref(),
+            Some("peer: it could not be inspected for reachability")
         );
-
-        // None of the retained source text may leak into the Diagnostic.
-        let diagnostic = failure.diagnostic();
-        let rendered = format!(
-            "{}{}",
-            diagnostic.summary(),
-            diagnostic.detail().unwrap_or_default()
-        );
-        assert!(
-            !rendered.contains(sentinel),
-            "diagnostic must never contain the retained technical source's text: {rendered}"
-        );
-        assert!(rendered.contains("peer"));
     }
 }

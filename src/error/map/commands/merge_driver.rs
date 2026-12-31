@@ -26,13 +26,12 @@ impl From<EngineError> for Failure {
                 ref path,
                 ref source,
                 ..
-            } => Self::with_source(
+            } => Self::new(
                 Diagnostic::new(
                     super::super::repository_access_code(source.kind()),
                     "Could not read a merge input file",
                 )
                 .with_subject(UserLine::path(path)),
-                err,
             ),
             EngineError::Parse { source, .. } => source.into(),
             EngineError::SemanticConflict(MergeConflict::Paths(ref conflicts)) => {
@@ -57,15 +56,15 @@ impl From<EngineError> for Failure {
                     })
                     .fold(summary, Diagnostic::with_detail)
                     .with_hint(
-                        "resolve the conflicting paths manually in the merged gat.lock, then \
-                         stage it",
+                        "Resolve the conflicting paths manually in the merged gat.lock, then \
+                         stage it.",
                     );
-                Self::expected(diagnostic)
+                Self::new(diagnostic)
             }
             EngineError::SemanticConflict(MergeConflict::DirectoryPrefix {
                 ancestor,
                 descendant,
-            }) => Self::expected(
+            }) => Self::new(
                 Diagnostic::new(
                     ErrorCode::Conflict,
                     "Merge would track a file and its descendant",
@@ -76,20 +75,19 @@ impl From<EngineError> for Failure {
                     UserLine::path_text(&descendant),
                 ]))
                 .with_hint(
-                    "keep either the file or its descendants in the merged gat.lock, then stage it",
+                    "Keep either the file or its descendants in the merged gat.lock, then stage it.",
                 ),
             ),
             EngineError::Publish {
                 ref path,
                 ref source,
                 ..
-            } => Self::with_source(
+            } => Self::new(
                 Diagnostic::new(
                     super::super::repository_access_code(source.kind()),
                     "Could not write the merged gat.lock",
                 )
                 .with_subject(UserLine::path(path)),
-                err,
             ),
         }
     }
@@ -148,11 +146,10 @@ mod tests {
         assert_eq!(detail.lines().count(), 1);
         assert!(detail.contains("INJECTED"));
         assert!(detail.contains("/child"));
-        assert!(failure.technical_source().is_none());
     }
 
     #[test]
-    fn parse_failure_retains_the_core_lock_error_without_io_rewrapping() {
+    fn parse_failure_uses_the_core_lock_mapping() {
         let source = gat_core::lock::Lock::parse("not-a-lock").unwrap_err();
         let failure: Failure = EngineError::Parse {
             stage: MergeStage::Ours,
@@ -161,11 +158,6 @@ mod tests {
         .into();
 
         assert_eq!(failure.diagnostic().code(), ErrorCode::StateIncompatible);
-        assert!(
-            failure
-                .technical_source()
-                .is_some_and(|source| source.downcast_ref::<gat_core::lock::LockError>().is_some())
-        );
     }
 
     /// Physical read/publish failures keep their filesystem classification
@@ -206,7 +198,7 @@ mod tests {
                 };
                 let failure: Failure = error.into();
                 assert_eq!(failure.diagnostic().code(), code);
-                crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+                crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
             }
         }
     }

@@ -257,8 +257,18 @@ fn stage_or_cancelled(interrupt: &AtomicBool, stage: GitCloneErrorKind) -> GitCl
     }
 }
 
+/// The commits a caller needs from a cloned source.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloneHistory {
+    /// Every branch and tag with all ancestors.
+    Full,
+    /// Only the commit at `HEAD`.
+    Head,
+}
+
 fn clone_bare_impl(
     location: &GitLocation,
+    history: CloneHistory,
     destination: &Path,
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
@@ -274,6 +284,15 @@ fn clone_bare_impl(
     .map_err(|source| {
         GitCloneError::new(GitCloneErrorKind::PrepareClone, Some(destination), source)
     })?;
+    if history == CloneHistory::Head {
+        #[cfg(any(test, feature = "test-support"))]
+        gat_core::fault::hit("git.shallow_fetch").map_err(|source| {
+            GitCloneError::new(GitCloneErrorKind::Fetch, Some(destination), source)
+        })?;
+        prepare = prepare.with_shallow(gix::remote::fetch::Shallow::DepthAtRemote(
+            std::num::NonZeroU32::MIN,
+        ));
+    }
     prepare
         .fetch_only(CloneProgress::new(progress), interrupt)
         .map_err(|source| {
@@ -328,7 +347,7 @@ impl PreparedGitRepository {
     ) -> Result<GitProject, GitProjectError> {
         let revision = revision.map_or("HEAD", GitRevisionSpec::as_str);
         let super::GitReader { repo, root } = &self.reader;
-        let (id, commit) = super::resolve_commit_with(repo, root, revision)?;
+        let (id, commit) = super::resolve_commit(repo, revision)?;
         let tree = commit.tree().map_err(GitProjectError::config)?;
         let config =
             match super::find_unique_entry(&tree, "gat.yaml").map_err(GitProjectError::config)? {
@@ -357,9 +376,9 @@ impl PreparedGitRepository {
         &self,
         selection: &gat_core::history::HistorySelection,
         visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
-    ) -> Result<super::HistoryStats, E>
+    ) -> Result<super::HistoryCoverage, E>
     where
-        E: From<super::GitHistoryError> + From<gat_core::lock::LockError>,
+        E: From<super::GitHistoryError> + From<gat_core::lock::LockDomainError>,
     {
         self.reader.visit_history_lock_files(selection, visit)
     }
@@ -385,13 +404,24 @@ pub enum PrepareGitRepositoryError {
 }
 
 /// Opens a local source directly. Other locations need only Git objects
-/// and refs, so clone without checking out a worktree.
+/// and refs, so clone without checking out a worktree. The clone holds at
+/// least the commits that `history` asks for.
 pub fn prepare_git_repository(
     location: &GitLocation,
+    history: CloneHistory,
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
     if location.kind() == GitLocationKind::Clone {
+        // Some servers and transports reject shallow fetches. The full clone
+        // succeeds there, and reports any failure that has another cause.
+        if history == CloneHistory::Head {
+            match clone_bare_repository(location, history, interrupt, progress) {
+                Err(PrepareGitRepositoryError::Clone(error))
+                    if error.kind() == GitCloneErrorKind::Fetch => {}
+                outcome => return outcome,
+            }
+        }
         return prepare_bare_repository(location, interrupt, progress);
     }
     check_interrupt(interrupt, None)?;
@@ -414,16 +444,26 @@ pub fn prepare_git_repository(
     })
 }
 
-/// Bare-clones even local locations when an independent repository is needed.
+/// Bare-clones even local locations when an independent repository with its
+/// full history is needed.
 pub fn prepare_bare_repository(
     location: &GitLocation,
+    interrupt: &AtomicBool,
+    progress: &ProgressHandle,
+) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
+    clone_bare_repository(location, CloneHistory::Full, interrupt, progress)
+}
+
+fn clone_bare_repository(
+    location: &GitLocation,
+    history: CloneHistory,
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
     check_interrupt(interrupt, None)?;
     let temporary = private_staging_dir("gat-bare-", None)
         .map_err(PrepareGitRepositoryError::CreateTemporary)?;
-    prepare_bare_repository_in_owner(location, temporary, interrupt, progress)
+    prepare_bare_repository_in_owner(location, history, temporary, interrupt, progress)
 }
 
 fn private_staging_dir(prefix: &str, parent: Option<&Path>) -> std::io::Result<tempfile::TempDir> {
@@ -442,11 +482,12 @@ fn private_staging_dir(prefix: &str, parent: Option<&Path>) -> std::io::Result<t
 
 fn prepare_bare_repository_in_owner(
     location: &GitLocation,
+    history: CloneHistory,
     temporary: tempfile::TempDir,
     interrupt: &AtomicBool,
     progress: &ProgressHandle,
 ) -> Result<PreparedGitRepository, PrepareGitRepositoryError> {
-    clone_bare_impl(location, temporary.path(), interrupt, progress)?;
+    clone_bare_impl(location, history, temporary.path(), interrupt, progress)?;
     let reader = super::GitReader::open_at_path(temporary.path())?;
     Ok(PreparedGitRepository {
         reader,
@@ -489,6 +530,7 @@ mod tests {
             .map_err(PrepareGitRepositoryError::CreateTemporary)?;
         prepare_bare_repository_in_owner(
             location,
+            CloneHistory::Full,
             temporary,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
@@ -625,18 +667,25 @@ mod tests {
         let interrupt = AtomicBool::new(true);
         let progress = ProgressHandle::default();
         assert!(matches!(
-            prepare_git_repository(&location, &interrupt, &progress),
+            prepare_git_repository(&location, CloneHistory::Head, &interrupt, &progress),
             Err(PrepareGitRepositoryError::Clone(error))
                 if error.kind() == GitCloneErrorKind::Cancelled && error.destination().is_none()
         ));
-        let error = clone_bare_impl(&location, &destination, &interrupt, &progress).unwrap_err();
+        let error = clone_bare_impl(
+            &location,
+            CloneHistory::Full,
+            &destination,
+            &interrupt,
+            &progress,
+        )
+        .unwrap_err();
         assert_eq!(error.kind(), GitCloneErrorKind::Cancelled);
         assert_eq!(error.destination(), Some(destination.as_path()));
         assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve");
         let owner = tempfile::tempdir_in(parent.path()).unwrap();
         let staged = owner.path().to_path_buf();
         assert!(
-            matches!(prepare_bare_repository_in_owner(&location, owner, &interrupt, &progress),
+            matches!(prepare_bare_repository_in_owner(&location, CloneHistory::Full, owner, &interrupt, &progress),
             Err(PrepareGitRepositoryError::Clone(error)) if error.kind() == GitCloneErrorKind::Cancelled)
         );
         assert!(!staged.exists());
@@ -650,6 +699,7 @@ mod tests {
             let location = parse_location(&spec).unwrap();
             prepare_git_repository(
                 &location,
+                CloneHistory::Head,
                 &AtomicBool::new(false),
                 &ProgressHandle::default(),
             )
@@ -685,6 +735,7 @@ mod tests {
         };
         let prepared = prepare_git_repository(
             &location,
+            CloneHistory::Head,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )
@@ -708,6 +759,7 @@ mod tests {
         let location = parse_location(&spec).unwrap();
         let prepared = prepare_git_repository(
             &location,
+            CloneHistory::Head,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )
@@ -750,7 +802,13 @@ mod tests {
         let location = parse_location(&spec).unwrap();
         let recording = Arc::new(Recording::default());
         let task = ProgressTask::from_backend(recording.clone());
-        prepare_git_repository(&location, &AtomicBool::new(false), &task.handle()).unwrap();
+        prepare_git_repository(
+            &location,
+            CloneHistory::Head,
+            &AtomicBool::new(false),
+            &task.handle(),
+        )
+        .unwrap();
 
         // Three blobs, one tree and one commit.
         assert_eq!(recording.objects.load(Ordering::Relaxed), 5);
@@ -758,6 +816,92 @@ mod tests {
             *recording.activities.lock().unwrap(),
             [ProgressActivity::ResolvingDeltas]
         );
+    }
+
+    /// A file URL for a source whose lock changed in its second commit.
+    fn source_with_two_locks() -> (tempfile::TempDir, GitLocation) {
+        let source = test_support_git::empty_git_repo();
+        for name in ["old", "new"] {
+            std::fs::write(
+                source.path().join("gat.lock"),
+                format!("{}\n{}\t{name}\n", gat_core::lock::VERSION, "a".repeat(64)),
+            )
+            .unwrap();
+            test_support_git::commit_all(source.path(), name);
+        }
+        let location = parse(&file_url(source.path())).unwrap();
+        (source, location)
+    }
+
+    fn commits(prepared: &PreparedGitRepository) -> usize {
+        let head = prepared.reader.repo.head_commit().unwrap();
+        let ancestors: Result<Vec<_>, _> = head.ancestors().all().unwrap().collect();
+        ancestors.unwrap().len()
+    }
+
+    fn locked_path(prepared: &PreparedGitRepository, revision: Option<&str>) -> String {
+        let revision = revision.map(GitRevisionSpec::from);
+        let project = prepared.project_at(revision.as_ref()).unwrap();
+        project
+            .lock
+            .ordered_paths()
+            .next()
+            .unwrap()
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_source_without_a_revision_transfers_only_its_head_commit() {
+        let (_source, location) = source_with_two_locks();
+        let prepare = |history| {
+            prepare_git_repository(
+                &location,
+                history,
+                &AtomicBool::new(false),
+                &ProgressHandle::default(),
+            )
+            .unwrap()
+        };
+
+        let head = prepare(CloneHistory::Head);
+        assert_eq!(commits(&head), 1);
+        assert!(head.reader.repo.is_shallow().unwrap());
+        assert_eq!(locked_path(&head, None), "new");
+
+        let full = prepare(CloneHistory::Full);
+        assert_eq!(commits(&full), 2);
+        assert_eq!(locked_path(&full, Some("HEAD^")), "old");
+    }
+
+    #[test]
+    fn a_rejected_shallow_fetch_falls_back_to_a_full_clone() {
+        let (_source, location) = source_with_two_locks();
+        let _fault = gat_core::fault::armed("git.shallow_fetch");
+
+        let prepared = prepare_git_repository(
+            &location,
+            CloneHistory::Head,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
+        .unwrap();
+
+        assert_eq!(commits(&prepared), 2);
+        assert_eq!(locked_path(&prepared, None), "new");
+    }
+
+    #[test]
+    fn an_independent_clone_keeps_full_history() {
+        let (_source, location) = source_with_two_locks();
+        let prepared = prepare_bare_repository(
+            &location,
+            &AtomicBool::new(false),
+            &ProgressHandle::default(),
+        )
+        .unwrap();
+        assert_eq!(commits(&prepared), 2);
+        assert!(!prepared.reader.repo.is_shallow().unwrap());
     }
 
     #[test]
@@ -771,6 +915,7 @@ mod tests {
         let location = parse_location(&spec).unwrap();
         let prepared = prepare_git_repository(
             &location,
+            CloneHistory::Head,
             &AtomicBool::new(false),
             &ProgressHandle::default(),
         )

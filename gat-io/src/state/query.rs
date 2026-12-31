@@ -35,6 +35,8 @@ pub use copies::EarlierCopies;
 use std::borrow::Cow;
 use std::collections::VecDeque;
 
+#[cfg(any(test, feature = "test-support"))]
+use super::test_support;
 use super::{
     Connection, DesiredStateWrite, Entry, Result, StateResultExt, StateStore, StateStoreError,
     decode_desired_row, descendant_range, params_from_iter, sql_chunk_size, sql_placeholders,
@@ -52,30 +54,23 @@ use gat_core::selection::Selection;
 pub(crate) enum DesiredSpan<'a> {
     /// Every desired row, in `path` order.
     All,
-    /// No candidate row can match.
-    Empty,
     /// Exactly `scope` plus everything nested under it (`scope/...`),
     /// resolved as an exact point plus a descendant range (see [`descendant_range`]).
     Scope(&'a GatPath),
-    /// Exactly the named paths (chunked `IN (...)` lookups, never a scan).
-    Exact(Vec<&'a str>),
     /// One coalesced union of disjoint lexical ranges and exact points.
-    Union(UnionPlan),
+    /// Without either no row can match.
+    Union(UnionPlan<'a>),
 }
 
 #[derive(Clone, Debug)]
 pub enum CandidateBound<'a> {
     Any,
-    Scope(Cow<'a, str>),
+    Scope(&'a GatPath),
     Prefix(Cow<'a, str>),
     Exact(Cow<'a, str>),
 }
 
 impl<'a> CandidateBound<'a> {
-    pub const fn scope(scope: &'a str) -> Self {
-        Self::Scope(Cow::Borrowed(scope))
-    }
-
     pub const fn prefix(prefix: &'a str) -> Self {
         Self::Prefix(Cow::Borrowed(prefix))
     }
@@ -85,10 +80,26 @@ impl<'a> CandidateBound<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct UnionPlan {
+/// Points are looked up by primary key in `IN (...)` chunks. Both lists are
+/// in path order, and no point lies within a range.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UnionPlan<'a> {
     ranges: Vec<LexicalRange>,
-    exact: Vec<String>,
+    exact: Vec<Cow<'a, str>>,
+}
+
+impl<'a> UnionPlan<'a> {
+    /// `paths` must be sorted and unique.
+    fn points(paths: Vec<&'a str>) -> Self {
+        Self {
+            ranges: Vec::new(),
+            exact: paths.into_iter().map(Cow::Borrowed).collect(),
+        }
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.ranges.is_empty() && self.exact.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -179,7 +190,7 @@ impl<'a> DesiredQuery<'a> {
     #[must_use]
     pub fn exact(paths: impl IntoIterator<Item = &'a GatPath>) -> Self {
         Self {
-            span: DesiredSpan::Exact(super::sorted_unique_paths(paths)),
+            span: DesiredSpan::Union(UnionPlan::points(super::sorted_unique_paths(paths))),
             residual: None,
         }
     }
@@ -190,7 +201,7 @@ impl<'a> DesiredQuery<'a> {
         // Each parent is a shorter prefix, so reversing gives unique keys in path order.
         parents.reverse();
         Self {
-            span: DesiredSpan::Exact(parents),
+            span: DesiredSpan::Union(UnionPlan::points(parents)),
             residual: None,
         }
     }
@@ -243,10 +254,10 @@ pub(super) fn include_bounds(selection: &Selection) -> impl Iterator<Item = Cand
 
 fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
     let query = DesiredQuery::from_candidate_bounds(include_bounds(selection));
-    if matches!(query.span, DesiredSpan::All | DesiredSpan::Empty) {
-        return DesiredQuery::in_scope(selection.scope_path());
+    match &query.span {
+        DesiredSpan::Union(plan) if !plan.is_empty() => query,
+        _ => DesiredQuery::in_scope(selection.scope_path()),
     }
-    query
 }
 
 fn join_scope(scope: &str, rel: &str) -> String {
@@ -298,7 +309,6 @@ impl ExcludedRanges {
         }
         // A point lookup never justifies reading the entire live set.
         let ranges = match query_for_selection(selection).span {
-            DesiredSpan::Exact(_) | DesiredSpan::Empty => return Ok(false),
             DesiredSpan::Union(plan) => plan.ranges,
             span => span.into_ranges(),
         };
@@ -362,12 +372,8 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
         match bound {
             CandidateBound::Any => return DesiredSpan::All,
             CandidateBound::Scope(scope) => {
-                let mut scope = scope.into_owned();
-                if scope.ends_with('/') {
-                    scope.pop();
-                }
-                let (lower, upper) = descendant_range(&scope);
-                exact.push(scope);
+                let (lower, upper) = descendant_range(scope.as_str());
+                exact.push(Cow::Borrowed(scope.as_str()));
                 ranges.push(LexicalRange {
                     lower,
                     upper: Some(upper),
@@ -379,13 +385,10 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
                 }
                 ranges.push(LexicalRange::for_prefix(prefix));
             }
-            CandidateBound::Exact(path) => exact.push(path.into_owned()),
+            CandidateBound::Exact(path) => exact.push(path),
         }
     }
 
-    if ranges.is_empty() && exact.is_empty() {
-        return DesiredSpan::Empty;
-    }
     coalesce_ranges(&mut ranges);
     exact.sort_unstable();
     exact.dedup();
@@ -395,34 +398,33 @@ fn span_from_bounds<'a>(bounds: impl IntoIterator<Item = CandidateBound<'a>>) ->
 
 impl DesiredSpan<'_> {
     /// Disjoint path intervals for a walk that can seek past subtrees.
-    /// Appending NUL makes an exclusive upper bound for a single key.
+    /// Appending NUL gives the immediate successor of a key in binary
+    /// order, which bounds a single key exclusively.
     fn into_ranges(self) -> Vec<LexicalRange> {
-        let exact = |path: String| LexicalRange {
+        let exact = |path: &str| LexicalRange {
+            lower: path.to_owned(),
             upper: Some(format!("{path}\0")),
-            lower: path,
         };
         match self {
             Self::All => vec![LexicalRange {
                 lower: String::new(),
                 upper: None,
             }],
-            Self::Empty => Vec::new(),
             Self::Scope(path) => {
                 let (lower, upper) = descendant_range(path.as_str());
                 vec![
-                    exact(path.as_str().to_owned()),
+                    exact(path.as_str()),
                     LexicalRange {
                         lower,
                         upper: Some(upper),
                     },
                 ]
             }
-            Self::Exact(paths) => paths.into_iter().map(|s| exact(s.to_owned())).collect(),
             Self::Union(UnionPlan {
                 mut ranges,
                 exact: paths,
             }) => {
-                ranges.extend(paths.into_iter().map(exact));
+                ranges.extend(paths.iter().map(|path| exact(path)));
                 ranges.sort_unstable_by(|a, b| a.lower.cmp(&b.lower));
                 ranges
             }
@@ -431,7 +433,7 @@ impl DesiredSpan<'_> {
 }
 
 impl LexicalRange {
-    /// NUL is forbidden in a path and sorts before every suffix.
+    /// Appending NUL gives the immediate successor in binary order.
     fn resume_after(&mut self, path: &str) {
         path.clone_into(&mut self.lower);
         self.lower.push('\0');
@@ -505,19 +507,19 @@ fn cmp_upper(a: Option<&str>, b: Option<&str>) -> std::cmp::Ordering {
 /// by `path`, so a single forward two-pointer sweep suffices: `range_idx`
 /// only ever advances, giving `O(ranges.len()` + `exact.len()`) overall
 /// rather than re-scanning every range for every exact path.
-fn retain_uncovered_exacts(exact: &mut Vec<String>, ranges: &[LexicalRange]) {
+fn retain_uncovered_exacts(exact: &mut Vec<Cow<'_, str>>, ranges: &[LexicalRange]) {
     let mut range_idx = 0;
     exact.retain(|path| {
         while ranges
             .get(range_idx)
             .and_then(|range| range.upper.as_ref())
-            .is_some_and(|upper| path >= upper)
+            .is_some_and(|upper| path.as_ref() >= upper.as_str())
         {
             range_idx += 1;
         }
         ranges
             .get(range_idx)
-            .is_none_or(|range| path < &range.lower)
+            .is_none_or(|range| path.as_ref() < range.lower.as_str())
     });
 }
 
@@ -603,7 +605,7 @@ const DESIRED_SCOPE_COUNT: &str =
     "SELECT EXISTS(SELECT 1 FROM state WHERE path = ?3 AND desired_oid IS NOT NULL)
           + (SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 AND path < ?2)";
 
-/// One chunk of an [`DesiredSpan::Exact`] lookup: `path IN (...)`, ordered
+/// One chunk of a [`UnionPlan`]'s exact points: `path IN (...)`, ordered
 /// so the concatenation of chunks over a globally sorted path list stays
 /// globally sorted.
 fn exact_chunk_sql(chunk_len: usize) -> String {
@@ -625,17 +627,9 @@ pub struct DesiredRows<'a> {
 }
 
 enum RowSource<'a> {
-    Empty,
     /// A single prepared statement's live result set (`All`/`Scope`).
     Range(rusqlite::Rows<'a>),
-    /// A chunked exact lookup: `SQLite`'s bind-variable limit forces more
-    /// than one statement past [`sql_chunk_size`] paths, and a `rusqlite::Rows`
-    /// borrows the statement that produced it, so each chunk is drained
-    /// into a bounded buffer before the next one is prepared. Peak memory
-    /// stays at one chunk regardless of how many paths were requested.
-    Exact(ExactCursor<'a, &'a str>),
-    /// A [`DesiredSpan::Union`]'s coalesced ranges and exact chunks,
-    /// merged across multiple bounded statements (see [`UnionCursor`]).
+    /// Ranges and points merged across bounded statements.
     Union(Box<UnionCursor<'a>>),
 }
 
@@ -651,18 +645,18 @@ impl<'a> RowSource<'a> {
     }
 }
 
-/// A sorted, deduplicated list of borrowed paths or owned union points,
-/// read in bounded chunks. A union can check the next possible path
-/// without opening a statement.
-struct ExactCursor<'a, P> {
+/// A sorted, deduplicated list of paths, read in bounded chunks. SQLite
+/// limits how many can be bound at once, and rows borrow the statement that
+/// produced them, so each chunk is buffered before preparing the next one.
+struct ExactCursor<'a> {
     conn: &'a Connection,
-    paths: Vec<P>,
+    paths: Vec<Cow<'a, str>>,
     next: usize,
     buffer: std::vec::IntoIter<Entry>,
 }
 
-impl<'a, P: AsRef<str>> ExactCursor<'a, P> {
-    fn new(conn: &'a Connection, paths: Vec<P>) -> Self {
+impl<'a> ExactCursor<'a> {
+    fn new(conn: &'a Connection, paths: Vec<Cow<'a, str>>) -> Self {
         Self {
             conn,
             paths,
@@ -783,11 +777,11 @@ impl RangeStream<'_> {
 /// the stream whose lower bound could produce the next row.
 struct UnionCursor<'a> {
     ranges: RangeStream<'a>,
-    exact: ExactCursor<'a, String>,
+    exact: ExactCursor<'a>,
 }
 
 impl<'a> UnionCursor<'a> {
-    fn open(conn: &'a Connection, plan: UnionPlan) -> Self {
+    fn open(conn: &'a Connection, plan: UnionPlan<'a>) -> Self {
         let ranges = RangeStream {
             conn,
             ranges: plan.ranges.into(),
@@ -862,7 +856,6 @@ impl DesiredRows<'_> {
         map: impl FnOnce(LockEntry<'_>) -> T,
     ) -> Result<Option<T>> {
         let entry = match &mut self.source {
-            RowSource::Empty => None,
             RowSource::Range(rows) => {
                 while let Some(row) = next_candidate(rows)? {
                     if selected(row, self.residual) {
@@ -870,12 +863,6 @@ impl DesiredRows<'_> {
                     }
                 }
                 return Ok(None);
-            }
-            RowSource::Exact(cursor) => {
-                while cursor.buffer.as_slice().is_empty() && cursor.next < cursor.paths.len() {
-                    cursor.fill(self.residual)?;
-                }
-                cursor.buffer.next()
             }
             RowSource::Union(cursor) => cursor.next_row(self.residual)?,
         };
@@ -911,8 +898,6 @@ where
     };
     let mut statement;
     let source = match query.span {
-        DesiredSpan::Empty => RowSource::Empty,
-        DesiredSpan::Exact(paths) => RowSource::Exact(ExactCursor::new(conn, paths)),
         DesiredSpan::Union(ref plan)
             if let [range] = plan.ranges.as_slice()
                 && let Some(upper) = range.upper.as_deref()
@@ -954,15 +939,6 @@ pub(super) fn desired_rows_on(conn: &Connection, query: DesiredQuery<'_>) -> Res
     })
 }
 
-/// Whether *any* row matches `query`, stopping at the first hit -- the
-/// existence-check consumption mode (e.g. `gat rm`'s glob-vs-literal
-/// classification, `gat mount add`'s prefix-occupancy preflight), which
-/// must never degrade into loading a matching row set just to ask
-/// `is_empty()`.
-pub(super) fn desired_any_on(conn: &Connection, query: DesiredQuery<'_>) -> Result<bool> {
-    with_desired_rows_on(conn, query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
-}
-
 /// One `COUNT(*)` over an `All` (`scope = None`) or `Scope` span, so a
 /// caller that only needs *how many* rows match never pays for decoding
 /// any of them.
@@ -987,26 +963,21 @@ fn count_scope_rows(conn: &Connection, scope: Option<&GatPath>) -> Result<u64> {
     .state_context("counting desired-state rows")
 }
 
-/// The number of desired rows `query` describes, without materializing or
-/// decoding any of them (e.g. `gat mount show`'s tracked-row count over a
-/// target scope, which can be arbitrarily large). `Scope`/`All` spans with
-/// no residual [`Selection`] run one `COUNT(*)`; every other shape (an
-/// `Exact`/`Union` span, or a residual filter that can only be evaluated in
-/// Rust) falls back to advancing the same cursor `desired_any_on` uses,
-/// still without collecting a `Vec<Entry>`.
-pub(super) fn desired_count_on(conn: &Connection, query: DesiredQuery<'_>) -> Result<u64> {
-    match (&query.span, query.residual) {
-        (DesiredSpan::Scope(scope), None) => count_scope_rows(conn, Some(scope)),
-        (DesiredSpan::All, None) => count_scope_rows(conn, None),
-        (DesiredSpan::Empty, _) => Ok(0),
-        _ => with_desired_rows_on(conn, query, |mut rows| {
-            let mut n: u64 = 0;
-            while rows.map_next(|_| ())?.is_some() {
-                n += 1;
-            }
-            Ok(n)
-        }),
+/// Lend the rows of one nonflat shard in path order.
+pub(super) fn visit_shard_rows(
+    conn: &Connection,
+    id: LockShardId,
+    visit: impl FnMut(LockEntry<'_>),
+) -> Result<()> {
+    let mut stmt = conn
+        .prepare_cached(NONFLAT_SHARD_SQL)
+        .state_context("preparing desired shard query")?;
+    let id = id.canonical();
+    DesiredRows {
+        source: RowSource::range(&mut stmt, [id.as_str()])?,
+        residual: None,
     }
+    .for_each(visit)
 }
 
 impl StateStore {
@@ -1081,16 +1052,7 @@ impl StateStore {
             test_support::record_desired_shard_call();
             test_support::record_sql_statement_prepared();
         }
-        let mut stmt = self
-            .conn
-            .prepare_cached(NONFLAT_SHARD_SQL)
-            .state_context("preparing desired shard query")?;
-        let id = super::CanonicalShardIdBuf::encode(id);
-        DesiredRows {
-            source: RowSource::range(&mut stmt, [id.as_str()])?,
-            residual: None,
-        }
-        .for_each(visit)
+        visit_shard_rows(&self.conn, id, visit)
     }
 
     /// The collecting wrapper over [`Self::with_desired_rows`], for
@@ -1100,17 +1062,25 @@ impl StateStore {
         desired_rows_on(&self.conn, query)
     }
 
-    /// Whether any desired row matches `query`, without collecting the
-    /// matching rows first.
+    /// Whether any desired row matches `query`, stopping at the first one.
     pub fn desired_any(&self, query: DesiredQuery<'_>) -> Result<bool> {
-        desired_any_on(&self.conn, query)
+        self.with_desired_rows(query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
     }
 
-    /// The number of desired rows matching `query`, without collecting or
-    /// decoding them first. See `desired_count_on` for the SQL-`COUNT(*)`
-    /// fast path.
+    /// The number of desired rows matching `query`. A plain scope runs one
+    /// `COUNT(*)`. Any other shape advances a cursor without collecting.
     pub fn desired_count(&self, query: DesiredQuery<'_>) -> Result<u64> {
-        desired_count_on(&self.conn, query)
+        match (&query.span, query.residual) {
+            (DesiredSpan::Scope(scope), None) => count_scope_rows(&self.conn, Some(scope)),
+            (DesiredSpan::All, None) => count_scope_rows(&self.conn, None),
+            _ => self.with_desired_rows(query, |mut rows| {
+                let mut n: u64 = 0;
+                while rows.map_next(|_| ())?.is_some() {
+                    n += 1;
+                }
+                Ok(n)
+            }),
+        }
     }
 }
 
@@ -1131,176 +1101,6 @@ impl DesiredStateWrite<'_> {
         E: From<StateStoreError>,
     {
         with_desired_rows_on(&self.tx, query, f)
-    }
-}
-
-/// Test-only structural instrumentation for the desired-state access
-/// plans this module chooses between: not timing benchmarks,
-/// but counters a test can assert against to catch a regression back
-/// into a quadratic or whole-state access pattern, the way plain
-/// input/output equivalence tests cannot. Thread-local because
-/// `cargo test` runs tests concurrently on separate threads; a global
-/// counter would be racy across tests.
-#[cfg(any(test, feature = "test-support"))]
-pub mod test_support {
-    use std::cell::Cell;
-    use std::path::Path;
-
-    use rusqlite::Connection;
-
-    thread_local! {
-        static SQL_STATEMENTS_PREPARED: Cell<usize> = const { Cell::new(0) };
-        static DESIRED_ROWS_CALLS: Cell<usize> = const { Cell::new(0) };
-        static DESIRED_SHARD_CALLS: Cell<usize> = const { Cell::new(0) };
-        static CANDIDATE_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
-        static EXISTING_ROWS_VISITED: Cell<usize> = const { Cell::new(0) };
-        static REMOVE_PATHS_CALLS: Cell<usize> = const { Cell::new(0) };
-        static SCOPED_SHARD_IDENTITIES_CALLS: Cell<usize> = const { Cell::new(0) };
-        static FULL_SHARD_IDENTITIES_CALLS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Opaque test capability holding an immediate `SQLite` transaction so
-    /// callers can prove a read-only fast path does not attempt a write.
-    pub struct WriteBlocker(Connection);
-
-    impl Drop for WriteBlocker {
-        fn drop(&mut self) {
-            let _ = self.0.execute_batch("ROLLBACK;");
-        }
-    }
-
-    /// # Panics
-    /// Panics if the test database cannot be opened or the write lock cannot be acquired.
-    #[must_use]
-    pub fn block_writes(path: &Path) -> WriteBlocker {
-        let connection = Connection::open(path).expect("open state database");
-        connection
-            .pragma_update(None, "busy_timeout", 50)
-            .expect("configure state database busy timeout");
-        connection
-            .execute_batch("BEGIN IMMEDIATE;")
-            .expect("acquire state database write blocker");
-        WriteBlocker(connection)
-    }
-
-    /// # Panics
-    /// Panics if the test database cannot be opened or updated.
-    pub fn clear_materialized_proof(path: &Path, gat_path: &str) {
-        let connection = Connection::open(path).expect("open state database");
-        connection
-            .execute(
-                "UPDATE state SET materialized_proof = NULL WHERE path = ?1",
-                [gat_path],
-            )
-            .expect("clear materialized proof");
-    }
-
-    /// # Panics
-    /// Panics if the test database cannot be opened or updated.
-    pub fn insert_raw_materialized_row(path: &Path, gat_path: &str, oid: &[u8]) {
-        let connection = Connection::open(path).expect("open state database");
-        // This fixture intentionally simulates corrupt storage below the writer
-        // boundary. The override is confined to this test-only connection.
-        connection
-            .pragma_update(None, "ignore_check_constraints", true)
-            .expect("allow deliberate state corruption in fixture");
-        connection
-            .execute(
-                "INSERT INTO state(path, stored_oid) VALUES (?1, ?2)",
-                rusqlite::params![gat_path, oid],
-            )
-            .expect("insert raw materialized row");
-    }
-
-    /// # Panics
-    /// Panics if the test database cannot be opened or updated.
-    pub fn replace_raw_materialized_oid(path: &Path, gat_path: &str, oid: &[u8]) {
-        let connection = Connection::open(path).expect("open state database");
-        // This fixture intentionally simulates corrupt storage below the writer
-        // boundary. The override is confined to this test-only connection.
-        connection
-            .pragma_update(None, "ignore_check_constraints", true)
-            .expect("allow deliberate state corruption in fixture");
-        connection
-            .execute(
-                "UPDATE state SET stored_oid = ?1 WHERE path = ?2",
-                rusqlite::params![oid, gat_path],
-            )
-            .expect("replace raw materialized oid");
-    }
-
-    pub fn record_sql_statement_prepared() {
-        SQL_STATEMENTS_PREPARED.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn record_desired_rows_call() {
-        DESIRED_ROWS_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn record_desired_shard_call() {
-        DESIRED_SHARD_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn record_candidate_row_visited() {
-        CANDIDATE_ROWS_VISITED.with(|c| c.set(c.get() + 1));
-    }
-
-    /// Count rows examined during directory conflict checks. A single
-    /// SQL statement can still read the entire desired mirror.
-    pub fn record_existing_row_visited() {
-        EXISTING_ROWS_VISITED.with(|c| c.set(c.get() + 1));
-    }
-
-    /// Record one call to `DesiredStateWrite::remove_paths`
-    /// -- distinct from [`snapshot`]'s tuple since it's mutation-side (not
-    /// read-side) instrumentation: a multi-glob `rm` must apply the merged
-    /// claimed-set deletion exactly once, never once per glob argument.
-    pub fn record_remove_paths_call() {
-        REMOVE_PATHS_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    /// Total `DesiredStateWrite::remove_paths` calls on this thread so
-    /// far; see [`record_remove_paths_call`].
-    ///
-    pub fn remove_paths_calls() -> usize {
-        REMOVE_PATHS_CALLS.with(Cell::get)
-    }
-
-    /// Record one touched-shard-scoped `shard_identities_query`
-    /// call (`shard_ids: Some(..)`) -- distinct from
-    /// [`record_full_shard_identities_call`] so a sparse mutation test can
-    /// prove it only ever performs the scoped variant, never the
-    /// whole-catalog one.
-    pub fn record_scoped_shard_identities_call() {
-        SCOPED_SHARD_IDENTITIES_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    /// Record one whole-catalog `shard_identities_query`
-    /// call (`shard_ids: None`); see [`record_scoped_shard_identities_call`].
-    pub fn record_full_shard_identities_call() {
-        FULL_SHARD_IDENTITIES_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    /// `(scoped shard_identities calls, whole-catalog shard_identities
-    /// calls)` on this thread so far.
-    pub fn shard_identities_call_counts() -> (usize, usize) {
-        (
-            SCOPED_SHARD_IDENTITIES_CALLS.with(Cell::get),
-            FULL_SHARD_IDENTITIES_CALLS.with(Cell::get),
-        )
-    }
-
-    /// Per-thread counts of SQL statements, desired row walks, non-flat
-    /// shard queries, candidate rows and indexed rows examined for directory
-    /// conflicts. Tests compare snapshots across one operation.
-    pub fn snapshot() -> (usize, usize, usize, usize, usize) {
-        (
-            SQL_STATEMENTS_PREPARED.with(Cell::get),
-            DESIRED_ROWS_CALLS.with(Cell::get),
-            DESIRED_SHARD_CALLS.with(Cell::get),
-            CANDIDATE_ROWS_VISITED.with(Cell::get),
-            EXISTING_ROWS_VISITED.with(Cell::get),
-        )
     }
 }
 
@@ -1374,7 +1174,7 @@ mod tests {
         let before = test_support::snapshot();
         run();
         let after = test_support::snapshot();
-        after.3 - before.3
+        after.candidate_rows - before.candidate_rows
     }
 
     /// The paths a walk visits when it skips below each of `skipped` on
@@ -1479,7 +1279,7 @@ mod tests {
         assert!(steps < 1000, "{steps} steps for two live paths");
         assert_eq!(stmt.get_status(rusqlite::StatementStatus::Sort), 0);
         assert!(
-            after.3 - before.3 < 100,
+            after.candidate_rows - before.candidate_rows < 100,
             "the walk must seek past both large trees, not read and filter them"
         );
         let mut explain = store
@@ -1765,18 +1565,26 @@ mod tests {
         store.upsert_many(&[entry("data", 1)]).unwrap();
         let selected = selection(Some("data"), &[], &[]);
         let mut paths = Vec::new();
-        store
-            .visit_dirty_pages(
-                &selected,
-                std::num::NonZeroUsize::MIN,
-                |rows| -> Result<()> {
-                    assert_eq!(rows.len(), 1);
-                    paths.push(rows.into_iter().next().unwrap().path);
-                    Ok(())
-                },
-            )
+        let mut rows = store.dirty_checkout_rows(&selected).unwrap();
+        for _ in 0..3 {
+            rows.read(std::num::NonZeroUsize::MIN, |row| {
+                paths.push(row.path().clone());
+            })
             .unwrap();
+        }
         assert_eq!(paths, ["data", "data/a", "data/b"].map(gp));
+    }
+
+    #[test]
+    fn a_malformed_dirty_id_names_its_path() {
+        let (tmp, mut store) = store_with(&["bad.bin"]);
+        store.upsert_many(&[entry("bad.bin", 2)]).unwrap();
+        let db_path = Repo::at(tmp.path().to_path_buf()).materialized_db_path();
+        test_support::replace_raw_materialized_oid(&db_path, "bad.bin", &[0; 31]);
+        assert!(matches!(
+            store.dirty_rows(&Selection::root()),
+            Err(StateStoreError::InvalidRow { detail }) if detail.contains("bad.bin")
+        ));
     }
 
     #[test]
@@ -1804,17 +1612,14 @@ mod tests {
         let expected = ["data/a", "data/a/n", "data/b/1", "data/b/2"].map(gp);
         let visited = candidate_rows_visited_delta(|| {
             let mut dirty = Vec::new();
-            store
-                .visit_dirty_pages(
-                    &selected,
-                    std::num::NonZeroUsize::new(2).unwrap(),
-                    |rows| -> Result<()> {
-                        assert_eq!(rows.len(), 2);
-                        dirty.extend(rows.into_iter().map(|row| row.path));
-                        Ok(())
-                    },
-                )
+            let mut rows = store.dirty_checkout_rows(&selected).unwrap();
+            for read in [2, 4, 4] {
+                rows.read(std::num::NonZeroUsize::new(2).unwrap(), |row| {
+                    dirty.push(row.path().clone());
+                })
                 .unwrap();
+                assert_eq!(dirty.len(), read);
+            }
             assert_eq!(dirty, expected);
             let mut prior = Vec::new();
             store
@@ -1967,8 +1772,9 @@ mod tests {
 
     #[test]
     fn union_plan_coalesces_nested_ranges_and_drops_covered_exacts() {
+        let data = gp("data");
         let span = span_from_bounds([
-            CandidateBound::scope("data"),
+            CandidateBound::Scope(&data),
             CandidateBound::prefix("data/models/model-"),
             CandidateBound::prefix("assets/"),
             CandidateBound::exact("README.bin"),
@@ -2024,8 +1830,9 @@ mod tests {
             "data/models/model-a.onnx",
             "other/z.bin",
         ]);
+        let data = gp("data");
         let query = DesiredQuery::from_candidate_bounds([
-            CandidateBound::scope("data"),
+            CandidateBound::Scope(&data),
             CandidateBound::prefix("data/models/model-"),
             CandidateBound::prefix("assets/"),
             CandidateBound::exact("README.bin"),
@@ -2110,7 +1917,7 @@ mod tests {
         ]);
         let before = test_support::snapshot();
         assert_eq!(paths(store.desired_rows(query).unwrap()), keys);
-        assert_eq!(test_support::snapshot().0 - before.0, 4);
+        assert_eq!(test_support::snapshot().statements - before.statements, 4);
     }
 
     #[test]
@@ -2125,8 +1932,8 @@ mod tests {
         let before = test_support::snapshot();
         assert!(store.desired_any(query).unwrap());
         let after = test_support::snapshot();
-        assert_eq!(after.0 - before.0, 2);
-        assert_eq!(after.3 - before.3, 1);
+        assert_eq!(after.statements - before.statements, 2);
+        assert_eq!(after.candidate_rows - before.candidate_rows, 1);
     }
 
     /// `desired_any()` over a union plan with many disjoint, *all
@@ -2157,12 +1964,12 @@ mod tests {
         assert!(store.desired_any(query).unwrap());
         let after = test_support::snapshot();
         assert_eq!(
-            after.0 - before.0,
+            after.statements - before.statements,
             1,
             "desired_any must open exactly one statement (the first range's), not one per range"
         );
         assert_eq!(
-            after.3 - before.3,
+            after.candidate_rows - before.candidate_rows,
             1,
             "desired_any must decode exactly the one row it reports, not every range's rows"
         );
@@ -2187,18 +1994,18 @@ mod tests {
             panic!("expected a union plan");
         };
         assert_eq!(plan.ranges.len(), range_count, "ranges must stay disjoint");
-        assert_eq!(plan.exact, vec![gp("aaa.bin")]);
+        assert_eq!(plan.exact, ["aaa.bin"]);
 
         let before = test_support::snapshot();
         assert!(store.desired_any(query).unwrap());
         let after = test_support::snapshot();
         assert_eq!(
-            after.0 - before.0,
+            after.statements - before.statements,
             1,
             "desired_any must open exactly one statement (the exact chunk's), not any range's"
         );
         assert_eq!(
-            after.3 - before.3,
+            after.candidate_rows - before.candidate_rows,
             1,
             "desired_any must decode exactly the one row it reports, no range row"
         );
@@ -2234,12 +2041,12 @@ mod tests {
         assert!(store.desired_any(query).unwrap());
         let after = test_support::snapshot();
         assert_eq!(
-            after.0 - before.0,
+            after.statements - before.statements,
             1,
             "desired_any must open exactly one statement (the range's), not any exact chunk"
         );
         assert_eq!(
-            after.3 - before.3,
+            after.candidate_rows - before.candidate_rows,
             1,
             "desired_any must decode exactly the one row it reports, no exact-chunk row"
         );
@@ -2687,7 +2494,7 @@ mod tests {
     }
 
     #[test]
-    fn touched_shards_and_streaming_queries_report_the_same_invalid_path() {
+    fn shard_and_streaming_queries_report_the_same_invalid_path() {
         let levels = LockShardLevels::new(1).unwrap();
         let (_tmp, store) = store_sharded_with(&["a.bin"], levels);
         let id = LockShardId::for_path(&gp("a.bin"), levels);
@@ -2700,11 +2507,7 @@ mod tests {
             .visit_desired_shard(id, |_| panic!("invalid path escaped"))
             .unwrap_err();
         assert_eq!(streamed.to_string(), single.to_string());
-        let touched = store
-            .desired_rows_by_shard_ids(&std::collections::BTreeSet::from([id]))
-            .unwrap_err();
         assert!(matches!(streamed, StateStoreError::InvalidRow { .. }));
-        assert_eq!(streamed.to_string(), touched.to_string());
     }
 
     #[test]
@@ -2752,9 +2555,7 @@ mod tests {
             .unwrap();
         let id = LockShardId::for_path(&gp("live"), levels);
         let mut stmt = store.conn.prepare(NONFLAT_SHARD_SQL).unwrap();
-        let first: String = stmt
-            .query_row([id.to_canonical_string()], |row| row.get(0))
-            .unwrap();
+        let first: String = stmt.query_row([id.to_string()], |row| row.get(0)).unwrap();
         assert_eq!(first, "live");
         assert_eq!(stmt.get_status(Sort), 0);
         assert!(stmt.get_status(VmStep) < 1000);

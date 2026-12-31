@@ -31,7 +31,6 @@ pub enum GitDiscoveryErrorKind {
 #[derive(Debug)]
 pub struct GitDiscoveryError {
     kind: GitDiscoveryErrorKind,
-    root: PathBuf,
     operation: String,
     source: BoxedSource,
 }
@@ -42,25 +41,13 @@ impl GitDiscoveryError {
         &self.kind
     }
 
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    #[must_use]
-    pub fn operation(&self) -> &str {
-        &self.operation
-    }
-
     fn new(
         kind: GitDiscoveryErrorKind,
-        root: &Path,
         operation: impl Into<String>,
         source: impl std::error::Error + Send + Sync + 'static,
     ) -> Self {
         Self {
             kind,
-            root: root.to_path_buf(),
             operation: operation.into(),
             source: Box::new(source),
         }
@@ -88,6 +75,9 @@ impl std::error::Error for GitDiscoveryError {
 pub enum AddExclusionReason {
     GatIgnore,
     GitTracked,
+    /// The backup of an interrupted move, which may hold the only copy of
+    /// a file.
+    MoveBackup,
 }
 
 /// Counts describe observed entries only; pruned directory contents are unknown.
@@ -127,7 +117,7 @@ impl AddExclusion {
 /// `.gitignore` block is among them.
 pub struct GitDiscovery {
     root: PathBuf,
-    index: gix::worktree::Index,
+    index: gix::index::File,
     // Only ignoreCase repositories need a second lookup. Build it on the
     // first exact miss and share it across all selectors.
     folded: Option<OnceLock<HashTable<usize>>>,
@@ -146,6 +136,32 @@ fn folded_hash(path: &[u8]) -> u64 {
         hasher.write(folded);
     }
     hasher.finish()
+}
+
+/// Replace each directory that a sparse index collapses into one entry with
+/// the files of its tree. Git tracks them even when they are not checked out.
+fn expand_sparse_directories(
+    repo: &gix::Repository,
+    mut index: gix::index::File,
+) -> gix::Result<gix::index::File> {
+    let directories: Vec<_> = index
+        .entries()
+        .iter()
+        .filter(|entry| entry.mode.is_sparse())
+        .map(|entry| (entry.path(&index).to_owned(), entry.id))
+        .collect();
+    index.remove_entries(|_, _, entry| entry.mode.is_sparse());
+    for (mut path, tree) in directories {
+        let base = path.len();
+        let files = repo.index_from_tree(&tree)?;
+        for file in files.entries() {
+            path.truncate(base);
+            path.extend_from_slice(file.path(&files));
+            index.dangerously_push_entry(file.stat, file.id, file.flags, file.mode, path.as_ref());
+        }
+    }
+    index.sort_entries();
+    Ok(index)
 }
 
 impl std::fmt::Debug for GitDiscovery {
@@ -167,7 +183,6 @@ impl GitDiscovery {
         let repo = gix::open(root).map_err(|source| {
             GitDiscoveryError::new(
                 GitDiscoveryErrorKind::OpenRepository,
-                root,
                 "opening git repository",
                 source,
             )
@@ -175,7 +190,6 @@ impl GitDiscovery {
         let index = repo.index_or_empty().map_err(|source| {
             GitDiscoveryError::new(
                 GitDiscoveryErrorKind::ReadIndex,
-                root,
                 "opening git index",
                 source,
             )
@@ -186,12 +200,24 @@ impl GitDiscovery {
             .map_err(|source| {
                 GitDiscoveryError::new(
                     GitDiscoveryErrorKind::OpenRepository,
-                    root,
                     "reading core.ignoreCase",
                     source,
                 )
             })?
             .unwrap_or(false);
+        let index = if index.is_sparse() {
+            expand_sparse_directories(&repo, index.into_owned_or_cloned()).map_err(|source| {
+                GitDiscoveryError::new(
+                    GitDiscoveryErrorKind::ReadIndex,
+                    "expanding sparse index directories",
+                    source,
+                )
+            })?
+        } else {
+            // Without the repository's own handle, no copy is needed.
+            drop(repo);
+            index.into_owned_or_cloned()
+        };
         Ok(Self {
             root: root.to_path_buf(),
             index,
@@ -240,7 +266,6 @@ impl GitDiscovery {
             ) => Ok(false),
             Err(source) => Err(GitDiscoveryError::new(
                 GitDiscoveryErrorKind::Walk,
-                &self.root,
                 "inspecting discovery directory",
                 source,
             )),
@@ -254,8 +279,9 @@ impl GitDiscovery {
     /// Each entry that is excluded although the selector reaches it is
     /// recorded in `exclusions`. No excluded directory is entered, nor one
     /// the selector cannot match below.
-    /// Gat's and Git's own files, symbolic links and nested repositories
-    /// are passed over in silence. They are never candidates.
+    /// Gat's and Git's own files, including what an interrupted publication
+    /// left staged, symbolic links and nested repositories are passed over
+    /// in silence. They are never candidates.
     ///
     /// # Errors
     ///
@@ -312,6 +338,20 @@ fn set_child(path: &mut Vec<u8>, parent_len: usize, name: &OsStr) {
     path.extend_from_slice(name.as_encoded_bytes());
 }
 
+fn representable(path: &BStr) -> Result<GatPath, GitDiscoveryError> {
+    let display = || path.to_str_lossy().into_owned();
+    path.to_str()
+        .map_err(|_| LexicalPathError::NonUtf8 { display: display() })
+        .and_then(GatPath::parse_canonical)
+        .map_err(|source| {
+            GitDiscoveryError::new(
+                GitDiscoveryErrorKind::InvalidPath { path: display() },
+                "validating discovered path",
+                source,
+            )
+        })
+}
+
 impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F> {
     fn directory(&mut self, full: &Path, path: &mut Vec<u8>) -> Result<(), E> {
         let parent_len = path.len();
@@ -326,7 +366,7 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
             if directory {
                 self.directory(&full.join(name), path)?;
             } else {
-                let file = self.representable(path.as_bstr())?;
+                let file = representable(path.as_bstr())?;
                 (self.visit)(file)?;
             }
         }
@@ -345,7 +385,6 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
         let failed = |source: std::io::Error| {
             GitDiscoveryError::new(
                 GitDiscoveryErrorKind::Walk,
-                root,
                 format!(
                     "walking directory {}",
                     full.strip_prefix(root).unwrap_or(full).display()
@@ -392,10 +431,22 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
             if parent_len == 0 && crate::worktree::is_infrastructure_path(&text) {
                 continue;
             }
+            if name.to_str().is_some_and(crate::worktree::is_staged_name) {
+                continue;
+            }
             if !self.reaches(&text, directory) || self.cache.owns_entry(full, &name) {
                 continue;
             }
-            if let Some(reason) = self.exclusion(path, &text, directory) {
+            let backup = directory
+                && name
+                    .to_str()
+                    .is_some_and(crate::worktree::is_move_backup_name);
+            let reason = if backup {
+                Some(AddExclusionReason::MoveBackup)
+            } else {
+                self.exclusion(path, &text, directory)
+            };
+            if let Some(reason) = reason {
                 AddExclusion::record(&mut excluded, reason, directory);
             } else {
                 entries.push((name, directory));
@@ -427,21 +478,6 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
         } else {
             None
         }
-    }
-
-    fn representable(&self, path: &BStr) -> Result<GatPath, GitDiscoveryError> {
-        let display = || path.to_str_lossy().into_owned();
-        path.to_str()
-            .map_err(|_| LexicalPathError::NonUtf8 { display: display() })
-            .and_then(GatPath::parse_canonical)
-            .map_err(|source| {
-                GitDiscoveryError::new(
-                    GitDiscoveryErrorKind::InvalidPath { path: display() },
-                    &self.discovery.root,
-                    "validating discovered path",
-                    source,
-                )
-            })
     }
 }
 
@@ -513,6 +549,33 @@ mod tests {
             files,
             directories,
         }
+    }
+
+    #[test]
+    fn files_below_a_collapsed_sparse_index_directory_stay_tracked() {
+        let (temp, layout) = worktree(&["kept/a", "dropped/b", "dropped/deep/c", "root"]);
+        let git = |args: &[&str]| test_support_git::run_git(temp.path(), args);
+        test_support_git::commit_all(temp.path(), "initial");
+        git(&["sparse-checkout", "set", "--cone", "--sparse-index", "kept"]);
+        let index = gix::open(temp.path()).unwrap().open_index().unwrap();
+        assert!(index.entries().iter().any(|entry| entry.mode.is_sparse()));
+
+        std::fs::create_dir_all(temp.path().join("dropped/deep")).unwrap();
+        for path in ["dropped/b", "dropped/deep/c", "dropped/new"] {
+            std::fs::write(temp.path().join(path), "restored").unwrap();
+        }
+        for ignore_case in ["false", "true"] {
+            git(&["config", "core.ignoreCase", ignore_case]);
+            let (files, _) = discover(&layout, None, true);
+            assert_eq!(files, ["dropped/new"]);
+        }
+        let tracks = |path| {
+            GitDiscovery::open(&layout)
+                .unwrap()
+                .is_tracked(&GatPath::parse_canonical(path).unwrap())
+        };
+        assert!(tracks("Dropped/Deep/C") && tracks("root") && tracks("kept/a"));
+        assert!(!tracks("dropped") && !tracks("dropped/deep"));
     }
 
     #[test]
@@ -591,6 +654,28 @@ mod tests {
                 "e.bin",
                 "node_modules/pkg/index.js"
             ]
+        );
+    }
+
+    #[test]
+    fn discovery_passes_over_what_an_interrupted_publication_or_move_left() {
+        let (_temp, layout) = worktree(&[
+            ".gat-materialize-Ab12Cd",
+            "data/.gat-materialize-Ab12Cd",
+            "data/.gat-move-Ab12Cd/destination",
+            "data/.gatekeeper",
+            "data/a.bin",
+        ]);
+        let (files, excluded) = discover(&layout, None, false);
+        assert_eq!(files, ["data/.gatekeeper", "data/a.bin"]);
+        // A move backup can hold the only copy of a file, so it is reported.
+        assert_eq!(
+            excluded,
+            [AddExclusion {
+                reason: AddExclusionReason::MoveBackup,
+                files: 0,
+                directories: 1,
+            }]
         );
     }
 

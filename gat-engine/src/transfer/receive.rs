@@ -114,28 +114,21 @@ pub(super) type Received = (usize, Result<CachePublication, WorkerError>);
 
 /// After cancellation, removes every queued receive without starting it and
 /// returns their input indices, which the caller fails as cancelled.
-/// Otherwise starts every queued receive below `frontier` that transfer
-/// admission allows, receiving object `oid(index)` into the cache while
-/// holding its lease, and returns no indices.
-pub(super) fn start_receives(
+/// Otherwise starts every queued receive that transfer admission allows,
+/// receiving object `oid(index)` into the cache while holding its lease, and
+/// returns no indices.
+pub(super) fn start_receives<C: From<Received> + Send + 'static>(
     queue: &mut TransferQueue<RemoteClient>,
     executor: &RemoteExecutor,
-    frontier: usize,
     cache_writer: &CacheWriter,
     oid: impl Fn(usize) -> Oid,
-    spawned: &mut Spawned<Received>,
+    spawned: &mut Spawned<C>,
 ) -> Vec<usize> {
     if executor.is_cancelled() {
-        return queue
-            .cancel(executor)
-            .into_iter()
-            .map(|(index, _)| index)
-            .collect();
+        return queue.cancel();
     }
     queue.admit(
-        executor,
-        frontier,
-        |_, client| client.download_buffer_bytes(),
+        RemoteClient::download_buffer_bytes,
         |index, client, lease| {
             let oid = oid(index);
             let cache_writer = cache_writer.clone();
@@ -145,7 +138,7 @@ pub(super) fn start_receives(
                     let _lease = lease;
                     receive(&executor, client, cache_writer, oid).await
                 };
-                (index, result)
+                C::from((index, result))
             });
         },
     );

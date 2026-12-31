@@ -1,13 +1,9 @@
+mod common;
+
+use common::repository;
 use gat_command::SyncRequest;
 use gat_core::progress::NoopProgress;
 use gat_core::selection::Selection;
-use gat_engine::Repository;
-
-fn repository() -> (tempfile::TempDir, Repository) {
-    let tmp = test_support_git::empty_git_repo();
-    let repo = gat_engine::test_support::repository(tmp.path());
-    (tmp, repo)
-}
 
 #[test]
 fn dry_run_stays_desired_free_and_does_not_create_state() {

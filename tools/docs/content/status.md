@@ -11,6 +11,10 @@ to check working files against `gat.lock`, and {{command:add}} to record
 edits. Cache presence does not verify cached bytes.
 </Note>
 
+Status changes nothing, so it also works in a read-only repository. If a mount
+change was interrupted, status stops and asks you to run `gat mount list`, which
+finishes that change.
+
 For paths marked `uncached`, run {{command:fetch}} with the same selection options.
 Use `gat status -o` to see every row and full object IDs.
 

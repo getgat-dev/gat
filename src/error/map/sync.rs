@@ -11,7 +11,8 @@ use super::super::{Diagnostic, ErrorCode, Failure};
 use super::config::configuration_diagnostic;
 use super::repository::repository_access_diagnostic;
 use super::{
-    CACHE_UNAVAILABLE_SUMMARY, cancelled, config_load_summary, filesystem_code, state_diagnostic,
+    CACHE_UNAVAILABLE_SUMMARY, cache_in_use_diagnostic, cancelled, config_load_summary,
+    filesystem_code, state_diagnostic,
 };
 use crate::presentation::UserLine;
 
@@ -29,7 +30,7 @@ impl From<SyncError> for Failure {
                 UserLine::authored(" again to retry."),
             ]));
         }
-        Self::with_source(diagnostic, err)
+        Self::new(diagnostic)
     }
 }
 
@@ -64,9 +65,8 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
                 WorktreePathFailureKind::Filesystem(kind) => {
                     Diagnostic::new(filesystem_code(*kind), "Could not access this path")
                 }
-                WorktreePathFailureKind::Internal => super::super::internal_diagnostic(),
             };
-            with_optional_path(diagnostic, path.as_deref())
+            diagnostic.with_subject(UserLine::path_text(path))
         }
         SyncErrorKind::FileState(kind) => match kind {
             FileStateFailureKind::UnsupportedFileType => Diagnostic::new(
@@ -86,10 +86,6 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
             path.as_deref(),
         ),
         SyncErrorKind::GitIgnore(kind) => classify_gitignore(kind),
-        SyncErrorKind::Prune(kind) => Diagnostic::new(
-            filesystem_code(*kind),
-            "Could not remove an empty directory",
-        ),
         SyncErrorKind::MutationAuthority(kind) => classify_mutation_authority(kind),
     }
 }
@@ -103,23 +99,15 @@ fn with_optional_path(diagnostic: Diagnostic, path: Option<&str>) -> Diagnostic 
 
 fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
     let summary = match kind {
+        CacheFailureKind::InUse => return cache_in_use_diagnostic(),
         CacheFailureKind::PermissionDenied
         | CacheFailureKind::StorageExhausted
         | CacheFailureKind::Unavailable => CACHE_UNAVAILABLE_SUMMARY,
         CacheFailureKind::ObjectMissing => "Could not read a cached object",
-        CacheFailureKind::StateUnavailable => "Could not read or write Gat's local cache metadata",
-        CacheFailureKind::StateIncompatible => {
-            "Gat's local cache uses an unsupported format version"
-        }
-        CacheFailureKind::StateCorrupt => "Gat's local cache metadata is corrupt",
         CacheFailureKind::Materialization(_) => "Could not materialize a cached object",
     };
     let diagnostic = Diagnostic::new(cache_code(kind), summary);
     match kind {
-        CacheFailureKind::StateCorrupt => diagnostic.with_hint(UserLine::run_hint(
-            "gat system repair cache",
-            " to rebuild it.",
-        )),
         CacheFailureKind::Materialization(modes) => diagnostic.with_hint(UserLine::compose([
             UserLine::authored("Every configured cache.materialization_strategy mode failed ("),
             UserLine::join(
@@ -135,10 +123,9 @@ fn classify_cache(kind: &CacheFailureKind) -> Diagnostic {
         CacheFailureKind::StorageExhausted => diagnostic.with_hint(
             super::problem::cache_write_hint(gat_engine::FilesystemFailureKind::StorageExhausted),
         ),
-        CacheFailureKind::PermissionDenied
+        CacheFailureKind::InUse
+        | CacheFailureKind::PermissionDenied
         | CacheFailureKind::ObjectMissing
-        | CacheFailureKind::StateUnavailable
-        | CacheFailureKind::StateIncompatible
         | CacheFailureKind::Unavailable => diagnostic,
     }
 }
@@ -147,13 +134,10 @@ const fn cache_code(kind: &CacheFailureKind) -> ErrorCode {
     match kind {
         CacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
         CacheFailureKind::ObjectMissing => ErrorCode::ObjectMissing,
-        CacheFailureKind::StateUnavailable => ErrorCode::StateUnavailable,
-        CacheFailureKind::StateIncompatible => ErrorCode::StateIncompatible,
-        CacheFailureKind::StateCorrupt => ErrorCode::StateCorrupt,
         CacheFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
-        CacheFailureKind::Unavailable | CacheFailureKind::Materialization(_) => {
-            ErrorCode::CacheUnavailable
-        }
+        CacheFailureKind::InUse
+        | CacheFailureKind::Unavailable
+        | CacheFailureKind::Materialization(_) => ErrorCode::CacheUnavailable,
     }
 }
 
@@ -197,10 +181,6 @@ fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnosti
         MutationAuthorityFailureKind::Configuration(scope, kind) => {
             configuration_diagnostic(kind, config_load_summary(*scope))
         }
-        MutationAuthorityFailureKind::InvalidArgument => Diagnostic::new(
-            ErrorCode::InvalidConfig,
-            "Repository configuration is invalid",
-        ),
         MutationAuthorityFailureKind::Conflict => {
             super::desired_revision::desired_state_changed_diagnostic()
         }
@@ -209,7 +189,6 @@ fn classify_mutation_authority(kind: &MutationAuthorityFailureKind) -> Diagnosti
 
 #[cfg(test)]
 mod tests {
-    use std::error::Error;
     use std::path::PathBuf;
 
     use gat_io::AtomicError;
@@ -219,7 +198,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lock_diagnostic_hides_physical_path_and_retains_sync_error() {
+    fn lock_diagnostic_hides_physical_path() {
         let marker = "private-lock-path-marker";
         let error = SyncError::from(LockError::Atomic(AtomicError::LockTimedOut {
             path: PathBuf::from(marker),
@@ -230,16 +209,22 @@ mod tests {
         assert_eq!(diagnostic.code(), ErrorCode::RepositoryLocked);
         assert_eq!(diagnostic.subject(), None);
         assert!(!diagnostic.summary().contains(marker));
-        assert!(
-            failure
-                .technical_source()
-                .and_then(|source| source.downcast_ref::<SyncError>())
-                .is_some()
-        );
     }
 
     #[test]
-    fn state_diagnostic_hides_raw_persisted_text_and_retains_sync_error() {
+    fn a_cache_in_use_names_the_contention_without_its_path() {
+        let error = SyncError::from(gat_io::CacheError::InUse {
+            path: PathBuf::from("private-cache-path-marker"),
+        });
+        let failure: Failure = error.into();
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.code(), ErrorCode::CacheUnavailable);
+        assert!(diagnostic.summary().contains("Another Gat process"));
+        assert!(!format!("{diagnostic:?}").contains("marker"));
+    }
+
+    #[test]
+    fn state_diagnostic_hides_raw_persisted_text() {
         let marker = "private-state-detail-marker";
         let error = SyncError::from(StateStoreError::InvalidRow {
             detail: marker.to_string(),
@@ -250,23 +235,14 @@ mod tests {
         assert_eq!(diagnostic.code(), ErrorCode::StateCorrupt);
         assert!(!diagnostic.summary().contains(marker));
         assert!(!diagnostic.detail().unwrap_or_default().contains(marker));
-        let source = failure
-            .technical_source()
-            .and_then(|source| source.downcast_ref::<SyncError>())
-            .expect("the complete sync error should be retained");
-        assert!(
-            source
-                .source()
-                .unwrap()
-                .downcast_ref::<StateStoreError>()
-                .is_some()
-        );
     }
 
     #[test]
-    fn internal_failure_keeps_partial_state_flush_context() {
-        let primary: gat_engine::SyncError = gat_io::WorktreePathError::Internal {
-            detail: "SENTINEL_PRIMARY".into(),
+    fn a_primary_failure_keeps_partial_state_flush_context() {
+        let primary: gat_engine::SyncError = gat_io::WorktreePathError::Io {
+            operation: "SENTINEL_OPERATION",
+            path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
+            source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SENTINEL_PRIMARY"),
         }
         .into();
         let flush: gat_engine::SyncError = gat_io::StateStoreError::InvalidRow {
@@ -274,7 +250,7 @@ mod tests {
         }
         .into();
         let failure: Failure = gat_engine::test_support::sync_flush_failure(primary, flush).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Internal);
+        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
         assert!(
             failure
                 .diagnostic()
@@ -289,28 +265,27 @@ mod tests {
     fn path_io_and_configuration_causes_survive_reconciliation() {
         let failure: Failure = gat_engine::SyncError::from(gat_io::WorktreePathError::Io {
             operation: "SENTINEL_OPERATION",
-            path: "SENTINEL_PATH".into(),
+            path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
             source: std::io::Error::new(std::io::ErrorKind::PermissionDenied, "SENTINEL_SOURCE"),
         })
         .into();
         assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+        assert_eq!(failure.diagnostic().subject(), Some("data/a.bin"));
 
         let failure: Failure =
-            gat_engine::SyncError::from(gat_engine::DesiredRevisionError::Repository(
-                gat_engine::RepoError::Config(Box::new(gat_engine::RepositoryError::ConfigLoad {
-                    scope: gat_core::config::ConfigScope::Project,
-                    source: gat_io::ConfigError::Invalid {
-                        path: "repo/gat.yaml".into(),
-                        problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
-                            found: 99,
-                            expected: 1,
-                        },
-                        location: None,
-                        source: None,
+            gat_engine::SyncError::from(gat_engine::RepositoryError::ConfigLoad {
+                scope: gat_core::config::ConfigScope::Project,
+                source: gat_io::ConfigError::Invalid {
+                    path: "repo/gat.yaml".into(),
+                    problem: gat_core::config::ConfigDocumentProblem::UnsupportedVersion {
+                        found: 99,
+                        expected: 1,
                     },
-                })),
-            ))
+                    location: None,
+                    source: None,
+                },
+            })
             .into();
         assert_eq!(
             failure.diagnostic().code(),

@@ -1,17 +1,8 @@
-//! Root-owned lifecycle registry and runtime observation: the concrete
-//! product registry ([`REGISTRY`]) describing which real CLI commands
-//! and config keys/values are non-[`Status::Stable`] today, the
-//! registry-aware [`LifecycleObserve::observe`] call sites use to turn a
-//! [`Surface`] into a recorded [`Notice`], and the
-//! warning projection (`DocTarget`/`DocWarning`/`DocPage`/`command_page`/
-//! `config_key`) used by lifecycle consumers.
-//!
-//! The neutral lifecycle vocabulary this module builds on --
-//! [`Status`], [`Surface`], [`FeatureSpec`], [`NoticeKind`], [`Notice`],
-//! [`notice_for`], and the deduplicating
-//! [`Lifecycle`] sink itself -- lives in [`gat_core::lifecycle`] and is
-//! re-exported here unchanged, since none of it references a concrete
-//! command name, config key, or Clap/documentation concern.
+//! Lifecycle policy: the registry ([`REGISTRY`]) of real CLI commands and
+//! config keys/values that are not [`Status::Stable`], the invocation-scoped
+//! sink ([`Lifecycle`]) that turns each observed [`Surface`] into at most one
+//! [`Notice`], and the warning projection (`DocTarget`/`DocWarning`/`DocPage`/
+//! `command_page`/`config_key`) used by lifecycle consumers.
 //!
 //! This module does not construct [`crate::presentation::UserLine`]
 //! values or perform terminal rendering. `output::notices` owns the
@@ -22,18 +13,109 @@
 //! (see that module's `notice_line`).
 //! It also never parses, persists, or gates anything, and
 //! [`REGISTRY`]/[`FeatureSpec`] never decide *when* a surface was
-//! actually used -- only [`LifecycleObserve::observe`]'s call sites (CLI
+//! actually used -- only [`Lifecycle::observe`]'s call sites (CLI
 //! dispatch, config decode/read/write, or actual consumption of a
 //! persisted value) decide that.
 
 use crate::output::notices::lifecycle_reason;
-pub use gat_core::lifecycle::{
-    FeatureSpec, Lifecycle, Notice, NoticeKind, Status, Surface, notice_for,
-};
+pub use gat_core::lifecycle::Surface;
+use std::cell::RefCell;
+use std::collections::HashSet;
 
-/// Lifecycle wording that must not appear in command descriptions.
-/// Lifecycle status is rendered from [`REGISTRY`] as runtime notices.
-pub const EXPERIMENTAL_COMMAND_HELP_PREFIX: &str = "Experimental: ";
+/// One of the three lifecycle states a product surface can be in. Keep
+/// the vocabulary to exactly these three words everywhere (no Alpha/Beta/
+/// Preview aliases). Actual feature removal is
+/// represented by deleting the surface's implementation and its
+/// registry entry entirely, never by a lifecycle status -- this
+/// contract has no "removed" state to keep in sync with anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Status {
+    /// Normal supported behavior; the default for anything not
+    /// explicitly marked otherwise.
+    Stable,
+    /// Available for use, but its interface or behavior may change or be
+    /// removed between releases. Never a waiver for memory safety, data
+    /// integrity, path safety, or repository readability/migratability --
+    /// those guarantees hold regardless of lifecycle status.
+    Experimental,
+    /// Still supported, ahead of an earliest possible removal rather than a
+    /// promised exact release; [`FeatureSpec::note`] may name the
+    /// alternative.
+    Deprecated,
+}
+
+impl Status {
+    /// The exact user-facing word for this status, used identically in
+    /// CLI notices, `--help` text, and command/configuration descriptions.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Experimental => "Experimental",
+            Self::Deprecated => "Deprecated",
+        }
+    }
+}
+
+/// Descriptive lifecycle metadata for one product surface. See
+/// [`Surface`] for which kinds of surface this can describe. [`REGISTRY`] is
+/// a static table of these, keyed by [`Self::surface`].
+#[derive(Debug, Clone, Copy)]
+pub struct FeatureSpec {
+    /// Which product surface this describes, and its identity (e.g.
+    /// `Surface::Command("gc")`) -- also the key a registry is looked up
+    /// by and notices are deduplicated by, so there is no separate
+    /// string id to keep in sync with it.
+    pub surface: Surface<'static>,
+    /// User-facing name shown in notices/docs, e.g. `` "`gat gc`" ``.
+    pub subject: &'static str,
+    /// Current lifecycle status.
+    pub status: Status,
+    /// The factual sentence a deprecation notice states, e.g. "`safe` is
+    /// the stable default." for `cache.ingest_strategy=mmap`. Ignored for
+    /// other statuses.
+    pub note: Option<&'static str>,
+}
+
+/// The kind of one-shot message a [`FeatureSpec`] produces at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeKind {
+    Experimental,
+    Deprecated,
+}
+
+/// One lifecycle notice. `output::notices` renders this to
+/// stderr; this module only ever produces the typed value, never a
+/// rendered string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub kind: NoticeKind,
+    /// The originating [`FeatureSpec::surface`], reused as-is to
+    /// deduplicate notices within one invocation -- see [`Lifecycle`].
+    pub surface: Surface<'static>,
+    pub subject: &'static str,
+    pub note: Option<&'static str>,
+}
+
+/// Builds the [`Notice`] a [`FeatureSpec`] produces at runtime, or `None`
+/// for [`Status::Stable`] (nothing to notice about). Callers report a
+/// `spec` here only once they've actually observed the surface it
+/// describes (see [`Lifecycle::observe`]) -- this
+/// function itself has no opinion on when that is.
+#[must_use]
+pub const fn notice_for(spec: &FeatureSpec) -> Option<Notice> {
+    let kind = match spec.status {
+        Status::Stable => return None,
+        Status::Experimental => NoticeKind::Experimental,
+        Status::Deprecated => NoticeKind::Deprecated,
+    };
+    Some(Notice {
+        kind,
+        surface: spec.surface,
+        subject: spec.subject,
+        note: spec.note,
+    })
+}
 
 /// Builds a `const` [`FeatureSpec`], reducing the repeated `None`
 /// boilerplate for the (usually absent) `note` field to a named, optional
@@ -64,7 +146,7 @@ macro_rules! feature_spec {
 /// status is worth stating beside non-Stable siblings (the generated
 /// configuration reference badges each listed `cache.ingest_strategy` value).
 /// A Stable entry never produces a notice or a documentation warning. Both the CLI notice path
-/// ([`LifecycleObserve::observe`] call sites below) and
+/// ([`Lifecycle::observe`] call sites below) and
 /// all lifecycle consumers read this one table instead of each re-encoding
 /// which things are experimental or deprecated; adding a new
 /// lifecycle-tagged surface means adding one entry here, not touching
@@ -135,30 +217,12 @@ pub const REGISTRY: &[FeatureSpec] = &[
 
 /// Looks up the [`FeatureSpec`] whose [`FeatureSpec::surface`] equals
 /// `surface` in [`REGISTRY`] -- the one lookup primitive every typed
-/// helper below, and [`LifecycleObserve::observe`], delegate to, so
+/// helper below, and [`Lifecycle::observe`], delegate to, so
 /// adding a new [`Surface`] kind never means adding a new lookup
 /// mechanism, only a new thin wrapper (if one is convenient) around
 /// this.
 pub(crate) fn find(surface: Surface<'_>) -> Option<&'static FeatureSpec> {
     REGISTRY.iter().find(|spec| spec.surface == surface)
-}
-
-/// Every [`Surface::Command`] entry in [`REGISTRY`], for
-/// `tests/lifecycle_consistency.rs` to enumerate.
-pub fn commands() -> impl Iterator<Item = &'static FeatureSpec> {
-    REGISTRY
-        .iter()
-        .filter(|spec| matches!(spec.surface, Surface::Command(_)))
-}
-
-/// The [`Status::Experimental`] subset of [`commands`]. Distinct from
-/// `commands()` so a status-specific invariant (e.g. "must have
-/// Experimental `--help` text and produce an
-/// [`NoticeKind::Experimental`] notice") can be tested against exactly
-/// the commands it applies to, without assuming every registered command
-/// surface shares one status.
-pub fn experimental_commands() -> impl Iterator<Item = &'static FeatureSpec> {
-    commands().filter(|spec| spec.status == Status::Experimental)
 }
 
 /// Where a [`Surface`]'s warning is assigned -- a small, feature-agnostic
@@ -288,43 +352,44 @@ pub fn config_key(key: &str) -> DocPage {
     doc_page(DocTarget::SettingKey(key))
 }
 
-/// Registry-aware extension of the neutral core [`Lifecycle`] sink:
-/// looks `surface` up in [`REGISTRY`], turns it into a [`Notice`] via
-/// [`notice_for`], and [`Lifecycle::record`]s the result. This is a
-/// separate trait (rather than an inherent method) because [`Lifecycle`]
-/// itself is defined in `gat_core` and has no registry to look
-/// `surface` up in -- keeping this lookup in root is exactly what keeps
-/// the core type product-agnostic.
+/// Invocation-scoped sink of observed surfaces, holding at most one [`Notice`]
+/// per [`Surface`].
 ///
-/// One [`Lifecycle`] lives on `app::Context` for the whole process
-/// invocation (see `Context::lifecycle`); the process boundary
-/// (`main.rs`) drains and renders it via `output::notices::emit` after
-/// progress is cleared, but *before* the dispatched command's own
-/// success/error result is handled -- so a failing experimental command
-/// still surfaces its notice, without `app::run`'s signature growing a
-/// notices list alongside `Result<Outcome>`.
-pub trait LifecycleObserve {
+/// One lives on `app::Context` for the whole process invocation (see
+/// `Context::lifecycle`); the process boundary (`main.rs`) drains and renders
+/// it via `output::notices::emit` after progress is cleared, but *before* the
+/// dispatched command's own success/error result is handled -- so a failing
+/// experimental command still surfaces its notice.
+#[derive(Default)]
+pub struct Lifecycle {
+    notices: RefCell<Vec<Notice>>,
+    seen: RefCell<HashSet<Surface<'static>>>,
+}
+
+impl Lifecycle {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// Records that `surface` was actually observed at some semantic
     /// boundary -- a command was dispatched, a config key was read or
     /// written, or an already-persisted config value was consumed by
-    /// behavior. Callers state only *which* surface they observed;
-    /// looking it up in [`REGISTRY`] and deciding whether it warrants a
-    /// notice is entirely this method's job, not the call site's. A
-    /// no-op if `surface` has no registry entry, if its status is
-    /// [`Status::Stable`] (see [`notice_for`]), or if it has already
-    /// been observed once this invocation.
-    fn observe(&self, surface: Surface<'_>);
-}
+    /// behavior. Callers state only *which* surface they observed. A no-op
+    /// if `surface` has no [`REGISTRY`] entry, if its status is
+    /// [`Status::Stable`], or if it has already been observed this
+    /// invocation.
+    pub fn observe(&self, surface: Surface<'_>) {
+        if let Some(notice) = find(surface).and_then(notice_for)
+            && self.seen.borrow_mut().insert(notice.surface)
+        {
+            self.notices.borrow_mut().push(notice);
+        }
+    }
 
-impl LifecycleObserve for Lifecycle {
-    fn observe(&self, surface: Surface<'_>) {
-        let Some(spec) = find(surface) else {
-            return;
-        };
-        let Some(notice) = notice_for(spec) else {
-            return;
-        };
-        self.record(notice);
+    /// Drains every notice recorded so far, in observation order.
+    pub fn take_notices(&self) -> Vec<Notice> {
+        std::mem::take(&mut *self.notices.borrow_mut())
     }
 }
 
@@ -390,27 +455,6 @@ mod tests {
             .is_none()
         );
         assert!(find(Surface::Command("gc")).is_some());
-    }
-
-    /// The command subsets the integration tests enumerate: today every
-    /// registered command is Experimental, and nothing else is a command.
-    #[test]
-    fn command_subsets_yield_exactly_the_registered_commands() {
-        let names = |specs: Vec<&FeatureSpec>| {
-            let mut names: Vec<&str> = specs
-                .into_iter()
-                .map(|spec| match spec.surface {
-                    Surface::Command(name) => name,
-                    other => panic!("unexpected non-command surface: {other:?}"),
-                })
-                .collect();
-            names.sort_unstable();
-            names
-        };
-        let expected = ["gc", "mount", "route", "selection", "system"];
-        assert_eq!(names(commands().collect()), expected);
-        assert_eq!(names(experimental_commands().collect()), expected);
-        assert!(find(Surface::Command("status")).is_none());
     }
 
     #[test]
@@ -485,7 +529,7 @@ mod tests {
         assert!(ingest_strategy.warnings.len() >= 2);
     }
 
-    /// Root `observe` looks each surface up in the product registry: a
+    /// `observe` looks each surface up in the product registry: a
     /// registered non-Stable surface records one notice however often it is
     /// observed, while an unregistered or Stable surface records nothing.
     #[test]
@@ -505,5 +549,6 @@ mod tests {
             .map(|notice| notice.subject)
             .collect();
         assert_eq!(subjects, ["`gat gc`", "`gat mount`"]);
+        assert!(lifecycle.take_notices().is_empty());
     }
 }

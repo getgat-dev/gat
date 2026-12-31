@@ -87,6 +87,18 @@ fn add_hints(outcome: &gat_command::AddOutcome) -> Vec<UserLine> {
         let reason = match exclusion.reason {
             gat_engine::AddExclusionReason::GatIgnore => "ignored by .gatignore",
             gat_engine::AddExclusionReason::GitTracked => "tracked by Git",
+            gat_engine::AddExclusionReason::MoveBackup => {
+                hints.push(UserLine::compose([
+                    UserLine::authored("Skipped "),
+                    UserLine::counted(exclusion.directories, "backup", "backups"),
+                    UserLine::authored(" of an interrupted "),
+                    UserLine::command("gat mv"),
+                    UserLine::authored(". Before you delete "),
+                    UserLine::identifier(".gat-move-*"),
+                    UserLine::authored(", check it for the only copy of a file."),
+                ]));
+                continue;
+            }
         };
         if exclusion.files != 0 {
             hints.push(UserLine::compose([
@@ -564,6 +576,27 @@ mod tests {
             crate::output::strip_ansi(&styled),
             "✓ Add: processed 0 files\n\nhint: Skipped 1000 file matches ignored by .gatignore.\n\
              hint: Use `--force` only if you intend to include all ignored files in this selection.\n"
+        );
+    }
+
+    #[test]
+    fn a_move_backup_is_reported_as_a_possible_only_copy() {
+        let hints = add_hints(&gat_command::AddOutcome {
+            rows: Vec::new(),
+            added_count: 0,
+            exclusions: vec![gat_engine::AddExclusion {
+                reason: gat_engine::AddExclusionReason::MoveBackup,
+                files: 0,
+                directories: 1,
+            }],
+        });
+        let lines: Vec<_> = hints.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            lines,
+            [
+                "Skipped 1 backup of an interrupted `gat mv`. Before you delete .gat-move-*, \
+                 check it for the only copy of a file."
+            ]
         );
     }
 

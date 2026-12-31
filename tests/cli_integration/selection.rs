@@ -674,16 +674,10 @@ fn ls_files_withholds_records_on_a_late_invalid_row() {
     let add = gat(repo.path(), &["add", "a.bin", "z.bin"]);
     assert!(add.status.success(), "{}", stderr(&add));
 
-    // Keep the lock proof intact. The query must encounter a valid row
-    // in the warm index before it reaches the invalid path.
-    let updated = rusqlite::Connection::open(repo.path().join(".gat/state/state.sqlite3"))
-        .unwrap()
-        .execute(
-            "UPDATE state SET path = 'z/../bad' WHERE path = 'z.bin'",
-            [],
-        )
-        .unwrap();
-    assert_eq!(updated, 1);
+    // The reader meets a valid row before the invalid path.
+    let lock = repo.path().join("gat.lock");
+    let rows = std::fs::read_to_string(&lock).unwrap();
+    std::fs::write(&lock, rows.replace("\tz.bin", "\tz/../bad")).unwrap();
 
     for format in ["raw", "jsonl"] {
         let output = gat(repo.path(), &["ls-files", "--format", format]);

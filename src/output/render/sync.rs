@@ -178,7 +178,7 @@ fn render_problems(output: &mut Output<'_>, outcome: &SyncOutcome) -> Result<(),
         ListRow::with_metadata(
             ListStatus::Warning,
             UserLine::gat_path(&failure.path),
-            RowDetail::composed(prefix, problem::repair_problem(failure.error.clone()), ""),
+            RowDetail::composed(prefix, problem::repair_problem(&failure.error), ""),
         )
     });
     // The failed attempts usually account for all remaining corruption. A
@@ -436,23 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_planning_reports_only_confirmed_effects() {
-        use crate::output::sync_summary::confirmed_changes;
-
-        let mut result = report();
-        result.outcome.dry_run = true;
-        result.outcome.rematerialized = 3;
-        assert!(confirmed_changes(&result.confirmed_effects()).is_none());
-        result.fetched = 1;
-        assert_eq!(
-            confirmed_changes(&result.confirmed_effects())
-                .unwrap()
-                .as_str(),
-            "fetched 1 object"
-        );
-    }
-
-    #[test]
     fn previews_name_planned_removal_and_recreation_without_past_tense() {
         let mut result = report();
         result.outcome.removed = 1;
@@ -557,7 +540,7 @@ mod tests {
             gat_engine::ReceiveError::Cancelled,
         ));
         let cancelled = text(&result, "Sync", 100, false);
-        assert!(cancelled.contains("repair cancelled"));
+        assert!(cancelled.contains("Transfer cancelled"));
         assert!(!cancelled.contains("follow-up commands"));
         result.outcome.corrupted.clear();
         let resolved = text(&result, "Sync", 100, false);

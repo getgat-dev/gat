@@ -311,18 +311,16 @@ fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> ListRow {
 
 pub(super) fn render_fetched(
     output: &mut Output<'_>,
-    scope: gat_command::SelectionScope,
-    count: usize,
-    shallow: bool,
+    outcome: &gat_command::FetchOutcome,
 ) -> Result<(), WriteFailure> {
     ui::success_heading(
         output,
         Stream::Stderr,
         &UserLine::authored("Fetch complete"),
-        &UserLine::counted(count, "object fetched", "objects fetched").secondary(),
+        &UserLine::counted(outcome.fetched, "object fetched", "objects fetched").secondary(),
     )?;
-    render_scope_note(output, Stream::Stderr, scope)?;
-    render_shallow_caution(output, shallow)
+    render_scope_note(output, Stream::Stderr, outcome.scope)?;
+    render_shallow_caution(output, outcome.shallow)
 }
 
 pub(super) fn render_remote_status(
@@ -578,9 +576,11 @@ mod tests {
         let mut stderr = Vec::new();
         render_fetched(
             &mut Output::new(&mut Vec::new(), &mut stderr),
-            SelectionScope::Explicit,
-            3,
-            true,
+            &gat_command::FetchOutcome {
+                scope: SelectionScope::Explicit,
+                fetched: 3,
+                shallow: true,
+            },
         )
         .unwrap();
         let styled = String::from_utf8(stderr).unwrap();

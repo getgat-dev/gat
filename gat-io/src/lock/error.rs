@@ -4,8 +4,6 @@
 
 use std::path::PathBuf;
 
-use gat_core::lexical_path::LexicalPathError;
-
 /// Result of lock persistence or validation.
 pub type Result<T> = std::result::Result<T, LockError>;
 
@@ -102,18 +100,13 @@ pub enum LockError {
     /// needs no conversion per row source.
     #[error("reading the next lock row from its source failed")]
     RowSource(#[source] Box<dyn std::error::Error + Send + Sync>),
-
-    /// A malformed path was supplied to a codec operation without a
-    /// persisted row/line number of its own.
-    #[error(transparent)]
-    LexicalPath(#[from] LexicalPathError),
 }
 
 /// The pure lock-format/domain failure taxonomy, along with its
-/// [`MalformedRowReason`]/[`InvalidOidReason`] sub-reasons, lives in
+/// [`MalformedRowReason`], lives in
 /// `gat_core::lock::error` because none of it depends on a filesystem or
 /// on-disk state; it is re-exported here for the I/O layer.
-pub use gat_core::lock::{InvalidOidReason, LockDomainError, MalformedRowReason};
+pub use gat_core::lock::{LockDomainError, MalformedRowReason};
 
 /// Every distinct structural fact the crash-safe reshape/recovery
 /// machinery in `super::persistence` can fail on -- a semantic
@@ -123,11 +116,6 @@ pub use gat_core::lock::{InvalidOidReason, LockDomainError, MalformedRowReason};
 /// message.
 #[derive(Debug, thiserror::Error)]
 pub enum PersistenceError {
-    /// A reshape (or its test-only crash-simulation helper) was invoked
-    /// with no on-disk representation at all to reshape.
-    #[error("no on-disk gat.lock representation exists to reshape at `{}`", live_path.display())]
-    NothingToReshape { live_path: PathBuf },
-
     /// The freshly staged destination for a reshape doesn't have the
     /// shape (flat/sharded depth) that was targeted.
     #[error(
@@ -157,13 +145,6 @@ pub enum PersistenceError {
     )]
     StagedOidMapMismatch { staging_path: PathBuf },
 
-    /// Encoding the durable reshape transaction record to JSON failed.
-    #[error("encoding reshape transaction record failed")]
-    TxnRecordEncode {
-        #[source]
-        source: serde_json::Error,
-    },
-
     /// A durable reshape transaction record is malformed (fails to parse
     /// as JSON, or as the expected record shape).
     #[error("`{}` is a malformed reshape transaction record", record_path.display())]
@@ -172,14 +153,6 @@ pub enum PersistenceError {
         #[source]
         source: serde_json::Error,
     },
-
-    /// A durable reshape transaction record has an unrecognized phase --
-    /// refusing to guess whether the reshape it describes is complete.
-    #[error(
-        "`{}` has unrecognized reshape transaction phase {phase:?}",
-        record_path.display()
-    )]
-    TxnRecordUnrecognizedPhase { record_path: PathBuf, phase: String },
 
     /// A reshape transaction record proves a live representation existed
     /// when the transaction was prepared, but the live path is currently
@@ -207,27 +180,10 @@ pub enum PersistenceError {
         backup_path: PathBuf,
     },
 
-    /// An explicit recovery invocation named a transaction directory
-    /// whose durable record disagrees about its own transaction id --
-    /// refusing recovery.
-    #[error(
-        "`{}` does not match the transaction id {record_id:?} recorded in `{}`",
-        txn_dir.display(), record_path.display()
-    )]
-    TxnIdMismatch {
-        txn_dir: PathBuf,
-        record_path: PathBuf,
-        record_id: String,
-    },
-
-    /// A durable reshape transaction record's candidate paths (backup/
-    /// staging) point outside their expected transaction-local
-    /// locations -- refusing recovery.
-    #[error(
-        "`{}` records candidate paths outside their expected transaction-local locations",
-        record_path.display()
-    )]
-    CandidatePathsOutsideTxnDir { record_path: PathBuf },
+    /// An explicit recovery named something other than a directory directly
+    /// inside the transaction namespace.
+    #[error("{id:?} is not a reshape transaction id")]
+    InvalidTransactionId { id: String },
 
     /// An explicit recovery invocation found the live path already
     /// present and valid -- refusing to overwrite it.
@@ -262,17 +218,6 @@ pub enum PersistenceError {
     DisplacedLiveAlreadyExists { displaced_live: PathBuf },
 }
 
-/// Flattens `gat_core::lock`'s pure error into the matching variants here,
-/// so `?` works where pure codec calls and I/O mix.
-impl From<gat_core::lock::LockError> for LockError {
-    fn from(err: gat_core::lock::LockError) -> Self {
-        match err {
-            gat_core::lock::LockError::Domain(domain) => Self::Domain(domain),
-            gat_core::lock::LockError::LexicalPath(lexical) => Self::LexicalPath(lexical),
-        }
-    }
-}
-
 impl LockError {
     /// A [`LockError::Io`] for the failed filesystem `operation` on `path`.
     pub fn io(
@@ -286,42 +231,11 @@ impl LockError {
             source,
         }
     }
-
-    /// Whether this failure is a missing file, which a lock load retries
-    /// once because a concurrent reshape may have just replaced the live
-    /// representation.
-    #[must_use]
-    pub fn is_not_found_race(&self) -> bool {
-        matches!(self, Self::Io { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// [`LockError::is_not_found_race`] must recognize a missing-file
-    /// `Io` failure (the case the lock-load retry loop cares about) and
-    /// reject every other variant/kind.
-    #[test]
-    fn is_not_found_race_detects_only_a_not_found_io_failure() {
-        let not_found = LockError::io(
-            "reading",
-            PathBuf::from("gat.lock"),
-            std::io::Error::from(std::io::ErrorKind::NotFound),
-        );
-        assert!(not_found.is_not_found_race());
-
-        let permission_denied = LockError::io(
-            "reading",
-            PathBuf::from("gat.lock"),
-            std::io::Error::from(std::io::ErrorKind::PermissionDenied),
-        );
-        assert!(!permission_denied.is_not_found_race());
-
-        let empty = LockError::from(LockDomainError::Empty);
-        assert!(!empty.is_not_found_race());
-    }
 
     #[test]
     fn corrupt_shard_retains_its_typed_source_and_physical_path() {

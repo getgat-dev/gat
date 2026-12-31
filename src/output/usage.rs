@@ -2,9 +2,11 @@
 //! same color-aware streams as reports, after escaping rejected arguments.
 
 use super::{Output, Stream, WriteFailure, flow, terminal};
-use crate::presentation::UserLine;
+use crate::presentation::{UserLine, sanitize_line};
+use crate::redaction::display_url;
 use anstream::adapter::strip_str;
 use clap::error::ErrorKind;
+use std::borrow::Cow;
 use unicode_width::UnicodeWidthStr;
 
 /// On small screens even the option column can exceed the terminal width.
@@ -118,7 +120,7 @@ fn styled_words<'a>(mut text: &'a str, reset: &'a str) -> impl Iterator<Item = (
     })
 }
 
-/// Keep Clap's help, suggestions, formatting and routing. Escape the rejected
+/// Keep Clap's help, suggestions, formatting and routing. Redact and escape the rejected
 /// argument wherever Clap repeats it, including in styled trailing-argument tips.
 fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
     use clap::error::{ContextKind, ContextValue};
@@ -130,7 +132,7 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
     ] {
         match error.get(kind) {
             Some(ContextValue::String(raw)) => {
-                let std::borrow::Cow::Owned(safe) = crate::presentation::sanitize_line(raw) else {
+                let Cow::Owned(safe) = safe_argument(raw) else {
                     continue;
                 };
                 let suggestions = match error.get(ContextKind::Suggested) {
@@ -158,7 +160,7 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
                     if missing && let Some(group) = required_options(value) {
                         lines.extend(option_lines(&group, width));
                     } else {
-                        lines.push(crate::presentation::sanitize_line(value).into_owned());
+                        lines.push(safe_argument(value).into_owned());
                     }
                 }
                 error.insert(kind, ContextValue::Strings(lines));
@@ -167,6 +169,21 @@ fn usage_error(mut error: clap::Error, width: usize) -> clap::Error {
         }
     }
     error
+}
+
+/// A misplaced argument can be a remote URL with credentials. Redact it, but
+/// keep the option name of a `--flag=URL` argument.
+fn safe_argument(raw: &str) -> Cow<'_, str> {
+    if !raw.contains("://") {
+        return sanitize_line(raw);
+    }
+    let shown = match raw.split_once('=') {
+        Some((flag, url)) if flag.starts_with('-') && !flag.contains("://") => {
+            format!("{flag}={}", display_url(url))
+        }
+        _ => display_url(raw),
+    };
+    Cow::Owned(sanitize_line(&shown).into_owned())
 }
 
 /// Clap adds two spaces and resets the style for each entry. Wrap at the
@@ -347,6 +364,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn rejected_urls_never_show_credentials() {
+        const URL: &str = "s3://KEY:SENTINEL@bucket/p?token=SENTINEL";
+        let flag = format!("--url={URL}");
+        let dashes = format!("--ulr={URL}");
+        for args in [
+            &["remote", "update", "origin", URL][..],
+            &["remote", "update", "origin", &dashes],
+            &["remote", "remove", "origin", &flag],
+            &["status", "--format", URL],
+            &[URL],
+            &["remote", URL],
+            &["status", "--depth", URL],
+        ] {
+            let text = strip_ansi(&render_at(args, Stream::Stderr, 200));
+            assert!(
+                !text.contains("SENTINEL") && !text.contains("KEY"),
+                "{args:?}: {text}"
+            );
+        }
+        let text = strip_ansi(&render_at(
+            &["remote", "update", "origin", URL],
+            Stream::Stderr,
+            200,
+        ));
+        assert!(text.contains("'s3://bucket/p?token=REDACTED'"), "{text}");
     }
 
     #[test]

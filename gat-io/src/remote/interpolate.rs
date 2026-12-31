@@ -24,6 +24,10 @@ pub enum InterpolateError {
     /// secret content from elsewhere in the input.
     #[error("environment variable `{name}` is not set")]
     MissingVariable { name: crate::EnvironmentName },
+    /// A referenced environment variable has several values, under names the
+    /// platform does not distinguish.
+    #[error("environment variable `{name}` is ambiguous")]
+    AmbiguousVariable { name: crate::EnvironmentName },
     /// A referenced environment variable's value is not valid Unicode.
     #[error("environment variable is not Unicode")]
     NonUnicodeVariable { name: crate::EnvironmentName },

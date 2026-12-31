@@ -35,15 +35,10 @@ pub struct TransferLimits {
 /// Independently-tunable sync/reconciliation resource bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncLimits {
-    /// How many dirty/pending rows a bounded, re-runnable mutating
-    /// `Validation::TrustState` sync action batch processes at once.
-    /// Independent of [`Self::merge_window`] below; retuning one must never
-    /// implicitly retune the other.
-    pub dirty_window: NonZeroUsize,
     /// How many buffered desired/materialized merge rows (resolved or
     /// still cache-pending) reconciliation planning's
     /// `MergeBuffer` accumulates before draining them to the sink,
-    /// independent of [`Self::dirty_window`] and the cache verification
+    /// independent of the cache verification
     /// window owned by `gat-io`.
     pub merge_window: NonZeroUsize,
 }
@@ -53,18 +48,6 @@ pub struct SyncLimits {
 pub struct RemoteConcurrency {
     pub global: NonZeroUsize,
     pub per_remote: NonZeroUsize,
-}
-
-impl RemoteConcurrency {
-    #[cfg(any(test, feature = "test-support"))]
-    fn new(global: usize, per_remote: usize, name: &str) -> Self {
-        Self {
-            global: NonZeroUsize::new(global)
-                .unwrap_or_else(|| panic!("{name}_global must be positive")),
-            per_remote: NonZeroUsize::new(per_remote)
-                .unwrap_or_else(|| panic!("{name}_per_remote must be positive")),
-        }
-    }
 }
 
 /// Independently-tunable remote-I/O concurrency bounds by work class.
@@ -81,12 +64,6 @@ pub struct RemoteLimits {
 
 /// Execution bounds with named, nonzero fields for each resource domain.
 /// Customize fields on [`Self::default`] to retain unrelated production bounds.
-/// Raw positional construction is reserved for test fixtures.
-///
-/// ```compile_fail
-/// use gat_engine::ExecutionLimits;
-/// let _ = ExecutionLimits::with_remote_limits(0, 1, 1, ExecutionLimits::default().remote);
-/// ```
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecutionLimits {
     pub transfer: TransferLimits,
@@ -112,60 +89,29 @@ impl ExecutionLimits {
     #[cfg(any(test, feature = "test-support"))]
     pub fn for_test(
         transfer_in_flight: usize,
-        sync_dirty_window: usize,
         sync_merge_window: usize,
         remote_global: usize,
         remote_per_remote: usize,
     ) -> Self {
+        let positive = |limit, name| {
+            NonZeroUsize::new(limit).unwrap_or_else(|| panic!("{name} must be positive"))
+        };
+        let concurrency = RemoteConcurrency {
+            global: positive(remote_global, "remote_global"),
+            per_remote: positive(remote_per_remote, "remote_per_remote"),
+        };
         Self {
             transfer: TransferLimits {
-                in_flight: NonZeroUsize::new(transfer_in_flight)
-                    .expect("transfer_in_flight must be positive"),
+                in_flight: positive(transfer_in_flight, "transfer_in_flight"),
             },
             sync: SyncLimits {
-                dirty_window: NonZeroUsize::new(sync_dirty_window)
-                    .expect("sync_dirty_window must be positive"),
-                merge_window: NonZeroUsize::new(sync_merge_window)
-                    .expect("sync_merge_window must be positive"),
+                merge_window: positive(sync_merge_window, "sync_merge_window"),
             },
             remote: RemoteLimits {
-                presence: RemoteConcurrency::new(
-                    remote_global,
-                    remote_per_remote,
-                    "remote_presence",
-                ),
-                transfer: RemoteConcurrency::new(
-                    remote_global,
-                    remote_per_remote,
-                    "remote_transfer",
-                ),
-                physical_requests: NonZeroUsize::new(128)
-                    .expect("physical request limit must be positive"),
+                presence: concurrency,
+                transfer: concurrency,
+                physical_requests: const { NonZeroUsize::new(128).unwrap() },
             },
-        }
-    }
-
-    /// # Panics
-    /// Panics if any memory bound is zero.
-    #[must_use]
-    const fn with_remote_limits(
-        transfer_in_flight: usize,
-        sync_dirty_window: usize,
-        sync_merge_window: usize,
-        remote: RemoteLimits,
-    ) -> Self {
-        Self {
-            transfer: TransferLimits {
-                in_flight: NonZeroUsize::new(transfer_in_flight)
-                    .expect("transfer_in_flight must be positive"),
-            },
-            sync: SyncLimits {
-                dirty_window: NonZeroUsize::new(sync_dirty_window)
-                    .expect("sync_dirty_window must be positive"),
-                merge_window: NonZeroUsize::new(sync_merge_window)
-                    .expect("sync_merge_window must be positive"),
-            },
-            remote,
         }
     }
 
@@ -173,43 +119,33 @@ impl ExecutionLimits {
     /// repeated refills / concurrency bounds without huge fixtures.
     #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "All test limits are positive constants"
-    )]
     pub fn tiny() -> Self {
-        Self::with_remote_limits(
-            2,
-            2,
-            2,
-            RemoteLimits {
-                presence: RemoteConcurrency::new(2, 1, "remote_presence"),
-                transfer: RemoteConcurrency::new(2, 1, "remote_transfer"),
-                physical_requests: NonZeroUsize::new(2)
-                    .expect("physical request limit must be positive"),
-            },
-        )
+        let mut limits = Self::for_test(2, 2, 2, 1);
+        limits.remote.physical_requests = limits.remote.transfer.global;
+        limits
     }
-}
 
-impl ExecutionLimits {
     pub(crate) const fn from_network(options: gat_core::settings::NetworkOptions) -> Self {
         let global = options.request_concurrency.capacity();
         let per_remote =
             NonZeroUsize::new(global.get().div_ceil(2)).expect("positive derived capacity");
         let concurrency = RemoteConcurrency { global, per_remote };
-        Self::with_remote_limits(
-            1024,
-            10_000,
-            4096,
-            RemoteLimits {
+        Self {
+            transfer: TransferLimits {
+                in_flight: const { NonZeroUsize::new(1024).unwrap() },
+            },
+            sync: SyncLimits {
+                merge_window: const { NonZeroUsize::new(4096).unwrap() },
+            },
+            remote: RemoteLimits {
                 presence: concurrency,
                 transfer: concurrency,
                 physical_requests: global,
             },
-        )
+        }
     }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -240,7 +176,6 @@ mod tests {
     fn default_limits_match_the_configured_defaults() {
         let limits = ExecutionLimits::default();
         assert_eq!(limits.transfer.in_flight.get(), 1024);
-        assert_eq!(limits.sync.dirty_window.get(), 10_000);
         assert_eq!(limits.sync.merge_window.get(), 4096);
         assert_eq!(limits.remote.presence.global.get(), 256);
         assert_eq!(limits.remote.presence.per_remote.get(), 128);
@@ -265,12 +200,12 @@ mod tests {
     #[test]
     #[should_panic(expected = "transfer_in_flight must be positive")]
     fn fixture_rejects_a_zero_transfer_in_flight_limit_instead_of_silently_normalizing_it() {
-        let _ = ExecutionLimits::for_test(0, 2, 2, 2, 1);
+        let _ = ExecutionLimits::for_test(0, 2, 2, 1);
     }
 
     #[test]
-    #[should_panic(expected = "remote_presence_per_remote must be positive")]
+    #[should_panic(expected = "remote_per_remote must be positive")]
     fn fixture_rejects_a_zero_remote_per_remote_limit_instead_of_silently_normalizing_it() {
-        let _ = ExecutionLimits::for_test(2, 2, 2, 2, 0);
+        let _ = ExecutionLimits::for_test(2, 2, 2, 0);
     }
 }

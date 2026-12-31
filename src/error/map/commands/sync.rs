@@ -10,7 +10,6 @@ impl From<SyncError> for Failure {
         match err {
             SyncError::Acquisition(source) => (*source).into(),
             SyncError::Repository(source) => (*source).into(),
-            SyncError::Repo(source) => (*source).into(),
             SyncError::DesiredRevision(source) => source.into(),
             SyncError::Reconciliation(source) => source.into(),
             SyncError::Fetch(source) => (*source).into(),
@@ -40,7 +39,7 @@ fn with_confirmed_changes(diagnostic: Diagnostic, effects: &SyncChanges) -> Diag
 
 fn with_sync_result(diagnostic: Diagnostic, outcome: &SyncOutcome) -> Diagnostic {
     if diagnostic.code() == ErrorCode::Interrupted {
-        return with_confirmed_changes(diagnostic, &outcome.confirmed_effects());
+        return with_confirmed_changes(diagnostic, &outcome.changes());
     }
     let label = match outcome.scope {
         gat_command::SelectionScope::Unrestricted => "Sync result: ",
@@ -60,7 +59,7 @@ fn with_sync_result(diagnostic: Diagnostic, outcome: &SyncOutcome) -> Diagnostic
 
 #[cfg(test)]
 mod tests {
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
     use crate::error::{ErrorCode, Failure};
     use gat_command::{SyncChanges, SyncError};
 
@@ -102,7 +101,7 @@ mod tests {
         assert!(failure.diagnostic().detail().unwrap().ends_with(
             "Before failure: removed 1 managed path, updated .gitignore (0 rules), fetched 2 objects, repaired cache content for 1 path."
         ));
-        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        assert_sentinel_hidden(&failure, SENTINEL);
     }
 
     #[test]
@@ -123,7 +122,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_sources_hide_their_technical_text_but_retain_it() {
+    fn wrapped_sources_hide_their_technical_text() {
         let cases = [
             (
                 SyncError::Acquisition(Box::new(state().into())),
@@ -134,10 +133,6 @@ mod tests {
                     gat_engine::RepositoryError::CurrentDirectory(io()),
                 )),
                 ErrorCode::FilesystemUnavailable,
-            ),
-            (
-                SyncError::Repo(Box::new(gat_engine::RepoError::Access(lock_access()))),
-                ErrorCode::StateCorrupt,
             ),
             (
                 SyncError::DesiredRevision(gat_engine::DesiredRevisionError::Access(lock_access())),
@@ -151,7 +146,7 @@ mod tests {
         for (error, expected) in cases {
             let failure = Failure::from(error);
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 }

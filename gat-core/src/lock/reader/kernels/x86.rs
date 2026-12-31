@@ -14,6 +14,9 @@ use std::arch::x86_64::{
 };
 use std::borrow::Cow;
 
+// Every x86_64 target with a standard library has SSE2.
+const _: () = assert!(cfg!(target_feature = "sse2"));
+
 #[target_feature(enable = "avx2")]
 pub(super) fn decode_avx2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
     ValidatedLockFile::decode_with(source, |hash, path| row_avx2(hash, path))

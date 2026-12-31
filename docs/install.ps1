@@ -47,7 +47,7 @@ param(
   function Write-InstallerMessage {
     param([string]$Message, [switch]$Step)
     if ($Step) { $Message = "=> $Message" }
-    # Keep progress out of the success stream used by release metadata requests.
+    # Keep progress out of the success stream that carries resolved release URLs.
     Write-Information -InformationAction Continue $Message
   }
 
@@ -102,6 +102,8 @@ param(
     return $target
   }
 
+  # Saves the resource to $OutFile, or returns the URL that $Uri redirects to
+  # without reading its body.
   function Invoke-ReleaseRequest {
     param([string]$Uri, [string]$OutFile, [int]$TimeoutMilliseconds = 120000)
 
@@ -136,12 +138,9 @@ param(
         $response.Dispose()
         $response = $null
       }
+      if (-not $OutFile) { return $currentUri.AbsoluteUri }
       $inputStream = $response.GetResponseStream()
-      $outputStream = if ($OutFile) {
-        [IO.File]::Create($OutFile)
-      } else {
-        [IO.MemoryStream]::new()
-      }
+      $outputStream = [IO.File]::Create($OutFile)
       $buffer = New-Object byte[] 81920
       while ($true) {
         if ($deadline.ElapsedMilliseconds -ge $TimeoutMilliseconds) {
@@ -169,9 +168,6 @@ param(
         }
         if ($count -eq 0) { break }
         $outputStream.Write($buffer, 0, $count)
-      }
-      if (-not $OutFile) {
-        [Text.Encoding]::UTF8.GetString($outputStream.ToArray()) | ConvertFrom-Json
       }
     } finally {
       # Abort pending I/O before disposing its streams; never wait for the peer.
@@ -325,12 +321,14 @@ param(
 
   if ([string]::IsNullOrEmpty($Version)) {
     Write-InstallerMessage -Step "Finding the latest release..."
-    $release = Get-ReleaseResource -Uri "https://api.github.com/repos/$Repo/releases/latest"
-    $tagProperty = if ($null -ne $release) { $release.PSObject.Properties['tag_name'] } else { $null }
-    if ($null -eq $tagProperty -or [string]::IsNullOrEmpty($tagProperty.Value)) {
+    # GitHub limits API requests per IP address, so follow its release redirect
+    # instead. Validate the resulting URL before using its tag.
+    $tagUrl = "https://github.com/$Repo/releases/tag/"
+    $latestUrl = Get-ReleaseResource -Uri "https://github.com/$Repo/releases/latest"
+    if (-not $latestUrl.StartsWith($tagUrl, [StringComparison]::Ordinal)) {
       throw "could not resolve the latest gat release"
     }
-    $Version = $tagProperty.Value
+    $Version = $latestUrl.Substring($tagUrl.Length)
   }
 
   # Normalize both "0.1.0" and "v0.1.0" to a bare SemVer core, then strictly

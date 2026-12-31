@@ -10,6 +10,11 @@ fn detail(output: &mut Output<'_>, line: &UserLine) -> Result<(), WriteFailure> 
     ui::paragraph(output, Stream::Stderr, line, 2)
 }
 
+fn hook_list(hooks: &[gat_engine::ManagedHook]) -> UserLine {
+    let names = hooks.iter().map(|hook| UserLine::identifier(hook.as_str()));
+    UserLine::join(names, ", ")
+}
+
 pub(super) fn render(
     output: &mut Output<'_>,
     outcome: &gat_command::InitOutcome,
@@ -23,54 +28,7 @@ pub(super) fn render(
         ])
         .secondary(),
     )?;
-    match &outcome.hooks {
-        gat_command::InitHooksOutcome::Installed(installed) => {
-            let installed = UserLine::join(
-                installed
-                    .iter()
-                    .map(|hook| UserLine::identifier(hook.as_str())),
-                ", ",
-            );
-            detail(
-                output,
-                &UserLine::compose([
-                    UserLine::authored("Installed Git hooks: "),
-                    installed,
-                    UserLine::authored(". "),
-                    UserLine::command("gat sync"),
-                    UserLine::authored(" now runs after checkout, merge, pull, rebase or amend."),
-                ]),
-            )?;
-        }
-        gat_command::InitHooksOutcome::AlreadyInstalled => {
-            detail(
-                output,
-                &UserLine::authored("Git hooks already installed.").secondary(),
-            )?;
-        }
-        gat_command::InitHooksOutcome::Removed(removed) => {
-            let removed = UserLine::join(
-                removed
-                    .iter()
-                    .map(|hook| UserLine::identifier(hook.as_str())),
-                ", ",
-            );
-            detail(
-                output,
-                &UserLine::compose([
-                    UserLine::authored("Removed Git hooks: "),
-                    removed,
-                    UserLine::authored("."),
-                ]),
-            )?;
-        }
-        gat_command::InitHooksOutcome::AlreadyAbsent => {
-            detail(
-                output,
-                &UserLine::authored("Git hooks already absent.").secondary(),
-            )?;
-        }
-    }
+    render_hooks(output, &outcome.hooks)?;
     render_git_integration_step(
         output,
         "gat.lock semantic merge driver",
@@ -109,6 +67,81 @@ pub(super) fn render(
         Stream::Stderr,
         &initialization_guidance(outcome.tracks_content),
     )
+}
+
+fn render_hooks(
+    output: &mut Output<'_>,
+    hooks: &gat_command::InitHooksOutcome,
+) -> Result<(), WriteFailure> {
+    match hooks {
+        gat_command::InitHooksOutcome::Installed(installed) => {
+            detail(
+                output,
+                &UserLine::compose([
+                    UserLine::authored("Installed Git hooks: "),
+                    hook_list(installed),
+                    UserLine::authored(". "),
+                    UserLine::command("gat sync"),
+                    UserLine::authored(" now runs after checkout, merge, pull, rebase or amend."),
+                ]),
+            )?;
+        }
+        gat_command::InitHooksOutcome::AlreadyInstalled => {
+            detail(
+                output,
+                &UserLine::authored("Git hooks already installed.").secondary(),
+            )?;
+        }
+        gat_command::InitHooksOutcome::Overridden { hooks_dir } => {
+            ui::caution(
+                output,
+                &UserLine::compose([
+                    UserLine::authored("Git hooks not installed. "),
+                    UserLine::identifier("core.hooksPath"),
+                    UserLine::authored(" makes Git use "),
+                    UserLine::path(hooks_dir),
+                    UserLine::authored(". For automatic sync, run "),
+                    UserLine::command("gat sync"),
+                    UserLine::authored(
+                        " from its post-checkout, post-merge and post-rewrite hooks.",
+                    ),
+                ]),
+            )?;
+        }
+        gat_command::InitHooksOutcome::Foreign { path } => {
+            ui::caution(
+                output,
+                &UserLine::compose([
+                    UserLine::authored(
+                        "Git hooks not installed. Gat can only extend UTF-8 shell scripts, unlike ",
+                    ),
+                    UserLine::path(path),
+                    UserLine::authored(". For automatic sync, run "),
+                    UserLine::command("gat sync"),
+                    UserLine::authored(
+                        " from your post-checkout, post-merge and post-rewrite hooks.",
+                    ),
+                ]),
+            )?;
+        }
+        gat_command::InitHooksOutcome::Removed(removed) => {
+            detail(
+                output,
+                &UserLine::compose([
+                    UserLine::authored("Removed Git hooks: "),
+                    hook_list(removed),
+                    UserLine::authored("."),
+                ]),
+            )?;
+        }
+        gat_command::InitHooksOutcome::AlreadyAbsent => {
+            detail(
+                output,
+                &UserLine::authored("Git hooks already absent.").secondary(),
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Keep changes prominent beside unchanged Git integration settings.
@@ -164,6 +197,35 @@ fn initialization_guidance(tracks_content: bool) -> [UserLine; 2] {
 mod tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
+
+    #[test]
+    fn hooks_gat_leaves_alone_are_never_reported_as_installed() {
+        for (outcome, expected) in [
+            (
+                gat_command::InitHooksOutcome::Overridden {
+                    hooks_dir: "/shared/hooks".into(),
+                },
+                "! Git hooks not installed. core.hooksPath makes Git use /shared/hooks. \
+                 For automatic sync, run `gat sync` from its post-checkout, post-merge and \
+                 post-rewrite hooks.",
+            ),
+            (
+                gat_command::InitHooksOutcome::Foreign {
+                    path: "/repo/.git/hooks/post-merge".into(),
+                },
+                "! Git hooks not installed. Gat can only extend UTF-8 shell scripts, unlike \
+                 /repo/.git/hooks/post-merge. For automatic sync, run `gat sync` from your \
+                 post-checkout, post-merge and post-rewrite hooks.",
+            ),
+        ] {
+            let mut stdout = Vec::new();
+            let mut stderr = Vec::new();
+            render_hooks(&mut Output::new(&mut stdout, &mut stderr), &outcome).unwrap();
+            let plain = crate::output::strip_ansi(&String::from_utf8(stderr).unwrap());
+            let prose = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert_eq!(prose, expected);
+        }
+    }
 
     #[test]
     fn unchanged_integration_is_secondary_beside_changes_and_next_steps() {

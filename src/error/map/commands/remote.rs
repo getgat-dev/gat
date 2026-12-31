@@ -10,9 +10,9 @@ impl From<RemoteError> for Failure {
         match err {
             RemoteError::ValidateUrl(ref source) => {
                 let diagnostic = remote_open_diagnostic(source.kind(), source.template());
-                Self::with_source(diagnostic, err)
+                Self::new(diagnostic)
             }
-            RemoteError::DefaultWouldDangle { name, chosen_in } => Self::expected(
+            RemoteError::DefaultWouldDangle { name, chosen_in } => Self::new(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "Removal would leave the default remote undefined",
@@ -24,15 +24,15 @@ impl From<RemoteError> for Failure {
                 )),
             ),
             RemoteError::Scope(source) => source.into(),
-            RemoteError::ReservedName { name } => Self::expected(
+            RemoteError::ReservedName { name } => Self::new(
                 Diagnostic::new(ErrorCode::InvalidConfig, "Reserved remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint("Choose a different name."),
             ),
-            RemoteError::UnknownRemote { name } => Self::expected(
+            RemoteError::UnknownRemote { name } => Self::new(
                 super::super::remote_catalog::unknown_remote_diagnostic(name.as_str()),
             ),
-            RemoteError::DuplicateRemote { name } => Self::expected(
+            RemoteError::DuplicateRemote { name } => Self::new(
                 Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate remote name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::use_hint(
@@ -49,10 +49,9 @@ impl From<RemoteError> for Failure {
 mod tests {
     use crate::error::{ErrorCode, Failure};
     use gat_core::endpoint::RemoteUrlTemplate;
-    use std::error::Error as _;
 
     #[test]
-    fn validation_failure_retains_the_command_error_without_exposing_io_types() {
+    fn validation_failure_names_the_redacted_url() {
         let template = RemoteUrlTemplate::from_string(
             "unsupported://host/path?token=SYNTHETIC-SECRET".to_string(),
         );
@@ -66,11 +65,6 @@ mod tests {
             |subject| subject.contains("token=") && !subject.contains("SYNTHETIC-SECRET")
         ));
         assert!(!failure.diagnostic().summary().contains("SYNTHETIC-SECRET"));
-        assert!(
-            failure
-                .technical_source()
-                .is_some_and(|source| source.downcast_ref::<gat_command::RemoteError>().is_some())
-        );
     }
 
     #[test]
@@ -93,7 +87,7 @@ mod tests {
     }
 
     #[test]
-    fn validation_failure_preserves_the_complete_hidden_source_chain() {
+    fn validation_failure_hides_the_backend_text() {
         const SECRET: &str = "SYNTHETIC-REMOTE-SECRET";
         let validation = gat_engine::test_support::remote_url_validation_error_for_test(
             "s3://bucket/path?token=<redacted>",
@@ -110,35 +104,6 @@ mod tests {
                 .is_some_and(|subject| subject.contains("token=") && !subject.contains(SECRET))
         );
         assert!(!failure.diagnostic().summary().contains(SECRET));
-
-        let command = failure
-            .technical_source()
-            .and_then(|source| source.downcast_ref::<gat_command::RemoteError>())
-            .expect("failure must retain the command error");
-        let gat_command::RemoteError::ValidateUrl(validation) = command else {
-            panic!("command error must retain URL validation");
-        };
-        let open = validation
-            .source()
-            .and_then(|source| source.downcast_ref::<gat_engine::RemoteOpenError>())
-            .expect("validation must retain the engine remote-open error");
-        let io_open = open
-            .source()
-            .and_then(|source| source.downcast_ref::<gat_io::OpenRemoteError>())
-            .expect("engine error must retain the I/O remote-open error");
-        let gat_io::OpenRemoteError::Remote(remote) = io_open else {
-            panic!("I/O remote-open error must retain the classified remote error");
-        };
-        let backend = remote
-            .source()
-            .and_then(|source| source.downcast_ref::<gat_io::RemoteBackendError>())
-            .expect("classified remote error must retain the backend wrapper");
-        assert!(
-            backend
-                .source()
-                .and_then(|source| source.downcast_ref::<opendal::Error>())
-                .is_some()
-        );
     }
 
     #[test]
@@ -154,7 +119,7 @@ mod tests {
         let failure: Failure = gat_command::RemoteError::ValidateUrl(validation).into();
         assert_eq!(
             failure.diagnostic().subject(),
-            Some(crate::redaction::render_remote_template(&template.into()).as_str())
+            Some(crate::presentation::UserLine::remote_template(&template.into()).as_str())
         );
         assert!(
             !failure

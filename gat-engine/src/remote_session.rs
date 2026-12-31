@@ -145,7 +145,8 @@ impl RemoteSession {
 
     /// Opens (or reuses) the client for the already-resolved remote `id`.
     /// The endpoint is derived from `catalog`, so a caller cannot pair one
-    /// remote's id with another remote's URL.
+    /// remote's id with another remote's URL. `progress` returns to
+    /// `activity` after a readiness check, whatever its outcome.
     ///
     /// # Errors
     /// Returns [`OpenError::Cancelled`] if interrupted before or during setup.
@@ -156,6 +157,7 @@ impl RemoteSession {
         catalog: &RemoteCatalog,
         id: RemoteId,
         progress: &ProgressHandle,
+        activity: &ProgressActivity,
     ) -> OpenResult<gat_io::RemoteClient> {
         catalog
             .validate_id(id)
@@ -163,7 +165,18 @@ impl RemoteSession {
         if self.executor.is_cancelled() {
             return Err(OpenError::Cancelled);
         }
-        self.open_with(id, |session| session.build(catalog, id, progress))
+        self.open_with(id, |session| session.build(catalog, id, progress, activity))
+    }
+
+    /// The client an earlier [`Self::open`] returned for `id`.
+    ///
+    /// # Panics
+    /// Panics if `id` was never opened successfully.
+    pub(crate) fn opened(&self, id: RemoteId) -> &gat_io::RemoteClient {
+        self.clients
+            .get(&id)
+            .and_then(|opened| opened.as_ref().ok())
+            .expect("the remote was opened")
     }
 
     fn open_with(
@@ -186,7 +199,12 @@ impl RemoteSession {
         catalog: &RemoteCatalog,
         id: RemoteId,
     ) -> OpenResult<RemoteHandle> {
-        let client = self.open(catalog, id, &ProgressHandle::default())?;
+        let client = self.open(
+            catalog,
+            id,
+            &ProgressHandle::default(),
+            &ProgressActivity::Working,
+        )?;
         Ok(RemoteHandle { id, client })
     }
 
@@ -195,6 +213,7 @@ impl RemoteSession {
         catalog: &RemoteCatalog,
         id: RemoteId,
         progress: &ProgressHandle,
+        activity: &ProgressActivity,
     ) -> OpenResult<gat_io::RemoteClient> {
         let template = catalog.url(id);
         let failed = |source| {
@@ -204,21 +223,20 @@ impl RemoteSession {
                 )),
             })
         };
-        let client = gat_io::RemoteClient::open_with_request_budget(
+        let client = gat_io::RemoteClient::open(
             template.as_template_str(),
-            Some(&self.executor.request_budget()),
+            &self.executor.request_budget(),
             &self.resolver,
             self.options,
         )
         .map_err(failed)?;
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_open(catalog.name(id).as_ref());
-        client
-            .check_file_root()
-            .map_err(|source| failed(source.into()))?;
-        if client.requires_readiness() {
-            let budget = self.options.readiness_timeout.duration();
-            self.check_readiness(client.check(budget), progress)?
+        if let Some(check) = client
+            .check_ready(self.options.readiness_timeout.duration())
+            .map_err(|source| failed(source.into()))?
+        {
+            self.check_readiness(check, progress, activity)?
                 .map_err(|source| failed(source.into()))?;
         }
         Ok(client)
@@ -228,10 +246,11 @@ impl RemoteSession {
         &self,
         check: impl Future<Output = T>,
         progress: &ProgressHandle,
+        activity: &ProgressActivity,
     ) -> OpenResult<T> {
         progress.set_activity(ProgressActivity::Connecting);
         let result = tokio::runtime::Handle::current().block_on(self.executor.cancellable(check));
-        progress.set_activity(ProgressActivity::Working);
+        progress.set_activity(activity.clone());
         result.map_err(|()| OpenError::Cancelled)
     }
 
@@ -243,14 +262,11 @@ impl RemoteSession {
         catalog
             .validate_id(id)
             .map_err(RemoteSessionError::Identity)?;
-        gat_io::RemoteClient::validate(catalog.url(id).as_template_str(), resolver).map_err(
-            |source| RemoteSessionError::Open {
-                source: Arc::new(crate::remote_open::RemoteOpenError::from_io(
-                    catalog.url(id),
-                    source,
-                )),
-            },
-        )
+        super::remote_catalog::validate_remote_url(catalog.url(id), resolver).map_err(|source| {
+            RemoteSessionError::Open {
+                source: Arc::new(source),
+            }
+        })
     }
 }
 
@@ -319,7 +335,7 @@ pub mod test_support {
         names: &[&str],
     ) -> (tempfile::TempDir, Vec<RemoteHandle>) {
         let dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(dir.path());
+        let url = test_support_git::file_remote_url(dir.path());
         let by_name = names
             .iter()
             .map(|n| {
@@ -384,22 +400,38 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(dir.path());
+        let url = test_support_git::file_remote_url(dir.path());
         let (owner, mut pool) = catalog_and_pool(&url);
         let (foreign, _) = catalog_and_pool("unsupported://SYNTHETIC-SECRET");
         let id = owner.id_of(&rn("a")).unwrap();
         let before = test_support::remote_opens();
         assert!(matches!(
-            pool.open(&foreign, id, &ProgressHandle::default()),
+            pool.open(
+                &foreign,
+                id,
+                &ProgressHandle::default(),
+                &ProgressActivity::Working
+            ),
             Err(OpenError::Failed(RemoteSessionError::Identity(
                 crate::RemoteIdentityError::ForeignOwner
             )))
         ));
         assert_eq!(test_support::remote_opens(), before);
-        pool.open(&owner, id, &ProgressHandle::default()).unwrap();
+        pool.open(
+            &owner,
+            id,
+            &ProgressHandle::default(),
+            &ProgressActivity::Working,
+        )
+        .unwrap();
         let after = test_support::remote_opens();
         assert!(matches!(
-            pool.open(&foreign, id, &ProgressHandle::default()),
+            pool.open(
+                &foreign,
+                id,
+                &ProgressHandle::default(),
+                &ProgressActivity::Working
+            ),
             Err(OpenError::Failed(RemoteSessionError::Identity(
                 crate::RemoteIdentityError::ForeignOwner
             )))
@@ -415,7 +447,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(dir.path());
+        let url = test_support_git::file_remote_url(dir.path());
         let (catalog, mut pool) = catalog_and_pool(&url);
 
         let a_id = catalog.id_of(&rn("a")).unwrap();
@@ -425,7 +457,12 @@ mod tests {
         let _ = pool.open_handle(&catalog, a_id).unwrap();
         let default_id = catalog.resolve(None).unwrap();
         let _ = pool
-            .open(&catalog, default_id, &ProgressHandle::default())
+            .open(
+                &catalog,
+                default_id,
+                &ProgressHandle::default(),
+                &ProgressActivity::Working,
+            )
             .unwrap();
         let after = test_support::remote_opens();
         assert_eq!(
@@ -452,7 +489,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let _guard = rt.enter();
         let dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(dir.path());
+        let url = test_support_git::file_remote_url(dir.path());
         let (catalog, mut pool) = catalog_and_pool(&url);
 
         let a_id = catalog.id_of(&rn("a")).unwrap();
@@ -464,7 +501,7 @@ mod tests {
     }
 
     #[test]
-    fn connecting_is_only_shown_while_readiness_is_pending() {
+    fn connecting_is_shown_only_while_readiness_is_pending() {
         use gat_core::progress::{ActivityBackend, ProgressTask};
 
         #[derive(Default)]
@@ -491,10 +528,15 @@ mod tests {
                 [ProgressActivity::Connecting]
             );
         };
-        session.check_readiness(check, &task.handle()).unwrap();
+        session
+            .check_readiness(check, &task.handle(), &ProgressActivity::CheckingRemote)
+            .unwrap();
         assert_eq!(
             *activities.0.lock().unwrap(),
-            [ProgressActivity::Connecting, ProgressActivity::Working]
+            [
+                ProgressActivity::Connecting,
+                ProgressActivity::CheckingRemote
+            ]
         );
     }
 
@@ -503,7 +545,7 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let dir = tempfile::tempdir().unwrap();
-        let (catalog, mut pool) = catalog_and_pool(&gat_io::remote_file_url_for_test(dir.path()));
+        let (catalog, mut pool) = catalog_and_pool(&test_support_git::file_remote_url(dir.path()));
         let a = catalog.id_of(&rn("a")).unwrap();
         let b = catalog.id_of(&rn("b")).unwrap();
         let budget = std::time::Duration::from_millis(5);
@@ -550,9 +592,15 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let _guard = runtime.enter();
         let dir = tempfile::tempdir().unwrap();
-        let (catalog, mut pool) = catalog_and_pool(&gat_io::remote_file_url_for_test(dir.path()));
+        let (catalog, mut pool) = catalog_and_pool(&test_support_git::file_remote_url(dir.path()));
         let id = catalog.id_of(&rn("a")).unwrap();
-        pool.open(&catalog, id, &ProgressHandle::default()).unwrap();
+        pool.open(
+            &catalog,
+            id,
+            &ProgressHandle::default(),
+            &ProgressActivity::Working,
+        )
+        .unwrap();
         for _ in 0..50 {
             pool.open_with(id, |_| panic!("ready clients must be reused"))
                 .unwrap();
@@ -565,7 +613,12 @@ mod tests {
             catalog_and_pool("unsupported://host/path?token=SYNTHETIC-SECRET");
         let id = catalog.id_of(&rn("a")).unwrap();
         let error = pool
-            .open(&catalog, id, &ProgressHandle::default())
+            .open(
+                &catalog,
+                id,
+                &ProgressHandle::default(),
+                &ProgressActivity::Working,
+            )
             .unwrap_err()
             .expect_failure();
 

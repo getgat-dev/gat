@@ -38,11 +38,13 @@ impl GitIgnoreUpdate {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(proof: Option<StatProof>, body: &str) -> Self {
+    pub(crate) fn for_test(proof: Option<StatProof>, body: Option<&str>) -> Self {
         Self {
             changed: true,
             proof,
-            contents: Some(managed_block::upsert("", body)),
+            contents: Some(
+                body.map_or_else(String::new, |body| managed_block::upsert("", body, 0)),
+            ),
         }
     }
 }
@@ -193,7 +195,7 @@ pub(crate) fn verify_gitignore(
     record: &GitIgnoreRecord,
 ) -> Result<GitIgnoreVerification, GitIgnoreFileError> {
     let path = layout.gitignore_path();
-    if let Some(prior) = record.proof()
+    if let Some(prior) = record.proof
         && let Some(current) = crate::file_state::observe_regular_file_no_follow(&path)
         && current.matches(&prior)
     {
@@ -206,7 +208,7 @@ pub(crate) fn verify_gitignore(
     // block identical. Only reconciliation can decide which lines it owns.
     if let Some(body) = body
         && !before.lines().any(|line| line == managed_block::BEGIN)
-        && Some(block_identity(body)) == record.block_identity()
+        && Some(block_identity(body)) == record.block
     {
         Ok(GitIgnoreVerification::Current(source.proof()))
     } else {
@@ -228,16 +230,9 @@ pub(crate) fn verify_gitignore(
 pub fn mutate_gitignore<T, E: From<GitIgnoreFileError>>(
     layout: &RepositoryLayout,
     observed: Option<GitIgnoreObservation>,
-    derive: impl FnMut(&str) -> Result<(Edit, T), E>,
-) -> Result<(GitIgnoreUpdate, T), E> {
-    mutate_at(layout.gitignore_path(), observed, derive)
-}
-
-pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
-    path: PathBuf,
-    observed: Option<GitIgnoreObservation>,
     mut derive: impl FnMut(&str) -> Result<(Edit, T), E>,
 ) -> Result<(GitIgnoreUpdate, T), E> {
+    let path = layout.gitignore_path();
     let mut observed = observed.map(|observation| observation.0);
     for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
         let source = match observed.take() {
@@ -265,11 +260,11 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
         }
 
         let update = if let Some(contents) = replacement {
-            let written = crate::atomic::write_atomic_with_proof(&path, &contents)
+            let proof = crate::atomic::write_atomic_with_proof(&path, &contents)
                 .map_err(GitIgnoreFileError::from)?;
             GitIgnoreUpdate {
                 changed: true,
-                proof: Some(written.proof),
+                proof: Some(proof),
                 contents: Some(contents),
             }
         } else {

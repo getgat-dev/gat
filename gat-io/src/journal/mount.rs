@@ -1,4 +1,11 @@
 //! Durable storage for crash-recoverable mount transactions.
+//!
+//! A transaction stages its rows in numbered windows, then publishes a journal
+//! that declares them. Files are synced before their atomic rename, and each
+//! directory change the next step depends on is synced too: the windows before
+//! the journal, the journal before the mutation it describes, and the
+//! journal's removal before the windows go. A power loss therefore never
+//! leaves a journal without its windows, nor a mutation without its journal.
 
 use gat_core::config::{Config, ConfigScope};
 use gat_core::lexical_path::GatPath;
@@ -11,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use crate::{RepositoryLayout, ValidatedLock, WorktreeClient, WorktreePathError};
 
-pub const MOUNT_TXN_VERSION: u32 = 2;
+const MOUNT_TXN_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum MountTxnOp {
@@ -147,9 +154,16 @@ struct EncodedMountTxnRecord<'a> {
     published: bool,
 }
 
+/// The fields every journal version shares, decoded before the rest so that a
+/// journal from another version is reported as such.
+#[derive(Deserialize)]
+struct MountTxnHeader {
+    version: u32,
+    name: String,
+}
+
 #[derive(Deserialize)]
 struct DecodedMountTxnRecord {
-    version: u32,
     op: MountTxnOp,
     scope: String,
     name: MountName,
@@ -167,7 +181,7 @@ pub enum MountJournalError {
     #[error(transparent)]
     Path(#[from] WorktreePathError),
     #[error("staged mount rows do not form a valid lock")]
-    InvalidRows(#[from] gat_core::lock::LockError),
+    InvalidRows(#[from] gat_core::lock::LockDomainError),
     #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
     Io {
         operation: &'static str,
@@ -278,15 +292,17 @@ impl MountJournal {
         let Some(body) = read_journal_text(&path)? else {
             return Ok(None);
         };
-        let decoded: DecodedMountTxnRecord = serde_json::from_str(&body)
+        let header: MountTxnHeader = serde_json::from_str(&body)
             .map_err(|source| MountJournalError::serde("parsing", &path, source))?;
-        if decoded.version != MOUNT_TXN_VERSION {
+        if header.version != MOUNT_TXN_VERSION {
             return Err(MountJournalError::UnsupportedVersion {
                 path,
-                found: decoded.version,
-                name: decoded.name.to_string(),
+                found: header.version,
+                name: header.name,
             });
         }
+        let decoded: DecodedMountTxnRecord = serde_json::from_str(&body)
+            .map_err(|source| MountJournalError::serde("parsing", &path, source))?;
         let scope =
             decode_scope(&decoded.scope).ok_or_else(|| MountJournalError::UnknownConfigScope {
                 path: path.clone(),
@@ -342,8 +358,9 @@ impl MountJournal {
         let body = serde_json::to_string_pretty(&encoded)
             .map_err(|source| MountJournalError::serde("serializing", &path, source))?;
         self.ensure_directory()?;
-        crate::atomic::write_atomic(&path, &body)?;
-        Ok(())
+        // The record holds two configurations, whose URLs can carry credentials.
+        crate::atomic::write_atomic_private(&path, &body)?;
+        sync_directory(self.directory.path())
     }
 
     fn ensure_directory(&self) -> Result<()> {
@@ -446,6 +463,10 @@ impl MountJournal {
         WorktreeClient::reject_infrastructure(target)?;
         self.reset_staged_rows()?;
         self.write_selected_windows(source, selection, target, window_size)
+            .and_then(|windows| {
+                sync_directory(&self.staged_rows_dir())?;
+                Ok(windows)
+            })
             .inspect_err(|_| {
                 // A late validation error can leave many windows. No journal
                 // references them until staging has succeeded.
@@ -483,8 +504,12 @@ impl MountJournal {
         Ok(windows)
     }
 
+    /// Durably remove the journal, after which its staged rows may go.
     pub fn remove_journal(&self) -> Result<()> {
-        remove_file_if_exists(&self.path(), "removing")
+        if remove_file_if_exists(&self.path(), "removing")? {
+            sync_directory(self.directory.path())?;
+        }
+        Ok(())
     }
 
     pub fn remove_staged_rows(&self) -> Result<()> {
@@ -629,12 +654,17 @@ fn decode_scope(tag: &str) -> Option<ConfigScope> {
     }
 }
 
-fn remove_file_if_exists(path: &Path, operation: &'static str) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(MountJournalError::io(operation, path, source)),
-    }
+/// Durably record the entries of `path`.
+fn sync_directory(path: &Path) -> Result<()> {
+    crate::directory_sync::DirectorySync::Required
+        .sync(path)
+        .map_err(|source| MountJournalError::io("syncing", path, source))
+}
+
+/// Returns whether there was a file to remove.
+fn remove_file_if_exists(path: &Path, operation: &'static str) -> Result<bool> {
+    crate::local_directory::remove_file_if_present(path)
+        .map_err(|source| MountJournalError::io(operation, path, source))
 }
 
 fn remove_dir_if_exists(path: &Path, operation: &'static str) -> Result<()> {
@@ -872,12 +902,52 @@ mod tests {
 
         let text = std::fs::read_to_string(journal.path()).unwrap();
         assert!(text.contains("\"scope\": \"project\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(journal.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let decoded = journal.read().unwrap().unwrap();
         assert_eq!(decoded.change.operation(), MountTxnOp::Add);
         assert_eq!(decoded.scope, ConfigScope::Project);
         assert_eq!(decoded.name.as_str(), "data");
         assert_eq!(decoded.change.new_target().unwrap().as_str(), "data");
         assert_eq!(decoded.change.row_windows(), 0);
+    }
+
+    /// Without read permission a directory still accepts renames but cannot be
+    /// opened to be synced.
+    #[cfg(unix)]
+    #[test]
+    fn journal_changes_report_a_failed_directory_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        journal.ensure_directory().unwrap();
+        let mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(journal.directory.path(), permissions).unwrap();
+        };
+        mode(0o300);
+        let written = journal.write(&record());
+        let removed = journal.remove_journal();
+        mode(0o700);
+        for result in [written, removed] {
+            assert!(matches!(
+                result,
+                Err(MountJournalError::Io {
+                    operation: "syncing",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -890,6 +960,8 @@ mod tests {
         let mut wire: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(journal.path()).unwrap()).unwrap();
         wire["version"] = (MOUNT_TXN_VERSION + 1).into();
+        // Another version may lack fields that this one requires.
+        wire.as_object_mut().unwrap().remove("post_config");
         std::fs::write(journal.path(), serde_json::to_vec(&wire).unwrap()).unwrap();
         assert!(matches!(
             journal.read(),

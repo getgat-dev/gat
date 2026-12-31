@@ -1,5 +1,5 @@
-//! Compare a Git snapshot with the pinned desired state. The catalog and
-//! both query plans borrow the same generation for the entire comparison.
+//! Compare a Git snapshot with the live desired state. The catalog and both
+//! read plans borrow the same generation for the entire comparison.
 
 use std::collections::HashSet;
 
@@ -13,20 +13,28 @@ use gat_core::selection::Selection;
 use super::validation::{Validation, ValidationCache};
 use super::{LockSnapshot, LockSnapshotError, ShardReader};
 use crate::lock::{DecodedShard, merged_entries, retain_shard};
-use crate::{DesiredQuery, DesiredRefresh, PinnedDesired, StateStoreError};
+use crate::{DesiredRefresh, ObservedDesired, StateStoreError};
+
+/// Which side of a comparison with the current state could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotComparisonError {
+    #[error(transparent)]
+    Snapshot(#[from] LockSnapshotError),
+    #[error(transparent)]
+    Mirror(#[from] StateStoreError),
+}
+
+type Result<T, E = SnapshotComparisonError> = std::result::Result<T, E>;
 
 impl LockSnapshot {
     /// Compare a persisted snapshot with the exact generation supplying
     /// both the reuse evidence and the desired rows.
-    pub fn compare_with_current<E>(
+    pub fn compare_with_current(
         &self,
-        current: &PinnedDesired,
+        current: &ObservedDesired,
         selection: &Selection,
         unchanged: Unchanged,
-    ) -> Result<Vec<ChangedRow>, E>
-    where
-        E: From<LockSnapshotError> + From<StateStoreError>,
-    {
+    ) -> Result<Vec<ChangedRow>> {
         let cache = (!self.shard_levels.is_flat() && !self.has_replacements())
             .then(|| ValidationCache::open(self));
         let known = cache
@@ -37,11 +45,11 @@ impl LockSnapshot {
         let mut diff = LockDiff::new(unchanged);
         if unchanged == Unchanged::Drop
             && selection.is_unrestricted()
-            && self.shard_levels == current.refresh().shard_levels()
+            && self.shard_levels == current.catalog().shard_levels()
         {
-            shards.compare_by_shard::<E>(self, known, &mut diff)?;
+            shards.compare_by_shard(self, known, &mut diff)?;
         } else {
-            shards.compare_ordered::<E>(self, known, selection, unchanged, &mut diff)?;
+            shards.compare_ordered(self, known, selection, unchanged, &mut diff)?;
         }
         if !known {
             let paths = shards.validation.finish(self)?;
@@ -86,15 +94,15 @@ impl ShardReader<'_> {
 
 /// The unmatched IDs are candidates for additions or edits on the current side.
 struct CurrentShards<'a> {
-    current: &'a PinnedDesired,
+    current: &'a ObservedDesired,
     unmatched: HashSet<LockShardId>,
     validation: Validation,
 }
 
 impl<'a> CurrentShards<'a> {
-    fn new(current: &'a PinnedDesired) -> Self {
+    fn new(current: &'a ObservedDesired) -> Self {
         let unmatched = current
-            .refresh()
+            .catalog()
             .shard_identities()
             .map(|(id, _)| id)
             .collect();
@@ -107,15 +115,12 @@ impl<'a> CurrentShards<'a> {
 
     /// Compare against a single pinned shard cursor before opening the
     /// next file, even when every Git shard changed.
-    fn compare_by_shard<E>(
+    fn compare_by_shard(
         &mut self,
         snapshot: &LockSnapshot,
         known: bool,
         diff: &mut LockDiff,
-    ) -> Result<(), E>
-    where
-        E: From<LockSnapshotError> + From<StateStoreError>,
-    {
+    ) -> Result<()> {
         let reader = snapshot.reader();
         let source = snapshot.comparison_source(&snapshot.shards);
         let mut blobs = source.objects(&snapshot.repo);
@@ -123,7 +128,7 @@ impl<'a> CurrentShards<'a> {
         for shard in &snapshot.shards {
             let blob = reader.read_blob(&mut blobs, shard, batch.as_mut())?;
             let (file, check) =
-                reader.changed_file(shard.id, blob, self.current.refresh(), known)?;
+                reader.changed_file(shard.id, blob, self.current.catalog(), known)?;
             self.validation.include(check);
             let indexed = self.unmatched.remove(&shard.id);
             if let Some((id, file)) = file {
@@ -131,7 +136,7 @@ impl<'a> CurrentShards<'a> {
                     file.entries(),
                     |visit| {
                         if indexed {
-                            self.current.store().visit_desired_shard(id, visit)?;
+                            self.current.visit_shard(id, visit)?;
                         }
                         Ok::<_, StateStoreError>(())
                     },
@@ -140,29 +145,22 @@ impl<'a> CurrentShards<'a> {
             }
         }
         for &id in &self.unmatched {
-            diff.try_merge(
-                [],
-                |visit| self.current.store().visit_desired_shard(id, visit),
-                |_| false,
-            )?;
+            diff.try_merge([], |visit| self.current.visit_shard(id, visit), |_| false)?;
         }
         Ok(())
     }
 
     /// Filter before retaining any Git rows. Validation still covers
     /// every path, and the index supplies a single ordered cursor.
-    fn compare_ordered<E>(
+    fn compare_ordered(
         &mut self,
         snapshot: &LockSnapshot,
         known: bool,
         selection: &Selection,
         unchanged: Unchanged,
         diff: &mut LockDiff,
-    ) -> Result<(), E>
-    where
-        E: From<LockSnapshotError> + From<StateStoreError>,
-    {
-        let catalog = self.current.refresh();
+    ) -> Result<()> {
+        let catalog = self.current.catalog();
         let batches: Vec<Vec<_>> = snapshot.read_shard_batches(
             &snapshot.shards,
             &snapshot.comparison_source(&snapshot.shards),
@@ -197,15 +195,15 @@ impl<'a> CurrentShards<'a> {
             // Every current path matches. Only removals can remain.
             diff.merge(git, std::iter::empty::<EntryRef<'_>>());
         } else {
-            self.current.store().with_desired_rows(
-                DesiredQuery::for_selection(selection),
-                |rows| {
-                    diff.try_merge(
-                        git,
-                        |visit| rows.for_each(visit),
-                        |path| self.is_shared_path(path),
-                    )
+            diff.try_merge(
+                git,
+                |visit| {
+                    self.current.visit_entries(selection, |row| {
+                        visit(row);
+                        Ok::<_, StateStoreError>(())
+                    })
                 },
+                |path| self.is_shared_path(path),
             )?;
         }
         Ok(())
@@ -215,12 +213,11 @@ impl<'a> CurrentShards<'a> {
         if self.unmatched.is_empty() {
             return true;
         }
-        let current = self.current.refresh();
+        let current = self.current.catalog();
         if self.unmatched.len() == current.shard_identities().len() {
             return false;
         }
-        let id =
-            gat_core::lock::validated::shard_id_for_path(path.as_str(), current.shard_levels());
+        let id = gat_core::lock::LockShardId::for_path(path, current.shard_levels());
         !self.unmatched.contains(&id)
     }
 }

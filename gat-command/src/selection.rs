@@ -50,6 +50,10 @@ impl<'a> PushScope<'a> {
 }
 
 impl<'a> ResolvedSelection<'a> {
+    fn explicit(selection: &'a Selection) -> Self {
+        Self::new(Cow::Borrowed(selection), SelectionScope::Explicit)
+    }
+
     fn new(selection: Cow<'a, Selection>, origin: SelectionScope) -> Self {
         let scope = if selection.is_unrestricted() {
             SelectionScope::Unrestricted
@@ -67,10 +71,7 @@ pub(crate) fn resolve<'a>(
     config: &Config,
 ) -> Result<ResolvedSelection<'a>, gat_engine::RepositoryError> {
     if let Some(selection) = selection {
-        Ok(ResolvedSelection::new(
-            Cow::Borrowed(selection),
-            SelectionScope::Explicit,
-        ))
+        Ok(ResolvedSelection::explicit(selection))
     } else {
         let defaults = match &config.selections.default {
             Some(name) => config
@@ -89,20 +90,6 @@ pub(crate) fn resolve<'a>(
             Cow::Owned(defaults.into()),
             SelectionScope::Configured,
         ))
-    }
-}
-
-/// Read-only commands need configuration only when selectors were omitted.
-pub(crate) fn resolve_for_read<'a>(
-    selection: Option<&'a Selection>,
-    repo: &gat_engine::Repository,
-) -> Result<ResolvedSelection<'a>, gat_engine::RepositoryError> {
-    match selection {
-        Some(selection) => Ok(ResolvedSelection::new(
-            Cow::Borrowed(selection),
-            SelectionScope::Explicit,
-        )),
-        None => resolve(None, &repo.load_config()?),
     }
 }
 

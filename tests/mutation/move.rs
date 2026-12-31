@@ -275,14 +275,10 @@ fn mv_without_force_refuses_to_replace_an_existing_untracked_destination() {
     std::fs::write(tmp.path().join("b.bin"), b"destination").unwrap();
 
     let err = mv(&repo, Path::new("a.bin"), Path::new("b.bin"), false).unwrap_err();
-    let msg = format!("{err:#}");
     assert!(
-        msg.contains("already exists") && msg.contains("--force"),
-        "expected an actionable already-exists/--force error, got: {msg}"
-    );
-    assert!(
-        matches!(err, MoveError::DestinationExists { .. }),
-        "expected MoveError::DestinationExists, got: {err:?}"
+        matches!(&err, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationExists { .. })),
+        "expected WorktreeMoveError::DestinationExists, got: {err:?}"
     );
 
     assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"source");
@@ -442,12 +438,14 @@ fn mv_refuses_an_existing_directory_destination_even_with_force() {
     let err_no_force = mv(&repo, Path::new("a.bin"), Path::new("dir"), false).unwrap_err();
     let err_force = mv(&repo, Path::new("a.bin"), Path::new("dir"), true).unwrap_err();
     assert!(
-        matches!(err_no_force, MoveError::DestinationIsDirectory { .. }),
-        "expected MoveError::DestinationIsDirectory, got: {err_no_force:?}"
+        matches!(&err_no_force, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationIsDirectory { .. })),
+        "expected WorktreeMoveError::DestinationIsDirectory, got: {err_no_force:?}"
     );
     assert!(
-        matches!(err_force, MoveError::DestinationIsDirectory { .. }),
-        "expected MoveError::DestinationIsDirectory even with --force, got: {err_force:?}"
+        matches!(&err_force, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationIsDirectory { .. })),
+        "expected WorktreeMoveError::DestinationIsDirectory even with --force, got: {err_force:?}"
     );
     assert!(tmp.path().join("a.bin").exists());
     assert!(tmp.path().join("dir").is_dir());

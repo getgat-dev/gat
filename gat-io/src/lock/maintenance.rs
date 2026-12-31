@@ -2,9 +2,7 @@
 //! transactions, plus the explicit recovery and cleanup entry points.
 
 use super::persistence::OnDiskShape;
-use super::reshape_record::{
-    RecordValidationError, read_record, reshape_root, transaction_directories,
-};
+use super::reshape_record::{TransactionDir, transaction_directories};
 use super::{LockError, LockShardLevels, ReshapeRecoveryChoice, Result, ValidatedLock};
 use std::path::Path;
 
@@ -51,23 +49,10 @@ pub enum ReshapeTransactionKind {
     /// Unrecorded scratch from staging or an atomic removal. No live lock
     /// depends on this directory for recovery.
     ScratchOnly,
-    /// A record that cannot be trusted.
-    Malformed { reason: TransactionMalformedReason },
+    /// A record that does not decode, so it names no recovery candidates.
+    Malformed { source: serde_json::Error },
     /// A valid prepared record and its recovery candidates.
     Prepared(Box<PreparedReshapeState>),
-}
-
-/// Why a transaction record cannot be trusted.
-#[derive(Debug)]
-pub enum TransactionMalformedReason {
-    /// The record is not valid JSON of the expected shape.
-    RecordDecodeFailed(serde_json::Error),
-    /// The record names a phase this build does not know.
-    UnrecognizedPhase,
-    /// The record's id differs from its directory name.
-    IdMismatch,
-    /// The record's candidate paths lie outside its transaction directory.
-    MetadataOutsideScratchLayout,
 }
 
 /// A prepared transaction's two recovery candidates and their combined
@@ -148,7 +133,7 @@ fn read_live(root: &Path) -> Result<(LiveLockState, Option<ValidatedLock>)> {
     let (levels, lock) = match super::persistence::read_with_levels(root) {
         Ok(read) => read,
         Err(error) => {
-            if !super::persistence::live_lock_present(root)? {
+            if !super::persistence::is_present(&root.join("gat.lock"))? {
                 return Ok((LiveLockState::Missing, None));
             }
             let reason = match super::persistence::on_disk_shape_at(&root.join("gat.lock")) {
@@ -172,13 +157,8 @@ pub(super) fn inspect(root: &Path) -> Result<(LockMaintenanceState, Option<Valid
     let (live, mut lock) = read_live(root)?;
     let mut transactions = Vec::new();
     let live_intact = matches!(live, LiveLockState::Valid { .. });
-    for txn_dir in transaction_directories(root)? {
-        let txn_dir = txn_dir?;
-        let id = txn_dir
-            .file_name()
-            .expect("directory entry has a name")
-            .to_string_lossy();
-        transactions.push(inspect_transaction(&txn_dir, &id, live_intact)?);
+    for txn in transaction_directories(root)? {
+        transactions.push(inspect_transaction(&txn?, live_intact)?);
     }
     transactions.sort_by(|a, b| a.id.cmp(&b.id));
 
@@ -199,75 +179,42 @@ pub(super) fn recover(
     transaction_id: &str,
     choice: ReshapeRecoveryChoice,
 ) -> Result<()> {
-    super::persistence::recover_prepared_reshape(
-        root,
-        &reshape_root(root).join(transaction_id),
-        choice,
-    )
+    super::persistence::recover_prepared_reshape(root, transaction_id, choice)
 }
 
 pub(super) fn clean(root: &Path) -> Result<usize> {
     super::persistence::clean_disposable_reshape_scratch(root)
 }
 
-fn inspect_transaction(
-    txn_dir: &Path,
-    id: &str,
-    live_intact: bool,
-) -> Result<ReshapeTransactionState> {
-    let malformed = |reason| ReshapeTransactionState {
-        id: id.to_string(),
-        kind: ReshapeTransactionKind::Malformed { reason },
-    };
-    let record = match read_record(txn_dir) {
+fn inspect_transaction(txn: &TransactionDir, live_intact: bool) -> Result<ReshapeTransactionState> {
+    let state = |kind| ReshapeTransactionState { id: txn.id(), kind };
+    let record = match txn.read_record() {
         Ok(Some(record)) => record,
-        Ok(None) => {
-            return Ok(ReshapeTransactionState {
-                id: id.to_string(),
-                kind: ReshapeTransactionKind::ScratchOnly,
-            });
-        }
+        Ok(None) => return Ok(state(ReshapeTransactionKind::ScratchOnly)),
         Err(LockError::Persistence(super::PersistenceError::TxnRecordMalformed {
             source, ..
-        })) => {
-            return Ok(malformed(TransactionMalformedReason::RecordDecodeFailed(
-                source,
-            )));
-        }
+        })) => return Ok(state(ReshapeTransactionKind::Malformed { source })),
         Err(error) => return Err(error),
-    };
-    let record = match record.validate(txn_dir) {
-        Ok(record) => record,
-        Err(error) => {
-            return Ok(malformed(match error {
-                RecordValidationError::Phase(_) => TransactionMalformedReason::UnrecognizedPhase,
-                RecordValidationError::Id(_) => TransactionMalformedReason::IdMismatch,
-                RecordValidationError::CandidatePaths => {
-                    TransactionMalformedReason::MetadataOutsideScratchLayout
-                }
-            }));
-        }
     };
 
     let backup = inspect_candidate(
-        record.backup_path(),
-        record.source_shape(),
+        &txn.backup_path(),
+        record.source_shape,
         ReshapeRecoveryChoice::RestoreBackup,
     );
     let staged = inspect_candidate(
-        record.staging_path(),
-        record.target_shape(),
+        &txn.staging_path(),
+        record.target_shape,
         ReshapeRecoveryChoice::PromoteStaged,
     );
     let status = classify_prepared(live_intact, &backup, &staged);
-    Ok(ReshapeTransactionState {
-        id: id.to_string(),
-        kind: ReshapeTransactionKind::Prepared(Box::new(PreparedReshapeState {
+    Ok(state(ReshapeTransactionKind::Prepared(Box::new(
+        PreparedReshapeState {
             backup,
             staged,
             status,
-        })),
-    })
+        },
+    ))))
 }
 
 fn inspect_candidate(

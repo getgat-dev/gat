@@ -209,10 +209,7 @@ fn refresh_removes_missing_shards_from_rows_catalog_and_identity() {
     assert_eq!(store.load_desired_as_lock().unwrap(), retained);
     assert_eq!(after_ids.len(), 1);
     assert!(after_ids.iter().all(|id| before_ids.contains(id)));
-    assert_eq!(
-        store.desired_fingerprint().unwrap(),
-        *refreshed.identity().as_bytes()
-    );
+    assert_eq!(store.desired_identity().unwrap(), refreshed.identity());
 }
 
 #[test]

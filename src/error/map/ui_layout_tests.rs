@@ -1,7 +1,8 @@
 //! Exercise real mapper output, rather than idealized prose supplied to flow.
 use crate::error::Failure;
 use crate::output::{Output, OutputLayout};
-use gat_core::config::{ConfigScope, IngestStrategy, MaterializationMode};
+use gat_core::config::ConfigScope;
+use gat_core::config_keys::SettingKey;
 use unicode_width::UnicodeWidthStr;
 
 fn render(failure: &Failure, width: usize, full: bool) -> String {
@@ -26,13 +27,21 @@ fn canonical_alternatives_wrap_between_values_without_losing_choices() {
             )
             .unwrap_err(),
         ),
-        Failure::from("invalid".parse::<MaterializationMode>().unwrap_err()),
-        Failure::from("invalid".parse::<IngestStrategy>().unwrap_err()),
+        Failure::from(
+            SettingKey::CacheMaterializationStrategy
+                .parse_values(&["invalid".into()])
+                .unwrap_err(),
+        ),
+        Failure::from(
+            SettingKey::CacheIngestStrategy
+                .parse_values(&["invalid".into()])
+                .unwrap_err(),
+        ),
     ];
     for (failure, choices) in failures.iter().zip([
-        gat_core::config_keys::SettingKey::CANONICAL
+        SettingKey::CANONICAL
             .into_iter()
-            .map(gat_core::config_keys::SettingKey::as_str)
+            .map(SettingKey::as_str)
             .collect::<Vec<_>>(),
         vec!["reflink", "hardlink", "symlink", "copy"],
         vec!["safe", "hybrid", "mmap"],
@@ -163,7 +172,7 @@ fn overlapping_mounts_explain_both_targets_without_recommending_the_failing_list
 
 #[test]
 fn mapped_commands_remain_copyable_in_summaries_details_and_hints() {
-    use gat_command::{AddError, RemoteError, SystemError};
+    use gat_command::{AddError, RemoteError};
     use gat_core::{lexical_path::GatPath, name::RemoteName};
     for (failure, command) in [
         (
@@ -172,18 +181,6 @@ fn mapped_commands_remain_copyable_in_summaries_details_and_hints() {
                 chosen_in: ConfigScope::Local,
             }),
             "`gat remote default --unset --local`",
-        ),
-        (
-            Failure::from(SystemError::RecoveryChoiceOnlyForLock),
-            "`gat system repair lock`",
-        ),
-        (
-            Failure::from(SystemError::CachePurgeOnlyForCacheScope),
-            "`gat system clean cache`",
-        ),
-        (
-            Failure::from(crate::app::AppError::HistoryRequiresRemote),
-            "`gat status`",
         ),
         (
             Failure::from(AddError::AlreadyGitTracked {

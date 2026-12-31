@@ -12,8 +12,7 @@
 mod error;
 
 pub use error::{
-    InvalidOidReason, LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError,
-    Result,
+    LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError, Result,
 };
 
 pub(crate) use gat_core::lock::validated::validate_sorted_paths;
@@ -25,9 +24,7 @@ mod persistence;
 mod reshape_record;
 mod validated;
 
-pub use gat_core::lock::{
-    CanonicalDesiredIdentity, LockShardId, LockShardLevels, ShardContentIdentity,
-};
+pub use gat_core::lock::{LockShardId, LockShardLevels, ShardContentIdentity};
 #[cfg(any(test, feature = "test-support"))]
 pub use identity::desired_identity_from_shards;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,7 +41,7 @@ pub(crate) use identity::{
 pub use maintenance::{
     CandidateInvalidReason, LiveLockInvalidReason, LiveLockState, LockMaintenanceState,
     PreparedReshapeState, PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState,
-    ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
+    ReshapeTransactionKind, ReshapeTransactionState,
 };
 
 #[cfg(any(test, feature = "test-support"))]
@@ -57,7 +54,7 @@ pub(crate) use persistence::{
 };
 pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
-pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
+pub(crate) use persistence::{ShardEvidence, SparsePublication, SparseShardPublish};
 pub use validated::ValidatedLock;
 pub(crate) use validated::{DecodedShard, merged_entries};
 
@@ -69,10 +66,49 @@ pub(crate) use validated::{DecodedShard, merged_entries};
 pub struct LockStore;
 
 impl LockStore {
+    /// Whether the live lock is a directory of shard files. This picks a way to
+    /// read it and proves nothing about its contents.
+    #[must_use]
+    pub fn is_directory(layout: &crate::RepositoryLayout) -> bool {
+        std::fs::symlink_metadata(layout.root_path().join("gat.lock"))
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+
     /// Validate the complete repository lock before exposing borrowed rows.
     /// A repository without a lock yields an empty view.
     pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
         persistence::read(layout.root_path())
+    }
+
+    /// As [`Self::read_repository`], for a caller without the repository
+    /// lock: files that change around the read never combine two generations.
+    pub fn read_unlocked(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
+        let root = layout.root_path();
+        persistence::settled(root, || persistence::read(root))
+    }
+
+    /// As [`Self::read_unlocked`], with the evidence of every file.
+    pub(crate) fn observe_unlocked(
+        root: &std::path::Path,
+    ) -> Result<(Vec<ShardEvidence>, ValidatedLock)> {
+        persistence::settled(root, || {
+            persistence::observe_shards(root, |_| None).map(ObservedShards::into_lock)
+        })
+    }
+
+    /// Whether the live lock consists of exactly `count` files whose stats
+    /// all match their recorded proofs. Reads no file.
+    pub(crate) fn matches_proofs(
+        root: &std::path::Path,
+        count: usize,
+        recorded: impl Fn(LockShardId) -> Option<crate::file_state::StatProof>,
+    ) -> Result<bool> {
+        let files = persistence::shard_stats(root)?;
+        Ok(files.len() == count
+            && files.into_iter().all(|(id, live)| {
+                live.zip(recorded(id))
+                    .is_some_and(|(live, recorded)| live.matches(&recorded))
+            }))
     }
 
     /// Load and fully validate the logical lock, independent of its
@@ -84,7 +120,7 @@ impl LockStore {
     /// Whether the working tree has a live `gat.lock` entry of any shape.
     /// One `lstat`; neither reads nor validates the lock.
     pub fn repository_lock_present(layout: &crate::RepositoryLayout) -> Result<bool> {
-        persistence::live_lock_present(layout.root_path())
+        persistence::is_present(&layout.root_path().join("gat.lock"))
     }
 
     #[cfg(test)]
@@ -92,16 +128,10 @@ impl LockStore {
         persistence::load(root)
     }
 
-    /// Load and fully validate one self-contained lock document at an
-    /// arbitrary path without repository shape discovery.
-    pub fn load_file(path: &std::path::Path) -> Result<Lock> {
-        persistence::load_file(path)
-    }
-
-    /// Read one arbitrary lock document without parsing it. Returns `None`
-    /// when the file is absent and performs no separate existence probe.
-    pub fn read_file_if_present(path: &std::path::Path) -> Result<Option<String>> {
-        persistence::read_file_if_present(path)
+    /// Read one arbitrary lock document without parsing it. A missing file is
+    /// an error.
+    pub fn read_document(path: &std::path::Path) -> Result<String> {
+        persistence::read_document(path)
     }
 
     /// Atomically publish one self-contained lock document at an arbitrary
@@ -123,7 +153,7 @@ impl LockStore {
     ) -> Result<()> {
         persistence::visit_lock_rows_validated(
             layout.root_path(),
-            exact_path.map(gat_core::lexical_path::GatPath::as_str),
+            exact_path.map(gat_core::lexical_path::GatPath::as_borrowed),
             keep,
             visit,
         )
@@ -242,34 +272,13 @@ impl LockStore {
         persistence::acquire_current_or_target_shape(layout, target)
     }
 
-    /// Publish the complete post-mutation rows for exactly the logical
-    /// shards in `touched_shard_ids`, dispatching flat versus sharded
-    /// persistence from the locked shape. Kept crate-private because the
-    /// state store is the sole consumer of the physical rows, prior proofs,
-    /// and publication evidence.
-    pub(crate) fn publish_touched(
+    /// Begin rewriting individual shards of a sharded lock. Kept crate-private
+    /// because the state store is the sole consumer of the physical rows,
+    /// prior proofs, and publication evidence.
+    pub(crate) fn begin_sparse_publication(
         layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        touched_shard_ids: &std::collections::BTreeSet<LockShardId>,
-        rows_by_shard: &std::collections::BTreeMap<LockShardId, Vec<Entry>>,
-        priors: &std::collections::BTreeMap<
-            LockShardId,
-            (ShardContentIdentity, crate::file_state::StatProof),
-        >,
-    ) -> Result<persistence::SparseShardPublish> {
-        if shape_lock.is_flat() {
-            let entries = rows_by_shard
-                .get(&LockShardId::flat())
-                .map_or(&[][..], Vec::as_slice);
-            let published = persistence::publish_flat_shard(
-                layout,
-                entries,
-                priors.get(&LockShardId::flat()).copied(),
-            )?;
-            Ok(persistence::SparseShardPublish::flat(published))
-        } else {
-            persistence::save_sparse_shards(layout, touched_shard_ids, rows_by_shard, priors)
-        }
+    ) -> Result<SparsePublication> {
+        SparsePublication::begin(layout)
     }
 
     /// Stream the complete flat desired state into one publication. This is
@@ -278,9 +287,8 @@ impl LockStore {
     pub(crate) fn publish_flat_streaming(
         layout: &crate::RepositoryLayout,
         visit_rows: impl FnOnce(&mut dyn FnMut(EntryRef<'_>) -> Result<()>) -> Result<()>,
-    ) -> Result<persistence::SparseShardPublish> {
-        persistence::publish_flat_shard_streaming(layout, visit_rows)
-            .map(persistence::SparseShardPublish::flat)
+    ) -> Result<SparseShardPublish> {
+        persistence::publish_flat_streaming(layout, visit_rows)
     }
 }
 

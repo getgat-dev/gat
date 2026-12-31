@@ -1,5 +1,7 @@
 use super::object::TEMP_PREFIX;
-use super::proof::{CACHE_DB_FILENAME, CacheState, SCHEMA_VERSION};
+use super::proof::{CACHE_DB_FILENAME, CACHE_DB_SIDECARS, CacheState, SCHEMA_VERSION};
+use crate::database_health::{DatabaseUnreadable, DbErrorSource, DbIntegrityFailure};
+use crate::local_directory::{remove_dir_if_empty, remove_file_if_present};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
@@ -8,17 +10,7 @@ pub enum CacheDatabaseHealth {
     Absent,
     Healthy,
     UnsupportedVersion(i64),
-    Unreadable(CacheDatabaseUnreadable),
-}
-
-#[derive(Debug)]
-pub enum CacheDatabaseUnreadable {
-    NotARegularFile,
-    OpenFailed(Box<dyn std::error::Error + Send + Sync>),
-    SchemaVersionUnreadable(Box<dyn std::error::Error + Send + Sync>),
-    IntegrityCheckFailed(String),
-    IntegrityCheckUnrunnable(Box<dyn std::error::Error + Send + Sync>),
-    NotInitialized { version: i64 },
+    Unreadable(DatabaseUnreadable),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -62,22 +54,48 @@ impl<'cache> CacheMaintenance<'cache> {
         temporary_entries(&self.root.objects_dir, true)
     }
 
-    pub fn purge_objects(&self) -> Result<usize, CacheMaintenanceError> {
-        purge_objects(&self.root.objects_dir)
+    /// Delete every object and its recorded proof, returning how many
+    /// objects this call removed.
+    pub fn purge_objects(
+        &self,
+        _claim: &super::CacheClaim,
+    ) -> Result<usize, CacheMaintenanceError> {
+        let purged = purge_objects(&self.root.objects_dir)?;
+        if matches!(self.inspect_database()?, CacheDatabaseHealth::Healthy) {
+            self.clear_database()?;
+        } else {
+            self.rebuild_database()?;
+        }
+        Ok(purged)
     }
 
-    /// Sweep independent first-level directories concurrently. Decisions may
+    /// Read-only commands can keep a healthy database open while objects are
+    /// purged. Unlinking it would leave them writing to files that a new
+    /// connection no longer shares.
+    fn clear_database(&self) -> Result<(), CacheMaintenanceError> {
+        let directory = self
+            .root
+            .prepare_directory()
+            .map_err(|error| CacheMaintenanceError::io(error.path, error.source))?;
+        CacheState::open_strict(&directory)
+            .and_then(|state| state.clear())
+            .map_err(|source| crate::cache::proof::CacheProofError::from(source).into())
+    }
+
+    /// Sweep independent first-level directories concurrently, deleting
+    /// objects only under a `claim`. Without one this is a preview that counts
+    /// what would be deleted. Decisions may
     /// overlap; all groups finish and proof cleanup is attempted for confirmed
     /// deletions before a traversal or decision failure is returned.
     pub fn sweep<E: Send>(
         &self,
-        dry_run: bool,
+        claim: Option<&super::CacheClaim>,
         decide: impl Fn(gat_core::oid::Oid) -> Result<super::enumeration::CacheSweepDecision, E> + Sync,
     ) -> Result<
         Result<super::enumeration::CacheSweepStats, E>,
         super::enumeration::CacheEnumerationError,
     > {
-        super::enumeration::sweep_objects(self.root, dry_run, decide)
+        super::enumeration::sweep_objects(self.root, claim.is_none(), decide)
     }
 }
 
@@ -103,7 +121,7 @@ fn inspect_database(
     };
     if !meta.is_file() {
         return Ok(CacheDatabaseHealth::Unreadable(
-            CacheDatabaseUnreadable::NotARegularFile,
+            DatabaseUnreadable::NotARegularFile,
         ));
     }
     // A read-only connection may still create WAL coordination files.
@@ -113,7 +131,7 @@ fn inspect_database(
         Ok(conn) => conn,
         Err(source) => {
             return Ok(CacheDatabaseHealth::Unreadable(
-                CacheDatabaseUnreadable::OpenFailed(Box::new(source)),
+                DatabaseUnreadable::OpenFailed(DbErrorSource::new(source)),
             ));
         }
     };
@@ -121,7 +139,7 @@ fn inspect_database(
         Ok(version) => version,
         Err(source) => {
             return Ok(CacheDatabaseHealth::Unreadable(
-                CacheDatabaseUnreadable::SchemaVersionUnreadable(Box::new(source)),
+                DatabaseUnreadable::SchemaVersionUnreadable(DbErrorSource::new(source)),
             ));
         }
     };
@@ -130,17 +148,17 @@ fn inspect_database(
     }
     if version != SCHEMA_VERSION {
         return Ok(CacheDatabaseHealth::Unreadable(
-            CacheDatabaseUnreadable::NotInitialized { version },
+            DatabaseUnreadable::NotInitialized { version },
         ));
     }
     Ok(
         match conn.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0)) {
             Ok(result) if result == "ok" => CacheDatabaseHealth::Healthy,
             Ok(result) => CacheDatabaseHealth::Unreadable(
-                CacheDatabaseUnreadable::IntegrityCheckFailed(result),
+                DatabaseUnreadable::IntegrityCheckFailed(DbIntegrityFailure::new(result)),
             ),
             Err(source) => CacheDatabaseHealth::Unreadable(
-                CacheDatabaseUnreadable::IntegrityCheckUnrunnable(Box::new(source)),
+                DatabaseUnreadable::IntegrityCheckUnrunnable(DbErrorSource::new(source)),
             ),
         },
     )
@@ -167,11 +185,13 @@ fn temporary_entries(objects_dir: &Path, remove: bool) -> Result<usize, CacheMai
     for entry in entries {
         let entry = entry.map_err(|source| CacheMaintenanceError::io(objects_dir, source))?;
         if entry.file_name().to_string_lossy().starts_with(TEMP_PREFIX) {
-            count += 1;
-            if remove {
-                let path = entry.path();
-                std::fs::remove_file(&path)
-                    .map_err(|source| CacheMaintenanceError::io(path, source))?;
+            let path = entry.path();
+            // A live ingest can publish or discard its file after the listing.
+            if !remove
+                || remove_file_if_present(&path)
+                    .map_err(|source| CacheMaintenanceError::io(path, source))?
+            {
+                count += 1;
             }
         }
     }
@@ -197,28 +217,22 @@ fn purge_namespace(path: &Path) -> Result<usize, CacheMaintenanceError> {
             .map_err(|source| CacheMaintenanceError::io(&entry_path, source))?;
         if file_type.is_dir() {
             purged += purge_namespace(&entry_path)?;
-        } else {
-            std::fs::remove_file(&entry_path)
-                .map_err(|source| CacheMaintenanceError::io(&entry_path, source))?;
+        } else if remove_file_if_present(&entry_path)
+            .map_err(|source| CacheMaintenanceError::io(&entry_path, source))?
+        {
             purged += 1;
         }
     }
-    std::fs::remove_dir(path).map_err(|source| CacheMaintenanceError::io(path, source))?;
+    remove_dir_if_empty(path).map_err(|source| CacheMaintenanceError::io(path, source))?;
     Ok(purged)
 }
 
+/// The database goes last, so an interrupted removal never leaves sidecars that
+/// `SQLite` would replay into its replacement.
 fn remove_database_files(objects_dir: &Path) -> Result<(), CacheMaintenanceError> {
-    for name in [
-        CACHE_DB_FILENAME.to_owned(),
-        format!("{CACHE_DB_FILENAME}-wal"),
-        format!("{CACHE_DB_FILENAME}-shm"),
-    ] {
-        let path = objects_dir.join(name);
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(source) => return Err(CacheMaintenanceError::io(path, source)),
-        }
+    for suffix in CACHE_DB_SIDECARS.into_iter().chain([""]) {
+        let path = objects_dir.join(format!("{CACHE_DB_FILENAME}{suffix}"));
+        remove_file_if_present(&path).map_err(|source| CacheMaintenanceError::io(path, source))?;
     }
     Ok(())
 }
@@ -283,5 +297,49 @@ mod tests {
         assert!(objects.join("aa/legacy").exists());
         assert!(objects.join(format!("{TEMP_PREFIX}active")).exists());
         assert!(objects.join("unrecognized").exists());
+    }
+
+    /// A connection that outlives the purge must keep sharing the database
+    /// with later ones rather than write to an unlinked file.
+    #[test]
+    fn purging_objects_clears_a_healthy_database_in_place() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = super::super::CacheRoot::for_test(tmp.path());
+        let oid = gat_core::oid::Oid::from_bytes([1; 32]);
+        let file = tmp.path().join("observed");
+        std::fs::write(&file, b"observed").unwrap();
+        let proof = crate::file_state::observe_regular_file_no_follow(&file).unwrap();
+        let open = CacheState::open_for_test(tmp.path());
+        open.upsert(&oid, &proof).unwrap();
+
+        let claim = root.claim().unwrap().unwrap();
+        root.maintenance().purge_objects(&claim).unwrap();
+        assert_eq!(open.lookup(&oid).unwrap(), None);
+
+        open.upsert(&oid, &proof).unwrap();
+        let later = CacheState::open_for_test(tmp.path());
+        assert_eq!(later.lookup(&oid).unwrap(), Some(proof));
+    }
+
+    #[test]
+    fn purging_objects_replaces_an_unreadable_database_and_its_sidecars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = super::super::CacheRoot::for_test(tmp.path());
+        std::fs::write(tmp.path().join(CACHE_DB_FILENAME), b"not a database").unwrap();
+        for sidecar in CACHE_DB_SIDECARS {
+            let path = tmp.path().join(format!("{CACHE_DB_FILENAME}{sidecar}"));
+            std::fs::write(path, b"stale").unwrap();
+        }
+        let claim = root.claim().unwrap().unwrap();
+        root.maintenance().purge_objects(&claim).unwrap();
+        assert!(matches!(
+            root.maintenance().inspect_database().unwrap(),
+            CacheDatabaseHealth::Healthy
+        ));
+        assert!(
+            !tmp.path()
+                .join(format!("{CACHE_DB_FILENAME}-journal"))
+                .exists()
+        );
     }
 }

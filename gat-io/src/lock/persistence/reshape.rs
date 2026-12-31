@@ -13,14 +13,17 @@
 
 #[cfg(any(test, feature = "test-support"))]
 use super::Lock;
+use super::publish::{save_file_atomic, save_shard_tree};
 use super::{
     LockError, LockShardLevels, OnDiskShape, PersistenceError, ReshapeRecoveryChoice, Result,
-    on_disk_shape_at, read_shape_at, save_file_atomic, save_sharded,
+    is_present, on_disk_shape_at, read_shape_at, shard, sync_directory,
 };
-use crate::lock::ValidatedLock;
+use crate::directory_sync::DirectorySync;
+use crate::lock::maintenance::inspect_live;
 use crate::lock::reshape_record::{
-    PREPARED_PHASE, PreparedRecord, TxnRecord, read_record, reshape_root, transaction_directories,
+    TransactionDir, TxnRecord, reshape_root, transaction_directories,
 };
+use crate::lock::{LiveLockInvalidReason, LiveLockState, OnDiskKind, ValidatedLock};
 use gat_core::lock::Entry;
 use gat_core::lock::validated::OrderedEntries;
 use std::path::{Path, PathBuf};
@@ -32,154 +35,156 @@ fn same_entries(staged: &ValidatedLock, expected: &OrderedEntries<'_>) -> bool {
         .eq(expected.rows().map(Entry::as_borrowed))
 }
 
-/// Transactionally replace the live `<root>/gat.lock` with `lock` in the
-/// shape `target` calls for; a no-op when the live shape already matches.
-/// The live path changes only by atomic rename after all replacement bytes
-/// have been written and verified.
+/// Transactionally replace the live `<root>/gat.lock`, which the caller
+/// observed in `source_shape` under the repository lock, with `lock` in the
+/// shape `target` calls for. The live path changes only by atomic rename
+/// after all replacement bytes have been written and verified.
 ///
 /// # Errors
 ///
-/// Fails when nothing is tracked, the staged copy does not match `lock`,
-/// or a leftover transaction needs explicit recovery.
+/// Fails when the staged copy does not match `lock`, a rename fails, or a
+/// leftover transaction needs explicit recovery. The old lock stays live
+/// unless restoring it after a failed promotion also fails, which leaves the
+/// transaction for explicit recovery.
 pub(super) fn reshape_transactional(
     root: &Path,
     lock: &OrderedEntries<'_>,
+    source_shape: OnDiskShape,
     target: LockShardLevels,
 ) -> Result<()> {
     cleanup_completed_reshape(root)?;
-
-    let (live_path, source_shape) = live_shape(root)?;
     let target_shape = OnDiskShape::for_levels(target);
-    if source_shape == target_shape {
-        return Ok(());
+    let (txn, staged) = prepare_and_commit_first_rename(root, lock, source_shape, target_shape)?;
+    if let Some(staged) = staged {
+        promote_or_restore(root, &txn, &staged)?;
     }
-
-    let (txn_dir, staging_path) =
-        prepare_and_commit_first_rename(root, lock, source_shape, target_shape)?;
-
-    if let Some(staging_path) = staging_path {
-        std::fs::rename(&staging_path, &live_path)
-            .map_err(|source| LockError::io("promoting", &staging_path, source))?;
-        crate::atomic::sync_dir(root);
+    // The change is committed even if cleanup has to finish later. Keep the
+    // backup unless the promotion is known to survive a power loss.
+    if DirectorySync::Required.sync(root).is_ok() {
+        let _ = txn.remove();
     }
-
-    // The change is committed even if cleanup has to finish later.
-    cleanup_txn_dir(&txn_dir);
     Ok(())
 }
 
-/// The live lock path and its shape, which a reshape requires to exist.
-fn live_shape(root: &Path) -> Result<(PathBuf, OnDiskShape)> {
-    let live_path = root.join("gat.lock");
-    match on_disk_shape_at(&live_path)? {
-        Some(shape) => Ok((live_path, shape)),
-        None => Err(PersistenceError::NothingToReshape { live_path }.into()),
-    }
-}
-
 /// Prepare any replacement, then move the live lock aside. Return the
-/// transaction directory and the staged path if a second rename is needed.
+/// transaction and the staged path if a second rename is needed. On failure
+/// the live lock is still in place, so the transaction is discarded.
 fn prepare_and_commit_first_rename(
     root: &Path,
     lock: &OrderedEntries<'_>,
     source_shape: OnDiskShape,
     target_shape: OnDiskShape,
-) -> Result<(PathBuf, Option<PathBuf>)> {
-    let root_dir = reshape_root(root);
-    std::fs::create_dir_all(&root_dir)
-        .map_err(|source| LockError::io("creating", &root_dir, source))?;
-    let txn_id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    );
-    let txn_dir = root_dir.join(&txn_id);
-    std::fs::create_dir_all(&txn_dir)
-        .map_err(|source| LockError::io("creating", &txn_dir, source))?;
-    let backup_path = txn_dir.join("backup");
+) -> Result<(TransactionDir, Option<PathBuf>)> {
+    let txn = TransactionDir::create(root)?;
     // Zero shards have no physical depth. Moving the old lock aside commits
     // the empty set atomically. No recovery record is needed on either side
     // of that rename, and the transaction directory is disposable throughout.
-    if matches!(target_shape, OnDiskShape::Sharded(_)) && lock.rows().next().is_none() {
-        move_live_aside(root, &backup_path)?;
-        return Ok((txn_dir, None));
+    let removes_lock =
+        matches!(target_shape, OnDiskShape::Sharded(_)) && lock.rows().next().is_none();
+    let prepare = || {
+        let staged = if removes_lock {
+            None
+        } else {
+            Some(stage_replacement(
+                root,
+                &txn,
+                lock,
+                source_shape,
+                target_shape,
+            )?)
+        };
+        let live = root.join("gat.lock");
+        crate::atomic::rename(&live, &txn.backup_path())
+            .map_err(|source| LockError::io("moving aside", &live, source))?;
+        crate::atomic::sync_dir(root);
+        Ok(staged)
+    };
+    match prepare() {
+        Ok(staged) => Ok((txn, staged)),
+        Err(error) => {
+            let _ = txn.remove();
+            Err(error)
+        }
     }
-    let staging_path = txn_dir.join("new");
-    let record_path = txn_dir.join("txn.json");
+}
 
-    // 1. Stage the complete destination outside the live path.
+/// Stage and verify the complete replacement, then record the transaction.
+/// Everything is durable before the caller touches the live path.
+fn stage_replacement(
+    root: &Path,
+    txn: &TransactionDir,
+    lock: &OrderedEntries<'_>,
+    source_shape: OnDiskShape,
+    target_shape: OnDiskShape,
+) -> Result<PathBuf> {
+    let staging_path = txn.staging_path();
     match target_shape {
         OnDiskShape::Flat => save_file_atomic(lock, &staging_path)?,
-        OnDiskShape::Sharded(levels) => save_sharded(lock, &staging_path, levels)?,
+        OnDiskShape::Sharded(levels) => {
+            save_shard_tree(lock, &staging_path, levels)?;
+            shard::sync_directories(&staging_path)?;
+        }
     }
 
-    // 2. Validate before ever touching the live path: staged shape
-    // and staged entries must exactly match the source.
     let staged_shape = on_disk_shape_at(&staging_path)?;
     if staged_shape != Some(target_shape) {
-        return Err(LockError::Persistence(
-            PersistenceError::StagedShapeMismatch {
-                staging_path,
-                actual: staged_shape.map(OnDiskShape::shard_levels),
-                expected: target_shape.shard_levels(),
-            },
-        ));
+        return Err(PersistenceError::StagedShapeMismatch {
+            staging_path,
+            actual: staged_shape.map(OnDiskShape::shard_levels),
+            expected: target_shape.shard_levels(),
+        }
+        .into());
     }
     let staged_lock = read_shape_at(&staging_path, target_shape).map_err(|err| {
-        LockError::Persistence(PersistenceError::StagedLockInvalid {
+        PersistenceError::StagedLockInvalid {
             staging_path: staging_path.clone(),
             source: Box::new(err),
-        })
+        }
     })?;
     if !same_entries(&staged_lock, lock) {
-        return Err(LockError::Persistence(
-            PersistenceError::StagedOidMapMismatch { staging_path },
-        ));
+        return Err(PersistenceError::StagedOidMapMismatch { staging_path }.into());
     }
 
-    // 3. Persist the transaction record before touching the live path.
-    let record = TxnRecord {
-        id: txn_id,
+    txn.write_record(&TxnRecord {
         source_shape,
         target_shape,
-        staging_path: staging_path.clone(),
-        backup_path: backup_path.clone(),
-        phase: PREPARED_PHASE.to_string(),
+    })?;
+    for directory in [txn.path(), &reshape_root(root), &root.join(".gat")] {
+        sync_directory(directory)?;
+    }
+    Ok(staging_path)
+}
+
+/// Promote the staged replacement to the vacated live path. If that fails,
+/// move the old lock back and report the original error.
+fn promote_or_restore(root: &Path, txn: &TransactionDir, staged: &Path) -> Result<()> {
+    let live = root.join("gat.lock");
+    let Err(source) = crate::atomic::rename(staged, &live) else {
+        return Ok(());
     };
-    let record_json = serde_json::to_string_pretty(&record)
-        .map_err(|source| LockError::Persistence(PersistenceError::TxnRecordEncode { source }))?;
-    crate::atomic::write_atomic(&record_path, &record_json)?;
-    crate::atomic::sync_dir(&txn_dir);
-    crate::atomic::sync_dir(&root_dir);
-
-    move_live_aside(root, &backup_path)?;
-    Ok((txn_dir, Some(staging_path)))
-}
-
-fn move_live_aside(root: &Path, backup_path: &Path) -> Result<()> {
-    let live_path = root.join("gat.lock");
-    std::fs::rename(&live_path, backup_path)
-        .map_err(|source| LockError::io("moving aside", &live_path, source))?;
-    crate::atomic::sync_dir(root);
-    Ok(())
-}
-
-fn cleanup_txn_dir(txn_dir: &Path) {
-    let _ = std::fs::remove_dir_all(txn_dir);
+    // Never replace a lock that another program put there meanwhile.
+    if matches!(is_present(&live), Ok(false))
+        && crate::atomic::rename(&txn.backup_path(), &live).is_ok()
+        && DirectorySync::Required.sync(root).is_ok()
+    {
+        let _ = txn.remove();
+    }
+    Err(LockError::io("promoting", staged, source))
 }
 
 /// Test-only crash immediately after moving the live lock aside, before
 /// any staged replacement is promoted or scratch is cleaned up.
+///
+/// # Panics
+///
+/// Panics if there is no live lock to reshape.
 #[cfg(any(test, feature = "test-support"))]
 pub fn simulate_crash_after_first_rename(
     root: &Path,
     lock: &Lock,
     target_levels: LockShardLevels,
 ) -> Result<()> {
-    let (_, source_shape) = live_shape(root)?;
+    let source_shape = super::on_disk_shape(root)?.expect("a live lock to reshape");
     let target_shape = OnDiskShape::for_levels(target_levels);
     prepare_and_commit_first_rename(root, &lock.ordered_entries(), source_shape, target_shape)?;
     Ok(())
@@ -196,21 +201,40 @@ pub fn cleanup_completed_reshape(root: &Path) -> Result<()> {
     if transactions.peek().is_none() {
         return Ok(());
     }
-    let live_valid = match crate::lock::maintenance::inspect_live(root)? {
-        crate::lock::LiveLockState::Valid { .. } => true,
-        crate::lock::LiveLockState::Missing => false,
-        crate::lock::LiveLockState::Invalid {
-            reason: crate::lock::LiveLockInvalidReason::LoadFailed(error),
+    let live_valid = match inspect_live(root)? {
+        LiveLockState::Valid { .. } => true,
+        LiveLockState::Missing => false,
+        LiveLockState::Invalid {
+            reason: LiveLockInvalidReason::LoadFailed(error),
         } => return Err(error),
-        crate::lock::LiveLockState::Invalid { .. } => {
+        LiveLockState::Invalid { .. } => {
             return Err(LockError::UnsupportedOnDiskKind {
                 path: root.join("gat.lock"),
-                kind: crate::lock::OnDiskKind::Directory,
+                kind: OnDiskKind::Directory,
             });
         }
     };
-    for txn_dir in transactions {
-        cleanup_completed_txn_dir(root, &txn_dir?, live_valid)?;
+    for txn in transactions {
+        let txn = txn?;
+        if txn.read_record()?.is_some() && !live_valid {
+            let record_path = txn.record_path();
+            let live_path = root.join("gat.lock");
+            let backup_path = txn.backup_path();
+            return Err(if is_present(&backup_path)? {
+                PersistenceError::ReshapeInterruptedAfterBackup {
+                    record_path,
+                    live_path,
+                    backup_path,
+                }
+            } else {
+                PersistenceError::ReshapeInterruptedLiveMissing {
+                    record_path,
+                    live_path,
+                }
+            }
+            .into());
+        }
+        txn.remove()?;
     }
     Ok(())
 }
@@ -224,12 +248,16 @@ pub fn clean_disposable_reshape_scratch(root: &Path) -> Result<usize> {
         return Ok(0);
     }
     let mut removed = 0usize;
-    let live_valid = matches!(
-        crate::lock::maintenance::inspect_live(root)?,
-        crate::lock::LiveLockState::Valid { .. }
-    );
-    for txn_dir in transactions {
-        if clean_txn_dir_if_disposable(&txn_dir?, live_valid)? {
+    let live_valid = matches!(inspect_live(root)?, LiveLockState::Valid { .. });
+    for txn in transactions {
+        let txn = txn?;
+        let disposable = match txn.read_record() {
+            Ok(record) => record.is_none() || live_valid,
+            Err(LockError::Persistence(PersistenceError::TxnRecordMalformed { .. })) => false,
+            Err(error) => return Err(error),
+        };
+        if disposable {
+            txn.remove()?;
             removed += 1;
         }
     }
@@ -237,88 +265,64 @@ pub fn clean_disposable_reshape_scratch(root: &Path) -> Result<usize> {
 }
 
 /// Explicit maintenance-only interrupted-reshape recovery: validate the
-/// chosen `choice` candidate independently, then promote it back to the
-/// live `gat.lock` path. Never guesses a choice for the caller, and
-/// refuses to overwrite an already-valid live lock.
+/// chosen `choice` candidate independently, then promote it to the live
+/// `gat.lock` path. Never guesses a choice for the caller. Anything but a
+/// valid lock at the live path, including a symlink, is moved into the
+/// transaction directory unread; a valid live lock is never displaced.
+///
+/// The transaction directory stays behind for `clean`, which recognizes a
+/// record with a valid live lock as disposable: `repair` restores
+/// correctness and `clean` discards leftovers.
 pub fn recover_prepared_reshape(
     root: &Path,
-    txn_dir: &Path,
+    transaction_id: &str,
     choice: ReshapeRecoveryChoice,
 ) -> Result<()> {
-    let namespace = reshape_root(root);
-    if txn_dir.parent() != Some(namespace.as_path()) {
-        return Err(PersistenceError::TxnIdMismatch {
-            txn_dir: txn_dir.to_path_buf(),
-            record_path: txn_dir.join("txn.json"),
-            record_id: txn_dir
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned(),
-        }
-        .into());
-    }
-    for directory in [&namespace, txn_dir] {
-        crate::local_directory::read_directory_if_present(directory)
-            .map_err(|source| LockError::io("reading", directory, source))?;
-    }
-    let record = read_prepared_record(txn_dir)?;
+    let txn = TransactionDir::open(root, transaction_id)?;
+    let record = txn.read_record()?.ok_or_else(|| {
+        LockError::io(
+            "reading",
+            txn.record_path(),
+            std::io::Error::from(std::io::ErrorKind::NotFound),
+        )
+    })?;
 
     let live_path = root.join("gat.lock");
-    if live_path.exists()
-        && let Some(shape) = on_disk_shape_at(&live_path)?
-        && read_shape_at(&live_path, shape).is_ok()
-    {
-        return Err(LockError::Persistence(PersistenceError::LiveAlreadyValid {
-            live_path: live_path.clone(),
-        }));
+    if matches!(inspect_live(root)?, LiveLockState::Valid { .. }) {
+        return Err(PersistenceError::LiveAlreadyValid { live_path }.into());
     }
 
     let (candidate_path, expected_shape) = match choice {
-        ReshapeRecoveryChoice::RestoreBackup => {
-            (record.backup_path().to_path_buf(), record.source_shape())
-        }
-        ReshapeRecoveryChoice::PromoteStaged => {
-            (record.staging_path().to_path_buf(), record.target_shape())
-        }
+        ReshapeRecoveryChoice::RestoreBackup => (txn.backup_path(), record.source_shape),
+        ReshapeRecoveryChoice::PromoteStaged => (txn.staging_path(), record.target_shape),
     };
     let detected = on_disk_shape_at(&candidate_path)?;
     if detected != Some(expected_shape) {
-        return Err(LockError::Persistence(
-            PersistenceError::CandidateShapeMismatch {
-                candidate_path,
-                actual: detected.map(OnDiskShape::shard_levels),
-                expected: expected_shape.shard_levels(),
-            },
-        ));
+        return Err(PersistenceError::CandidateShapeMismatch {
+            candidate_path,
+            actual: detected.map(OnDiskShape::shard_levels),
+            expected: expected_shape.shard_levels(),
+        }
+        .into());
     }
     read_shape_at(&candidate_path, expected_shape).map_err(|err| {
-        LockError::Persistence(PersistenceError::CandidateInvalid {
+        PersistenceError::CandidateInvalid {
             candidate_path: candidate_path.clone(),
             source: Box::new(err),
-        })
-    })?;
-    if live_path.exists() {
-        let displaced_live = txn_dir.join("replaced-live");
-        if displaced_live.exists() {
-            return Err(LockError::Persistence(
-                PersistenceError::DisplacedLiveAlreadyExists { displaced_live },
-            ));
         }
-        std::fs::rename(&live_path, &displaced_live)
+    })?;
+    if is_present(&live_path)? {
+        let displaced_live = txn.path().join("replaced-live");
+        if is_present(&displaced_live)? {
+            return Err(PersistenceError::DisplacedLiveAlreadyExists { displaced_live }.into());
+        }
+        crate::atomic::rename(&live_path, &displaced_live)
             .map_err(|source| LockError::io("moving aside", &live_path, source))?;
         crate::atomic::sync_dir(root);
     }
-    std::fs::rename(&candidate_path, &live_path)
+    crate::atomic::rename(&candidate_path, &live_path)
         .map_err(|source| LockError::io("promoting", &candidate_path, source))?;
     crate::atomic::sync_dir(root);
-    // Deliberately do *not* clean up `txn_dir` here: `repair` restores
-    // correctness, `clean` discards leftovers -- keeping that split
-    // observable even right after an explicit recovery means the now-
-    // completed transaction scratch is left for `gat system clean
-    // lock` (`clean_disposable_reshape_scratch`) to remove, which
-    // already recognizes this exact post-recovery state (a `PREPARED`
-    // record with the live path now present) as disposable.
     Ok(())
 }
 
@@ -326,95 +330,22 @@ pub fn recover_prepared_reshape(
 /// the live path missing: fail closed when a reshape transaction may be
 /// responsible, without changing anything on disk.
 ///
-/// A valid durable record proves a live representation existed when the
+/// A durable record proves a live representation existed when the
 /// transaction was prepared, so with the live path missing it is never
 /// "nothing tracked", whether or not the backup exists yet. Scratch without
 /// a record needs no recovery, including after an atomic removal.
 pub fn fail_if_pending_reshape(root: &Path) -> Result<()> {
-    for txn_dir in transaction_directories(root)? {
-        fail_if_txn_dir_is_pending(root, &txn_dir?)?;
+    for txn in transaction_directories(root)? {
+        let txn = txn?;
+        if txn.read_record()?.is_some() {
+            return Err(PersistenceError::ReshapeInterruptedLiveMissing {
+                record_path: txn.record_path(),
+                live_path: root.join("gat.lock"),
+            }
+            .into());
+        }
     }
     Ok(())
-}
-
-fn fail_if_txn_dir_is_pending(root: &Path, txn_dir: &Path) -> Result<()> {
-    let Some(record) = read_record(txn_dir)? else {
-        return Ok(());
-    };
-    record
-        .validate(txn_dir)
-        .map_err(|error| error.into_lock_error(txn_dir))?;
-    Err(PersistenceError::ReshapeInterruptedLiveMissing {
-        record_path: txn_dir.join("txn.json"),
-        live_path: root.join("gat.lock"),
-    }
-    .into())
-}
-
-fn read_prepared_record(txn_dir: &Path) -> Result<PreparedRecord> {
-    read_record(txn_dir)?
-        .ok_or_else(|| {
-            LockError::io(
-                "reading",
-                txn_dir.join("txn.json"),
-                std::io::Error::from(std::io::ErrorKind::NotFound),
-            )
-        })?
-        .validate(txn_dir)
-        .map_err(|error| error.into_lock_error(txn_dir))
-}
-
-fn remove_txn_dir(txn_dir: &Path) -> Result<()> {
-    std::fs::remove_dir_all(txn_dir).map_err(|source| LockError::io("removing", txn_dir, source))
-}
-
-fn clean_txn_dir_if_disposable(txn_dir: &Path, live_valid: bool) -> Result<bool> {
-    match read_record(txn_dir) {
-        Ok(None) => {}
-        Ok(Some(record)) => {
-            if !live_valid || record.validate(txn_dir).is_err() {
-                return Ok(false);
-            }
-        }
-        Err(LockError::Persistence(PersistenceError::TxnRecordMalformed { .. })) => {
-            return Ok(false);
-        }
-        Err(error) => return Err(error),
-    }
-    remove_txn_dir(txn_dir)?;
-    Ok(true)
-}
-
-fn cleanup_completed_txn_dir(root: &Path, txn_dir: &Path, live_valid: bool) -> Result<()> {
-    let Some(record) = read_record(txn_dir)? else {
-        return remove_txn_dir(txn_dir);
-    };
-    let record = record
-        .validate(txn_dir)
-        .map_err(|error| error.into_lock_error(txn_dir))?;
-    if live_valid {
-        return remove_txn_dir(txn_dir);
-    }
-    let record_path = txn_dir.join("txn.json");
-    let live_path = root.join("gat.lock");
-    if record
-        .backup_path()
-        .try_exists()
-        .map_err(|source| LockError::io("reading", record.backup_path(), source))?
-    {
-        Err(PersistenceError::ReshapeInterruptedAfterBackup {
-            record_path,
-            live_path,
-            backup_path: record.backup_path().to_path_buf(),
-        }
-        .into())
-    } else {
-        Err(PersistenceError::ReshapeInterruptedLiveMissing {
-            record_path,
-            live_path,
-        }
-        .into())
-    }
 }
 
 #[cfg(test)]
@@ -444,6 +375,12 @@ mod tests {
             },
         ]);
         lock
+    }
+
+    /// Reshape from the shape currently on disk.
+    fn reshape(root: &Path, lock: &Lock, target: LockShardLevels) -> Result<()> {
+        let source = super::super::on_disk_shape(root)?.unwrap();
+        reshape_transactional(root, &lock.ordered_entries(), source, target)
     }
 
     fn oids(lock: &Lock) -> std::collections::BTreeMap<String, String> {
@@ -493,9 +430,9 @@ mod tests {
         )
         .unwrap();
 
-        reshape_transactional(
+        reshape(
             tmp.path(),
-            &lock.ordered_entries(),
+            &lock,
             crate::lock::LockShardLevels::new(2).unwrap(),
         )
         .unwrap();
@@ -524,9 +461,9 @@ mod tests {
         )
         .unwrap();
 
-        reshape_transactional(
+        reshape(
             tmp.path(),
-            &lock.ordered_entries(),
+            &lock,
             crate::lock::LockShardLevels::new(0).unwrap(),
         )
         .unwrap();
@@ -549,9 +486,9 @@ mod tests {
         )
         .unwrap();
 
-        reshape_transactional(
+        reshape(
             tmp.path(),
-            &lock.ordered_entries(),
+            &lock,
             crate::lock::LockShardLevels::new(2).unwrap(),
         )
         .unwrap();
@@ -577,7 +514,7 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             let root = tmp.path();
             save(&original, root, source).unwrap();
-            reshape_transactional(root, &empty.ordered_entries(), target).unwrap();
+            reshape(root, &empty, target).unwrap();
 
             assert!(!root.join("gat.lock").exists());
             let (report, view) = inspect(root).unwrap();
@@ -621,22 +558,13 @@ mod tests {
     ) -> (PathBuf, PathBuf, PathBuf) {
         let txn_dir = reshape_root(root).join("txn-under-test");
         std::fs::create_dir_all(&txn_dir).unwrap();
-        let staging_path = txn_dir.join("new");
-        let backup_path = txn_dir.join("backup");
-        let record = TxnRecord {
-            id: "txn-under-test".to_string(),
+        let txn = TransactionDir::open(root, "txn-under-test").unwrap();
+        txn.write_record(&TxnRecord {
             source_shape,
             target_shape,
-            staging_path: staging_path.clone(),
-            backup_path: backup_path.clone(),
-            phase: PREPARED_PHASE.to_string(),
-        };
-        crate::atomic::write_atomic(
-            &txn_dir.join("txn.json"),
-            &serde_json::to_string_pretty(&record).unwrap(),
-        )
+        })
         .unwrap();
-        (txn_dir, staging_path, backup_path)
+        (txn_dir, txn.staging_path(), txn.backup_path())
     }
 
     #[cfg(unix)]
@@ -680,35 +608,25 @@ mod tests {
         }
     }
 
+    const FLAT_RECORD: &str = r#"{"source_shape":"Flat","target_shape":"Flat"}"#;
+
     #[test]
     fn explicit_recovery_rejects_absolute_and_parent_traversing_transaction_ids() {
-        for absolute in [false, true] {
-            let root = tempfile::tempdir().unwrap();
-            let outside = root.path().join("outside");
-            let id = if absolute {
-                outside.to_str().unwrap().to_owned()
-            } else {
-                "../../outside".into()
-            };
-            let txn = reshape_root(root.path()).join(&id);
-            std::fs::create_dir_all(&txn).unwrap();
-            let record = TxnRecord {
-                id,
-                source_shape: OnDiskShape::Flat,
-                target_shape: OnDiskShape::Flat,
-                backup_path: txn.join("backup"),
-                staging_path: txn.join("new"),
-                phase: PREPARED_PHASE.into(),
-            };
-            save_file_atomic(&sample_lock().ordered_entries(), &record.backup_path).unwrap();
-            std::fs::write(txn.join("txn.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::create_dir_all(reshape_root(root.path())).unwrap();
+        let backup = outside.join("backup");
+        save_file_atomic(&sample_lock().ordered_entries(), &backup).unwrap();
+        std::fs::write(outside.join("txn.json"), FLAT_RECORD).unwrap();
+        for id in [outside.to_str().unwrap(), "../../outside", "..", "a/", ""] {
             assert!(matches!(
-                recover_prepared_reshape(root.path(), &txn, ReshapeRecoveryChoice::RestoreBackup),
+                recover_prepared_reshape(root.path(), id, ReshapeRecoveryChoice::RestoreBackup),
                 Err(LockError::Persistence(
-                    PersistenceError::TxnIdMismatch { .. }
+                    PersistenceError::InvalidTransactionId { .. }
                 ))
             ));
-            assert!(record.backup_path.is_file());
+            assert!(backup.is_file());
             assert!(!root.path().join("gat.lock").exists());
         }
     }
@@ -722,18 +640,10 @@ mod tests {
         std::fs::create_dir_all(&namespace).unwrap();
         let txn = namespace.join("linked");
         std::os::unix::fs::symlink(external.path(), &txn).unwrap();
-        let record = TxnRecord {
-            id: "linked".into(),
-            source_shape: OnDiskShape::Flat,
-            target_shape: OnDiskShape::Flat,
-            backup_path: txn.join("backup"),
-            staging_path: txn.join("new"),
-            phase: PREPARED_PHASE.into(),
-        };
-        save_file_atomic(&sample_lock().ordered_entries(), &record.backup_path).unwrap();
-        std::fs::write(txn.join("txn.json"), serde_json::to_vec(&record).unwrap()).unwrap();
+        save_file_atomic(&sample_lock().ordered_entries(), &txn.join("backup")).unwrap();
+        std::fs::write(txn.join("txn.json"), FLAT_RECORD).unwrap();
         assert!(
-            recover_prepared_reshape(root.path(), &txn, ReshapeRecoveryChoice::RestoreBackup)
+            recover_prepared_reshape(root.path(), "linked", ReshapeRecoveryChoice::RestoreBackup)
                 .is_err()
         );
         assert!(external.path().join("backup").is_file());
@@ -741,31 +651,120 @@ mod tests {
     }
 
     #[test]
-    fn cleanup_preserves_records_with_invalid_identity_or_candidate_paths() {
-        for field in ["id", "backup_path", "staging_path"] {
-            let tmp = tempfile::tempdir().unwrap();
-            save(&sample_lock(), tmp.path(), LockShardLevels::FLAT).unwrap();
-            let (txn_dir, _, _) =
-                write_prepared_txn(tmp.path(), OnDiskShape::Flat, OnDiskShape::Flat);
-            let record_path = txn_dir.join("txn.json");
-            let mut record: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&record_path).unwrap()).unwrap();
-            record[field] = serde_json::Value::String("outside-transaction".into());
-            let malformed = serde_json::to_vec(&record).unwrap();
-            std::fs::write(&record_path, &malformed).unwrap();
-            let scratch = txn_dir.parent().unwrap().join("disposable");
-            std::fs::create_dir(&scratch).unwrap();
+    fn cleanup_preserves_undecodable_records_beside_a_valid_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        save(&sample_lock(), tmp.path(), LockShardLevels::FLAT).unwrap();
+        let (txn_dir, _, _) = write_prepared_txn(tmp.path(), OnDiskShape::Flat, OnDiskShape::Flat);
+        let record_path = txn_dir.join("txn.json");
+        let malformed = br#"{"source_shape":"Flat"}"#;
+        std::fs::write(&record_path, malformed).unwrap();
+        let scratch = txn_dir.parent().unwrap().join("disposable");
+        std::fs::create_dir(&scratch).unwrap();
 
-            assert_eq!(
-                clean_disposable_reshape_scratch(tmp.path()).unwrap(),
-                1,
-                "{field}"
-            );
-            assert!(!scratch.exists());
-            assert_eq!(std::fs::read(&record_path).unwrap(), malformed);
-            assert!(cleanup_completed_reshape(tmp.path()).is_err());
-            assert_eq!(std::fs::read(&record_path).unwrap(), malformed);
+        assert_eq!(clean_disposable_reshape_scratch(tmp.path()).unwrap(), 1);
+        assert!(!scratch.exists());
+        assert!(cleanup_completed_reshape(tmp.path()).is_err());
+        assert_eq!(std::fs::read(&record_path).unwrap(), malformed);
+    }
+
+    #[test]
+    fn recovery_survives_moving_the_repository() {
+        for choice in [
+            ReshapeRecoveryChoice::RestoreBackup,
+            ReshapeRecoveryChoice::PromoteStaged,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let before = tmp.path().join("before");
+            let after = tmp.path().join("after");
+            std::fs::create_dir(&before).unwrap();
+            let lock = sample_lock();
+            save(&lock, &before, LockShardLevels::FLAT).unwrap();
+            let levels = LockShardLevels::new(1).unwrap();
+            simulate_crash_after_first_rename(&before, &lock, levels).unwrap();
+            std::fs::rename(&before, &after).unwrap();
+
+            let id = inspect(&after).unwrap().0.transactions.remove(0).id;
+            recover_prepared_reshape(&after, &id, choice).unwrap();
+            assert_eq!(oids(&load(&after).unwrap()), oids(&lock));
+            assert_eq!(clean_disposable_reshape_scratch(&after).unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn recovery_displaces_an_unclassifiable_live_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = sample_lock();
+        save(&lock, root, LockShardLevels::FLAT).unwrap();
+        simulate_crash_after_first_rename(root, &lock, LockShardLevels::new(1).unwrap()).unwrap();
+        // Deeper than any shard tree, so its shape cannot be classified.
+        let nested = root.join("gat.lock/a/b/c/d/e");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("f.tsv"), b"").unwrap();
+
+        let id = inspect(root).unwrap().0.transactions.remove(0).id;
+        recover_prepared_reshape(root, &id, ReshapeRecoveryChoice::RestoreBackup).unwrap();
+        assert_eq!(oids(&load(root).unwrap()), oids(&lock));
+        let displaced = reshape_root(root).join(id).join("replaced-live");
+        assert!(displaced.join("a/b/c/d/e/f.tsv").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_moves_a_symlinked_live_lock_aside_without_following_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = sample_lock();
+        save(&lock, root, LockShardLevels::FLAT).unwrap();
+        simulate_crash_after_first_rename(root, &lock, LockShardLevels::new(1).unwrap()).unwrap();
+        // Dangling, so following it would report a missing live lock.
+        std::os::unix::fs::symlink(root.join("missing"), root.join("gat.lock")).unwrap();
+
+        let id = inspect(root).unwrap().0.transactions.remove(0).id;
+        recover_prepared_reshape(root, &id, ReshapeRecoveryChoice::RestoreBackup).unwrap();
+        assert_eq!(oids(&load(root).unwrap()), oids(&lock));
+        let displaced = reshape_root(root).join(id).join("replaced-live");
+        assert!(std::fs::symlink_metadata(displaced).unwrap().is_symlink());
+    }
+
+    #[test]
+    fn failed_promotion_restores_the_old_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = sample_lock();
+        save(&lock, root, LockShardLevels::FLAT).unwrap();
+        let (txn, staged) = prepare_and_commit_first_rename(
+            root,
+            &lock.ordered_entries(),
+            OnDiskShape::Flat,
+            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
+        )
+        .unwrap();
+        let staged = staged.unwrap();
+        std::fs::remove_dir_all(&staged).unwrap();
+
+        assert!(matches!(
+            promote_or_restore(root, &txn, &staged),
+            Err(LockError::Io { path, .. }) if path == staged
+        ));
+        assert_eq!(oids(&load(root).unwrap()), oids(&lock));
+        assert!(root.join("gat.lock").is_file());
+        assert!(!txn.path().exists());
+    }
+
+    #[test]
+    fn failure_before_the_first_rename_leaves_no_transaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // There is no live lock to move aside.
+        let result = prepare_and_commit_first_rename(
+            root,
+            &sample_lock().ordered_entries(),
+            OnDiskShape::Flat,
+            OnDiskShape::Sharded(LockShardLevels::new(1).unwrap()),
+        );
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_dir(reshape_root(root)).unwrap().count(), 0);
     }
 
     #[test]
@@ -818,7 +817,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
+        save_shard_tree(
             &lock.ordered_entries(),
             &staging_path,
             LockShardLevels::new(2).unwrap(),
@@ -858,7 +857,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
+        save_shard_tree(
             &lock.ordered_entries(),
             &staging_path,
             LockShardLevels::new(2).unwrap(),
@@ -906,7 +905,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
+        save_shard_tree(
             &lock.ordered_entries(),
             &staging_path,
             LockShardLevels::new(2).unwrap(),
@@ -970,7 +969,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
+        save_shard_tree(
             &lock.ordered_entries(),
             &staging_path,
             LockShardLevels::new(2).unwrap(),
@@ -1024,7 +1023,7 @@ mod tests {
             OnDiskShape::Flat,
             OnDiskShape::Sharded(crate::lock::LockShardLevels::new(2).unwrap()),
         );
-        save_sharded(
+        save_shard_tree(
             &lock.ordered_entries(),
             &staging_path,
             LockShardLevels::new(2).unwrap(),
@@ -1090,7 +1089,7 @@ mod tests {
         let (txn, staged, backup) =
             write_prepared_txn(root, OnDiskShape::Flat, OnDiskShape::Sharded(levels));
         save_file_atomic(&lock.ordered_entries(), &backup).unwrap();
-        save_sharded(&lock.ordered_entries(), &staged, levels).unwrap();
+        save_shard_tree(&lock.ordered_entries(), &staged, levels).unwrap();
         std::fs::create_dir(root.join("gat.lock")).unwrap();
 
         for malformed in [false, true] {
@@ -1153,33 +1152,56 @@ mod tests {
         ));
     }
 
-    /// Complete the reshape after the reader sees the missing live path
-    /// but before its transaction scan. Cleanup removes all evidence of the
-    /// first rename, so only a second observation can find the live lock.
-    fn finish_reshape_before_record_scan(root: &Path, lock: &Lock, levels: LockShardLevels) {
-        save(lock, root, LockShardLevels::FLAT).unwrap();
+    /// Complete the reshape after the reader sees the missing live path but
+    /// before its transaction scan. With `cleaned`, no evidence of the first
+    /// rename remains; otherwise the record still looks interrupted. Either
+    /// way only a second observation can find the live lock.
+    fn finish_reshape_before_record_scan(
+        root: &Path,
+        lock: &Lock,
+        source: LockShardLevels,
+        target: LockShardLevels,
+        cleaned: bool,
+    ) {
+        save(lock, root, source).unwrap();
         let (txn, staged) = prepare_and_commit_first_rename(
             root,
             &lock.ordered_entries(),
-            OnDiskShape::Flat,
-            OnDiskShape::Sharded(levels),
+            OnDiskShape::for_levels(source),
+            OnDiskShape::for_levels(target),
         )
         .unwrap();
         let live = root.join("gat.lock");
         assert!(!live.exists());
         super::super::set_load_missing_path_hook_for_test(move || {
             std::fs::rename(staged.expect("nonempty target"), live).unwrap();
-            std::fs::remove_dir_all(txn).unwrap();
+            if cleaned {
+                txn.remove().unwrap();
+            }
         });
     }
 
     #[test]
-    fn load_reobserves_the_live_path_if_a_reshape_completes_in_the_missing_path_window() {
-        let tmp = tempfile::tempdir().unwrap();
+    fn reads_reobserve_a_live_path_promoted_during_the_record_scan() {
         let lock = sample_lock();
-        finish_reshape_before_record_scan(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
-        assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
-        assert!(tmp.path().join("gat.lock").is_dir());
+        let sharded = LockShardLevels::new(2).unwrap();
+        for (source, target) in [
+            (LockShardLevels::FLAT, sharded),
+            (sharded, LockShardLevels::FLAT),
+        ] {
+            for cleaned in [true, false] {
+                let tmp = tempfile::tempdir().unwrap();
+                finish_reshape_before_record_scan(tmp.path(), &lock, source, target, cleaned);
+                assert_eq!(oids(&load(tmp.path()).unwrap()), oids(&lock));
+
+                let tmp = tempfile::tempdir().unwrap();
+                finish_reshape_before_record_scan(tmp.path(), &lock, source, target, cleaned);
+                assert_eq!(
+                    super::super::on_disk_shape(tmp.path()).unwrap(),
+                    Some(OnDiskShape::for_levels(target))
+                );
+            }
+        }
     }
 
     #[test]
@@ -1187,7 +1209,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let lock = sample_lock();
         let target = LockShardLevels::new(2).unwrap();
-        finish_reshape_before_record_scan(tmp.path(), &lock, target);
+        finish_reshape_before_record_scan(tmp.path(), &lock, LockShardLevels::FLAT, target, true);
 
         let (report, view) = inspect(tmp.path()).unwrap();
         assert!(report.transactions.is_empty());

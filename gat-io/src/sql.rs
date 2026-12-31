@@ -1,4 +1,47 @@
-//! Shared SQLite scratch storage and statement sizing.
+//! Shared SQLite scratch storage, read-only access and statement sizing.
+
+use crate::file_state::{StatProof, stat_proof_from_metadata};
+use rusqlite::{Connection, OpenFlags};
+use std::fmt::Write as _;
+use std::path::Path;
+
+/// Open a WAL database without creating or changing any file, which an
+/// ordinary read-only connection does not promise: it creates the `-wal` and
+/// `-shm` files, and cannot open the database at all on a read-only volume.
+///
+/// Without pending WAL frames the main file holds everything and is read as
+/// immutable, which takes no lock. A checkpoint can then rewrite it under the
+/// reader, so the caller gets its stat to check afterwards. With pending
+/// frames, SQLite reads them through the existing `-shm` file and keeps the
+/// snapshot itself.
+pub(crate) fn open_without_writing(
+    path: &Path,
+) -> rusqlite::Result<(Connection, Option<StatProof>)> {
+    let opened = std::fs::metadata(path)
+        .ok()
+        .as_ref()
+        .and_then(stat_proof_from_metadata);
+    let mut wal = path.as_os_str().to_owned();
+    wal.push("-wal");
+    let pending = std::fs::metadata(wal).is_ok_and(|wal| wal.len() > 0);
+    let (access, opened) = match opened {
+        Some(opened) if !pending => ("immutable", Some(opened)),
+        _ => ("readonly_shm", None),
+    };
+    // Escape everything that has a meaning in a URI, and path separators so
+    // that a leading pair never reads as an authority.
+    let mut uri = String::from("file:");
+    for &byte in path.as_os_str().as_encoded_bytes() {
+        if byte.is_ascii_alphanumeric() {
+            uri.push(char::from(byte));
+        } else {
+            write!(uri, "%{byte:02X}").expect("writing to a string cannot fail");
+        }
+    }
+    write!(uri, "?{access}=1").expect("writing to a string cannot fail");
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI;
+    Ok((Connection::open_with_flags(uri, flags)?, opened))
+}
 
 /// Private to one operation. SQLite can spill beyond the page cache and
 /// removes the temporary file on close. Nothing is attached to the repository.

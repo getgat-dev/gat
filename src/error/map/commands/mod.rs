@@ -20,7 +20,7 @@ mod selection;
 mod status;
 mod sync;
 mod system;
-mod transfer;
+pub(super) mod transfer;
 
 fn definition_scope(
     actual: gat_core::config::ConfigScope,

@@ -2,7 +2,7 @@
 mod kernels;
 
 use super::codec::PathOrder;
-use super::{EntryRef, InvalidOidReason, LockDomainError, MalformedRowReason, Result, VERSION};
+use super::{EntryRef, LockDomainError, MalformedRowReason, Result, VERSION};
 use crate::lexical_path::{GatPath, GatPathRef};
 use crate::oid::Oid;
 use crate::selection::Selection;
@@ -66,10 +66,14 @@ impl<'a> ValidatedLockFile<'a> {
             rows.retain(|row| scope.matches_str(self.path(row)));
         }
 
-        let mut paths = String::new();
+        // Many compact views can stay live at once, so none keeps slack.
+        rows.shrink_to_fit();
+        let mut paths;
         if rows.len() == count {
             // Escaped paths are already decoded in the arena.
-            paths = self.arena;
+            paths = std::mem::take(&mut self.arena);
+            let borrowed = rows.iter().filter(|row| row.start < self.source.len());
+            paths.reserve_exact(borrowed.map(|row| row.len).sum());
             for row in &mut rows {
                 if let Some(offset) = row.start.checked_sub(self.source.len()) {
                     row.start = offset;
@@ -79,12 +83,13 @@ impl<'a> ValidatedLockFile<'a> {
                 }
             }
         } else {
-            // A partial view must discard unselected names and row slots.
-            rows.shrink_to_fit();
+            // A partial view must discard unselected names.
+            paths = String::with_capacity(rows.iter().map(|row| row.len).sum());
             for row in &mut rows {
                 row.append_to(self.path(row), &mut paths);
             }
         }
+        paths.shrink_to_fit();
         ValidatedLockFile {
             source: Cow::Owned(paths),
             arena: String::new(),
@@ -107,17 +112,26 @@ impl<'a> ValidatedLockFile<'a> {
         };
         let source = &result.source;
         if source.is_empty() {
-            return Err(LockDomainError::Empty.into());
+            return Err(LockDomainError::Empty);
         }
-        let Some(body) = source
-            .strip_prefix(VERSION)
-            .and_then(|s| s.strip_prefix("\r\n").or_else(|| s.strip_prefix('\n')))
-        else {
-            return Err(LockDomainError::UnsupportedVersion {
-                expected: VERSION.to_owned(),
-                got: source.lines().next().unwrap_or_default().to_owned(),
+        let unsupported = || LockDomainError::UnsupportedVersion {
+            expected: VERSION.to_owned(),
+            got: source.lines().next().unwrap_or_default().to_owned(),
+        };
+        let rest = source.strip_prefix(VERSION).ok_or_else(unsupported)?;
+        let body = match rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            Some(body) => body,
+            // The version is right, so this is truncation, not another format.
+            None if matches!(rest, "" | "\r") => {
+                return Err(LockDomainError::MalformedRow {
+                    line: 1,
+                    reason: MalformedRowReason::MissingLineFeed,
+                });
             }
-            .into());
+            None => return Err(unsupported()),
         };
         let mut bytes = body.as_bytes();
         let mut order = PathOrder::default();
@@ -125,7 +139,7 @@ impl<'a> ValidatedLockFile<'a> {
             let line = result.rows.len() + 2;
             let malformed = |reason| LockDomainError::MalformedRow { line, reason };
             let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
-                return Err(malformed(MalformedRowReason::InvalidSeparator).into());
+                return Err(malformed(MalformedRowReason::InvalidSeparator));
             };
             let start = source.len() - rest.len();
             let Some(scan) = row(hash, rest) else {
@@ -139,11 +153,9 @@ impl<'a> ValidatedLockFile<'a> {
                             .next()
                             .unwrap_or_default()
                             .to_owned(),
-                        reason: InvalidOidReason::NotHexBlake3,
-                    }
-                    .into());
+                    });
                 }
-                return Err(malformed(MalformedRowReason::MissingLineFeed).into());
+                return Err(malformed(MalformedRowReason::MissingLineFeed));
             };
             let field = &source[start..start + scan.terminator.start];
             let (path, offset) = if scan.specials.is_empty() {
@@ -297,10 +309,11 @@ fn decode_escaped(field: &str, specials: Range<usize>, arena: &mut String) -> Op
     let mut next = Some(specials.start);
     while let Some(at) = next {
         // A raw control, a truncated escape or a value above 0x1f is invalid.
+        // So is NUL, which no path can contain.
         let [b'\\', b'x', high @ (b'0' | b'1'), low, ..] = bytes[at..] else {
             return None;
         };
-        let value = crate::hex::decode_pair(high, low)?;
+        let value = crate::hex::decode_pair(high, low).filter(|&value| value != 0)?;
         if start != at {
             arena.push_str(&field[start..at]);
         }
@@ -341,7 +354,7 @@ pub mod test_probes {
 mod tests {
     use super::*;
     use crate::lexical_path::GatPath;
-    use crate::lock::{Entry, Lock, LockError};
+    use crate::lock::{Entry, Lock};
 
     fn document(paths: &[&str]) -> String {
         let mut text = format!("{VERSION}\n");
@@ -356,7 +369,7 @@ mod tests {
     fn canonical_grammar_rejects_alternative_spellings() {
         for path in [
             "", "/a", "a/", "a//b", "a/./b", "a/../b", r"a\t", r"a\x2f", r"a\x1F", r"a\x0",
-            r"a\u0000", r"a\\b", "a\tb", "a\rb",
+            r"a\x00", r"a\u0000", r"a\\b", "a\tb", "a\rb",
         ] {
             assert!(
                 ValidatedLockFile::parse(&document(&[path])).is_err(),
@@ -386,6 +399,51 @@ mod tests {
                 .next()
                 .is_none()
         );
+    }
+
+    /// The header names this build's version, so a missing terminator is
+    /// corruption; upgrading Gat would not help.
+    #[test]
+    fn a_truncated_version_line_is_malformed_not_unsupported() {
+        for ending in ["", "\r"] {
+            assert!(matches!(
+                ValidatedLockFile::parse(&format!("{VERSION}{ending}")),
+                Err(LockDomainError::MalformedRow {
+                    line: 1,
+                    reason: MalformedRowReason::MissingLineFeed,
+                })
+            ));
+        }
+        for header in [
+            format!("{VERSION}x\n"),
+            format!("{VERSION}\rx\n"),
+            VERSION[..VERSION.len() - 1].to_owned(),
+        ] {
+            assert!(matches!(
+                ValidatedLockFile::parse(&header),
+                Err(LockDomainError::UnsupportedVersion { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn compact_views_keep_no_slack() {
+        let names: Vec<_> = (100..200).map(|n| format!("dir/{n}")).collect();
+        let mut paths: Vec<_> = names.iter().map(String::as_str).collect();
+        paths.push(r"dir/x\x09");
+        let text = document(&paths);
+        let scope = Selection::from_scope_patterns(
+            crate::lexical_path::GatSubpath::parse_canonical("dir/150").unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
+        for selection in [None, Some(&scope)] {
+            let view = ValidatedLockFile::parse(&text)
+                .unwrap()
+                .into_compact(selection);
+            assert_eq!(view.rows.capacity(), view.rows.len());
+            assert!(matches!(&view.source, Cow::Owned(paths) if paths.capacity() == paths.len()));
+        }
     }
 
     #[test]
@@ -511,10 +569,10 @@ mod tests {
             "C:foo".to_owned(),
             " leading and trailing ".to_owned(),
             "a\"quote".to_owned(),
-            "controls/\0\té\r\n".to_owned(),
+            "controls/\u{1}\té\r\n".to_owned(),
             "日本語/é\u{7f}\u{2028}".to_owned(),
         ];
-        paths.extend((0..32).map(|n| format!("control/{}file", char::from(n))));
+        paths.extend((1..32).map(|n| format!("control/{}file", char::from(n))));
         let lock = Lock {
             entries: paths
                 .iter()
@@ -582,14 +640,13 @@ mod tests {
         for ending in ["\n", "\r\n"] {
             let text = format!("{VERSION}{ending}{}g\tdir/file{ending}", "a".repeat(63));
             for kernel in [kernels::Kernel::scalar(), kernels::Kernel::selected()] {
-                let Err(LockError::Domain(LockDomainError::InvalidOid { line, path, reason })) =
+                let Err(LockDomainError::InvalidOid { line, path }) =
                     kernel.decode(Cow::Borrowed(&text))
                 else {
                     panic!("expected an invalid digest in {text:?}");
                 };
                 assert_eq!(line, 2);
                 assert_eq!(path, "dir/file");
-                assert!(matches!(reason, InvalidOidReason::NotHexBlake3));
             }
         }
     }

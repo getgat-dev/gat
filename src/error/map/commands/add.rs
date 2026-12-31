@@ -8,8 +8,7 @@ impl From<AddError> for Failure {
     fn from(err: AddError) -> Self {
         match err {
             AddError::Snapshot(source) => (*source).into(),
-            AddError::AlreadyGitTracked { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is already tracked by Git")
+            AddError::AlreadyGitTracked { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is already tracked by Git")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::compose([
                         UserLine::authored("To stop tracking it in Git, run "),
@@ -18,34 +17,27 @@ impl From<AddError> for Failure {
                             " from the repository root. Replace `<path>` with the repository-relative \
                              path as one shell-quoted argument.",
                         ),
-                    ])),
-            ),
-            AddError::IgnoredByGatignore { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
+                    ]))),
+            AddError::IgnoredByGatignore { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is ignored by .gatignore")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(
                         "Edit `.gatignore` or pass `--force` to track this path.",
-                    ),
-            ),
+                    )),
             AddError::MountOwned(source) => source.into(),
             AddError::Path(source) => source.into(),
             AddError::Lexical(source) => source.into(),
-            AddError::UnsupportedFileType { ref path } => Self::expected(
-                Diagnostic::new(
+            AddError::UnsupportedFileType { ref path } => Self::new(Diagnostic::new(
                     ErrorCode::UnsupportedFileType,
                     "This file type is not supported",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint("Gat tracks regular files and directories containing regular files."),
-            ),
-            AddError::NoMatch { ref pattern } => Self::expected(
-                Diagnostic::new(
+                .with_hint("Gat tracks regular files and directories containing regular files.")),
+            AddError::NoMatch { ref pattern } => Self::new(Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "No files matched",
                 )
                 .with_subject(UserLine::identifier(pattern.as_str()))
-                .with_hint("Check the path shown from the repository root. Quote glob patterns to let Gat expand them."),
-            ),
+                .with_hint("Check the path shown from the repository root. Quote glob patterns to let Gat expand them.")),
             AddError::Glob(source) => source.into(),
             AddError::PathPolicy(source) => source.into(),
             AddError::RepositoryState(source) => (*source).into(),
@@ -92,6 +84,5 @@ mod tests {
                 .contains("already published")
         );
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-        assert!(failure.technical_source().is_some());
     }
 }

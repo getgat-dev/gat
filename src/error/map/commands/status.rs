@@ -18,14 +18,14 @@ impl From<LsFilesError> for Failure {
     fn from(err: LsFilesError) -> Self {
         match err {
             LsFilesError::Repository(source) => source.into(),
-            LsFilesError::DesiredState(source) => source.into(),
+            LsFilesError::Snapshot(source) => source.into(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
     use crate::error::{ErrorCode, Failure};
 
     const SENTINEL: &str = "SENTINEL-status-technical";
@@ -41,7 +41,7 @@ mod tests {
     }
 
     #[test]
-    fn wrapped_sources_hide_their_technical_text_but_retain_it() {
+    fn wrapped_sources_hide_their_technical_text() {
         use gat_command::StatusError;
         let cases = [
             (
@@ -52,20 +52,16 @@ mod tests {
                 StatusError::Repository(gat_engine::RepositoryError::CurrentDirectory(io())),
                 ErrorCode::FilesystemUnavailable,
             ),
-            (
-                StatusError::Compare(state().into()),
-                ErrorCode::StateCorrupt,
-            ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 
     #[test]
-    fn ls_files_sources_hide_their_technical_text_but_retain_it() {
+    fn ls_files_sources_hide_their_technical_text() {
         use gat_command::LsFilesError;
         let cases = [
             (
@@ -73,16 +69,14 @@ mod tests {
                 ErrorCode::FilesystemUnavailable,
             ),
             (
-                LsFilesError::DesiredState(gat_engine::RepositoryStateError::Read {
-                    source: Box::new(state().into()),
-                }),
+                LsFilesError::Snapshot(state().into()),
                 ErrorCode::StateCorrupt,
             ),
         ];
         for (error, expected) in cases {
             let failure = Failure::from(error);
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 }

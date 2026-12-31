@@ -10,24 +10,6 @@ use std::cmp::Ordering;
 
 pub const VERSION: &str = "version https://getgat.dev/spec/lock-v1";
 
-/// Canonical control-only escaping for an unquoted lock path.
-pub(crate) struct EscapedPath<'a>(pub(crate) &'a crate::lexical_path::GatPath);
-
-impl std::fmt::Display for EscapedPath<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let path = self.0.as_str();
-        let mut start = 0;
-        for (i, byte) in path.bytes().enumerate() {
-            if byte < 32 {
-                f.write_str(&path[start..i])?;
-                write!(f, "\\x{byte:02x}")?;
-                start = i + 1;
-            }
-        }
-        f.write_str(&path[start..])
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: crate::lexical_path::GatPath, // root-relative, '/'-separated
@@ -191,8 +173,7 @@ pub(super) fn validate_path(path: &str, line: usize) -> Result<()> {
     Err(LockDomainError::NonCanonicalPath {
         line,
         path: path.to_owned(),
-    }
-    .into())
+    })
 }
 
 /// Whether `ancestor` is a directory prefix of `path`, i.e. `path` is
@@ -270,7 +251,7 @@ pub fn validate_entry_windows<E>(
     windows: impl Iterator<Item = std::result::Result<Vec<Entry>, E>>,
 ) -> std::result::Result<(), E>
 where
-    E: From<super::LockError>,
+    E: From<LockDomainError>,
 {
     let mut order = PathOrder::default();
     let mut previous = None::<crate::lexical_path::GatPath>;
@@ -314,8 +295,7 @@ impl PathOrder {
                 return Err(LockDomainError::DuplicatePath {
                     path: path.to_owned(),
                     line,
-                }
-                .into());
+                });
             }
             Ordering::Greater => {
                 let line = line.expect("paths must be in `str` order");
@@ -324,8 +304,7 @@ impl PathOrder {
                     reason: MalformedRowReason::UnorderedPath {
                         path: path.to_owned(),
                     },
-                }
-                .into());
+                });
             }
             Ordering::Less => {}
         }
@@ -356,8 +335,7 @@ impl PathOrder {
                 return Err(LockDomainError::DirectoryPrefixConflict {
                     ancestor: previous[..len].to_owned(),
                     descendant: path.to_owned(),
-                }
-                .into());
+                });
             }
             Ordering::Less if extends_previous => self.prefixes.push(len),
             Ordering::Greater if !extends_previous => {
@@ -414,17 +392,13 @@ impl Lock {
         Ok(ordered)
     }
 
-    /// Validate uniqueness and file/directory consistency of resident entries.
-    pub fn validate(&self) -> Result<()> {
-        self.validated_entries().map(drop)
-    }
-
     /// Parse and validate a complete lock-v1 file before materializing entries.
     ///
     /// Rows contain 64 lowercase hex digest bytes, TAB, and an unquoted path
     /// with control-only `\xhh` escaping. LF and CRLF may be mixed; every line
     /// requires a terminator. Decoded paths must be canonical and strictly
     /// increasing, with no duplicates or file/directory-prefix conflicts.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn parse(text: &str) -> Result<Self> {
         let view = super::reader::ValidatedLockFile::parse(text)?;
         Ok(Self {
@@ -432,15 +406,12 @@ impl Lock {
         })
     }
 
-    /// Insert or update the row for `path`, given as already-typed
-    /// [`crate::lexical_path::GatPath`]/[`crate::oid::Oid`]
-    /// values. This is the panic-free typed mutation primitive production
-    /// code should use; it never needs to parse or validate its inputs
-    /// because a `GatPath`/`Oid` value is already known-canonical/valid.
+    /// Insert or update one row in place. Use [`Lock::upsert_many`] for a
+    /// batch: each call scans every entry.
     ///
-    /// Paths are expected to be unique, as [`Lock::validate`] requires. If
-    /// the lock nevertheless holds duplicates, the first row for `path` is
-    /// updated, just as [`Lock::upsert_many`] does.
+    /// Paths are expected to be unique, as [`Lock::validated_entries`]
+    /// requires. If the lock nevertheless holds duplicates, the first row for
+    /// `path` is updated, just as [`Lock::upsert_many`] does.
     pub fn upsert(&mut self, path: crate::lexical_path::GatPath, oid: crate::oid::Oid) {
         match self.entries.iter_mut().find(|e| e.path == path) {
             Some(e) => {
@@ -499,30 +470,17 @@ impl Lock {
                 .filter_map(|(entry, keep)| keep.then_some(entry)),
         );
     }
-
-    /// Remove the row for `path` and any row nested under it (`path/...`),
-    /// covering both single-file and whole-directory untrack in one call.
-    /// Returns the paths of the rows
-    /// that were removed, so callers can report the real number of tracked
-    /// files affected (a directory may hold any number of tracked files)
-    /// and know exactly which files to delete on disk.
-    pub fn remove_prefix(
-        &mut self,
-        path: &crate::lexical_path::GatPath,
-    ) -> Vec<crate::lexical_path::GatPath> {
-        self.entries
-            .extract_if(.., |entry| entry.path.is_or_under(path))
-            .map(|entry| entry.path)
-            .collect()
-    }
 }
 
 impl std::fmt::Display for Lock {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         writeln!(f, "{VERSION}")?;
-        self.ordered_entries()
-            .rows()
-            .try_for_each(|entry| writeln!(f, "{}\t{}", entry.oid, EscapedPath(&entry.path)))
+        let mut row = String::new();
+        self.ordered_entries().rows().try_for_each(|entry| {
+            row.clear();
+            super::encoding::append_row(&mut row, entry.as_borrowed());
+            f.write_str(&row)
+        })
     }
 }
 

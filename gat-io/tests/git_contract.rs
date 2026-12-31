@@ -1,4 +1,4 @@
-use gat_core::git::{GitCommitId, GitRevisionSpec};
+use gat_core::git::GitRevisionSpec;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock, LockShardLevels};
 use gat_core::managed_block::Edit;
@@ -69,10 +69,11 @@ fn local_storage_writers_ignore_their_first_files_without_a_managed_rule() {
             "state-repair" => gat_io::rebuild_atomically(&layout).unwrap(),
             "cache-sweep" => {
                 seed_unprotected_cache_object(temp.path());
-                layout
-                    .resolve_cache_root(None)
+                let cache = layout.resolve_cache_root(None);
+                let claim = cache.claim().unwrap();
+                cache
                     .maintenance()
-                    .sweep(false, |_| {
+                    .sweep(claim.as_ref(), |_| {
                         Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Delete)
                     })
                     .unwrap()
@@ -165,16 +166,29 @@ fn seed_unprotected_cache_object(root: &std::path::Path) -> std::path::PathBuf {
 #[test]
 fn cache_sweep_prepares_only_existing_storage_and_never_writes_in_dry_run() {
     let temp = repository();
-    let layout = layout(temp.path());
-    let cache = layout.resolve_cache_root(None);
+    let cache = layout(temp.path()).resolve_cache_root(None);
     let keep = |_| Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Keep);
-    cache.maintenance().sweep(false, keep).unwrap().unwrap();
+    assert!(cache.claim().unwrap().is_none());
+    cache.maintenance().sweep(None, keep).unwrap().unwrap();
     assert!(!temp.path().join(".gat").exists());
     let object = seed_unprotected_cache_object(temp.path());
-    cache.maintenance().sweep(false, keep).unwrap().unwrap();
+    cache
+        .maintenance()
+        .sweep(None, |_| {
+            Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Delete)
+        })
+        .unwrap()
+        .unwrap();
+    assert!(object.is_file());
+    assert!(!temp.path().join(".gat/.gitignore").exists());
+    assert!(!temp.path().join(".gat/objects/cache.lock").exists());
+
+    let claim = cache.claim().unwrap();
+    let claim = claim.as_ref();
+    cache.maintenance().sweep(claim, keep).unwrap().unwrap();
     let uncertain = cache
         .maintenance()
-        .sweep(false, |_| {
+        .sweep(claim, |_| {
             Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Uncertain)
         })
         .unwrap()
@@ -183,24 +197,17 @@ fn cache_sweep_prepares_only_existing_storage_and_never_writes_in_dry_run() {
     assert!(
         cache
             .maintenance()
-            .sweep(false, |_| { Err::<gat_io::CacheSweepDecision, _>(()) })
+            .sweep(claim, |_| { Err::<gat_io::CacheSweepDecision, _>(()) })
             .unwrap()
             .is_err()
     );
-    cache
-        .maintenance()
-        .sweep(true, |_| {
-            Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Delete)
-        })
-        .unwrap()
-        .unwrap();
-    assert!(!temp.path().join(".gat/.gitignore").exists());
     assert!(!temp.path().join(".gat/objects/cache.sqlite3").exists());
     std::fs::write(temp.path().join(".gat/.gitignore"), b"!keep\n").unwrap();
+    let cache = layout(temp.path()).resolve_cache_root(None);
     assert!(
         cache
             .maintenance()
-            .sweep(false, |_| {
+            .sweep(claim, |_| {
                 Ok::<_, std::convert::Infallible>(gat_io::CacheSweepDecision::Delete)
             })
             .is_err()
@@ -222,7 +229,6 @@ fn database_readers_fail_before_creating_sidecars_when_protection_is_invalid() {
     let ignore = temp.path().join(".gat/.gitignore");
     std::fs::write(&ignore, b"!keep\n").unwrap();
     let layout = layout(temp.path());
-    assert!(gat_io::StateStore::open_if_exists(&layout).is_err());
     assert!(gat_io::inspect_database(&layout).is_err());
     assert!(
         layout
@@ -247,7 +253,7 @@ fn database_readers_fail_before_creating_sidecars_when_protection_is_invalid() {
 
 #[test]
 fn existing_database_readers_protect_sqlite_sidecars_before_opening() {
-    for reader in ["state", "state-health", "cache-health"] {
+    for reader in ["state-health", "cache-health"] {
         let temp = repository();
         let initial = layout(temp.path());
         drop(gat_io::StateStore::open(&initial).unwrap());
@@ -260,13 +266,6 @@ fn existing_database_readers_protect_sqlite_sidecars_before_opening() {
         std::fs::remove_file(temp.path().join(".gat/.gitignore")).unwrap();
         let layout = layout(temp.path());
         match reader {
-            "state" => {
-                let store = gat_io::StateStore::open_if_exists(&layout)
-                    .unwrap()
-                    .unwrap();
-                assert!(temp.path().join(".gat/state/state.sqlite3-wal").exists());
-                drop(store);
-            }
             "state-health" => assert!(matches!(
                 gat_io::inspect_database(&layout).unwrap(),
                 gat_io::StateDatabaseHealth::Healthy { .. }
@@ -364,19 +363,12 @@ fn layout_binds_reusable_reader_revision_and_snapshot_access() {
                 .eq(lock.entries.iter().map(|e| e.as_borrowed()))
         );
     }
-    let expected = test_support_git::GitCommand::new(temp.path(), &["rev-parse", "HEAD"]).run();
-    let expected =
-        GitCommitId::parse_hex(String::from_utf8(expected.stdout).unwrap().trim()).unwrap();
-    assert_eq!(
-        gat_io::resolve_commit(&layout, &GitRevisionSpec::from("HEAD")).unwrap(),
-        expected
-    );
 }
 
 #[test]
 fn staged_and_committed_shards_retain_the_misplaced_row_error() {
     use gat_core::lock::{LockDomainError, LockShardId};
-    use gat_io::{LockError, LockSnapshotErrorKind};
+    use gat_io::LockError;
     use std::error::Error as _;
 
     let temp = repository();
@@ -385,7 +377,7 @@ fn staged_and_committed_shards_retain_the_misplaced_row_error() {
     let misplaced = GatPath::parse_canonical("z.bin").unwrap();
     let id = LockShardId::for_path(&selected, levels);
     assert_ne!(id, LockShardId::for_path(&misplaced, levels));
-    let shard = temp.path().join(id.to_canonical_string());
+    let shard = temp.path().join(id.to_string());
     std::fs::create_dir(temp.path().join("gat.lock")).unwrap();
     let text = format!(
         "{0}\n{1}\ta.bin\n{1}\tz.bin\n",
@@ -401,7 +393,7 @@ fn staged_and_committed_shards_retain_the_misplaced_row_error() {
         reader.lock_snapshot_at(&"HEAD".into()).unwrap(),
     ] {
         let error = snapshot.read_lock().unwrap_err();
-        assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+        assert!(matches!(error, gat_io::LockSnapshotError::Invalid { .. }));
         assert!(matches!(
             error.source().and_then(|source| source.downcast_ref::<LockError>()),
             Some(LockError::Domain(LockDomainError::MisplacedShardRow { path, .. }))
@@ -418,11 +410,19 @@ fn intent_to_add_does_not_stage_a_lock_blob() {
     std::fs::write(root.join("gat.lock"), Lock::default().to_string()).unwrap();
 
     git(root, &["add", "--intent-to-add", "gat.lock"]);
-    assert!(gat_io::LockSnapshot::staged(&layout).unwrap().is_empty());
+    assert!(
+        gat_io::GitReader::open(&layout)
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap()
+            .is_empty()
+    );
 
     git(root, &["add", "gat.lock"]);
     assert_eq!(
-        gat_io::LockSnapshot::staged(&layout)
+        gat_io::GitReader::open(&layout)
+            .unwrap()
+            .staged_lock_snapshot()
             .unwrap()
             .shards()
             .len(),
@@ -443,7 +443,7 @@ fn commit_index_entry(root: &std::path::Path, path: &str, mode: &str, revision: 
 #[test]
 fn staged_committed_and_historical_lock_leaves_reject_symlinks_and_gitlinks() {
     use gat_core::history::{HistoryRoot, HistorySelection};
-    use gat_io::{LockError, LockSnapshotErrorKind, OnDiskKind};
+    use gat_io::{LockError, OnDiskKind};
     use std::error::Error as _;
 
     for path in ["gat.lock", "gat.lock/00/00.tsv"] {
@@ -464,17 +464,17 @@ fn staged_committed_and_historical_lock_leaves_reject_symlinks_and_gitlinks() {
                 let Err(error) = result else {
                     panic!("{path} with Git mode {mode} must fail snapshot discovery")
                 };
-                assert_eq!(error.kind(), LockSnapshotErrorKind::InvalidSnapshot);
+                assert!(matches!(error, gat_io::LockSnapshotError::Invalid { .. }));
                 assert!(matches!(
                     error.source().and_then(|source| source.downcast_ref::<LockError>()),
                     Some(LockError::UnsupportedOnDiskKind { path: actual, kind })
                         if actual == std::path::Path::new(path) && *kind == expected
                 ));
             }
-            let selection = HistorySelection {
-                roots: vec![HistoryRoot::Head],
-                ..HistorySelection::default()
-            };
+            let selection = HistorySelection::new(
+                vec![HistoryRoot::Head],
+                gat_core::history::HistoryTraversal::Ancestors { per_root: None },
+            );
             let error = reader
                 .visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |_| {
                     panic!("unsupported lock leaf must not reach history visitors")
@@ -508,7 +508,7 @@ fn sparse_index_lock_directories_match_committed_executable_shards() {
     let committed = reader.lock_snapshot_at(&"HEAD".into()).unwrap();
     assert_eq!(staged.shards(), committed.shards());
     assert_eq!(staged.shards().len(), 1);
-    assert_eq!(staged.shards()[0].id, "gat.lock/00/00.tsv");
+    assert_eq!(staged.shards()[0].id.to_string(), "gat.lock/00/00.tsv");
 }
 
 #[test]
@@ -522,18 +522,28 @@ fn staged_lock_rejects_unmerged_shards_but_ignores_unrelated_conflicts() {
     std::fs::create_dir(root.join("gat.lock")).unwrap();
     for token in ["a", "b", "c"] {
         let text = format!("{}\n{}\ta.bin\n", gat_core::lock::VERSION, token.repeat(64));
-        std::fs::write(root.join(id.to_canonical_string()), text).unwrap();
+        std::fs::write(root.join(id.to_string()), text).unwrap();
         std::fs::write(root.join("gat.lock.backup"), token).unwrap();
         test_support_git::commit_all(root, token);
     }
     // Populate stages 1, 2 and 3 without writing conflict markers to the worktree.
     git(root, &["read-tree", "-m", "HEAD~2", "HEAD", "HEAD^"]);
     let layout = layout(root);
-    let error = gat_io::LockSnapshot::staged(&layout).err().unwrap();
-    assert_eq!(error.kind(), gat_io::LockSnapshotErrorKind::UnmergedIndex);
+    let error = gat_io::GitReader::open(&layout)
+        .unwrap()
+        .staged_lock_snapshot()
+        .err()
+        .unwrap();
+    assert!(matches!(
+        error,
+        gat_io::LockSnapshotError::UnmergedIndex { .. }
+    ));
 
     git(root, &["add", "gat.lock"]);
-    let snapshot = gat_io::LockSnapshot::staged(&layout).unwrap();
+    let snapshot = gat_io::GitReader::open(&layout)
+        .unwrap()
+        .staged_lock_snapshot()
+        .unwrap();
     assert_eq!(snapshot.shards().len(), 1);
     assert_eq!(snapshot.shards()[0].id, id);
 }
@@ -557,7 +567,7 @@ fn committed_malformed_shard_identity_retains_the_semantic_source() {
     else {
         panic!("malformed shard identity must fail snapshot loading")
     };
-    assert_eq!(error.kind(), gat_io::LockSnapshotErrorKind::InvalidSnapshot);
+    assert!(matches!(error, gat_io::LockSnapshotError::Invalid { .. }));
     assert!(
         std::error::Error::source(&error)
             .and_then(|source| source.downcast_ref::<gat_core::lock::LockShardIdError>())
@@ -677,8 +687,10 @@ fn invalid_repository_errors_retain_the_requested_root() {
     };
     assert_eq!(reader_error.path(), temp.path());
 
-    let discovery_error = GitDiscovery::open(&layout).unwrap_err();
-    assert_eq!(discovery_error.root(), temp.path());
+    assert_eq!(
+        GitDiscovery::open(&layout).unwrap_err().kind(),
+        &gat_io::GitDiscoveryErrorKind::OpenRepository
+    );
 }
 
 #[test]

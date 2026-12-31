@@ -9,7 +9,7 @@ use gat_core::progress::{
     ProgressUnit,
 };
 use gat_engine::{
-    AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
+    AddExclusion, AddPreparation, EntryKind, MaterializationSession, MaterializedEntry,
     MountFileOwnership, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
     RepositoryStateError, WorktreePathError,
 };
@@ -185,9 +185,9 @@ fn add_with_limits(
             });
         }
 
-        desired.with_mutation(|desired| -> Result<()> {
+        desired.with_mutation(|confirmed, desired| -> Result<()> {
             adding.set_activity(ProgressActivity::PublishingDesiredState);
-            let published = desired.publish_upserts(added)?;
+            let published = desired.publish_upserts(confirmed, added)?;
             adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
             desired.reconcile_gitignore(published, &proposed)?;
             Ok(())
@@ -219,7 +219,7 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
     rows: Vec<AddedRow>,
     progress: ProgressHandle,
     batch_started: Instant,
-    desired: &'materialization DesiredState<'repo, 'config>,
+    desired: &'materialization AddPreparation<'repo, 'config>,
     materialization: MaterializationSession<'materialization, 'repo, 'config>,
 }
 

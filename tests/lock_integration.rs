@@ -124,9 +124,7 @@ fn lock_holder_process() {
 /// only ever mask a real regression to eventual-rather-than-immediate
 /// release semantics as a passing test.
 fn assert_lock_released_after_exit(file_b: &std::fs::File) {
-    use fs2::FileExt as _;
-
-    match file_b.try_lock_exclusive() {
+    match file_b.try_lock() {
         Ok(()) => {
             file_b
                 .unlock()
@@ -134,7 +132,7 @@ fn assert_lock_released_after_exit(file_b: &std::fs::File) {
         }
         Err(err) => panic!(
             "lock must be released immediately after holder process exit \
-             (already reaped by wait()); the immediate try_lock_exclusive \
+             (already reaped by wait()); the immediate try_lock \
              attempt failed with: {err}"
         ),
     }
@@ -148,8 +146,6 @@ fn assert_lock_released_after_exit(file_b: &std::fs::File) {
 /// After A exits gracefully (stdin closed, dropping the lock), B can.
 #[test]
 fn advisory_lock_mutual_exclusion_across_processes() {
-    use fs2::FileExt as _;
-
     let tmp = tempfile::tempdir().unwrap();
 
     // Process A: acquire the lock.
@@ -157,11 +153,11 @@ fn advisory_lock_mutual_exclusion_across_processes() {
 
     // Process B (this process): the non-blocking attempt must fail.
     let file_b = open_write(&repository_lock_file(tmp.path()));
-    let contended = file_b.try_lock_exclusive();
+    let contended = file_b.try_lock();
     assert!(
         contended
             .as_ref()
-            .is_err_and(|e| e.kind() == fs2::lock_contended_error().kind()),
+            .is_err_and(|e| matches!(e, std::fs::TryLockError::WouldBlock)),
         "expected lock contention while holder process is alive; got {contended:?}"
     );
 
@@ -184,8 +180,6 @@ fn advisory_lock_mutual_exclusion_across_processes() {
 /// the lock because the OS released it when A's file descriptors closed.
 #[test]
 fn advisory_lock_released_after_holder_process_is_killed() {
-    use fs2::FileExt as _;
-
     let tmp = tempfile::tempdir().unwrap();
 
     // Process A: acquire the lock.
@@ -195,8 +189,8 @@ fn advisory_lock_released_after_holder_process_is_killed() {
     let file_b = open_write(&repository_lock_file(tmp.path()));
     assert!(
         file_b
-            .try_lock_exclusive()
-            .is_err_and(|e| e.kind() == fs2::lock_contended_error().kind()),
+            .try_lock()
+            .is_err_and(|e| matches!(e, std::fs::TryLockError::WouldBlock)),
         "lock should be held by the holder process"
     );
 

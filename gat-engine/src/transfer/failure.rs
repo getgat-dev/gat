@@ -1,7 +1,5 @@
 //! Failure bookkeeping shared by the streaming coordinators.
 
-use gat_core::oid::Oid;
-
 /// Whether a failure outranks others when a pipeline chooses which one to
 /// report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -87,31 +85,6 @@ impl<E> LowestFailure<E> {
     }
 }
 
-/// Where a failed cache verification batch is attributed, the same for every
-/// coordinator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BatchFailure {
-    /// The failure names its object: it belongs to that object's lowest
-    /// waiting index.
-    Object(Oid),
-    /// The failure names no object, so the batch is verified again one
-    /// object at a time; it then lands where a batch of one would fail,
-    /// independent of how admission grouped objects into batches.
-    RetrySingly,
-    /// An unnamed failure of a single object belongs to that object.
-    Only,
-}
-
-impl BatchFailure {
-    pub(super) const fn of(batch_len: usize, named: Option<Oid>) -> Self {
-        match named {
-            Some(oid) => Self::Object(oid),
-            None if batch_len == 1 => Self::Only,
-            None => Self::RetrySingly,
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,13 +146,5 @@ mod tests {
             assert_eq!(failure.frontier(), Some(1), "{recorded:?}");
             assert_eq!(failure.take_or(|| "cancelled"), reported, "{recorded:?}");
         }
-    }
-
-    #[test]
-    fn unnamed_batch_failures_are_retried_singly() {
-        let oid = Oid::from_bytes([1; 32]);
-        assert_eq!(BatchFailure::of(5, Some(oid)), BatchFailure::Object(oid));
-        assert_eq!(BatchFailure::of(5, None), BatchFailure::RetrySingly);
-        assert_eq!(BatchFailure::of(1, None), BatchFailure::Only);
     }
 }

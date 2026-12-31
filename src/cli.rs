@@ -1,7 +1,11 @@
 use crate::lifecycle::Surface;
 use crate::output::{FileListing, RecordFormat};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum};
+use gat_command::{CachePurge, CleanTarget, LockRepairRequest, RecoveryChoice, RepairTarget};
 use gat_core::config::ConfigScope;
+use gat_core::git::ManagedHook;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -111,8 +115,24 @@ pub struct HistoryArgs {
     pub(crate) exclude_rev: Vec<String>,
 }
 
+// `gat status` checks history against a remote only: the local comparison
+// is between the working lock and the Git index.
+#[derive(Args, Clone, Debug, Default)]
+#[command(mut_group("HistoryArgs", |group| group.requires("remote")))]
+pub struct RemoteHistoryArgs {
+    #[command(flatten)]
+    pub(crate) selection: HistoryArgs,
+}
+
 fn parse_depth(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
     value.parse().map_err(|_| "use a positive integer like 5")
+}
+
+fn parse_hook(value: &str) -> Result<ManagedHook, &'static str> {
+    ManagedHook::ALL
+        .into_iter()
+        .find(|hook| hook.as_str() == value)
+        .ok_or("Gat does not manage this hook")
 }
 
 // Commands share these inline selectors. Each command describes its own
@@ -142,7 +162,11 @@ pub struct RepositorySelectionArgs {
     /// Use this saved selection without changing the default
     ///
     /// Applies to this operation only.
-    #[arg(help_heading = "Path selection", long = "selection", conflicts_with_all = ["path", "include", "exclude"])]
+    #[arg(
+        help_heading = "Path selection",
+        long = "selection",
+        conflicts_with_all = ["path", "include", "exclude"]
+    )]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) inline: SelectionArgs,
@@ -245,7 +269,8 @@ pub enum Command {
 
     /// Remove matching entries from `gat.lock` and delete their working files.
     /// Use `gat rm --cached <path>` to keep local files. Patterns match lock
-    /// entries even when the working files are absent.
+    /// entries even when the working files are absent. If any selected file
+    /// has local edits, nothing is removed unless `--force` is given.
     #[command(
         about = "Stop tracking files or directories, optionally keeping local files.",
         long_about
@@ -259,8 +284,14 @@ pub enum Command {
         paths: Vec<PathBuf>,
 
         /// Keep working files when removing their lock entries
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force")]
         cached: bool,
+
+        /// Delete working files even if they have local edits
+        ///
+        /// The edits cannot be recovered.
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Manage named storage endpoints with `list`, `add`, `update`,
@@ -347,7 +378,7 @@ pub enum Command {
         remote: Option<Option<String>>,
 
         #[command(flatten, next_help_heading = "Remote history")]
-        history: HistoryArgs,
+        history: RemoteHistoryArgs,
     },
 
     /// Compare the working `gat.lock` with HEAD or a specified revision.
@@ -534,12 +565,14 @@ pub enum Command {
         ///
         /// Reports cache objects that could be recovered, working files that
         /// would change, and unresolved paths. Skips downloads and repairs.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["fetch", "repair"])]
         dry_run: bool,
 
-        /// Trust recorded state and skip working file validation
+        /// Trust recorded state for files whose tracked content is unchanged
         ///
-        /// By default Gat checks file metadata and hashes content when needed.
+        /// By default Gat checks the metadata of every selected file and
+        /// hashes content when needed. Files that would be replaced or
+        /// removed are always checked.
         #[arg(long)]
         trust_state: bool,
 
@@ -594,7 +627,8 @@ pub enum Command {
     Hook {
         /// Hook being invoked: `post-checkout`, `post-merge`, or
         /// `post-rewrite`.
-        name: String,
+        #[arg(value_parser = parse_hook)]
+        name: ManagedHook,
         /// Raw arguments Git passed to the hook.
         args: Vec<String>,
     },
@@ -682,20 +716,21 @@ impl Command {
             Self::Add { .. }
             | Self::Rm { .. }
             | Self::Mv { .. }
-            | Self::Status { .. }
             | Self::Push { .. }
             | Self::Fetch { .. }
             | Self::Pull { .. }
-            | Self::Sync { .. }
-            | Self::Hook { .. }
-            | Self::Diff { rev2: None, .. } => MountRecovery::AtAcquisition,
+            | Self::Sync { dry_run: false, .. }
+            | Self::Hook { .. } => MountRecovery::AtAcquisition,
+            Self::Status { .. }
+            | Self::Diff { .. }
+            | Self::LsFiles { .. }
+            | Self::Sync { dry_run: true, .. }
+            | Self::Gc { dry_run: true, .. } => MountRecovery::Refused,
             Self::Init { .. }
             | Self::Remote { .. }
             | Self::Selection { .. }
             | Self::Config { .. }
-            | Self::Diff { rev2: Some(_), .. }
-            | Self::LsFiles { .. }
-            | Self::Gc { .. }
+            | Self::Gc { dry_run: false, .. }
             | Self::Mount { .. }
             | Self::Route { .. } => MountRecovery::Upfront,
             Self::System { .. } | Self::MergeDriver { .. } => MountRecovery::Never,
@@ -740,6 +775,9 @@ pub enum MountRecovery {
     /// The command's acquisition barrier recovers under the same repository
     /// lock that captures its configuration and state.
     AtAcquisition,
+    /// The command changes nothing. Observing the repository reports the
+    /// pending transaction instead of finishing it.
+    Refused,
     /// The command must not recover: system repair must see an interrupted
     /// reshape before anything else touches the lock, and the Git merge
     /// driver works only on the files Git hands it.
@@ -759,13 +797,13 @@ pub enum SystemAction {
     /// Run `gat system inspect lock` before choosing which
     /// copy of `gat.lock` to restore. Omit the scope to check all domains.
     #[command(long_about)]
-    Repair(SystemRepairArgs),
+    Repair(Checked<SystemRepairArgs, RepairTarget>),
     /// Remove disposable state. Explicit purge flags can delete needed files.
     ///
     /// The default removes disposable artifacts only. Even `all` requires
     /// separate purge flags to delete cached objects or unverified temporary files.
     #[command(long_about)]
-    Clean(SystemCleanArgs),
+    Clean(Checked<SystemCleanArgs, CleanTarget>),
 }
 
 /// How `gat ls-files` writes the selected tracked files.
@@ -804,6 +842,90 @@ pub enum SystemScope {
     All,
 }
 
+impl From<SystemScope> for gat_command::SystemScope {
+    fn from(scope: SystemScope) -> Self {
+        match scope {
+            SystemScope::Lock => Self::Lock,
+            SystemScope::State => Self::State,
+            SystemScope::Cache => Self::Cache,
+            SystemScope::Git => Self::Git,
+            SystemScope::All => Self::All,
+        }
+    }
+}
+
+impl From<SystemAction> for gat_command::SystemRequest {
+    fn from(action: SystemAction) -> Self {
+        match action {
+            SystemAction::Inspect(args) => {
+                Self::Inspect(args.scope.unwrap_or(SystemScope::All).into())
+            }
+            SystemAction::Repair(args) => Self::Repair(args.value),
+            SystemAction::Clean(args) => Self::Clean(args.value),
+        }
+    }
+}
+
+/// Arguments of type `A` that parse only if they form a valid `T`, for rules
+/// between an option and a positional value that Clap cannot declare.
+#[derive(Clone, Debug)]
+pub struct Checked<A, T> {
+    value: T,
+    args: PhantomData<A>,
+}
+
+impl<A, T> FromArgMatches for Checked<A, T>
+where
+    A: FromArgMatches,
+    T: TryFrom<A, Error = clap::Error>,
+{
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            value: A::from_arg_matches(matches)?.try_into()?,
+            args: PhantomData,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl<A, T> Args for Checked<A, T>
+where
+    A: Args,
+    T: TryFrom<A, Error = clap::Error>,
+{
+    fn augment_args(command: clap::Command) -> clap::Command {
+        A::augment_args(command)
+    }
+
+    fn augment_args_for_update(command: clap::Command) -> clap::Command {
+        A::augment_args_for_update(command)
+    }
+}
+
+/// `option` does not apply to `scope`; `usage` names the commands it works with.
+fn scope_conflict(option: &str, scope: SystemScope, usage: &'static str) -> clap::Error {
+    let mut error = clap::Error::new(ErrorKind::ArgumentConflict);
+    error.insert(
+        ContextKind::InvalidArg,
+        ContextValue::String(option.to_owned()),
+    );
+    if let Some(value) = scope.to_possible_value() {
+        error.insert(
+            ContextKind::PriorArg,
+            ContextValue::String(value.get_name().to_owned()),
+        );
+    }
+    error.insert(
+        ContextKind::Usage,
+        ContextValue::StyledStr(format!("Usage: {usage}").into()),
+    );
+    error
+}
+
 #[derive(Args, Clone, Debug, Default)]
 pub struct SystemInspectArgs {
     /// Maintenance domain to inspect (`all` by default).
@@ -819,19 +941,48 @@ pub struct SystemRepairArgs {
     /// Restore the backup left by an interrupted `gat.lock` reshape
     ///
     /// Use with `gat system repair lock` to restore the validated backup.
-    #[arg(long, conflicts_with = "promote_staged")]
+    #[arg(long, group = "recovery")]
     pub restore_backup: bool,
     /// Promote the staged target left by an interrupted `gat.lock` reshape
     ///
     /// Use with `gat system repair lock` to adopt the validated staged lock.
-    #[arg(long, conflicts_with = "restore_backup")]
+    #[arg(long, group = "recovery")]
     pub promote_staged: bool,
     /// Transaction ID reported by `gat system inspect lock`
     ///
     /// Use with `gat system repair lock` when more than one interrupted
     /// transaction exists.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", requires = "recovery")]
     pub transaction: Option<String>,
+}
+
+impl TryFrom<SystemRepairArgs> for RepairTarget {
+    type Error = clap::Error;
+
+    fn try_from(args: SystemRepairArgs) -> Result<Self, Self::Error> {
+        let (choice, option) = if args.restore_backup {
+            (Some(RecoveryChoice::RestoreBackup), "--restore-backup")
+        } else if args.promote_staged {
+            (Some(RecoveryChoice::PromoteStaged), "--promote-staged")
+        } else {
+            (None, "")
+        };
+        let scope = args.scope.unwrap_or(SystemScope::All);
+        if choice.is_some() && scope != SystemScope::Lock {
+            let usage = "gat system repair lock <--restore-backup|--promote-staged>";
+            return Err(scope_conflict(option, scope, usage));
+        }
+        Ok(match scope {
+            SystemScope::Lock => Self::Lock(LockRepairRequest {
+                choice,
+                transaction: args.transaction,
+            }),
+            SystemScope::State => Self::State,
+            SystemScope::Cache => Self::Cache,
+            SystemScope::Git => Self::Git,
+            SystemScope::All => Self::All,
+        })
+    }
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -850,6 +1001,36 @@ pub struct SystemCleanArgs {
     /// every repository using them.
     #[arg(long)]
     pub purge_objects: bool,
+}
+
+impl TryFrom<SystemCleanArgs> for CleanTarget {
+    type Error = clap::Error;
+
+    fn try_from(args: SystemCleanArgs) -> Result<Self, Self::Error> {
+        let purge = CachePurge {
+            temporary: args.purge_temporary,
+            objects: args.purge_objects,
+        };
+        let target = match args.scope.unwrap_or(SystemScope::All) {
+            SystemScope::Cache => return Ok(Self::Cache(purge)),
+            SystemScope::All => return Ok(Self::All(purge)),
+            SystemScope::Lock => Self::Lock,
+            SystemScope::State => Self::State,
+            SystemScope::Git => Self::Git,
+        };
+        let option = match purge {
+            CachePurge { objects: true, .. } => "--purge-objects",
+            CachePurge {
+                temporary: true, ..
+            } => "--purge-temporary",
+            _ => return Ok(target),
+        };
+        Err(scope_conflict(
+            option,
+            args.scope.unwrap_or(SystemScope::All),
+            "gat system clean [cache|all] [OPTIONS]",
+        ))
+    }
 }
 
 #[derive(Subcommand)]
@@ -1267,6 +1448,7 @@ pub enum RouteAction {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use gat_command::SystemRequest;
     use std::path::Path;
 
     fn parse(args: &[&str]) -> Cli {
@@ -1442,24 +1624,26 @@ mod tests {
 
     #[test]
     fn no_history_conflicts_with_every_history_flag() {
-        let command = "gc";
-        assert!(Cli::try_parse_from(["gat", command, "--no-history"]).is_ok());
-        for flags in [
-            vec!["--rev", "HEAD"],
-            vec!["--branches"],
-            vec!["--tags"],
-            vec!["--all-history"],
-            vec!["--ancestors"],
-            vec!["--depth", "1"],
-            vec!["--since", "2024-01-01"],
-            vec!["--until", "2024-01-01"],
-            vec!["--first-parent"],
-            vec!["--exclude-rev", "HEAD"],
-        ] {
-            let mut args = vec!["gat", command, "--no-history"];
-            args.extend(flags);
-            assert!(Cli::try_parse_from(args).is_err());
+        let mut command = Cli::command();
+        command.build();
+        let gc = command.find_subcommand("gc").unwrap();
+        let group = gc
+            .get_groups()
+            .find(|group| group.get_id() == "HistoryArgs")
+            .unwrap();
+        let mut flags = 0;
+        for id in group.get_args() {
+            let arg = gc.get_arguments().find(|arg| arg.get_id() == id).unwrap();
+            let flag = format!("--{}", arg.get_long().unwrap());
+            let mut args = vec!["gat", "gc", "--no-history", &flag];
+            if arg.get_action().takes_values() {
+                args.push("1");
+            }
+            let error = Cli::try_parse_from(args).err().expect("must conflict");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{flag}");
+            flags += 1;
         }
+        assert!(flags > 0);
     }
 
     #[test]
@@ -1668,20 +1852,45 @@ mod tests {
 
     #[test]
     fn parses_rm() {
-        let cli = parse(&["rm", "big.bin"]);
-        let Command::Rm { paths, cached } = cli.command else {
-            panic!("expected Rm");
-        };
-        assert_eq!(paths, vec![PathBuf::from("big.bin")]);
-        assert!(!cached);
+        for (args, forced) in [
+            (&["rm", "big.bin"][..], false),
+            (&["rm", "--force", "big.bin"], true),
+            (&["rm", "-f", "big.bin"], true),
+        ] {
+            let Command::Rm {
+                paths,
+                cached,
+                force,
+            } = parse(args).command
+            else {
+                panic!("expected Rm");
+            };
+            assert_eq!(paths, vec![PathBuf::from("big.bin")]);
+            assert!(!cached);
+            assert_eq!(force, forced, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn rm_cannot_both_keep_and_force_delete_files() {
+        let error = Cli::try_parse_from(["gat", "rm", "--cached", "--force", "big.bin"])
+            .err()
+            .expect("contradictory flags");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
     fn parses_rm_cached_flag() {
         let cli = parse(&["rm", "--cached", "big.bin", "data/"]);
-        let Command::Rm { paths, cached } = cli.command else {
+        let Command::Rm {
+            paths,
+            cached,
+            force,
+        } = cli.command
+        else {
             panic!("expected Rm");
         };
+        assert!(!force);
         assert_eq!(
             paths,
             vec![PathBuf::from("big.bin"), PathBuf::from("data/")]
@@ -2237,60 +2446,128 @@ mod tests {
         };
         assert_eq!(args.scope, Some(SystemScope::Cache));
 
-        let cli = parse(&[
-            "system",
-            "repair",
-            "lock",
-            "--restore-backup",
-            "--transaction",
-            "txn-1",
-        ]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
+        for (args, expected) in [
+            (&["repair"][..], RepairTarget::All),
+            (&["repair", "cache"], RepairTarget::Cache),
+            (
+                &[
+                    "repair",
+                    "lock",
+                    "--restore-backup",
+                    "--transaction",
+                    "txn-1",
+                ],
+                RepairTarget::Lock(LockRepairRequest {
+                    choice: Some(RecoveryChoice::RestoreBackup),
+                    transaction: Some("txn-1".into()),
+                }),
+            ),
+        ] {
+            assert_eq!(system_request(args), SystemRequest::Repair(expected));
+        }
+        let temporary = CachePurge {
+            temporary: true,
+            objects: false,
         };
-        let SystemAction::Repair(args) = action else {
-            panic!("expected System::Repair");
+        let objects = CachePurge {
+            temporary: false,
+            objects: true,
         };
-        assert_eq!(args.scope, Some(SystemScope::Lock));
-        assert!(args.restore_backup);
-        assert!(!args.promote_staged);
-        assert_eq!(args.transaction.as_deref(), Some("txn-1"));
-
-        let cli = parse(&["system", "clean", "all", "--purge-objects"]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
-        };
-        let SystemAction::Clean(args) = action else {
-            panic!("expected System::Clean");
-        };
-        assert_eq!(args.scope, Some(SystemScope::All));
-        assert!(args.purge_objects);
-        assert!(!args.purge_temporary);
-
-        let cli = parse(&["system", "clean", "cache", "--purge-temporary"]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
-        };
-        let SystemAction::Clean(args) = action else {
-            panic!("expected System::Clean");
-        };
-        assert!(args.purge_temporary);
-        assert!(!args.purge_objects);
+        for (args, expected) in [
+            (&["clean", "git"][..], CleanTarget::Git),
+            (&["clean", "--purge-objects"], CleanTarget::All(objects)),
+            (
+                &["clean", "all", "--purge-objects"],
+                CleanTarget::All(objects),
+            ),
+            (
+                &["clean", "cache", "--purge-temporary"],
+                CleanTarget::Cache(temporary),
+            ),
+        ] {
+            assert_eq!(system_request(args), SystemRequest::Clean(expected));
+        }
     }
 
+    fn system_request(args: &[&str]) -> SystemRequest {
+        let Command::System { action } = parse(&[&["system"], args].concat()).command else {
+            panic!("expected System");
+        };
+        action.into()
+    }
+
+    /// Contradictory flags are usage errors, which exit 2 before any
+    /// repository work.
     #[test]
-    fn system_repair_choice_flags_conflict() {
-        assert!(
-            Cli::try_parse_from([
-                "gat",
-                "system",
-                "repair",
-                "lock",
+    fn contradictory_flags_are_usage_errors() {
+        use ErrorKind::{ArgumentConflict, MissingRequiredArgument, ValueValidation};
+        for (args, kind, mentions) in [
+            (
+                &["sync", "--dry-run", "--fetch"][..],
+                ArgumentConflict,
+                "--fetch",
+            ),
+            (
+                &["sync", "--dry-run", "--repair"],
+                ArgumentConflict,
+                "--repair",
+            ),
+            (
+                &["status", "--branches"],
+                MissingRequiredArgument,
+                "--remote",
+            ),
+            (
+                &["status", "--rev", "HEAD"],
+                MissingRequiredArgument,
+                "--remote",
+            ),
+            (
+                &["system", "repair", "lock", "--transaction", "id"],
+                MissingRequiredArgument,
                 "--restore-backup",
+            ),
+            (
+                &[
+                    "system",
+                    "repair",
+                    "lock",
+                    "--restore-backup",
+                    "--promote-staged",
+                ],
+                ArgumentConflict,
                 "--promote-staged",
-            ])
-            .is_err()
-        );
+            ),
+            (
+                &["system", "repair", "--promote-staged"],
+                ArgumentConflict,
+                "gat system repair lock",
+            ),
+            (
+                &["system", "repair", "state", "--restore-backup"],
+                ArgumentConflict,
+                "gat system repair lock",
+            ),
+            (
+                &["system", "clean", "lock", "--purge-objects"],
+                ArgumentConflict,
+                "gat system clean [cache|all]",
+            ),
+            (
+                &["system", "clean", "git", "--purge-temporary"],
+                ArgumentConflict,
+                "gat system clean [cache|all]",
+            ),
+            (&["hook", "pre-commit"], ValueValidation, "pre-commit"),
+        ] {
+            let error = Cli::try_parse_from([&["gat"], args].concat())
+                .err()
+                .unwrap_or_else(|| panic!("{args:?} must be rejected"));
+            assert_eq!(error.kind(), kind, "{args:?}");
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            let text = error.to_string();
+            assert!(text.contains(mentions), "{args:?}: {text}");
+        }
     }
 
     /// One invocation of every command, named by its first argument.
@@ -2343,12 +2620,15 @@ mod tests {
     #[test]
     fn only_commands_without_an_acquisition_barrier_recover_mounts_upfront() {
         for (args, expected) in [
-            (&["status"][..], MountRecovery::AtAcquisition),
-            (&["status", "--remote"], MountRecovery::AtAcquisition),
-            (&["diff"], MountRecovery::AtAcquisition),
-            (&["diff", "HEAD~1"], MountRecovery::AtAcquisition),
-            (&["diff", "HEAD~1", "HEAD"], MountRecovery::Upfront),
-            (&["ls-files"], MountRecovery::Upfront),
+            (&["status"][..], MountRecovery::Refused),
+            (&["status", "--remote"], MountRecovery::Refused),
+            (&["diff"], MountRecovery::Refused),
+            (&["diff", "HEAD~1", "HEAD"], MountRecovery::Refused),
+            (&["ls-files"], MountRecovery::Refused),
+            (&["sync", "--dry-run"], MountRecovery::Refused),
+            (&["sync"], MountRecovery::AtAcquisition),
+            (&["gc", "--dry-run"], MountRecovery::Refused),
+            (&["gc"], MountRecovery::Upfront),
             (&["push"], MountRecovery::AtAcquisition),
             (&["hook", "post-merge"], MountRecovery::AtAcquisition),
             (&["mount", "list"], MountRecovery::Upfront),
@@ -2381,7 +2661,7 @@ mod tests {
         let Command::Hook { name, args } = cli.command else {
             panic!("expected Hook");
         };
-        assert_eq!(name, "post-checkout");
+        assert_eq!(name, ManagedHook::PostCheckout);
         assert_eq!(args, vec!["abc", "def", "1"]);
     }
 
@@ -2777,8 +3057,8 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(remote, Some(None));
-        assert!(history.rev.is_empty());
-        assert!(!history.branches);
+        assert!(history.selection.rev.is_empty());
+        assert!(!history.selection.branches);
 
         let cli = parse(&["status", "--remote", ""]);
         let Command::Status { remote, .. } = cli.command else {
@@ -2797,22 +3077,7 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(remote, Some(Some("backup".to_string())));
-        assert_eq!(history.rev, vec!["HEAD~1"]);
-    }
-
-    #[test]
-    fn status_history_flags_without_remote_still_parse_but_should_be_rejected_by_dispatch() {
-        // Parsing doesn't know the local-vs-remote status policy; dispatch
-        // is the one place that rejects history flags without `--remote`.
-        let cli = parse(&["status", "--rev", "HEAD~1"]);
-        let Command::Status {
-            remote, history, ..
-        } = cli.command
-        else {
-            panic!("expected Status");
-        };
-        assert_eq!(remote, None);
-        assert_eq!(history.rev, vec!["HEAD~1"]);
+        assert_eq!(history.selection.rev, vec!["HEAD~1"]);
     }
 
     #[test]

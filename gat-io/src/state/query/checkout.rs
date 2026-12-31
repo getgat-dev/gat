@@ -1,5 +1,5 @@
-//! Checkout and trusted sync share a path-ordered scan. Callers can
-//! suspend it without keeping a SQLite statement or row alive.
+//! Every checkout is a path-ordered scan of all rows or of the dirty
+//! ones alone. Callers can suspend it without keeping a SQLite statement or row alive.
 
 use super::{DesiredQuery, ExcludedRanges, LexicalRange};
 use crate::state::{
@@ -30,11 +30,18 @@ impl<'a> SelectedRow<'a> {
     }
 }
 
+const CHECKOUT_ROWS: (&str, &str) =
+    ordered_range_sql!("path, desired_oid, materialized_oid, materialized_proof");
+const DIRTY_ROWS: (&str, &str) = ordered_range_sql!(
+    "path, desired_oid, materialized_oid, materialized_proof",
+    "dirty = 1"
+);
+
 /// Desired and prior identities for one checkout path.
 pub enum CheckoutRow {
     Desired {
         entry: Entry,
-        prior: Option<MaterializedRow>,
+        prior: Option<FileIdentity>,
     },
     Removed(MaterializedRow),
 }
@@ -53,6 +60,7 @@ impl CheckoutRow {
 /// The reader can step ahead independently of the connection applying changes.
 pub struct CheckoutRows<'a> {
     conn: &'a Connection,
+    sql: (&'static str, &'static str),
     scan: CheckoutScan<'a>,
     _snapshot: Option<rusqlite::Transaction<'a>>,
 }
@@ -61,53 +69,44 @@ impl StateStore {
     /// Keep a single snapshot until the cursor is dropped. Use another
     /// connection for publications while traversing the selected rows.
     pub fn checkout_rows<'a>(&'a self, selection: &'a Selection) -> Result<CheckoutRows<'a>> {
+        self.rows(CHECKOUT_ROWS, selection)
+    }
+
+    /// Like [`Self::checkout_rows`], but seeks through the dirty index alone.
+    /// The cost follows the paths whose desired and recorded content differ,
+    /// not the size of the selection.
+    pub fn dirty_checkout_rows<'a>(&'a self, selection: &'a Selection) -> Result<CheckoutRows<'a>> {
+        self.rows(DIRTY_ROWS, selection)
+    }
+
+    fn rows<'a>(
+        &'a self,
+        sql: (&'static str, &'static str),
+        selection: &'a Selection,
+    ) -> Result<CheckoutRows<'a>> {
         Ok(CheckoutRows {
             conn: &self.conn,
+            sql,
             scan: CheckoutScan::new(DesiredQuery::for_selection(selection)),
             _snapshot: self.read_snapshot()?,
         })
+    }
+
+    /// Every selected dirty path in order, for tests of the ledger.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn dirty_rows(&self, selection: &Selection) -> Result<Vec<CheckoutRow>> {
+        let mut rows = Vec::new();
+        self.dirty_checkout_rows(selection)?
+            .read(NonZeroUsize::MAX, |row| rows.push(row))?;
+        Ok(rows)
     }
 }
 
 impl CheckoutRows<'_> {
     /// Emit at most one window in primary-key order. No statement or row
     /// crosses the window boundary, even when the selection has exclusions.
-    pub fn read(&mut self, limit: NonZeroUsize, mut emit: impl FnMut(CheckoutRow)) -> Result<()> {
-        let mut left = limit.get();
-        self.scan.visit(
-            self.conn,
-            ordered_range_sql!("path, desired_oid, materialized_oid, materialized_proof"),
-            |item| {
-                let path = decode_path(item.name()?.to_owned(), "checkout path")?;
-                let row = item.row;
-                let prior = prior_identity(row, &path)?;
-                let desired =
-                    optional_blob_column(row, 1).state_context("reading checkout content ID")?;
-                let materialized = |path, identity: FileIdentity| MaterializedRow {
-                    path,
-                    oid: identity.oid,
-                    proof: identity.proof,
-                };
-                if let Some(bytes) = desired {
-                    let oid = decode_oid(bytes, path.as_borrowed(), "desired-state row")?;
-                    let prior = prior.map(|identity| materialized(path.clone(), identity));
-                    emit(CheckoutRow::Desired {
-                        entry: Entry { path, oid },
-                        prior,
-                    });
-                } else if let Some(identity) = prior {
-                    emit(CheckoutRow::Removed(materialized(path, identity)));
-                } else {
-                    return Ok(ControlFlow::Continue(()));
-                }
-                left -= 1;
-                Ok(if left == 0 {
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                })
-            },
-        )
+    pub fn read(&mut self, limit: NonZeroUsize, emit: impl FnMut(CheckoutRow)) -> Result<()> {
+        self.scan.read_rows(self.conn, self.sql, limit, emit)
     }
 }
 
@@ -124,6 +123,39 @@ impl<'a> CheckoutScan<'a> {
             excluded: query.residual.map(ExcludedRanges::new).unwrap_or_default(),
             residual: query.residual,
         }
+    }
+
+    fn read_rows(
+        &mut self,
+        conn: &Connection,
+        sql: (&str, &str),
+        limit: NonZeroUsize,
+        mut emit: impl FnMut(CheckoutRow),
+    ) -> Result<()> {
+        let mut left = limit.get();
+        self.visit(conn, sql, |item| {
+            let path = decode_path(item.name()?.to_owned(), "checkout path")?;
+            let prior = prior_identity(item.row, &path)?;
+            let desired =
+                optional_blob_column(item.row, 1).state_context("reading checkout content ID")?;
+            emit(if let Some(bytes) = desired {
+                let oid = decode_oid(bytes, path.as_borrowed(), "desired-state row")?;
+                CheckoutRow::Desired {
+                    entry: Entry { path, oid },
+                    prior,
+                }
+            } else if let Some(FileIdentity { oid, proof }) = prior {
+                CheckoutRow::Removed(MaterializedRow { path, oid, proof })
+            } else {
+                return Ok(ControlFlow::Continue(()));
+            });
+            left -= 1;
+            Ok(if left == 0 {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            })
+        })
     }
 
     /// The caller can safely change the dirty index between pages.
@@ -168,7 +200,7 @@ impl<'a> CheckoutScan<'a> {
                 .state_context("starting checkout scan")?;
                 while let Some(row) = rows.next().state_context("reading checkout row")? {
                     #[cfg(any(test, feature = "test-support"))]
-                    super::test_support::record_candidate_row_visited();
+                    crate::state::test_support::record_candidate_row_visited();
                     let mut item = SelectedRow { row, name: None };
                     if self.residual.is_some()
                         && let Some(end) = self.excluded.skip(item.name()?)

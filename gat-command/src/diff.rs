@@ -4,7 +4,7 @@ use super::selection::{self, ResolvedSelection};
 use gat_core::git::GitRevisionSpec;
 use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
 use gat_core::selection::Selection;
-use gat_engine::{CompareError, Repository, Unchanged};
+use gat_engine::{CompareError, CompareErrorKind, Repository, Unchanged};
 
 #[derive(Clone, Debug)]
 pub struct DiffRequest {
@@ -83,6 +83,17 @@ pub fn diff(
     request: DiffRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<DiffOutcome, DiffError> {
+    super::retry_changed(
+        || diff_once(repo, request.clone(), progress),
+        |error| matches!(error, DiffError::Compare(error) if *error.kind() == CompareErrorKind::Changed),
+    )
+}
+
+fn diff_once(
+    repo: &Repository,
+    request: DiffRequest,
+    progress: &dyn ProgressReporter,
+) -> Result<DiffOutcome, DiffError> {
     let DiffRequest {
         from,
         to,
@@ -91,7 +102,7 @@ pub fn diff(
 
     let (scope, rows) = match &to {
         DiffTarget::WorkingLock => {
-            let current = repo.comparisons().current(progress)?;
+            let current = repo.compare_current(progress)?;
             let ResolvedSelection { selection, scope } =
                 selection::resolve(selection.as_ref(), current.config())?;
             let rows = with_progress(
@@ -105,19 +116,16 @@ pub fn diff(
             (scope, rows)
         }
         DiffTarget::Revision(revision) => {
-            let config = repo.load_config()?;
+            let config = repo.observe_config()?;
+            let config = config.config();
             let ResolvedSelection { selection, scope } =
-                selection::resolve(selection.as_ref(), &config)?;
+                selection::resolve(selection.as_ref(), config)?;
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
                 |_| -> Result<_, DiffError> {
-                    let rows = repo.comparisons().revisions(
-                        &from,
-                        revision,
-                        &selection,
-                        Unchanged::Drop,
-                    )?;
+                    let rows =
+                        repo.compare_revisions(&from, revision, &selection, Unchanged::Drop)?;
                     annotate_rows(rows, &config.mounts)
                 },
             )?;

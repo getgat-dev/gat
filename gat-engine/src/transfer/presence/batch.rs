@@ -46,10 +46,6 @@ impl PresenceGroups {
         entry: AdmittedPresence,
     ) -> Option<Vec<AdmittedPresence>> {
         let group = self.0.entry(id).or_default();
-        if limit == 1 {
-            group.started += 1;
-            return Some(vec![entry]);
-        }
         group.buffered.push(entry);
         (group.buffered.len() == limit).then(|| group.start())
     }
@@ -82,11 +78,6 @@ impl PresenceGroups {
             group.buffered.retain(|(index, _, _)| *index < frontier);
             group.started != 0 || !group.buffered.is_empty()
         });
-    }
-
-    /// Releases the admission of every buffered entry.
-    pub(crate) fn clear_buffered(&mut self) {
-        self.retain_before(0);
     }
 
     #[cfg(test)]
@@ -395,7 +386,7 @@ mod tests {
         groups.retain_before(2);
         let kept: Vec<_> = groups.start_idle().collect();
         assert_eq!(indices(&kept[0].1), [0, 1]);
-        groups.clear_buffered();
+        groups.retain_before(0);
         assert!(!groups.has_buffered());
     }
 

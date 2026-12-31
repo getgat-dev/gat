@@ -149,6 +149,8 @@ compares tracking metadata; it does not inspect payload edits.
 
   When the lock and <Tooltip tip="Local bookkeeping about the content Gat last placed at each path. It cannot by itself prove that another program has not edited or deleted the file." cta="How sync checks files" href="/concepts/how-gat-works#how-sync-decides-what-to-change">recorded materialized state</Tooltip> agree, this skips inspecting
   the corresponding working file. External edits or deletions can be missed.
+  When a path's tracked content changes, sync still checks the file and reports a
+  local edit as a conflict instead of overwriting it.
 
   Use only when that tradeoff is acceptable. See
   [Performance tuning](/guides/improving-performance#use-the-trust-state-fast-path-for-sync).

@@ -39,6 +39,9 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
+
 /// One semantic operation a command can report progress for. Deliberately
 /// closed, small, and free of count/byte payloads: add a variant only
 /// when a command has a genuinely new, user-visible kind of work to
@@ -84,8 +87,6 @@ pub enum ProgressOperation {
     /// Inspecting cached objects against tracked paths (e.g. `gat
     /// status`'s local-cache-state pass).
     InspectingCache,
-    /// Repairing corrupted cache objects (`gat sync --repair`).
-    Repairing,
     /// Scanning/deleting unreferenced cache objects (`gat gc`).
     GarbageCollecting,
     /// Computing the reachable-object keep-set before a `gat gc` sweep
@@ -174,9 +175,6 @@ pub enum ProgressActivity {
     ClassifyingSelectors,
     /// Scanning desired state for matching rows.
     ScanningDesiredState,
-    /// Scanning the full `gat.lock` (fallback path with no lexical
-    /// locality to narrow with).
-    ScanningLock,
     /// Matching a `gat mv` source path against tracked/desired rows.
     MatchingSourcePath,
     /// Checking a `gat mv` destination for collisions.
@@ -468,7 +466,7 @@ pub trait ProgressReporter: Send + Sync {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask;
 
     /// Clear every currently-active progress UI immediately, ahead of
-    /// rendering the final `CommandOutcome` -- so, even if a caller held
+    /// rendering the final outcome -- so, even if a caller held
     /// onto a task longer than necessary, transient output is guaranteed
     /// gone before durable output is written.
     fn finish_all(&self) {}
@@ -514,12 +512,9 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
 
-    /// A minimal, purely local recording backend used only to prove the
-    /// task/handle lifecycle contract (finish idempotency, `Drop`
-    /// semantics, finish counting) without depending on any renderer --
-    /// unlike the root crate's richer `RecordingProgress` test support,
-    /// which additionally renders activity wording for human-readable
-    /// test assertions and therefore must stay in root.
+    /// Counts raw backend calls to prove the task/handle lifecycle contract
+    /// (finish idempotency and `Drop` semantics), which
+    /// [`test_support::RecordingProgress`] relies on.
     #[derive(Default)]
     struct CountingBackend {
         increments: AtomicU64,

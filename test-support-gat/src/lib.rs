@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::Duration;
 
+pub use gat_engine::test_support::repository;
+pub use test_support_git::file_remote_url;
 use test_support_git::run_git;
 
 /// A freshly initialized Git repository fixture.
@@ -128,14 +130,31 @@ pub fn remove(
     paths: &[PathBuf],
     cached: bool,
 ) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
+    remove_with_progress(repo, paths, cached, &gat_core::progress::NoopProgress)
+}
+
+/// As [`remove`], reporting to `progress`.
+pub fn remove_with_progress(
+    repo: &gat_engine::Repository,
+    paths: &[PathBuf],
+    cached: bool,
+    progress: &dyn gat_core::progress::ProgressReporter,
+) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
     let paths = paths
         .iter()
         .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<Result<Vec<_>, _>>()?;
     gat_command::remove(
         repo,
-        gat_command::RemoveRequest { paths, cached },
-        &gat_core::progress::NoopProgress,
+        gat_command::RemoveRequest {
+            paths,
+            files: if cached {
+                gat_command::RemovedFiles::Keep
+            } else {
+                gat_command::RemovedFiles::Delete
+            },
+        },
+        progress,
     )
 }
 
@@ -167,18 +186,6 @@ pub struct TestRepo {
     /// Cache location returned by initialization, available through
     /// [`Self::cache_dir`] for initialized Gat fixtures.
     cache_dir: Option<String>,
-}
-
-/// Opens the repository at `root` through an invocation built from explicit
-/// empty inputs, never from the ambient process environment.
-///
-/// # Panics
-/// Panics if the empty invocation inputs are rejected.
-#[must_use]
-pub fn repository(root: &Path) -> gat_engine::Repository {
-    gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .expect("empty invocation inputs are valid")
-        .repository_at(root.to_path_buf())
 }
 
 /// Initializes a fixture using exactly the same explicit invocation path as production.
@@ -317,8 +324,6 @@ impl TestRepo {
         file_remote_url(self.path())
     }
 }
-
-pub use test_support_git::file_remote_url;
 
 /// Parses `args` (without the leading `argv[0]` program name, which this
 /// prepends as a fixed `"gat"`) into a [`gat::cli::Cli`] the same way

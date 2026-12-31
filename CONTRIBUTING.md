@@ -17,7 +17,7 @@ task test
 `task setup` installs the pinned Rust toolchain and
 [`cargo-nextest`](https://nexte.st). If `task` is unavailable, use
 [Taskfile.yml](Taskfile.yml) as the command reference. Without `cargo-nextest`,
-`task test` falls back to the slower `cargo test --all-features --locked` and
+`task test` falls back to the slower `cargo test --workspace --all-features --locked` and
 `task test:stress` cannot run.
 
 Common commands:
@@ -177,8 +177,9 @@ Keep production output free of `dbg!` calls.
 
 Subsystems return typed errors with structured fields. Only
 `src/error/map/**` converts them into fatal `Failure`/`Diagnostic` values or
-non-fatal `UserProblem` values. Lower layers must not import or construct
-those presentation types.
+the wording of a non-fatal problem. The technical error ends there: a
+`Failure` keeps no source. Lower layers must not import or construct those
+presentation types.
 
 `gat-command` owns no user-facing wording. Error wording belongs in
 `error::map`, while success, progress, partial-outcome, and lifecycle wording

@@ -47,10 +47,10 @@ fn corrupt_state_store_failure_leaks_no_low_level_vocabulary() {
     let sentinel = "SENTINEL_CORRUPT_STATE_STORE_c3f9a11d";
     std::fs::write(&state_db, sentinel).unwrap();
 
-    let out = gat(dir, &["status"]);
+    let out = gat(dir, &["sync"]);
     assert!(
         !out.status.success(),
-        "status against a corrupt state store must fail"
+        "sync against a corrupt state store must fail"
     );
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
@@ -60,14 +60,12 @@ fn corrupt_state_store_failure_leaks_no_low_level_vocabulary() {
 fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     let tmp = init_repo();
     let secret_token = "SECRET_TOKEN_a8f42e97";
-    let unreachable = tempfile::tempdir().unwrap();
-    let blocking_file = unreachable.path().join("not_a_directory");
-    std::fs::write(&blocking_file, b"blocker").unwrap();
-    let bogus_root = blocking_file.join("remote_root");
-    let mut configured = url::Url::parse(&file_remote_url(&bogus_root)).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut configured = url::Url::parse(&file_remote_url(storage.path())).unwrap();
     configured
         .query_pairs_mut()
-        .append_pair("root", bogus_root.join(secret_token).to_str().unwrap());
+        .append_pair("root", storage.path().join(secret_token).to_str().unwrap())
+        .append_pair("dir_sync", "invalid");
 
     let out = gat(
         tmp.path(),
@@ -75,7 +73,7 @@ fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("The remote failed for an unexpected reason"),
+        stderr(&out).contains("Invalid remote option"),
         "{}",
         stderr(&out)
     );
@@ -523,7 +521,7 @@ fn permission_denied_cache_directory_fails_cleanly_and_exits_one() {
 }
 
 /// `gat remote add`/`gat remote update`'s *success* confirmation must
-/// route the configured URL through `RedactedUrl`/`UserLine::redacted_url`
+/// route the configured URL through `UserLine::remote_template`
 /// rather than a generic string conversion. Unlike the
 /// adversarial tests above, which only exercise *failure* paths, this
 /// proves the happy-path wiring: a credential-bearing URL survives all

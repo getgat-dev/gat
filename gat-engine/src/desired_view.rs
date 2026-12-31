@@ -3,14 +3,13 @@
 //! [`DesiredView`] is the narrow capability through which route/ownership
 //! planners (`push`, `fetch`, ...) read current desired rows. It borrows a
 //! desired-state mirror refreshed in the same [`gat_io::RepoLock`]
-//! acquisition as the paired [`crate::snapshot::Snapshot`], so both describe
+//! acquisition as the paired [`crate::operation_config::OperationConfig`], so both describe
 //! the same `gat.lock` generation.
 //!
 //! [`DesiredView::visit_entries`] streams semantic entries through the caller's
 //! typed error surface. Storage errors become [`crate::RepositoryStateError`];
 //! callback errors retain their original type.
 
-use crate::repository::Repository as Repo;
 use gat_core::lock::LockEntry;
 use gat_core::selection::Selection;
 use gat_io::{DesiredQuery, StateStore, StateStoreError};
@@ -51,12 +50,13 @@ impl<'a> DesiredView<'a> {
         policy: crate::ReconciliationPolicy,
     ) -> gat_io::RecoverySources<'a> {
         let sources = self.recovery_sources(worktree, selection, |_| true);
-        match policy
+        if policy
             .for_ledger(self.store.validation_required())
-            .validation()
+            .trusts_state()
         {
-            crate::Validation::Validate => sources.for_validation(),
-            crate::Validation::TrustState => sources,
+            sources
+        } else {
+            sources.for_validation()
         }
     }
 
@@ -97,61 +97,9 @@ impl<'a> DesiredView<'a> {
     }
 }
 
-/// Streams semantic entries from one freshly refreshed desired-state mirror
-/// through an engine-owned error surface.
-pub(crate) fn visit_current_desired_entries(
-    repo: &Repo,
-    selection: &Selection,
-    mut visit: impl FnMut(LockEntry<'_>),
-) -> Result<(), crate::RepositoryStateError> {
-    // Disjoint selection ranges can open separate statements during one listing.
-    let store = gat_io::PinnedDesired::open(repo.layout())
-        .map_err(crate::RepositoryStateError::from_open)?
-        .into_store();
-    DesiredView::new(&store).visit_entries::<crate::RepositoryStateError>(selection, |entry| {
-        visit(entry);
-        Ok(())
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn current_entries_keep_one_generation_across_selected_ranges() {
-        use gat_core::globs::GatGlobPattern;
-        use gat_core::lexical_path::{GatPath, GatSubpath};
-        use gat_core::lock::Lock;
-        use gat_core::oid::Oid;
-
-        let tmp = crate::test_harness::git_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut original = Lock::default();
-        for path in ["a/first", "z/last"] {
-            original.upsert(
-                GatPath::parse_canonical(path).unwrap(),
-                Oid::from_bytes([1; 32]),
-            );
-        }
-        repo.publish_lock_fixture(&original).unwrap();
-        let selection = Selection::from_scope_patterns(
-            GatSubpath::Root,
-            ["a/**", "z/**"]
-                .map(|pattern| GatGlobPattern::parse(pattern).unwrap())
-                .into(),
-            vec![],
-        );
-        let mut seen = Vec::new();
-        repo.visit_current_desired_entries(&selection, |row| {
-            seen.push(row.into_owned());
-            if seen.len() == 1 {
-                repo.publish_lock_fixture(&Lock::default()).unwrap();
-            }
-        })
-        .unwrap();
-        assert_eq!(seen, original.entries);
-    }
 
     /// [`DesiredView::visit_entries`] must
     /// observe the same rows a direct [`StateStore::with_desired_rows`]

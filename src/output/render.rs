@@ -59,11 +59,7 @@ fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), Write
             tracked::render_listed_files(output, scope, &listing)
         }
         Outcome::Pushed(outcome) => transfer::render_pushed(output, &outcome),
-        Outcome::Fetched {
-            scope,
-            count,
-            shallow,
-        } => transfer::render_fetched(output, scope, count, shallow),
+        Outcome::Fetched(outcome) => transfer::render_fetched(output, &outcome),
         Outcome::Pulled(outcome) => sync::render(output, &outcome, "Pull"),
         Outcome::Synced(outcome) | Outcome::Hooked(outcome) => {
             sync::render(output, &outcome, "Sync")
@@ -250,11 +246,11 @@ mod tests {
                     Stream::Stderr,
                 ),
                 (
-                    Outcome::Fetched {
+                    Outcome::Fetched(gat_command::FetchOutcome {
                         scope,
-                        count: 1,
+                        fetched: 1,
                         shallow: false,
-                    },
+                    }),
                     Stream::Stderr,
                 ),
             ] {

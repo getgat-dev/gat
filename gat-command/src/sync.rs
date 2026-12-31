@@ -11,7 +11,8 @@ use gat_core::progress::{
 use gat_core::selection::Selection;
 use gat_engine::{
     DesiredOperation, Operation, ReconciliationPolicy, Repository, SyncError as EngineSyncError,
-    SyncOptions as EngineSyncOptions, SyncOutcome as EngineSyncOutcome, SyncPass, SyncTransfers,
+    SyncErrorKind, SyncMutationAuthorityFailureKind, SyncOptions as EngineSyncOptions,
+    SyncOutcome as EngineSyncOutcome, SyncPass, SyncTransfers,
 };
 
 /// Raw invocation preferences. Configuration precedence is resolved before any
@@ -107,30 +108,16 @@ impl SyncOutcome {
         self.outcome.is_clean()
     }
 
-    /// Includes planned file changes and local cache recoveries in a preview.
-    /// Fetch, repair and lock reshaping counts describe completed work.
+    /// The work this invocation completed or, for a preview, planned.
     #[must_use]
     pub fn changes(&self) -> SyncChanges {
-        self.cache_and_lock_changes().with_pass(&self.outcome)
-    }
-
-    /// Excludes previewed work.
-    #[must_use]
-    pub fn confirmed_effects(&self) -> SyncChanges {
-        if self.outcome.dry_run {
-            self.cache_and_lock_changes()
-        } else {
-            self.changes()
-        }
-    }
-
-    fn cache_and_lock_changes(&self) -> SyncChanges {
         SyncChanges {
             fetched: self.fetched,
             repaired: self.repaired,
             reshaped: self.reshaped,
             ..SyncChanges::default()
         }
+        .with_pass(&self.outcome)
     }
 
     fn fetch_failure(self, source: super::FetchError) -> SyncError {
@@ -147,8 +134,6 @@ pub enum SyncError {
     Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
     #[error(transparent)]
     Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Repo(Box<gat_engine::RepoError>),
     #[error(transparent)]
     DesiredRevision(#[from] gat_engine::DesiredRevisionError),
     #[error(transparent)]
@@ -183,12 +168,6 @@ impl From<gat_engine::RepositoryError> for SyncError {
     }
 }
 
-impl From<gat_engine::RepoError> for SyncError {
-    fn from(error: gat_engine::RepoError) -> Self {
-        Self::Repo(Box::new(error))
-    }
-}
-
 impl From<super::FetchError> for SyncError {
     fn from(error: super::FetchError) -> Self {
         Self::Fetch(Box::new(error))
@@ -201,9 +180,16 @@ pub fn sync(
     progress: &dyn ProgressReporter,
 ) -> Result<SyncOutcome, SyncError> {
     if request.dry_run {
-        let (outcome, scope) = repo.preview_sync(progress, |config| {
-            resolve_request(request, config).map(|resolved| (resolved.options, resolved.scope))
-        })?;
+        // Another process may rewrite the ledger while the plan reads it.
+        let (outcome, scope) = super::retry_changed(
+            || repo.preview_sync(progress, |config| resolve_options(&request, config)),
+            |error| {
+                matches!(error, SyncError::Reconciliation(error) if matches!(
+                    error.kind(),
+                    SyncErrorKind::MutationAuthority(SyncMutationAuthorityFailureKind::Conflict)
+                ))
+            },
+        )?;
         return Ok(SyncOutcome {
             scope,
             outcome,
@@ -330,18 +316,6 @@ fn resolve_policy(
     }
 }
 
-/// Preview carries no active transfer or repair work, even when configuration
-/// enables automatic maintenance for mutating invocations.
-#[derive(Debug, PartialEq, Eq)]
-enum ReconciliationMode {
-    Preview,
-    Execute {
-        fetch: Fetch,
-        repair: bool,
-        remote: Option<RemoteName>,
-    },
-}
-
 /// Whether reconciliation fetches the objects it reports missing, then
 /// publishes them in one more pass. Only missing objects behind planned
 /// actions are fetched, so a run that needs nothing opens no remote.
@@ -364,16 +338,12 @@ enum Fetch {
     BestEffort,
 }
 
-impl ReconciliationMode {
-    const fn is_preview(&self) -> bool {
-        matches!(self, Self::Preview)
-    }
-}
-
 struct ReconciliationRequest {
     scope: super::SelectionScope,
     options: EngineSyncOptions,
-    mode: ReconciliationMode,
+    fetch: Fetch,
+    repair: bool,
+    remote: Option<RemoteName>,
     fetched: usize,
     recovered: usize,
     shallow: bool,
@@ -396,11 +366,9 @@ impl ReconciliationRequest {
                 policy: resolve_policy(config, false, false),
                 ..EngineSyncOptions::default()
             },
-            mode: ReconciliationMode::Execute {
-                fetch,
-                repair: config.sync.auto_repair(),
-                remote,
-            },
+            fetch,
+            repair: config.sync.auto_repair(),
+            remote,
             fetched: 0,
             recovered: 0,
             shallow: false,
@@ -408,34 +376,37 @@ impl ReconciliationRequest {
     }
 }
 
+/// What a preview shares with execution. Transfers are resolved separately
+/// because a preview never starts one.
+fn resolve_options(
+    request: &SyncRequest,
+    config: &gat_core::config::Config,
+) -> Result<(EngineSyncOptions, super::SelectionScope), SyncError> {
+    let ResolvedSelection { selection, scope } =
+        selection::resolve(request.selection.as_ref(), config)?;
+    let options = EngineSyncOptions {
+        selection: selection.into_owned(),
+        force: request.force,
+        policy: resolve_policy(config, request.trust_state, request.rematerialize),
+    };
+    Ok((options, scope))
+}
+
 fn resolve_request(
     request: SyncRequest,
     config: &gat_core::config::Config,
 ) -> Result<ReconciliationRequest, SyncError> {
-    let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), config)?;
-    let mode = if request.dry_run {
-        ReconciliationMode::Preview
-    } else {
-        ReconciliationMode::Execute {
-            fetch: if request.fetch || config.sync.auto_fetch() {
-                Fetch::Required
-            } else {
-                Fetch::Never
-            },
-            repair: request.repair || config.sync.auto_repair(),
-            remote: request.remote,
-        }
-    };
+    let (options, scope) = resolve_options(&request, config)?;
     Ok(ReconciliationRequest {
         scope,
-        options: EngineSyncOptions {
-            selection: selection.into_owned(),
-            force: request.force,
-            policy: resolve_policy(config, request.trust_state, request.rematerialize),
-            dry_run: mode.is_preview(),
+        options,
+        fetch: if request.fetch || config.sync.auto_fetch() {
+            Fetch::Required
+        } else {
+            Fetch::Never
         },
-        mode,
+        repair: request.repair || config.sync.auto_repair(),
+        remote: request.remote,
         fetched: 0,
         recovered: 0,
         shallow: false,
@@ -487,37 +458,27 @@ fn reconcile(
     progress: &ProgressHandle,
 ) -> Result<(SyncOutcome, Option<super::FetchError>), SyncError> {
     operation.check_cancelled()?;
-    let (fetch, repair, remote) = match &request.mode {
-        ReconciliationMode::Preview => (Fetch::Never, false, None),
-        ReconciliationMode::Execute {
-            fetch,
-            repair,
-            remote,
-        } => (*fetch, *repair, remote.as_ref()),
-    };
+    let fetch = request.fetch;
+    let remote = request.remote.as_ref();
     let transfers = SyncTransfers {
         fetch: fetch != Fetch::Never,
-        repair,
+        repair: request.repair,
     };
     // Report a mistyped override even if all objects are available locally.
     if let Some(name) = remote
         && (transfers.fetch || transfers.repair)
     {
-        super::fetch::validate_remote_override(operation, name)?;
+        super::transfer::validate_remote_override(operation, name)
+            .map_err(super::FetchError::from)?;
     }
-    let options = request.options;
-    if !options.dry_run {
-        confirmed.reshaped = operation.reshape_lock_if_needed(|| {
-            progress.set_activity(ProgressActivity::ReshapingLock);
-        })?;
-    }
+    confirmed.reshaped = operation.reshape_lock_if_needed(|| {
+        progress.set_activity(ProgressActivity::ReshapingLock);
+    })?;
 
-    let mut pass = SyncPass::begin(operation, options, transfers, progress)
+    let mut pass = SyncPass::begin(operation, request.options, transfers, progress)
         .map_err(|error| confirmed.failed_pass(error))?;
     let outcome = pass.outcome();
-    if !outcome.dry_run {
-        *confirmed = confirmed.with_pass(outcome);
-    }
+    *confirmed = confirmed.with_pass(outcome);
     progress.set_activity(ProgressActivity::Working);
     operation.check_cancelled()?;
 
@@ -551,7 +512,7 @@ fn reconcile(
                 remote,
             },
             &progress.counts_only(),
-        );
+        )?;
         progress.set_activity(ProgressActivity::Working);
         confirmed.repaired = repair.repaired;
         repair_failures = repair.failures;
@@ -560,9 +521,7 @@ fn reconcile(
     let outcome = pass
         .finish(operation)
         .map_err(|error| confirmed.failed_pass(error))?;
-    if !outcome.dry_run {
-        *confirmed = confirmed.with_pass(&outcome);
-    }
+    *confirmed = confirmed.with_pass(&outcome);
     // A fetch that failed on its own reports that and this outcome.
     if failure.is_none() {
         operation.check_cancelled()?;
@@ -620,54 +579,35 @@ mod tests {
     }
 
     #[test]
-    fn preview_requests_discard_transfers_while_execution_resolves_config_defaults() {
-        for dry_run in [false, true] {
-            for auto_fetch in [false, true] {
-                for auto_repair in [false, true] {
-                    for fetch in [false, true] {
-                        for repair in [false, true] {
-                            let config = Config {
-                                sync: SyncConfig {
-                                    auto_fetch: Some(auto_fetch),
-                                    auto_repair: Some(auto_repair),
-                                    ..Default::default()
-                                },
-                                ..Default::default()
-                            };
-                            let remote = RemoteName::from_string("origin".to_string());
-                            let resolved = resolve_request(
-                                SyncRequest {
-                                    selection: Some(Selection::root()),
-                                    force: false,
-                                    dry_run,
-                                    trust_state: false,
-                                    fetch,
-                                    repair,
-                                    remote: Some(remote.clone()),
-                                    rematerialize: false,
-                                },
-                                &config,
-                            )
-                            .unwrap();
-                            assert_eq!(
-                                resolved.mode,
-                                if dry_run {
-                                    ReconciliationMode::Preview
-                                } else {
-                                    ReconciliationMode::Execute {
-                                        fetch: if fetch || auto_fetch {
-                                            Fetch::Required
-                                        } else {
-                                            Fetch::Never
-                                        },
-                                        repair: repair || auto_repair,
-                                        remote: Some(remote),
-                                    }
-                                }
-                            );
-                        }
-                    }
-                }
+    fn flags_and_configuration_each_enable_transfers() {
+        for configured in [false, true] {
+            for flag in [false, true] {
+                let config = Config {
+                    sync: SyncConfig {
+                        auto_fetch: Some(configured),
+                        auto_repair: Some(configured),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let resolved = resolve_request(
+                    SyncRequest {
+                        selection: Some(Selection::root()),
+                        force: false,
+                        dry_run: false,
+                        trust_state: false,
+                        fetch: flag,
+                        repair: flag,
+                        remote: Some(RemoteName::from_string("origin".to_string())),
+                        rematerialize: false,
+                    },
+                    &config,
+                )
+                .unwrap();
+                let enabled = configured || flag;
+                assert_eq!(resolved.fetch == Fetch::Required, enabled);
+                assert_eq!(resolved.fetch == Fetch::Never, !enabled);
+                assert_eq!(resolved.repair, enabled);
             }
         }
     }

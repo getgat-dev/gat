@@ -11,11 +11,12 @@ keywords = ["git", "git-lfs", "large-files", "object-storage", "version-control"
 categories = ["command-line-utilities", "development-tools", "filesystem"]
 
 [workspace]
-# Developer generators are workspace members so locked workspace checks cover
-# them, but they are omitted from default-members so ordinary builds compile
-# only the product and its test-support crates.
+# Developer tools and test-support crates are workspace members so workspace
+# checks cover them, but only product crates are default members: Cargo unifies
+# features across every selected package, so building a test-support crate
+# alongside `gat` would compile test instrumentation into the binary.
 members = ["test-support-git", "test-support-gat", "gat-core", "gat-io", "gat-engine", "gat-command", "tools/docs", "tools/benchmark", "tools/check"]
-default-members = [".", "test-support-git", "test-support-gat", "gat-core", "gat-io", "gat-engine", "gat-command"]
+default-members = [".", "gat-core", "gat-io", "gat-engine", "gat-command"]
 
 [workspace.package]
 edition = "2024"
@@ -25,7 +26,6 @@ rust-version = "1.95"
 anyhow = "1"
 blake3 = "1.8"
 clap = "4.6.7"
-fs2 = "0.4"
 futures = "0.3"
 gat = { path = "." }
 gat-command = { path = "gat-command" }
@@ -108,9 +108,7 @@ tempfile.workspace = true
 
 # Direct dependencies of root tests and characterization cases.
 blake3.workspace = true
-fs2.workspace = true
-gix.workspace = true
-opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "blocking"] }
+opendal.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
 

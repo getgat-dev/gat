@@ -1,18 +1,19 @@
 //! History-aware remote-presence status orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer::TransferRequest;
-use super::transfer_routes::{MissingRemoteConfigError, TransferRoutes};
+use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
+use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
+use gat_core::lock::LockEntry;
 use gat_core::name::{RemoteName, RouteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
+    with_progress,
 };
 use gat_engine::{
-    CopyRequest, DesiredOperation, HistoryError, ObjectDemand, RemoteCatalogError, RemoteCopy,
-    RemoteId, RemotePresenceError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
-    visit_transfer_entries,
+    CopyRequest, ObjectDemand, ObservedOperation, RemoteCopy, RemoteId, RemotePresenceError,
+    Repository, visit_history_entries,
 };
 use std::collections::HashSet;
 
@@ -58,32 +59,17 @@ impl PendingCopies {
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteStatusError {
     #[error(transparent)]
-    Identity(#[from] gat_engine::RemoteIdentityError),
-    #[error(transparent)]
-    Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
-    #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
-    #[error(transparent)]
-    History(#[from] HistoryError),
-    #[error(transparent)]
-    Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    RemoteCatalog(#[from] RemoteCatalogError),
-    #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
-    #[error(transparent)]
-    UnknownOverride(#[from] UnknownRemoteOverrideError),
-    #[error(transparent)]
-    MissingRemoteConfig(#[from] MissingRemoteConfigError),
+    Setup(TransferSetupError),
     #[error(transparent)]
     Presence(#[from] RemotePresenceError),
 }
 
-impl From<gat_engine::RepoSnapshotError> for RemoteStatusError {
-    fn from(error: gat_engine::RepoSnapshotError) -> Self {
-        Self::Acquisition(Box::new(error))
+impl<E> From<E> for RemoteStatusError
+where
+    TransferSetupError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Setup(error.into())
     }
 }
 
@@ -92,23 +78,26 @@ pub fn remote_status(
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
-    let mut desired = DesiredOperation::acquire(repo, progress)?;
-    remote_status_with_desired_operation(&mut desired, request, progress)
+    let mut observed = with_progress(
+        progress,
+        ProgressSpec::indeterminate(ProgressOperation::LoadingState),
+        |_| ObservedOperation::observe(repo),
+    )?;
+    remote_status_with_operation(&mut observed, request, progress)
 }
 
-/// [`remote_status`] through a caller-acquired desired operation. The module
+/// [`remote_status`] through an operation the caller observed. The module
 /// is private: only the test-support re-export makes this reachable outside
 /// the crate.
 ///
 /// # Panics
 /// Only if a failed check admits another object.
-pub fn remote_status_with_desired_operation(
-    desired: &mut DesiredOperation<'_>,
+pub fn remote_status_with_operation(
+    observed: &mut ObservedOperation<'_>,
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
-    let (mut transfers, desired_view) = desired.split_for_selection();
-    let operation = transfers.operation();
+    let operation = observed.operation();
     let ResolvedSelection { selection, scope } =
         selection::resolve(request.selection.as_ref(), operation.config())?;
     let repo = operation.repo();
@@ -121,14 +110,13 @@ pub fn remote_status_with_desired_operation(
     let task = checking.handle();
 
     if let Some(name) = &request.remote {
-        let id = operation.remotes_catalog().resolve(Some(name))?;
-        operation.validate_remote(id)?;
+        validate_remote_override(operation, name)?;
     }
     task.set_activity(ProgressActivity::selection_or_state(
         request.history.is_some(),
     ));
 
-    let check = transfers.presence_check(task);
+    let (check, lock) = observed.presence_check(task);
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
@@ -138,40 +126,42 @@ pub fn remote_status_with_desired_operation(
     let walked = {
         let mut routes = TransferRoutes::new(routing, request.remote.as_ref());
         let mut push_scope = selection::PushScope::new(&selection, routing.policy);
-        let mut demand = ObjectDemand::new(
-            request.history.is_none().then_some(desired_view),
-            &selection,
-        );
-        visit_transfer_entries(
-            repo,
-            desired_view,
-            request.history.as_ref(),
-            &selection,
-            |object| -> Result<(), RemoteStatusError> {
-                let entry = object.as_borrowed();
-                let remote = routes.resolve::<RemoteStatusError>(entry.path)?;
-                // Keep the first path and route for display, but any eligible path
-                // lets a broad push satisfy the same destination and object.
-                let key = (remote.id(), entry.oid);
-                let excluded = push_scope.excluded_by(entry.path).is_some();
-                let request = demand.route(object, remote, |prior| {
-                    routes
-                        .resolve::<RemoteStatusError>(prior)
-                        .map(|route| Some(route.id()))
-                })?;
-                if matches!(request, CopyRequest::First(_)) {
-                    checked += 1;
-                    if excluded {
-                        pending.mount_only.insert(key);
-                    }
-                } else if !excluded {
-                    pending.mount_only.remove(&key);
+        let mut demand = match request.history {
+            Some(_) => ObjectDemand::new(None, &selection),
+            None => ObjectDemand::unindexed(),
+        };
+        let mut visit = |object: LockEntry<'_>| -> Result<(), RemoteStatusError> {
+            let entry = object.as_borrowed();
+            let remote = routes.resolve::<RemoteStatusError>(entry.path)?;
+            // Keep the first path and route for display, but any eligible path
+            // lets a broad push satisfy the same destination and object.
+            let key = (remote.id(), entry.oid);
+            let excluded = push_scope.excluded_by(entry.path).is_some();
+            let request = demand.route(object, remote, |prior| {
+                routes
+                    .resolve::<RemoteStatusError>(prior)
+                    .map(|route| Some(route.id()))
+            })?;
+            if matches!(request, CopyRequest::First(_)) {
+                checked += 1;
+                if excluded {
+                    pending.mount_only.insert(key);
                 }
-                let admitting = check.take().expect("a failed check ends the walk");
-                check = Some(admitting.check(request, &mut pending.retire())?);
-                Ok(())
-            },
-        )
+            } else if !excluded {
+                pending.mount_only.remove(&key);
+            }
+            let admitting = check.take().expect("a failed check ends the walk");
+            check = Some(admitting.check(request, &mut pending.retire())?);
+            Ok(())
+        };
+        if let Some(history) = &request.history {
+            visit_history_entries(repo, history, &selection, |entry| visit(entry.into()))
+        } else {
+            let selected = (!selection.is_unrestricted()).then_some(&*selection);
+            lock.ordered_entries(selected)
+                .try_for_each(|entry| visit(entry.into()))
+                .map(|()| false)
+        }
     };
     // A failed check ended the walk with its failure. Otherwise drain
     // started checks even when the walk failed: an earlier object's check
@@ -201,10 +191,4 @@ pub fn remote_status_with_desired_operation(
         missing,
         shallow,
     })
-}
-
-impl From<gat_engine::RepositoryError> for RemoteStatusError {
-    fn from(error: gat_engine::RepositoryError) -> Self {
-        Self::Repository(Box::new(error))
-    }
 }

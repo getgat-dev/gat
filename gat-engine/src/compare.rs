@@ -6,10 +6,10 @@
 use crate::repository::Repository;
 use gat_core::git::GitRevisionSpec;
 pub use gat_core::lock::{ChangedRow, RowChange, Unchanged};
+use gat_core::progress::{ProgressOperation, ProgressSpec, with_progress};
 use gat_core::selection::Selection;
 use gat_io::{
-    GitReader, LockSnapshot, LockSnapshotError, LockSnapshotErrorKind, PinnedDesired,
-    StateStoreError,
+    GitReader, LockSnapshot, LockSnapshotError, ObservedDesired, SnapshotComparisonError,
 };
 
 /// Semantic stage at which a repository comparison failed.
@@ -20,10 +20,11 @@ pub enum CompareErrorKind {
     UnmergedIndex,
     Revision(GitRevisionSpec),
     GitObject,
-    InvalidSnapshot { label: String },
-    State(crate::StateFailureKind),
-    Lock(crate::LockFailureKind),
-    DesiredState(crate::SyncErrorKind),
+    InvalidSnapshot {
+        label: String,
+    },
+    /// `gat.lock` changed under the comparison.
+    Changed,
 }
 
 /// The row-comparison engine's application-facing error surface.
@@ -60,9 +61,7 @@ impl std::fmt::Display for CompareError {
             CompareErrorKind::Revision(_) => "resolve a Git revision",
             CompareErrorKind::GitObject => "read a persisted gat.lock from Git",
             CompareErrorKind::InvalidSnapshot { .. } => "validate a persisted gat.lock",
-            CompareErrorKind::State(_) => "read Gat's local state",
-            CompareErrorKind::Lock(_) => "read gat.lock",
-            CompareErrorKind::DesiredState(_) => "refresh Gat's desired state",
+            CompareErrorKind::Changed => "compare a changing gat.lock",
         };
         write!(formatter, "could not {stage}")
     }
@@ -76,48 +75,16 @@ impl std::error::Error for CompareError {
 
 impl From<LockSnapshotError> for CompareError {
     fn from(source: LockSnapshotError) -> Self {
-        let kind = match source.kind() {
-            LockSnapshotErrorKind::OpenRepository => CompareErrorKind::Repository,
-            LockSnapshotErrorKind::IndexLookup => CompareErrorKind::GitIndex,
-            LockSnapshotErrorKind::UnmergedIndex => CompareErrorKind::UnmergedIndex,
-            LockSnapshotErrorKind::RevisionResolution => {
-                CompareErrorKind::Revision(GitRevisionSpec::from(source.operation()))
+        let kind = match &source {
+            LockSnapshotError::Index(_) => CompareErrorKind::GitIndex,
+            LockSnapshotError::UnmergedIndex { .. } => CompareErrorKind::UnmergedIndex,
+            LockSnapshotError::Revision { revision, .. } => {
+                CompareErrorKind::Revision(revision.clone())
             }
-            LockSnapshotErrorKind::ObjectRead => CompareErrorKind::GitObject,
-            LockSnapshotErrorKind::InvalidSnapshot => CompareErrorKind::InvalidSnapshot {
-                label: source.label().to_string(),
+            LockSnapshotError::Object { .. } => CompareErrorKind::GitObject,
+            LockSnapshotError::Invalid { label, .. } => CompareErrorKind::InvalidSnapshot {
+                label: label.clone(),
             },
-        };
-        Self::new(kind, source)
-    }
-}
-
-impl From<StateStoreError> for CompareError {
-    fn from(source: StateStoreError) -> Self {
-        Self::new(
-            CompareErrorKind::State(crate::repository_access::classify_state(&source)),
-            source,
-        )
-    }
-}
-
-impl From<gat_io::LockError> for CompareError {
-    fn from(source: gat_io::LockError) -> Self {
-        Self::new(
-            CompareErrorKind::Lock(crate::repository_access::classify_lock_kind(&source)),
-            source,
-        )
-    }
-}
-
-impl From<crate::workspace::sync::SyncError> for CompareError {
-    fn from(source: crate::workspace::sync::SyncError) -> Self {
-        use crate::workspace::sync::SyncErrorKind;
-
-        let kind = match source.kind() {
-            SyncErrorKind::Lock(kind) => CompareErrorKind::Lock(*kind),
-            SyncErrorKind::State(kind) => CompareErrorKind::State(*kind),
-            kind => CompareErrorKind::DesiredState(kind.clone()),
         };
         Self::new(kind, source)
     }
@@ -125,26 +92,12 @@ impl From<crate::workspace::sync::SyncError> for CompareError {
 
 pub type Result<T> = std::result::Result<T, CompareError>;
 
-/// Compare two immutable Git snapshots in path order.
-fn compare_snapshots(
-    from: &LockSnapshot,
-    to: &LockSnapshot,
-    selection: &Selection,
-    unchanged: Unchanged,
-) -> Result<Vec<ChangedRow>> {
-    Ok(from.compare_to(to, selection, unchanged)?)
-}
-
-/// Repository-bound semantic comparison service.
-pub struct ComparisonService<'repo> {
-    repo: &'repo Repository,
-}
-
-/// One pinned local generation for selection, ownership, cache location and rows.
+/// One observed local generation for selection, ownership, cache location and
+/// rows. Observing and comparing it takes no lock and writes nothing.
 pub struct CurrentComparison<'repo> {
     repo: &'repo Repository,
     config: gat_core::config::Config,
-    pinned: PinnedDesired,
+    current: ObservedDesired,
 }
 
 impl CurrentComparison<'_> {
@@ -153,90 +106,108 @@ impl CurrentComparison<'_> {
         &self.config
     }
 
+    /// Presence-only cache inspection, which neither opens the cache proof
+    /// database nor verifies contents.
     #[must_use]
-    pub fn cache_presence(&self) -> crate::CachePresenceSession {
-        crate::CachePresenceSession::from_config(self.repo, &self.config)
+    pub fn cache_presence(&self) -> crate::CachePresence {
+        self.repo.resolved_cache_root_from(&self.config).presence()
     }
 
-    /// Compares the staged desired snapshot with the pinned current state.
+    /// Compares the staged desired snapshot with the current state.
     pub fn staged_with_current(
         &self,
         selection: &Selection,
         unchanged: Unchanged,
     ) -> Result<Vec<ChangedRow>> {
-        let reader = GitReader::open(self.repo.layout())
-            .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
-        compare_snapshot_with_current(
-            &reader.staged_lock_snapshot()?,
-            &self.pinned,
-            selection,
-            unchanged,
-        )
+        let reader = open_git(self.repo)?;
+        self.compare(&reader.staged_lock_snapshot()?, selection, unchanged)
     }
 
-    /// Compares a persisted desired snapshot with the pinned current state.
+    /// Compares a persisted desired snapshot with the current state.
     pub fn revision_with_current(
         &self,
         from: &GitRevisionSpec,
         selection: &Selection,
         unchanged: Unchanged,
     ) -> Result<Vec<ChangedRow>> {
-        let reader = GitReader::open(self.repo.layout())
-            .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
-        compare_snapshot_with_current(
-            &reader.lock_snapshot_at(from)?,
-            &self.pinned,
-            selection,
-            unchanged,
-        )
+        let reader = open_git(self.repo)?;
+        self.compare(&reader.lock_snapshot_at(from)?, selection, unchanged)
+    }
+
+    /// The mirror only saves reading the lock. If it cannot be read, or was
+    /// rewritten meanwhile, the same generation must come from the lock.
+    fn compare(
+        &self,
+        snapshot: &LockSnapshot,
+        selection: &Selection,
+        unchanged: Unchanged,
+    ) -> Result<Vec<ChangedRow>> {
+        match snapshot.compare_with_current(&self.current, selection, unchanged) {
+            Ok(rows) if self.current.is_intact() => return Ok(rows),
+            Err(SnapshotComparisonError::Snapshot(source)) => return Err(source.into()),
+            Ok(_) | Err(SnapshotComparisonError::Mirror(_)) => {}
+        }
+        let changed =
+            || CompareError::new(CompareErrorKind::Changed, crate::StaleDesiredRevisionError);
+        let live = ObservedDesired::read(self.repo.layout())
+            .map_err(|source| CompareError::new(CompareErrorKind::Changed, source))?;
+        if live.identity() != self.current.identity() {
+            return Err(changed());
+        }
+        snapshot
+            .compare_with_current(&live, selection, unchanged)
+            .map_err(|error| match error {
+                SnapshotComparisonError::Snapshot(source) => source.into(),
+                SnapshotComparisonError::Mirror(_) => changed(),
+            })
     }
 }
 
-impl<'repo> ComparisonService<'repo> {
-    pub(crate) const fn new(repo: &'repo Repository) -> Self {
-        Self { repo }
-    }
-
-    /// Recover and pin a local generation before resolving selection or ownership.
-    pub fn current(
+impl Repository {
+    /// Observe a local generation before resolving selection or ownership.
+    pub fn compare_current(
         &self,
         progress: &dyn gat_core::progress::ProgressReporter,
-    ) -> std::result::Result<CurrentComparison<'repo>, crate::RepoSnapshotError> {
-        let (config, pinned) = crate::repo_snapshot::recover_and_pin_state(self.repo, progress)?;
+    ) -> std::result::Result<CurrentComparison<'_>, crate::RepoSnapshotError> {
+        let (config, current) = with_progress(
+            progress,
+            ProgressSpec::indeterminate(ProgressOperation::LoadingState),
+            |_| {
+                crate::observation::observe(self, |_| {
+                    ObservedDesired::observe(self.layout())
+                        .map_err(|error| crate::DesiredRevisionError::from(error).into())
+                })
+            },
+        )?;
         Ok(CurrentComparison {
-            repo: self.repo,
+            repo: self,
             config,
-            pinned,
+            current,
         })
     }
 
     /// Compares two persisted desired snapshots.
-    pub fn revisions(
+    pub fn compare_revisions(
         &self,
         from: &GitRevisionSpec,
         to: &GitRevisionSpec,
         selection: &Selection,
         unchanged: Unchanged,
     ) -> Result<Vec<ChangedRow>> {
-        let reader = GitReader::open(self.repo.layout())
-            .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))?;
+        let reader = open_git(self)?;
         if from == to {
             // Resolve a moving ref only once, even when it names both sides.
             let snapshot = reader.lock_snapshot_at(from)?;
-            return compare_snapshots(&snapshot, &snapshot, selection, unchanged);
+            return Ok(snapshot.compare_to(&snapshot, selection, unchanged)?);
         }
         let (before, after) = reader.lock_snapshots_at(from, to)?;
-        compare_snapshots(&before, &after, selection, unchanged)
+        Ok(before.compare_to(&after, selection, unchanged)?)
     }
 }
 
-fn compare_snapshot_with_current(
-    from: &LockSnapshot,
-    pinned: &PinnedDesired,
-    selection: &Selection,
-    unchanged: Unchanged,
-) -> Result<Vec<ChangedRow>> {
-    from.compare_with_current(pinned, selection, unchanged)
+fn open_git(repo: &Repository) -> Result<GitReader> {
+    GitReader::open(repo.layout())
+        .map_err(|source| CompareError::new(CompareErrorKind::Repository, source))
 }
 
 #[cfg(test)]
@@ -245,8 +216,36 @@ mod tests {
     use gat_core::lexical_path::{GatPath, GatSubpath};
     use gat_core::lock::{Entry, Lock, LockShardId, LockShardLevels};
     use gat_core::oid::Oid;
-    use gat_io::StateStore;
+    use gat_io::{LockSnapshot, StateStore};
     use std::error::Error as _;
+
+    fn compare_snapshots(
+        from: &LockSnapshot,
+        to: &LockSnapshot,
+        selection: &Selection,
+        unchanged: Unchanged,
+    ) -> Result<Vec<ChangedRow>> {
+        Ok(from.compare_to(to, selection, unchanged)?)
+    }
+
+    fn compare_snapshot_with_current(
+        from: &LockSnapshot,
+        current: &ObservedDesired,
+        selection: &Selection,
+        unchanged: Unchanged,
+    ) -> Result<Vec<ChangedRow>> {
+        from.compare_with_current(current, selection, unchanged)
+            .map_err(|error| match error {
+                SnapshotComparisonError::Snapshot(source) => source.into(),
+                SnapshotComparisonError::Mirror(source) => panic!("mirror failed: {source}"),
+            })
+    }
+
+    /// Refresh the mirror, as a writing command does, and compare through it.
+    fn mirrored(layout: &gat_io::RepositoryLayout) -> ObservedDesired {
+        drop(gat_io::PinnedDesired::open(layout).unwrap());
+        ObservedDesired::from_mirror(layout).expect("the mirror describes the live lock")
+    }
 
     fn gp(path: &str) -> GatPath {
         GatPath::parse_canonical(path).unwrap()
@@ -297,7 +296,10 @@ mod tests {
         let layout = layout(root);
         gat_io::lock_test_support::write_lock_externally(&layout, lock, levels).unwrap();
         crate::test_harness::git(root, &["add", "-A"]);
-        let staged = LockSnapshot::staged(&layout).unwrap();
+        let staged = GitReader::open(&layout)
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap();
         assert_eq!(staged.shard_levels(), levels);
         staged
     }
@@ -313,8 +315,7 @@ mod tests {
         let revision = GitRevisionSpec::from("revision-that-does-not-exist");
 
         let err = repo
-            .comparisons()
-            .revisions(
+            .compare_revisions(
                 &revision,
                 &GitRevisionSpec::from("HEAD"),
                 &Selection::root(),
@@ -356,8 +357,7 @@ mod tests {
         let opens = gat_io::git_test_support::repository_opens();
         let reads = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
         let rows = repo
-            .comparisons()
-            .revisions(
+            .compare_revisions(
                 &GitRevisionSpec::from("HEAD~1"),
                 &GitRevisionSpec::from("HEAD"),
                 &Selection::root(),
@@ -393,7 +393,7 @@ mod tests {
             let snapshot = stage_lock(tmp.path(), &lock, from);
             for to in depths {
                 gat_io::StateStore::publish_repository_for_test(&layout, &lock, to).unwrap();
-                let current = PinnedDesired::open(&layout).unwrap();
+                let current = mirrored(&layout);
                 let before = test_probes::owned_entries();
                 let diff = compare_snapshot_with_current(
                     &snapshot,
@@ -505,37 +505,26 @@ mod tests {
     }
 
     #[test]
-    fn current_diff_reads_only_changed_shards_from_the_pinned_generation() {
+    fn current_diff_reads_only_changed_shards_from_a_current_mirror() {
         use gat_io::state_test_support::{shard_identities_call_counts, snapshot};
 
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
         let levels = LockShardLevels::new(1).unwrap();
-        let before = two_shard_lock("before");
-        let staged = stage_lock(tmp.path(), &before, levels);
+        let staged = stage_lock(tmp.path(), &two_shard_lock("before"), levels);
         assert_eq!(staged.shards().len(), 2);
-
-        // Start with an indexed lock. Refresh just the edited shard and
-        // pin that generation before another writer restores the original.
-        drop(PinnedDesired::open(repo.layout()).unwrap());
-        gat_io::lock_test_support::write_lock_externally(
-            repo.layout(),
-            &two_shard_lock("after"),
-            levels,
-        )
-        .unwrap();
-        let current = repo
-            .comparisons()
-            .current(&gat_core::progress::NoopProgress)
+        StateStore::publish_repository_for_test(repo.layout(), &two_shard_lock("after"), levels)
             .unwrap();
-        StateStore::publish_repository_for_test(repo.layout(), &before, levels).unwrap();
+        let current = repo
+            .compare_current(&gat_core::progress::NoopProgress)
+            .unwrap();
 
         let catalog_reads = shard_identities_call_counts();
-        let (_, paths, shards, rows, _) = snapshot();
+        let before = snapshot();
         let diff = current
             .staged_with_current(&Selection::root(), Unchanged::Drop)
             .unwrap();
-        let (_, new_paths, new_shards, new_rows, _) = snapshot();
+        let after = snapshot();
         assert_eq!(
             diff,
             [ChangedRow {
@@ -545,8 +534,129 @@ mod tests {
         );
         assert_eq!(shard_identities_call_counts(), catalog_reads);
         assert_eq!(
-            (new_paths - paths, new_shards - shards, new_rows - rows),
+            (
+                after.row_queries - before.row_queries,
+                after.shard_queries - before.shard_queries,
+                after.candidate_rows - before.candidate_rows
+            ),
             (0, 1, 2)
+        );
+    }
+
+    /// The mirror is a shortcut: both sources give the same answer to every
+    /// comparison.
+    #[test]
+    fn the_mirror_and_the_lock_compare_alike() {
+        let tmp = crate::test_harness::test_repo();
+        let layout = layout(tmp.path());
+        let depths = [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()];
+        let mut lock = comparison_lock();
+        let staged = depths.map(|levels| stage_lock(tmp.path(), &lock, levels));
+        lock.entries.remove(0);
+        lock.entries[3].oid = oid("edited");
+        lock.entries.push(entry("z.bin", "added"));
+        for levels in depths {
+            StateStore::publish_repository_for_test(&layout, &lock, levels).unwrap();
+            let mirror = mirrored(&layout);
+            let live = ObservedDesired::read(&layout).unwrap();
+            assert_eq!(mirror.identity(), live.identity());
+            for (from, selection, unchanged) in staged
+                .iter()
+                .flat_map(|from| ["", "data", "z.bin", "missing"].map(|scope| (from, scope)))
+                .flat_map(|(from, scope)| {
+                    [Unchanged::Keep, Unchanged::Drop].map(|mode| (from, scope, mode))
+                })
+            {
+                let selection = scoped_selection(std::path::Path::new(selection));
+                assert_eq!(
+                    compare_snapshot_with_current(from, &mirror, &selection, unchanged).unwrap(),
+                    compare_snapshot_with_current(from, &live, &selection, unchanged).unwrap(),
+                );
+            }
+        }
+    }
+
+    /// Counts reads of the live lock files, on any thread.
+    fn count_lock_reads(
+        root: &std::path::Path,
+        shards: &[gat_io::SnapshotShard],
+    ) -> (
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        Vec<gat_io::lock_race_test_hooks::HookGuard>,
+    ) {
+        let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hooks = shards
+            .iter()
+            .map(|shard| {
+                let reads = std::sync::Arc::clone(&reads);
+                gat_io::lock_race_test_hooks::install(root.join(shard.id.to_string()), move |_| {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                })
+            })
+            .collect();
+        (reads, hooks)
+    }
+
+    #[test]
+    fn a_current_mirror_costs_no_lock_read_and_a_stale_one_a_single_pass() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let staged = stage_lock(tmp.path(), &two_shard_lock("before"), levels);
+        drop(gat_io::PinnedDesired::open(repo.layout()).unwrap());
+        let (reads, _hooks) = count_lock_reads(tmp.path(), staged.shards());
+        let changes = || {
+            repo.compare_current(&gat_core::progress::NoopProgress)
+                .unwrap()
+                .staged_with_current(&Selection::root(), Unchanged::Drop)
+                .unwrap()
+                .len()
+        };
+        assert_eq!(changes(), 0);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 0);
+
+        gat_io::lock_test_support::write_lock_externally(
+            repo.layout(),
+            &two_shard_lock("after"),
+            levels,
+        )
+        .unwrap();
+        reads.store(0, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(changes(), 1);
+        assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    /// The rows of a mirror that another command rewrites never count. The
+    /// lock replaces them, unless it no longer holds the same generation.
+    #[test]
+    fn a_mirror_rewritten_during_a_comparison_is_not_trusted() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        let staged = stage_lock(tmp.path(), &two_shard_lock("before"), levels);
+        let after = two_shard_lock("after");
+        StateStore::publish_repository_for_test(repo.layout(), &after, levels).unwrap();
+        let observe = || {
+            repo.compare_current(&gat_core::progress::NoopProgress)
+                .unwrap()
+        };
+        let compare = |current: &CurrentComparison<'_>| {
+            current.compare(&staged, &Selection::root(), Unchanged::Drop)
+        };
+        let expected = compare(&observe()).unwrap();
+
+        let current = observe();
+        // Same lock, but every row of the mirror is gone.
+        crate::test_support::reset_state_database(&repo);
+        assert_eq!(compare(&current).unwrap(), expected);
+
+        drop(gat_io::PinnedDesired::open(repo.layout()).unwrap());
+        let current = observe();
+        StateStore::publish_repository_for_test(repo.layout(), &two_shard_lock("later"), levels)
+            .unwrap();
+        assert_eq!(
+            compare(&current).unwrap_err().kind(),
+            &CompareErrorKind::Changed
         );
     }
 
@@ -567,7 +677,7 @@ mod tests {
             LockShardId::for_path(&gp("a"), levels)
         );
         gat_io::lock_test_support::write_lock_externally(repo.layout(), &after, levels).unwrap();
-        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let current = mirrored(repo.layout());
         let diff =
             compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Drop)
                 .unwrap();
@@ -600,7 +710,7 @@ mod tests {
         let layout = layout(tmp.path());
         gat_io::lock_test_support::write_lock_externally(&layout, &make(1..65, "after"), levels)
             .unwrap();
-        let current = PinnedDesired::open(&layout).unwrap();
+        let current = mirrored(&layout);
         let compare = |selection: &Selection| {
             compare_snapshot_with_current(&from, &current, selection, Unchanged::Drop).unwrap()
         };
@@ -640,7 +750,7 @@ mod tests {
         let selection = scoped_selection(std::path::Path::new(new.path.as_str()));
         let after = Lock { entries: vec![new] };
         gat_io::lock_test_support::write_lock_externally(&layout, &after, levels).unwrap();
-        let current = PinnedDesired::open(&layout).unwrap();
+        let current = mirrored(&layout);
         let rows =
             compare_snapshot_with_current(&from, &current, &selection, Unchanged::Drop).unwrap();
         assert_eq!(
@@ -664,7 +774,7 @@ mod tests {
         let gone = before.entries.pop().unwrap();
         let layout = layout(tmp.path());
         gat_io::lock_test_support::write_lock_externally(&layout, &before, levels).unwrap();
-        let current = PinnedDesired::open(&layout).unwrap();
+        let current = mirrored(&layout);
         let compare = |path| {
             compare_snapshot_with_current(
                 &from,
@@ -690,7 +800,7 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let lock = comparison_lock();
         let staged = stage_lock(tmp.path(), &lock, LockShardLevels::new(2).unwrap());
-        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let current = mirrored(repo.layout());
 
         let include = |pattern| {
             Selection::from_scope_patterns(
@@ -700,13 +810,17 @@ mod tests {
             )
         };
         let compare = |selection: &Selection, unchanged| {
-            let (_, queries, shard_queries, rows, _) = gat_io::state_test_support::snapshot();
+            let before = gat_io::state_test_support::snapshot();
             let matches =
                 compare_snapshot_with_current(&staged, &current, selection, unchanged).unwrap();
-            let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
+            let after = gat_io::state_test_support::snapshot();
             (
                 matches,
-                (paths - queries, shards - shard_queries, reads - rows),
+                (
+                    after.row_queries - before.row_queries,
+                    after.shard_queries - before.shard_queries,
+                    after.candidate_rows - before.candidate_rows,
+                ),
             )
         };
 
@@ -747,10 +861,10 @@ mod tests {
         let repo = crate::test_harness::repository(tmp.path());
         let lock = comparison_lock();
         let staged = stage_lock(tmp.path(), &lock, LockShardLevels::FLAT);
-        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let current = mirrored(repo.layout());
 
         let blobs = gat_io::git_lock_snapshot_test_support::shard_blob_reads();
-        let (_, paths, shards, reads, _) = gat_io::state_test_support::snapshot();
+        let before = gat_io::state_test_support::snapshot();
         let rows =
             compare_snapshot_with_current(&staged, &current, &Selection::root(), Unchanged::Keep)
                 .unwrap();
@@ -760,10 +874,10 @@ mod tests {
             gat_io::git_lock_snapshot_test_support::shard_blob_reads() - blobs,
             1
         );
-        let (_, queries, shard_queries, candidates, _) = gat_io::state_test_support::snapshot();
-        assert_eq!(queries - paths, 1);
-        assert_eq!(shard_queries - shards, 0);
-        assert_eq!(candidates - reads, rows.len());
+        let after = gat_io::state_test_support::snapshot();
+        assert_eq!(after.row_queries - before.row_queries, 1);
+        assert_eq!(after.shard_queries - before.shard_queries, 0);
+        assert_eq!(after.candidate_rows - before.candidate_rows, rows.len());
     }
 
     #[test]
@@ -804,7 +918,10 @@ mod tests {
         let malformed = format!("{}{}\tz//bad\n", lock, oid("bad"));
         std::fs::write(tmp.path().join("gat.lock"), malformed).unwrap();
         crate::test_harness::git(tmp.path(), &["add", "-A"]);
-        let staged = LockSnapshot::staged(&layout(tmp.path())).unwrap();
+        let staged = GitReader::open(&layout(tmp.path()))
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap();
         for policy in [Unchanged::Drop, Unchanged::Keep] {
             for (from, to) in [(&valid, &staged), (&staged, &valid), (&staged, &staged)] {
                 let error = compare_snapshots(from, to, &scope, policy).unwrap_err();
@@ -826,14 +943,17 @@ mod tests {
         let previous = stage_lock(tmp.path(), &lock, levels);
         let id = previous.shards()[0].id;
         let layout = layout(tmp.path());
-        let pinned = PinnedDesired::open(&layout).unwrap();
+        let pinned = mirrored(&layout);
 
         let other = entry("z.bin", "z");
         assert_ne!(id, LockShardId::for_path(&other.path, levels));
         lock.entries.push(other);
-        std::fs::write(tmp.path().join(id.to_canonical_string()), lock.to_string()).unwrap();
+        std::fs::write(tmp.path().join(id.to_string()), lock.to_string()).unwrap();
         crate::test_harness::git(tmp.path(), &["add", "-A"]);
-        let staged = LockSnapshot::staged(&layout).unwrap();
+        let staged = GitReader::open(&layout)
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap();
         let scope = scoped_selection(std::path::Path::new("a.bin"));
         for result in [
             compare_snapshots(&previous, &staged, &scope, Unchanged::Drop),
@@ -853,7 +973,7 @@ mod tests {
     fn write_single_entry_shard(root: &std::path::Path, levels: LockShardLevels, row: Entry) {
         let id = LockShardId::for_path(&row.path, levels);
         let lock = Lock { entries: vec![row] };
-        std::fs::write(root.join(id.to_canonical_string()), lock.to_string()).unwrap();
+        std::fs::write(root.join(id.to_string()), lock.to_string()).unwrap();
     }
 
     fn conflicting_revision(
@@ -870,7 +990,10 @@ mod tests {
             write_single_entry_shard(root, levels, row.clone());
         }
         crate::test_harness::commit_all(root, "a file is also a directory");
-        let snapshot = LockSnapshot::at_rev(&layout(root), &"HEAD".into()).unwrap();
+        let snapshot = GitReader::open(&layout(root))
+            .unwrap()
+            .lock_snapshot_at(&"HEAD".into())
+            .unwrap();
         assert_eq!(snapshot.shards().len(), rows.len());
         (snapshot, rows)
     }
@@ -897,7 +1020,7 @@ mod tests {
             let staged = stage_lock(tmp.path(), &valid, levels);
             // Even with a known-good neighbor, the new paths need validation.
             compare_snapshots(&staged, &staged, &selection, Unchanged::Drop).unwrap();
-            let current = PinnedDesired::open(repo.layout()).unwrap();
+            let current = mirrored(repo.layout());
             for mode in [Unchanged::Keep, Unchanged::Drop] {
                 assert_invalid_head(compare_snapshots(&staged, &invalid, &selection, mode));
                 assert_invalid_head(compare_snapshots(&invalid, &staged, &selection, mode));
@@ -922,7 +1045,10 @@ mod tests {
         let selection = scoped_selection(std::path::Path::new("other"));
         write_single_entry_shard(tmp.path(), levels, entry(child.path.as_str(), "edited"));
         crate::test_harness::git(tmp.path(), &["add", "-A"]);
-        let edited = LockSnapshot::staged(&layout(tmp.path())).unwrap();
+        let edited = GitReader::open(&layout(tmp.path()))
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap();
         for policy in [Unchanged::Drop, Unchanged::Keep] {
             for scope in [&selection, &Selection::root()] {
                 assert_invalid_head(compare_snapshots(&invalid, &invalid, scope, policy));
@@ -1016,7 +1142,10 @@ mod tests {
         write_single_entry_shard(root, levels, edited.clone());
         write_single_entry_shard(root, levels, entry(child.path.as_str(), "edited"));
         crate::test_harness::git(root, &["add", "-A"]);
-        let both = LockSnapshot::staged(&layout(root)).unwrap();
+        let both = GitReader::open(&layout(root))
+            .unwrap()
+            .staged_lock_snapshot()
+            .unwrap();
         assert_invalid_head(compare_snapshots(&invalid, &both, &scope, Unchanged::Drop));
 
         // The parent still has identical names when a later shard adds
@@ -1058,7 +1187,7 @@ mod tests {
             );
             let all = compare_snapshots(&from, &to, &Selection::root(), Unchanged::Keep).unwrap();
             assert!(all.iter().filter(|row| is_change(row)).eq(&diff));
-            let current = PinnedDesired::open(repo.layout()).unwrap();
+            let current = mirrored(repo.layout());
             let comparison =
                 compare_snapshot_with_current(&from, &current, &Selection::root(), Unchanged::Keep)
                     .unwrap();
@@ -1150,7 +1279,10 @@ mod tests {
 
         write_single_entry_shard(root, levels, entry("z0539/part", "conflict"));
         crate::test_harness::commit_all(root, "a conflict after the collision");
-        let invalid = LockSnapshot::at_rev(&layout(root), &"HEAD".into()).unwrap();
+        let invalid = GitReader::open(&layout(root))
+            .unwrap()
+            .lock_snapshot_at(&"HEAD".into())
+            .unwrap();
         assert_invalid_head(compare_snapshots(
             &invalid,
             &sibling,
@@ -1179,7 +1311,7 @@ mod tests {
         );
         assert_eq!(reads() - before, 2, "only one changed file on each side");
 
-        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let current = mirrored(repo.layout());
         let parses = gat_io::lock_test_support::file_validation_parses;
         let count = parses();
         let clean =
@@ -1219,11 +1351,10 @@ mod tests {
         commit_all(&root, "unsorted flat lock");
 
         let gix_repo = root.clone();
-        let committed = LockSnapshot::at_rev(
-            &layout(&gix_repo),
-            &gat_core::git::GitRevisionSpec::from("HEAD"),
-        )
-        .unwrap();
+        let committed = GitReader::open(&layout(&gix_repo))
+            .unwrap()
+            .lock_snapshot_at(&gat_core::git::GitRevisionSpec::from("HEAD"))
+            .unwrap();
         assert!(committed.shard_levels().is_flat());
         let invalid = compare_snapshots(
             &committed,
@@ -1250,16 +1381,16 @@ mod tests {
         )
         .unwrap();
         commit_all(&root, "unsorted flat lock, z.bin changed");
-        let changed = LockSnapshot::at_rev(
-            &layout(&gix_repo),
-            &gat_core::git::GitRevisionSpec::from("HEAD"),
-        )
-        .unwrap();
+        let changed = GitReader::open(&layout(&gix_repo))
+            .unwrap()
+            .lock_snapshot_at(&gat_core::git::GitRevisionSpec::from("HEAD"))
+            .unwrap();
 
         assert!(
             compare_snapshots(&committed, &changed, &Selection::root(), Unchanged::Drop).is_err()
         );
-        assert!(PinnedDesired::open(repo.layout()).is_err());
+        assert!(gat_io::PinnedDesired::open(repo.layout()).is_err());
+        assert!(ObservedDesired::observe(repo.layout()).is_err());
 
         // A valid current shard cannot certify a different Git blob.
         gat_io::lock_test_support::write_lock_externally(
@@ -1268,7 +1399,7 @@ mod tests {
             LockShardLevels::FLAT,
         )
         .unwrap();
-        let current = PinnedDesired::open(repo.layout()).unwrap();
+        let current = mirrored(repo.layout());
         let invalid = compare_snapshot_with_current(
             &committed,
             &current,
@@ -1291,7 +1422,6 @@ mod coherent_context_tests {
     use gat_core::lock::Entry;
     use gat_core::oid::Oid;
     use gat_core::progress::NoopProgress;
-    use gat_io::StateStore;
 
     #[test]
     fn current_context_keeps_configuration_and_rows_and_does_not_reload_for_cache() {
@@ -1299,7 +1429,7 @@ mod coherent_context_tests {
         let repo = crate::test_harness::repository(directory.path());
         let mut original = Config::default();
         original.sync.auto_fetch = Some(true);
-        repo.save_config(&original).unwrap();
+        repo.write_config_fixture(&original).unwrap();
         let entry = Entry {
             path: GatPath::parse_canonical("original.bin").unwrap(),
             oid: Oid::from_hex(&"a".repeat(64)).unwrap(),
@@ -1309,13 +1439,9 @@ mod coherent_context_tests {
         })
         .unwrap();
         let before = crate::test_support::config_loads();
-        let current = repo.comparisons().current(&NoopProgress).unwrap();
+        let current = repo.compare_current(&NoopProgress).unwrap();
         assert_eq!(crate::test_support::config_loads() - before, 1);
-        repo.save_config(&Config::default()).unwrap();
-        repo.publish_lock_fixture(&gat_core::lock::Lock::default())
-            .unwrap();
-        let mut writer = StateStore::open(repo.layout()).unwrap();
-        crate::workspace::sync::refresh_desired_index(&repo, &mut writer).unwrap();
+        repo.write_config_fixture(&Config::default()).unwrap();
         assert_eq!(current.config(), &original);
         let rows = current
             .staged_with_current(&Selection::root(), Unchanged::Keep)
@@ -1323,7 +1449,12 @@ mod coherent_context_tests {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].path, entry.path);
         let before = crate::test_support::config_loads();
-        assert!(!current.cache_presence().contains(&entry.oid));
+        let opens = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
+        assert!(!current.cache_presence().checker()(&entry.oid));
         assert_eq!(crate::test_support::config_loads(), before);
+        assert_eq!(
+            gat_io::cache_proof_test_support::snapshot().cache_db_opens,
+            opens
+        );
     }
 }

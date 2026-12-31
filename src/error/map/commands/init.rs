@@ -12,26 +12,14 @@ impl From<InitError> for Failure {
             InitError::Engine(ref source) => source,
         };
         match source.kind() {
-            InitializationErrorKind::OpenRepository { path } => Self::with_source(
+            InitializationErrorKind::OpenRepository { path } => Self::new(
                 Diagnostic::new(
                     filesystem_or(source, ErrorCode::RepositoryUnavailable),
                     "Could not open the Git repository",
                 )
                 .with_subject(UserLine::path(path)),
-                err,
             ),
-            InitializationErrorKind::NonUtf8Hook { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::GitOperationFailed,
-                    "An existing Git hook is not valid UTF-8",
-                )
-                .with_subject(UserLine::path(path))
-                .with_hint(
-                    "Gat only supports text-based managed-block editing; convert or remove it \
-                     manually.",
-                ),
-            ),
-            InitializationErrorKind::GitConfigLocked => Self::with_source(
+            InitializationErrorKind::GitConfigLocked => Self::new(
                 Diagnostic::new(
                     ErrorCode::Conflict,
                     "Git's configuration lock is already present",
@@ -40,43 +28,27 @@ impl From<InitError> for Failure {
                     "Wait for any Git process updating configuration to finish. If the lock \
                      remains, confirm that no process owns it before removing the stale lock.",
                 ),
-                err,
             ),
-            InitializationErrorKind::GitConfig => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::GitOperationFailed),
-                    "Could not access the Git repository's configuration",
-                ),
-                err,
-            ),
-            InitializationErrorKind::Read => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not read Git integration files",
-                ),
-                err,
-            ),
-            InitializationErrorKind::Write => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not update Git integration files",
-                ),
-                err,
-            ),
-            InitializationErrorKind::ConfigScaffold => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not create gat.yaml",
-                ),
-                err,
-            ),
-            InitializationErrorKind::GatIgnoreScaffold => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not create .gatignore",
-                ),
-                err,
-            ),
+            InitializationErrorKind::GitConfig => Self::new(Diagnostic::new(
+                filesystem_or(source, ErrorCode::GitOperationFailed),
+                "Could not access the Git repository's configuration",
+            )),
+            InitializationErrorKind::Read => Self::new(Diagnostic::new(
+                filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                "Could not read Git integration files",
+            )),
+            InitializationErrorKind::Write => Self::new(Diagnostic::new(
+                filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                "Could not update Git integration files",
+            )),
+            InitializationErrorKind::ConfigScaffold => Self::new(Diagnostic::new(
+                filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                "Could not create gat.yaml",
+            )),
+            InitializationErrorKind::GatIgnoreScaffold => Self::new(Diagnostic::new(
+                filesystem_or(source, ErrorCode::FilesystemUnavailable),
+                "Could not create .gatignore",
+            )),
         }
     }
 }
@@ -97,7 +69,7 @@ mod tests {
     use gat_engine::InitializationError;
 
     #[test]
-    fn git_config_parser_source_is_retained_but_not_rendered() {
+    fn git_config_parser_source_is_not_rendered() {
         const SENTINEL: &str = "SENTINEL_PRIVATE_GIT_CONFIG";
         let tmp = test_support::git_repo_with_initial_commit();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
@@ -107,7 +79,6 @@ mod tests {
         let failure: Failure = InitError::Engine(error.into()).into();
         assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
         assert!(!format!("{:?}", failure.diagnostic()).contains(SENTINEL));
-        assert!(failure.technical_source().is_some());
     }
 
     #[test]
@@ -129,7 +100,6 @@ mod tests {
             let failure: Failure = InitError::Engine(error).into();
             assert_eq!(failure.diagnostic().code(), code);
             assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-            assert!(failure.technical_source().is_some());
         }
     }
 
@@ -228,7 +198,7 @@ mod tests {
         let name = gat_core::git::ManagedHook::PostCheckout;
         let path = tmp.path().join(".git/hooks").join(name.as_str());
         std::fs::create_dir_all(&path).unwrap();
-        let source = integration.write_hook(name, "payload").unwrap_err();
+        let source = integration.write_hook(name, b"payload").unwrap_err();
         assert_eq!(source.kind(), gat_io::GitIntegrationErrorKind::Write);
         let failure: Failure = InitError::Engine(source.into()).into();
         // Windows reports writing over a directory as access denied.

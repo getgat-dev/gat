@@ -1,6 +1,6 @@
 //! Compiled, operation-scoped remote catalog.
 //!
-//! [`RemoteCatalog`] is compiled once per `super::snapshot::Snapshot`
+//! [`RemoteCatalog`] is compiled once per `super::operation_config::OperationConfig`
 //! from the effective `remotes` config: every configured remote is assigned
 //! a compact, stable [`RemoteId`] for the lifetime of the operation. Route/default
 //! resolution ([`crate::path_policy::EffectivePathPolicy`]) and
@@ -9,66 +9,21 @@
 //! [`RemotesConfig`] or repeatedly allocating/cloning remote-name
 //! `String`s for every selected row.
 
+use crate::remote_open::RemoteOpenError;
 use gat_core::config::RemotesConfig;
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::name::RemoteName;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Every way validating a configured remote URL can fail.
-#[derive(Debug)]
-pub struct RemoteUrlValidationError {
-    source: Box<crate::remote_open::RemoteOpenError>,
-}
-
-impl RemoteUrlValidationError {
-    /// Original endpoint template, retained without environment expansion.
-    #[must_use]
-    pub fn template(&self) -> &gat_core::endpoint::RemoteUrlTemplate {
-        self.source.template()
-    }
-
-    #[must_use]
-    pub fn kind(&self) -> &crate::remote_open::RemoteOpenFailureKind {
-        self.source.kind()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_io(template: &RemoteUrlTemplate, source: gat_io::OpenRemoteError) -> Self {
-        Self {
-            source: Box::new(crate::remote_open::RemoteOpenError::from_io(
-                template, source,
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for RemoteUrlValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("configured remote URL is invalid")
-    }
-}
-
-impl std::error::Error for RemoteUrlValidationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
 /// Validates an endpoint template before configuration persistence without
 /// exposing the I/O implementation to command orchestration.
 pub(crate) fn validate_remote_url(
     template: &RemoteUrlTemplate,
     resolver: &gat_io::TemplateResolver,
-) -> std::result::Result<(), RemoteUrlValidationError> {
-    gat_io::RemoteClient::validate(template.as_template_str(), resolver).map_err(|source| {
-        RemoteUrlValidationError {
-            source: Box::new(crate::remote_open::RemoteOpenError::from_io(
-                template, source,
-            )),
-        }
-    })?;
-    Ok(())
+) -> std::result::Result<(), RemoteOpenError> {
+    gat_io::RemoteClient::validate(template.as_template_str(), resolver)
+        .map_err(|source| RemoteOpenError::from_io(template, source))
 }
 
 /// This module's own `Result` alias.
@@ -136,7 +91,7 @@ impl IdentityRange {
 
 /// A compact, `Copy`, operation-local identity for one configured remote --
 /// stable for the lifetime of one [`RemoteCatalog`] (and so one
-/// `super::snapshot::Snapshot`/operation), never
+/// `super::operation_config::OperationConfig`/operation), never
 /// persisted or compared across operations. Cheap to store in obligation/
 /// job structs instead of cloning a remote-name `String` per selected row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -249,6 +204,23 @@ impl RemoteCatalog {
         self.by_name.get(name.as_str()).copied()
     }
 
+    /// The remote `remotes.default` names, if any.
+    #[must_use]
+    pub(crate) const fn default_id(&self) -> Option<RemoteId> {
+        self.default
+    }
+
+    /// The remote an explicit `--remote` names.
+    pub(crate) fn override_id(
+        &self,
+        name: &RemoteName,
+    ) -> std::result::Result<RemoteId, crate::path_policy::UnknownRemoteOverrideError> {
+        self.id_of(name)
+            .ok_or_else(|| crate::path_policy::UnknownRemoteOverrideError {
+                name: name.to_string(),
+            })
+    }
+
     /// The interned name for `id` -- a cheap `Arc<str>` clone, never a
     /// fresh heap allocation, since every configured remote's name was
     /// interned exactly once at catalog compilation time.
@@ -300,13 +272,7 @@ impl RemoteCatalog {
     /// [`RemoteId`], falling back to the repository default.
     pub fn resolve(&self, explicit: Option<&gat_core::name::RemoteName>) -> Result<RemoteId> {
         match explicit {
-            Some(name) => self.id_of(name).ok_or_else(|| {
-                RemoteCatalogError::UnknownOverride(
-                    crate::path_policy::UnknownRemoteOverrideError {
-                        name: name.to_string(),
-                    },
-                )
-            }),
+            Some(name) => Ok(self.override_id(name)?),
             None => self.default.ok_or(RemoteCatalogError::NoRemoteConfigured),
         }
     }

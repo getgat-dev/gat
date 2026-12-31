@@ -9,16 +9,12 @@ use gat_engine::{
 
 impl From<RepoSnapshotError> for Failure {
     fn from(err: RepoSnapshotError) -> Self {
-        match acquisition_diagnostic(err.kind()) {
-            Some(diagnostic) => Self::with_source(diagnostic, err),
-            None => Self::internal(err),
-        }
+        Self::new(acquisition_diagnostic(err.kind()))
     }
 }
 
-/// The diagnostic for an acquisition failure; `None` for an internal one.
-fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
-    Some(match kind {
+fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Diagnostic {
+    match kind {
         RepoSnapshotErrorKind::Cancelled => cancelled("Operation cancelled"),
         RepoSnapshotErrorKind::Repository => Diagnostic::new(
             ErrorCode::RepositoryUnavailable,
@@ -33,6 +29,7 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
         RepoSnapshotErrorKind::MountRecovery(kind) => {
             super::super::mount::recovery_diagnostic(*kind)
         }
+        RepoSnapshotErrorKind::MountPending => super::super::mount::pending_diagnostic(),
         RepoSnapshotErrorKind::Configuration(scope, kind) => {
             super::super::config::configuration_diagnostic(kind, config_load_summary(*scope))
         }
@@ -87,26 +84,21 @@ fn acquisition_diagnostic(kind: &RepoSnapshotErrorKind) -> Option<Diagnostic> {
             ErrorCode::InvalidPath,
             "Repository state contains an invalid path",
         ),
-        RepoSnapshotErrorKind::InvalidArgument => Diagnostic::new(
-            ErrorCode::InvalidArgumentValue,
-            "Could not resolve the repository selection",
-        ),
         RepoSnapshotErrorKind::Conflict => Diagnostic::new(
             ErrorCode::Conflict,
             "The desired state changed during snapshot acquisition",
         )
         .with_hint(super::super::desired_revision::RERUN_HINT),
-        RepoSnapshotErrorKind::Internal => return None,
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
     use gat_engine::{
-        DesiredRevisionError, LockFailureKind, MountWorkflowError, RepoError,
-        RepositoryAccessError, RepositoryError,
+        DesiredRevisionError, LockFailureKind, MountWorkflowError, RepositoryAccessError,
+        RepositoryError,
     };
     use gat_io::{AtomicError, CacheError, FileStateError, StateStoreError, WorktreePathError};
 
@@ -125,11 +117,11 @@ mod tests {
     }
 
     /// Every snapshot kind whose source can carry dynamic technical text
-    /// keeps that text out of the rendered diagnostic but retains it.
+    /// keeps that text out of the rendered diagnostic.
     /// `Cancelled`, `Repository`, and `Snapshot` are omitted: their only
     /// constructible sources carry no dynamic text (or are engine-private).
     #[test]
-    fn every_text_carrying_kind_hides_its_source_text_but_retains_it() {
+    fn every_text_carrying_kind_hides_its_source_text() {
         let cases: Vec<(RepoSnapshotError, ErrorCode)> = vec![
             (
                 AtomicError::LockTimedOut {
@@ -191,18 +183,6 @@ mod tests {
                 ErrorCode::InvalidPath,
             ),
             (
-                gat_engine::SyncError::from(DesiredRevisionError::Repository(
-                    RepoError::RemoteConfig(gat_core::config::ConfigError::InvalidPath {
-                        input: SENTINEL.into(),
-                        source: Box::new(gat_core::lexical_path::LexicalPathError::NotRelative {
-                            input: SENTINEL.into(),
-                        }),
-                    }),
-                ))
-                .into(),
-                ErrorCode::InvalidArgumentValue,
-            ),
-            (
                 gat_engine::SyncError::from(FileStateError::Observed {
                     path: SENTINEL.into(),
                 })
@@ -210,11 +190,13 @@ mod tests {
                 ErrorCode::Conflict,
             ),
             (
-                gat_engine::SyncError::from(WorktreePathError::Internal {
-                    detail: SENTINEL.into(),
+                gat_engine::SyncError::from(WorktreePathError::Io {
+                    operation: SENTINEL,
+                    path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
+                    source: io(std::io::ErrorKind::PermissionDenied),
                 })
                 .into(),
-                ErrorCode::Internal,
+                ErrorCode::PermissionDenied,
             ),
             (
                 lock_error(LockFailureKind::Corrupt),
@@ -228,7 +210,7 @@ mod tests {
         for (error, expected) in cases {
             let failure = Failure::from(error);
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 
@@ -258,7 +240,6 @@ mod tests {
             LockFailureKind::Unavailable,
             LockFailureKind::RepairRequired,
             LockFailureKind::RepositoryLocked,
-            LockFailureKind::InvalidArgument,
         ] {
             let failure = Failure::from(lock_error(kind));
             let expected = repository_access_diagnostic(RepositoryAccessFailureKind::Lock(kind));
@@ -267,7 +248,7 @@ mod tests {
             assert_eq!(diagnostic.summary(), expected.summary());
             assert_eq!(diagnostic.detail(), expected.detail());
             assert_eq!(diagnostic.hints(), expected.hints());
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
         let corrupt = Failure::from(lock_error(LockFailureKind::Corrupt));
         assert_eq!(corrupt.diagnostic().summary(), "gat.lock is corrupted");

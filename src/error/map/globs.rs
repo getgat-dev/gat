@@ -32,14 +32,14 @@ fn glob_diagnostic(err: &GlobError) -> Diagnostic {
 
 impl From<GlobError> for Failure {
     fn from(err: GlobError) -> Self {
-        Self::with_source(glob_diagnostic(&err), err)
+        Self::new(glob_diagnostic(&err))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
     use gat_core::globs::GatGlobPattern;
 
     /// The rejected pattern is named, but the parser's own wording (the
@@ -55,7 +55,7 @@ mod tests {
             let failure: Failure = err.into();
             assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidArgumentValue);
             assert_eq!(failure.diagnostic().subject(), Some(pattern));
-            assert_sentinel_hidden_but_retained(&failure, &source_text);
+            assert_sentinel_hidden(&failure, &source_text);
         }
     }
 }

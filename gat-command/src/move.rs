@@ -7,9 +7,9 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, with_progress,
 };
 use gat_engine::{
-    DestinationKind, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
-    WorktreeMoveError, WorktreePathError, WorktreeRollbackError, inspect_move_destination,
-    move_worktree_path, reject_infrastructure_path, validate_mutation_path,
+    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, WorktreeMoveError,
+    WorktreePathError, WorktreeRollbackError, move_worktree_path, reject_infrastructure_path,
+    validate_mutation_path,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,24 +41,12 @@ pub enum MoveError {
     SourceNotTracked { path: GatPath },
     #[error("`{dst}` is already tracked by gat; use `gat mv --force {src} {dst}` to replace it")]
     DestinationTracked { src: GatPath, dst: GatPath },
-    #[error(
-        "`{path}` is an existing directory; `gat mv` does not support moving into a directory, name the destination explicitly"
-    )]
-    DestinationIsDirectory { path: GatPath },
-    #[error("`{dst}` already exists; use `gat mv --force {src} {dst}` to replace it")]
-    DestinationExists { src: GatPath, dst: GatPath },
     #[error("metadata update failed after publishing the move")]
     Published {
         src: GatPath,
         dst: GatPath,
         #[source]
         source: Box<RepositoryMutationError>,
-    },
-    #[error("checking `{path}`")]
-    CheckDestination {
-        path: GatPath,
-        #[source]
-        source: WorktreePathError,
     },
     #[error(transparent)]
     Worktree(#[from] Box<WorktreeMoveError>),
@@ -78,6 +66,8 @@ pub enum MoveError {
         #[source]
         save_source: Box<RepositoryMutationError>,
         rollback_source: Box<WorktreeRollbackError>,
+        /// Where the destination replaced by `--force` was set aside.
+        backup: Option<std::path::PathBuf>,
     },
 }
 
@@ -102,8 +92,8 @@ pub fn move_path(
 ) -> Result<MoveOutcome> {
     let MoveRequest { src, dst, force } = request;
     reject_infrastructure_path(&dst)?;
-    repo.with_desired_mutation(progress, |cfg, mut desired| {
-        let policy = MountOwnership::new(&cfg.mounts)?;
+    repo.with_desired_mutation(progress, |pinned, mut desired| {
+        let policy = MountOwnership::new(&pinned.config().mounts)?;
         assert_root_owned(&policy, &dst)?;
         let prepared = with_progress(
             progress,
@@ -117,6 +107,7 @@ pub fn move_path(
                     .source_paths()
                     .try_for_each(|path| assert_root_owned(&policy, path))?;
                 validate_mutation_path(repo, &src)?;
+                validate_mutation_path(repo, &dst)?;
 
                 task.set_activity(ProgressActivity::CheckingDestination);
                 assert_no_owned_entry(&policy, prepared.collisions())?;
@@ -134,16 +125,17 @@ pub fn move_path(
                         dst: dst.clone(),
                     });
                 }
-                preflight_destination(repo, &src, &dst, force)?;
                 Ok(prepared)
             },
         )?;
 
+        let confirmed = pinned.confirm::<MoveError>(repo)?;
+        // A refused or failed rename changed nothing, so nothing is applying yet.
+        let pending = move_worktree_path(&confirmed, repo, &src, &dst, force).map_err(Box::new)?;
         let applying = progress.begin(ProgressSpec::indeterminate(
             ProgressOperation::ApplyingChanges,
         ));
-        let pending = move_on_disk(repo, &src, &dst)?;
-        let published = match prepared.publish() {
+        let published = match prepared.publish(&confirmed) {
             Ok(published) => published,
             Err(error) => return Err(rollback_or_report(error, pending, &src, &dst)),
         };
@@ -161,49 +153,13 @@ pub fn move_path(
     })
 }
 
-fn preflight_destination(
-    repo: &Repository,
-    src: &GatPath,
-    dst: &GatPath,
-    force: bool,
-) -> Result<()> {
-    let kind = match inspect_move_destination(repo, dst) {
-        Ok(kind) => kind,
-        Err(source @ WorktreePathError::Io { .. }) => {
-            return Err(MoveError::CheckDestination {
-                path: dst.clone(),
-                source,
-            });
-        }
-        Err(error) => return Err(MoveError::Path(error)),
-    };
-    match kind {
-        DestinationKind::Directory => Err(MoveError::DestinationIsDirectory { path: dst.clone() }),
-        DestinationKind::Other if !force => Err(MoveError::DestinationExists {
-            src: src.clone(),
-            dst: dst.clone(),
-        }),
-        DestinationKind::Missing | DestinationKind::Other => Ok(()),
-    }
-}
-
-fn move_on_disk(
-    repo: &Repository,
-    src: &GatPath,
-    dst: &GatPath,
-) -> Result<gat_engine::PendingMove> {
-    move_worktree_path(repo, src, dst).map_err(|error| match error {
-        WorktreeMoveError::Path(source) => MoveError::Path(source),
-        error => MoveError::Worktree(Box::new(error)),
-    })
-}
-
 fn rollback_or_report(
     save_error: RepositoryMutationError,
     pending: gat_engine::PendingMove,
     src: &GatPath,
     dst: &GatPath,
 ) -> MoveError {
+    let backup = pending.backup().map(ToOwned::to_owned);
     match pending.rollback() {
         Ok(()) => MoveError::RolledBack {
             src: src.clone(),
@@ -215,6 +171,7 @@ fn rollback_or_report(
             dst: dst.clone(),
             save_source: Box::new(save_error),
             rollback_source: Box::new(rollback_source),
+            backup,
         },
     }
 }

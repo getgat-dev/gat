@@ -1,7 +1,7 @@
 //! Shared helpers for external integration-test binaries. Each test file is
 //! compiled as its own crate and cannot reach the library's crate-private
 //! unit-test fixtures, so this module owns reusable integration-only process
-//! isolation and neutral progress recording without exposing production APIs.
+//! isolation without exposing production APIs.
 //!
 //! [`gat_bin`] is also the single place that resolves *which* `gat`
 //! executable gets spawned: ordinary test runs use Cargo's own
@@ -16,14 +16,9 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::Arc;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use gat_core::progress::{
-    ActivityBackend, ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec,
-    ProgressTask, ProgressUnit,
-};
+#[allow(unused_imports)]
+pub use gat_core::progress::test_support::RecordingProgress;
 
 /// An edit indistinguishable from the original by size and modification time.
 pub fn edit_preserving_stat(path: &Path, bytes: &[u8]) {
@@ -68,130 +63,6 @@ macro_rules! enter_remote_runtime {
 }
 #[allow(unused_imports)]
 pub(crate) use enter_remote_runtime;
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RecordedTask {
-    pub operation: ProgressOperation,
-    pub unit: Option<ProgressUnit>,
-    pub total: Option<u64>,
-    pub position: u64,
-    pub activities: Vec<ProgressActivity>,
-    pub activity_positions: Vec<u64>,
-    pub finished: bool,
-}
-
-struct RecordingBackend {
-    state: Arc<Mutex<RecordedTask>>,
-    finished: AtomicBool,
-    active_tasks: Arc<AtomicUsize>,
-}
-
-impl ActivityBackend for RecordingBackend {
-    fn inc(&self, delta: u64) {
-        let mut state = self.state.lock().unwrap();
-        debug_assert!(
-            state.unit.is_some(),
-            "progress positions require a declared unit"
-        );
-        state.position += delta;
-    }
-
-    fn set_activity(&self, activity: &ProgressActivity) {
-        let mut state = self.state.lock().unwrap();
-        let position = state.position;
-        state.activities.push(activity.clone());
-        state.activity_positions.push(position);
-    }
-
-    fn finish(&self) {
-        if self.finished.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        self.state.lock().unwrap().finished = true;
-        self.active_tasks.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
-#[derive(Clone, Default)]
-pub struct RecordingProgress {
-    tasks: Arc<Mutex<Vec<Arc<Mutex<RecordedTask>>>>>,
-    active_tasks: Arc<AtomicUsize>,
-    max_active_tasks: Arc<AtomicUsize>,
-}
-
-impl RecordingProgress {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    pub fn tasks(&self) -> Vec<RecordedTask> {
-        self.tasks
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|state| state.lock().unwrap().clone())
-            .collect()
-    }
-
-    pub fn operations(&self) -> Vec<ProgressOperation> {
-        self.tasks()
-            .into_iter()
-            .map(|task| task.operation)
-            .collect()
-    }
-
-    pub fn count_of(&self, operation: ProgressOperation) -> usize {
-        self.tasks()
-            .into_iter()
-            .filter(|task| task.operation == operation)
-            .count()
-    }
-
-    pub fn only(&self, operation: ProgressOperation) -> RecordedTask {
-        let mut matches: Vec<_> = self
-            .tasks()
-            .into_iter()
-            .filter(|task| task.operation == operation)
-            .collect();
-        assert_eq!(
-            matches.len(),
-            1,
-            "expected exactly one {operation:?} task, found {}",
-            matches.len()
-        );
-        matches.remove(0)
-    }
-
-    pub fn max_active_tasks(&self) -> usize {
-        self.max_active_tasks.load(Ordering::SeqCst)
-    }
-
-    pub fn active_tasks(&self) -> usize {
-        self.active_tasks.load(Ordering::SeqCst)
-    }
-}
-
-impl ProgressReporter for RecordingProgress {
-    fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-        let state = Arc::new(Mutex::new(RecordedTask {
-            operation: spec.operation(),
-            unit: spec.unit(),
-            total: spec.total(),
-            position: 0,
-            activities: Vec::new(),
-            activity_positions: Vec::new(),
-            finished: false,
-        }));
-        self.tasks.lock().unwrap().push(Arc::clone(&state));
-        let active = self.active_tasks.fetch_add(1, Ordering::SeqCst) + 1;
-        self.max_active_tasks.fetch_max(active, Ordering::SeqCst);
-        ProgressTask::from_backend(Arc::new(RecordingBackend {
-            state,
-            finished: AtomicBool::new(false),
-            active_tasks: Arc::clone(&self.active_tasks),
-        }))
-    }
-}
 
 /// Runtime override for the `gat` executable under test. Ordinary `cargo
 /// test`/nextest runs leave this unset and exercise Cargo's own compiled
@@ -711,13 +582,13 @@ pub fn precedence_repo(files: &[&str]) -> PrecedenceRepo {
     ::test_support::remote_add_with_default(
         &repo,
         "good",
-        gat_io::remote_file_url_for_test(good.path()),
+        test_support_git::file_remote_url(good.path()),
     )
     .unwrap();
     ::test_support::remote_add_with_default(
         &repo,
         "bad",
-        gat_io::remote_file_url_for_test(bad.path()),
+        test_support_git::file_remote_url(bad.path()),
     )
     .unwrap();
     for file in files {

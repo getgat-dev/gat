@@ -139,7 +139,6 @@ fn revision_to_working_tree_diff_reports_loading_then_comparison() {
     assert_eq!(
         progress.operations(),
         vec![
-            ProgressOperation::WaitingForRepository,
             ProgressOperation::LoadingState,
             ProgressOperation::ComparingState,
         ]

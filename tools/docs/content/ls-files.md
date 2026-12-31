@@ -4,6 +4,10 @@ Filters match tracked paths without walking the filesystem. Use
 or {{command:status}} to compare the working lock with the staged lock.
 `gat ls` is the same command.
 
+Listing files changes nothing, so it also works in a read-only repository. If a
+mount change was interrupted, the command stops and asks you to run
+`gat mount list`, which finishes that change.
+
 ## Output formats
 
 `--format` selects how the selected files are written:

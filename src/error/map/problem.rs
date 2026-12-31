@@ -1,93 +1,63 @@
-//! The constructors through which the rest of the crate builds a
-//! [`super::super::UserProblem`] -- `UserProblem::new`/`with_source` are
-//! `pub(in crate::error)`, so output renderers go through the semantic
-//! constructors below instead. This mirrors the `Diagnostic`/`Failure`
-//! boundary rule for the non-fatal counterpart: presentation text is
-//! authored at one reviewable seam, not scattered across every place a
-//! non-fatal finding is discovered.
+//! Authored summaries of non-fatal problems observed while a command otherwise
+//! continued (repair's per-object failures, `gat system inspect`'s per-domain
+//! findings, ...) -- the non-fatal counterpart of the `Failure` mappings.
 //!
-//! Each `*_problem` function below takes a typed reason (or a concrete
-//! `#[source]`-bearing error) and authors the summary text itself, rather
-//! than accepting an arbitrary caller-chosen string -- this makes it
-//! impossible for a call site to smuggle `err.to_string()` (or any other
-//! low-level text) into a rendered `UserProblem::summary()`.
+//! Each `*_problem` function takes a typed reason or error and authors its
+//! text itself, rather than accepting a caller-chosen string, so no call site
+//! can smuggle `err.to_string()` into a report.
 
-use super::super::UserProblem;
 use crate::presentation::UserLine;
-use gat_command::{
-    CandidateInvalidReason, DbUnreadableReason, LiveLockInvalidReason, TransactionMalformedReason,
-};
-use std::sync::Arc;
+use gat_command::{CandidateInvalidReason, DbUnreadableReason, LiveLockInvalidReason};
 
-/// Authors the CLI-facing summary for [`DbUnreadableReason`], retaining
-/// the engine's opaque diagnostic as a private technical source. State and
+/// Authors the CLI-facing summary for [`DbUnreadableReason`]. State and
 /// cache databases share these reasons, so the caller names the database.
 #[must_use]
-pub fn db_unreadable_problem(reason: DbUnreadableReason) -> UserProblem {
+pub fn db_unreadable_problem(reason: &DbUnreadableReason) -> UserLine {
     match reason {
         DbUnreadableReason::NotARegularFile => {
-            UserProblem::new("the metadata path is not a regular file")
+            UserLine::authored("the metadata path is not a regular file")
         }
-        DbUnreadableReason::OpenFailed(err) => {
-            UserProblem::with_source("could not open the metadata file", err)
+        DbUnreadableReason::OpenFailed(_) => UserLine::authored("could not open the metadata file"),
+        DbUnreadableReason::SchemaVersionUnreadable(_) => {
+            UserLine::authored("could not read the metadata format version")
         }
-        DbUnreadableReason::SchemaVersionUnreadable(err) => {
-            UserProblem::with_source("could not read the metadata format version", err)
+        DbUnreadableReason::IntegrityCheckFailed(_) => UserLine::authored("integrity check failed"),
+        DbUnreadableReason::IntegrityCheckUnrunnable(_) => {
+            UserLine::authored("integrity check could not be run")
         }
-        DbUnreadableReason::IntegrityCheckFailed(source) => {
-            UserProblem::with_source("integrity check failed", source)
-        }
-        DbUnreadableReason::IntegrityCheckUnrunnable(err) => {
-            UserProblem::with_source("integrity check could not be run", err)
-        }
-        DbUnreadableReason::NotInitialized { version } => UserProblem::new(UserLine::compose([
+        DbUnreadableReason::NotInitialized { version } => UserLine::compose([
             UserLine::authored("metadata format version "),
-            UserLine::number(version),
+            UserLine::number(*version),
             UserLine::authored(" is not initialized by this build"),
-        ])),
+        ]),
     }
 }
 
 /// Authors the CLI-facing summary for [`LiveLockInvalidReason`].
 #[must_use]
-pub fn live_lock_invalid_problem(reason: LiveLockInvalidReason) -> UserProblem {
+pub fn live_lock_invalid_problem(reason: &LiveLockInvalidReason) -> UserLine {
     match reason {
-        LiveLockInvalidReason::LoadFailed(err) => {
-            UserProblem::with_source("could not load the live lock", err)
-        }
+        LiveLockInvalidReason::LoadFailed(_) => UserLine::authored("could not load the live lock"),
         LiveLockInvalidReason::NeitherFileNorShardTree => {
-            UserProblem::new("live gat.lock path is neither a file nor a shard tree")
+            UserLine::authored("live gat.lock path is neither a file nor a shard tree")
         }
     }
 }
 
-/// Authors the CLI-facing summary for [`TransactionMalformedReason`].
+/// Authors the CLI-facing summary for an undecodable transaction record.
 #[must_use]
-pub fn transaction_malformed_problem(reason: TransactionMalformedReason) -> UserProblem {
-    match reason {
-        TransactionMalformedReason::RecordDecodeFailed(err) => {
-            UserProblem::with_source("malformed transaction record", err)
-        }
-        TransactionMalformedReason::UnrecognizedPhase => {
-            UserProblem::new("unrecognized transaction phase")
-        }
-        TransactionMalformedReason::IdMismatch => {
-            UserProblem::new("recorded transaction id does not match directory")
-        }
-        TransactionMalformedReason::MetadataOutsideScratchLayout => {
-            UserProblem::new("transaction metadata points outside its expected scratch layout")
-        }
-    }
+pub fn transaction_malformed_problem() -> UserLine {
+    UserLine::authored("malformed transaction record")
 }
 
 /// Authors the CLI-facing summary for [`CandidateInvalidReason`].
 #[must_use]
-pub fn candidate_invalid_problem(reason: CandidateInvalidReason) -> UserProblem {
+pub fn candidate_invalid_problem(reason: &CandidateInvalidReason) -> UserLine {
     match reason {
-        CandidateInvalidReason::Missing => UserProblem::new("missing"),
-        CandidateInvalidReason::ShapeMismatch => UserProblem::new("shape mismatch"),
-        CandidateInvalidReason::LoadFailed(err) => UserProblem::with_source("invalid", err),
-        CandidateInvalidReason::ShapeUnreadable(err) => UserProblem::with_source("unreadable", err),
+        CandidateInvalidReason::Missing => UserLine::authored("missing"),
+        CandidateInvalidReason::ShapeMismatch => UserLine::authored("shape mismatch"),
+        CandidateInvalidReason::LoadFailed(_) => UserLine::authored("invalid"),
+        CandidateInvalidReason::ShapeUnreadable(_) => UserLine::authored("unreadable"),
     }
 }
 
@@ -133,71 +103,34 @@ pub(crate) fn repair_source_hint(failures: &[gat_command::RepairFailure]) -> Opt
     })
 }
 
-/// Describe a repair failure using the configured remote name when available.
-/// Keep backend error text and endpoints in the private technical source.
+/// Describes a repair failure in the words of the fatal failure for the same
+/// error. A remote that could not be opened also names the cause.
 #[must_use]
-pub fn repair_problem(err: Arc<gat_command::RepairError>) -> UserProblem {
+pub fn repair_problem(err: &gat_command::RepairError) -> UserLine {
     use gat_command::RepairError;
-    use gat_engine::{ReceiveError, ReceiveRemoteFailureKind};
-    let summary: UserLine = match err.as_ref() {
+    let source = match err {
         RepairError::UnknownRemoteOverride(_) => {
-            "the `--remote` override does not name a configured remote".into()
+            return "The `--remote` override does not name a configured remote".into();
         }
-        RepairError::MissingRemoteConfig(_) => "no remote selected for this path".into(),
-        RepairError::DataPlane(source) => match source {
-            ReceiveError::Identity(_) => "remote or route belongs to another operation".into(),
-            ReceiveError::Cancelled => "repair cancelled".into(),
-            ReceiveError::RemoteOpen {
-                remote_name,
-                source,
-                ..
-            } => UserLine::compose([
-                UserLine::authored("remote "),
-                UserLine::identifier(remote_name).inline(),
-                UserLine::authored(": "),
-                UserLine::authored(super::remote::remote_open_clause(source.kind())),
-            ]),
-            ReceiveError::RemoteRead {
-                remote_name, kind, ..
-            } => {
-                let reason = match kind {
-                    ReceiveRemoteFailureKind::PermissionDenied => "read access denied by remote ",
-                    ReceiveRemoteFailureKind::NotFound => "object missing from remote ",
-                    ReceiveRemoteFailureKind::Unavailable => "could not reach remote ",
-                    ReceiveRemoteFailureKind::OperationFailed => {
-                        "could not read the object from remote "
-                    }
-                };
-                UserLine::compose([
-                    UserLine::authored(reason),
-                    UserLine::identifier(remote_name).inline(),
-                ])
-            }
-            ReceiveError::Cache(_) => "the re-fetched object could not be cached".into(),
-            ReceiveError::HashMismatch { .. } => {
-                "the re-fetched object's content did not match its expected hash".into()
-            }
-            ReceiveError::TaskFailed { .. } => "the repair task did not complete normally".into(),
-        },
+        RepairError::MissingRemoteConfig(_) => return "No remote selected for this path".into(),
+        RepairError::DataPlane(source) => source,
     };
-    UserProblem::with_source(summary, err)
-}
-
-/// Test-only escape hatch for `output::rows`'s own `RowDetail` tests,
-/// which need a source-bearing `UserProblem` fixture without duplicating
-/// a `*_problem` reason enum solely for that purpose.
-#[cfg(test)]
-pub(crate) fn with_source_for_test(
-    summary: impl Into<UserLine>,
-    source: impl std::error::Error + Send + Sync + 'static,
-) -> UserProblem {
-    UserProblem::with_source(summary, source)
+    let failure = super::commands::transfer::receive_failure(source);
+    let diagnostic = failure.diagnostic();
+    let summary = diagnostic.summary_line().clone();
+    match (source, diagnostic.detail_lines()) {
+        (gat_engine::ReceiveError::RemoteOpen { .. }, [cause, ..]) => {
+            UserLine::compose([summary, UserLine::authored(": "), cause.clone()])
+        }
+        _ => summary,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use gat_command::RepairError;
+    use std::sync::Arc;
 
     #[test]
     fn cancelled_repair_does_not_suggest_changing_remotes() {
@@ -214,15 +147,9 @@ mod tests {
         let sentinel = "SQLITE_INTERNAL_SENTINEL /private/database/path";
         let source = gat_engine::DbIntegrityFailure::for_test(sentinel.to_owned());
         let problem = super::db_unreadable_problem(
-            gat_command::DbUnreadableReason::IntegrityCheckFailed(source),
+            &gat_command::DbUnreadableReason::IntegrityCheckFailed(source),
         );
-        assert_eq!(problem.summary(), "integrity check failed");
-        let retained = problem
-            .technical_source()
-            .unwrap()
-            .downcast_ref::<gat_engine::DbIntegrityFailure>()
-            .expect("retain the engine's opaque diagnostic");
-        assert_eq!(retained.to_string(), sentinel);
+        assert_eq!(problem.as_str(), "integrity check failed");
     }
 
     /// The easiest way to construct a cancelled (never-panicked)
@@ -241,25 +168,26 @@ mod tests {
     /// The wrapped task error never contributes to the visible summary.
     #[test]
     fn task_failed_summary_never_renders_the_underlying_join_error_text() {
-        let err = Arc::new(RepairError::DataPlane(
-            gat_engine::ReceiveError::TaskFailed {
-                path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
-                source: cancelled_join_error(),
-            },
-        ));
-        let problem = repair_problem(err);
-        let summary = problem.summary();
+        let err = RepairError::DataPlane(gat_engine::ReceiveError::TaskFailed {
+            path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
+            source: cancelled_join_error(),
+        });
+        let problem = repair_problem(&err);
+        let summary = problem.as_str();
         assert!(!summary.contains("JoinError"));
         assert!(!summary.contains("cancelled"));
-        assert_eq!(summary, "the repair task did not complete normally");
+        assert_eq!(
+            summary,
+            "The download task for this object did not complete normally"
+        );
     }
 
     /// The remote name and safe failure class are visible. The backend
     /// message planted in the source stays private.
     #[test]
-    fn remote_read_summary_hides_the_backend_text_but_retains_it() {
+    fn remote_read_summary_hides_the_backend_text() {
         const SENTINEL: &str = "SENTINEL-repair-backend-text";
-        let problem = repair_problem(Arc::new(RepairError::DataPlane(
+        let problem = repair_problem(&RepairError::DataPlane(
             gat_engine::ReceiveError::RemoteRead {
                 kind: gat_engine::ReceiveRemoteFailureKind::Unavailable,
                 remote_name: "origin".into(),
@@ -267,14 +195,25 @@ mod tests {
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
                 source: Box::new(std::io::Error::other(SENTINEL)),
             },
-        )));
-        assert_eq!(problem.summary(), "could not reach remote `origin`");
-        let technical: &(dyn std::error::Error + 'static) = problem
-            .technical_source()
-            .expect("repair problems retain their source");
-        assert!(
-            std::iter::successors(Some(technical), |error| error.source())
-                .any(|error| error.to_string().contains(SENTINEL))
+        ));
+        assert_eq!(problem.as_str(), "Could not reach remote `origin`");
+    }
+
+    #[test]
+    fn remote_open_summary_names_the_remote_and_the_cause() {
+        let problem = repair_problem(&RepairError::DataPlane(
+            gat_engine::ReceiveError::RemoteOpen {
+                remote_name: "origin".into(),
+                route: None,
+                path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
+                source: gat_engine::test_support::remote_session_error_for_test(
+                    "unsupported://host/path?token=SECRET",
+                ),
+            },
+        ));
+        assert_eq!(
+            problem.as_str(),
+            "Could not open remote `origin`: Unsupported remote scheme."
         );
     }
 
@@ -285,36 +224,14 @@ mod tests {
     fn hash_mismatch_summary_never_renders_the_raw_expected_actual_hashes() {
         let expected = gat_core::oid::Oid::from_bytes([1; 32]);
         let actual = gat_core::oid::Oid::from_bytes([2; 32]);
-        let err = Arc::new(RepairError::DataPlane(
-            gat_engine::ReceiveError::HashMismatch {
-                path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
-                expected,
-                actual,
-            },
-        ));
-        let problem = repair_problem(err);
-        let summary = problem.summary();
+        let err = RepairError::DataPlane(gat_engine::ReceiveError::HashMismatch {
+            path: gat_core::lexical_path::GatPath::parse_canonical("secret.bin").unwrap(),
+            expected,
+            actual,
+        });
+        let problem = repair_problem(&err);
+        let summary = problem.as_str();
         assert!(!summary.contains(&expected.to_string()));
         assert!(!summary.contains(&actual.to_string()));
-    }
-
-    /// The complete typed `RepairError` is retained as the problem's
-    /// private technical source, not just discarded -- mirrors the same
-    /// source-retention contract `Failure::with_source` gives the
-    /// fatal path.
-    #[test]
-    fn repair_problem_retains_the_complete_repair_error_as_source() {
-        let err = Arc::new(RepairError::DataPlane(
-            gat_engine::ReceiveError::HashMismatch {
-                path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
-                expected: gat_core::oid::Oid::from_bytes([1; 32]),
-                actual: gat_core::oid::Oid::from_bytes([2; 32]),
-            },
-        ));
-        let problem = repair_problem(err);
-        let retained = problem
-            .technical_source()
-            .expect("hash mismatch retains a technical source");
-        assert!(retained.downcast_ref::<Arc<RepairError>>().is_some());
     }
 }

@@ -119,7 +119,7 @@ pub(crate) const fn config_scope_flag(scope: gat_core::config::ConfigScope) -> &
 /// - [`UserLine::authored`] -- static product prose;
 /// - `UserLine::compose` -- already approved fragments;
 /// - a domain-specific constructor (`UserLine::path`, `UserLine::identifier`,
-///   `UserLine::redacted_url`, ...) documenting what kind of value it approves.
+///   `UserLine::remote_template`, ...) documenting what kind of value it approves.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct UserLine(LineStorage);
 
@@ -369,10 +369,15 @@ impl UserLine {
         ])
     }
 
-    /// A remote URL; the `RedactedUrl` type proves secrets were already
-    /// stripped.
-    pub(crate) fn redacted_url(url: &crate::redaction::RedactedUrl) -> Self {
-        Self::raw(url.as_str())
+    /// A configured remote URL without its credentials. Template references
+    /// stay visible.
+    pub(crate) fn remote_template(url: &gat_core::endpoint::RemoteUrlTemplate) -> Self {
+        Self::raw(crate::redaction::render_remote_template(url))
+    }
+
+    /// A Git URL, scp-like location or local path without its credentials.
+    pub(crate) fn git_location(location: &gat_core::git_location::GitLocationSpec) -> Self {
+        Self::raw(crate::redaction::display_url(location.as_location_str()))
     }
 
     #[must_use]

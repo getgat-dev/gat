@@ -24,10 +24,9 @@ pub(super) fn symlink_diagnostic() -> Diagnostic {
 }
 
 /// The diagnostic for a worktree path failure, and with it the failure's one
-/// error code; `None` for an internal invariant failure. The physical host
-/// path of an I/O failure stays technical, like every other physical path.
-fn worktree_path_diagnostic(err: &WorktreePathError) -> Option<Diagnostic> {
-    Some(match err {
+/// error code.
+fn worktree_path_diagnostic(err: &WorktreePathError) -> Diagnostic {
+    match err {
         WorktreePathError::NotMaterializable { path } => Diagnostic::new(
             ErrorCode::PathOutsideRepository,
             "Path cannot be represented on this host",
@@ -52,27 +51,21 @@ fn worktree_path_diagnostic(err: &WorktreePathError) -> Option<Diagnostic> {
         WorktreePathError::UnsupportedLeafSymlink { path } => {
             symlink_diagnostic().with_subject(UserLine::path_text(path))
         }
-        WorktreePathError::Io { source, .. } => {
+        WorktreePathError::Io { path, source, .. } => {
             Diagnostic::new(super::io_code(source), "Could not access this path")
+                .with_subject(UserLine::gat_path(path))
         }
-        WorktreePathError::Internal { .. } => return None,
-    })
+    }
 }
 
 /// The product classification of a worktree path failure.
 pub(super) fn worktree_path_code(err: &WorktreePathError) -> ErrorCode {
-    worktree_path_diagnostic(err).map_or(ErrorCode::Internal, |diagnostic| diagnostic.code())
+    worktree_path_diagnostic(err).code()
 }
 
 impl From<WorktreePathError> for Failure {
     fn from(err: WorktreePathError) -> Self {
-        match worktree_path_diagnostic(&err) {
-            None => Self::internal(err),
-            Some(diagnostic) if matches!(err, WorktreePathError::Io { .. }) => {
-                Self::with_source(diagnostic, err)
-            }
-            Some(diagnostic) => Self::expected(diagnostic),
-        }
+        Self::new(worktree_path_diagnostic(&err))
     }
 }
 
@@ -81,7 +74,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn io_categories_survive_while_the_physical_path_and_source_stay_technical() {
+    fn io_categories_and_the_tracked_path_survive_while_the_source_stays_technical() {
         for (kind, expected) in [
             (
                 std::io::ErrorKind::PermissionDenied,
@@ -95,14 +88,14 @@ mod tests {
         ] {
             let failure: Failure = gat_engine::WorktreePathError::Io {
                 operation: "SENTINEL_OPERATION",
-                path: "/host/SENTINEL_PATH.bin".into(),
+                path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
                 source: std::io::Error::new(kind, "SENTINEL_SOURCE"),
             }
             .into();
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_eq!(failure.diagnostic().subject(), None);
-            super::super::assert_sentinel_hidden_but_retained(&failure, "SENTINEL_SOURCE");
-            super::super::assert_sentinel_hidden(&failure, "SENTINEL_PATH");
+            assert_eq!(failure.diagnostic().subject(), Some("data/a.bin"));
+            super::super::assert_sentinel_hidden(&failure, "SENTINEL_SOURCE");
+            super::super::assert_sentinel_hidden(&failure, "SENTINEL_OPERATION");
         }
     }
 }

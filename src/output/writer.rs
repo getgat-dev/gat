@@ -424,7 +424,7 @@ mod tests {
 
     #[test]
     fn notice_failure_stops_writing_and_drains_observations() {
-        use crate::lifecycle::{Lifecycle, LifecycleObserve, Surface};
+        use crate::lifecycle::{Lifecycle, Surface};
         let notices = || {
             let lifecycle = Lifecycle::new();
             lifecycle.observe(Surface::Command("gc"));
@@ -459,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_closed_notice_pipe_is_not_retried_by_a_later_diagnostic() {
-        use crate::lifecycle::{Lifecycle, LifecycleObserve, Surface};
+        use crate::lifecycle::{Lifecycle, Surface};
         let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("gc"));
         let mut writer = io::BufWriter::new(FailingWriter {

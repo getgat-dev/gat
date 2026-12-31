@@ -27,6 +27,10 @@ pub enum SettingValueError {
     InvalidBoolean,
     #[error("path must not be empty")]
     EmptyPath,
+    #[error("list must not be empty")]
+    EmptyList,
+    #[error("list contains the same value more than once")]
+    DuplicateElement,
 }
 
 macro_rules! bounded {
@@ -75,14 +79,8 @@ macro_rules! bounded {
                 max: Some(Self::MAX as u64),
             };
             fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-                let text = scalar(key, values)?;
-                let value = if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-                    text.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                value
-                    .and_then(|n| Self::new(n).ok())
+                whole_number(scalar(key, values)?)
+                    .and_then(|value| Self::new(value).ok())
                     .ok_or_else(|| invalid(key, SettingValueError::OutOfRange))
             }
         }
@@ -260,7 +258,7 @@ settings! {
         "Copy-and-hash strategy used when publishing local files into the content-addressed cache.",
         [ConfigDocValue::String("safe")];
     SyncTrustState, trust_state: bool => sync.trust_state, required(false),
-        "Trust recorded materialized state without inspecting the working tree.",
+        "Trust recorded state for files whose tracked content is unchanged.",
         [ConfigDocValue::Boolean(true)];
     SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, required(false),
         "Download the objects sync needs but the local cache lacks, then write their files.",
@@ -398,6 +396,12 @@ fn scalar(key: SettingKey, values: &[String]) -> Result<&str, ConfigError> {
         _ => Err(invalid(key, SettingValueError::ScalarRequired)),
     }
 }
+/// Plain ASCII digits only: `u32::from_str` also accepts a leading `+`.
+fn whole_number(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
 impl SettingDomain for bool {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Boolean;
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
@@ -420,7 +424,9 @@ impl SettingDomain for IngestStrategy {
         values: crate::config::INGEST_STRATEGIES,
     };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        scalar(key, values)?.parse()
+        scalar(key, values)?
+            .parse()
+            .map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for MaterializationStrategy {
@@ -430,8 +436,8 @@ impl SettingDomain for MaterializationStrategy {
         ordered: true,
         unique: true,
     };
-    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        Self::from_values(values)
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+        Self::from_values(values).map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for LockShardLevels {
@@ -440,7 +446,10 @@ impl SettingDomain for LockShardLevels {
         max: Some(crate::config::MAX_SHARD_LEVELS as u64),
     };
     fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        crate::config::parse_shard_levels(scalar(key, values)?)
+        whole_number(scalar(key, values)?)
+            .ok_or(SettingValueError::OutOfRange)
+            .and_then(crate::config::validate_shard_levels)
+            .map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for Vec<GitIgnorePattern> {
@@ -473,6 +482,29 @@ pub enum SettingSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_levels_accept_only_plain_supported_numbers() {
+        let parse = |text: &str| SettingKey::LockShardLevels.parse_values(&[text.to_owned()]);
+        for (text, levels) in [("0", 0), ("2", 2)] {
+            assert_eq!(
+                parse(text).unwrap(),
+                SettingAssignment::LockShardLevels(LockShardLevels::new(levels).unwrap())
+            );
+        }
+        for text in ["", "3", "300", "-1", "+1", "1.0", "many"] {
+            assert!(
+                matches!(
+                    parse(text),
+                    Err(ConfigError::InvalidSettingValue {
+                        key: SettingKey::LockShardLevels,
+                        reason: SettingValueError::OutOfRange,
+                    })
+                ),
+                "{text:?}"
+            );
+        }
+    }
 
     /// `GitConfig::effective_ignore_patterns` falls back to an empty slice
     /// without consulting the catalog; this keeps the two in agreement.

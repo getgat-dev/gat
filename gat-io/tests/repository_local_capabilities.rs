@@ -181,7 +181,7 @@ fn database_inspection_rejects_live_and_dangling_symlinks_before_preparation() {
 
         assert!(matches!(
             inspect_database(&layout).unwrap(),
-            StateDatabaseHealth::Unreadable(gat_io::StateDatabaseUnreadable::NotARegularFile)
+            StateDatabaseHealth::Unreadable(gat_io::DatabaseUnreadable::NotARegularFile)
         ));
         assert!(matches!(
             layout
@@ -189,9 +189,7 @@ fn database_inspection_rejects_live_and_dangling_symlinks_before_preparation() {
                 .maintenance()
                 .inspect_database()
                 .unwrap(),
-            gat_io::CacheDatabaseHealth::Unreadable(
-                gat_io::CacheDatabaseUnreadable::NotARegularFile
-            )
+            gat_io::CacheDatabaseHealth::Unreadable(gat_io::DatabaseUnreadable::NotARegularFile)
         ));
         assert_eq!(std::fs::read(&target).ok(), before);
         assert_eq!(

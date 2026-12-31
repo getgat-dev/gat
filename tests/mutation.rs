@@ -18,8 +18,8 @@ fn layout(root: &std::path::Path) -> gat_io::RepositoryLayout {
 fn matching_lock_shape(
     repo: &gat_engine::Repository,
     root: &std::path::Path,
-) -> Result<Option<gat_core::lock::LockShardLevels>, gat_engine::RepoError> {
-    let target = repo.lock_shard_levels()?;
+) -> Result<Option<gat_core::lock::LockShardLevels>, Box<dyn std::error::Error>> {
+    let target = repo.load_config()?.lock.shard_levels();
     Ok(
         match gat_io::LockStore::current_repository_shard_levels(&layout(root))? {
             Some(levels) if levels == target => Some(levels),

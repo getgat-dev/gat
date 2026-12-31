@@ -53,11 +53,11 @@ impl SpellingBounds {
                     keys.clear();
                     break;
                 }
-                CandidateBound::Scope(path) => spelling_literal(&path),
+                CandidateBound::Scope(path) => spelling_literal(path.as_str()),
                 CandidateBound::Exact(path) => {
-                    // NUL cannot occur in a path. Unlike a scope's slash
-                    // it matches only the end of the name and keeps any
-                    // separately selected descendants distinct in the union.
+                    // Unlike a scope's slash, NUL matches only the end of
+                    // the name and keeps any separately selected descendants
+                    // distinct in the union.
                     let mut key = spelling_key(&path);
                     key.push('\0');
                     key
@@ -199,7 +199,6 @@ pub struct CheckoutSpellings<'a> {
     store: &'a StateStore,
     lock: Option<&'a ValidatedLock>,
     selection: Option<&'a Selection>,
-    dirty_only: bool,
     excluded: ExcludedRanges,
     retired: OnceCell<Names>,
     desired: OnceCell<Names>,
@@ -220,7 +219,6 @@ impl<'a> CheckoutSpellings<'a> {
             store,
             lock,
             selection: None,
-            dirty_only: false,
             excluded: ExcludedRanges::default(),
             retired: OnceCell::new(),
             desired: OnceCell::new(),
@@ -241,18 +239,11 @@ impl<'a> CheckoutSpellings<'a> {
         self.selection.is_none_or(|scope| scope.matches_str(path))
     }
 
-    /// Dirty-only checkouts cannot rely on visiting every desired owner.
-    #[must_use]
-    pub const fn dirty_only(mut self) -> Self {
-        self.dirty_only = true;
-        self
-    }
-
     /// An existing owner can validate without writing any state. Only
     /// delegate retirement to a new owner that must claim the entry.
     /// Call after confirming that the two paths alias on this volume.
     pub(crate) fn delegates(&self, old: &GatPath, owner: &GatPath) -> Result<bool> {
-        if self.dirty_only || !self.selected(old.as_str()) || !self.selected(owner.as_str()) {
+        if !self.selected(old.as_str()) || !self.selected(owner.as_str()) {
             return Ok(false);
         }
         Ok(!self
@@ -361,12 +352,6 @@ impl<'a> CheckoutSpellings<'a> {
         })
     }
 
-    /// Once the lookup exists an absent leaf is cheaper to discover
-    /// through the ordinary unlink than through a separate stat.
-    pub(crate) fn needs_owner_scan(&self) -> bool {
-        self.desired.get().is_none()
-    }
-
     /// The desired names that might take over a retiring file. Include
     /// clean owners outside the selection too. A scoped sync may have
     /// already published one. Only retain names that match a retirement.
@@ -436,7 +421,7 @@ impl<'a> CheckoutSpellings<'a> {
         }
         // Look for an exact owner before loading any alternate spellings.
         if let Some(lock) = self.lock
-            && let Some(entry) = lock.find(path.as_str())
+            && let Some(entry) = lock.find(path.as_borrowed())
             && matches(path, entry.oid)
         {
             return Ok(true);
@@ -447,14 +432,18 @@ impl<'a> CheckoutSpellings<'a> {
             let owners = parent.matching(self.store, Counterparts::Owner)?;
             let mut ledger = owners.candidates(path)?;
             ledger.retain(|p| p != path);
-            let spelling = spelling_key(path.as_str());
-            let preview = self
-                .lock
-                .into_iter()
-                .flat_map(ValidatedLock::entries)
-                .filter(|entry| spelling_key(entry.path.as_str()) == spelling)
-                .map(Entry::from)
-                .collect();
+            let preview = match self.lock {
+                None => Vec::new(),
+                Some(lock) => parent
+                    .matching(self.store, Counterparts::Desired(Some(lock)))?
+                    .candidates(path)?
+                    .into_iter()
+                    .filter_map(|path| {
+                        let oid = lock.find(path.as_borrowed())?.oid;
+                        Some(Entry { path, oid })
+                    })
+                    .collect(),
+            };
             *cached = Some(ParentAliases {
                 parent: path.clone(),
                 ledger,
@@ -549,26 +538,6 @@ mod tests {
                 .collect(),
             vec![],
         )
-    }
-
-    #[test]
-    fn missing_trusted_removals_never_build_the_spelling_lookup() {
-        let temp = tempfile::tempdir().unwrap();
-        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
-        let client = layout.resolve_cache_root(None).open_client();
-        let store = StateStore::open(&layout).unwrap();
-        let names = CheckoutSpellings::new(&store, None);
-        let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
-        std::fs::create_dir(temp.path().join("existing")).unwrap();
-        for name in ["missing/file", "file", "existing/file", "existing"] {
-            let path = GatPath::parse_canonical(name).unwrap();
-            assert!(matches!(
-                checkout.retire(&client, &path, None).unwrap(),
-                crate::WorktreeRetirement::Retired(None)
-            ));
-        }
-        assert!(names.retired.get().is_none());
-        assert!(names.desired.get().is_none());
     }
 
     #[test]
@@ -723,7 +692,7 @@ mod tests {
             .upsert_rows(&old.map(|name| MaterializedRow::from_entry(entry(name), None)))
             .unwrap();
         let names = CheckoutSpellings::new(&store, None);
-        let before = super::super::query::test_support::snapshot().3;
+        let before = super::super::test_support::snapshot().candidate_rows;
         for retired in old {
             let mut expected = desired
                 .iter()
@@ -737,7 +706,7 @@ mod tests {
                 "{retired}"
             );
         }
-        let visited = super::super::query::test_support::snapshot().3 - before;
+        let visited = super::super::test_support::snapshot().candidate_rows - before;
         assert!(visited < 1024, "{visited} rows visited");
     }
 
@@ -779,7 +748,7 @@ mod tests {
         active.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let preview = validated_lock(&Lock { entries: active });
         for lock in [None, Some(&preview)] {
-            let before = super::super::query::test_support::snapshot().3;
+            let before = super::super::test_support::snapshot().candidate_rows;
             let names = CheckoutSpellings::new(&store, lock).in_selection(&selection);
             assert!(names.desired(&path("other")).unwrap().is_empty());
             assert_eq!(
@@ -794,7 +763,7 @@ mod tests {
                 names.previous(&path("DATASETS/parent")).unwrap()[0].path(),
                 &path("datasets/Parent")
             );
-            let visited = super::super::query::test_support::snapshot().3 - before;
+            let visited = super::super::test_support::snapshot().candidate_rows - before;
             assert!(visited < 128, "{visited} rows visited");
             assert_eq!(names.retired().unwrap().len(), 4);
         }
@@ -865,7 +834,7 @@ mod tests {
                 .unwrap()
         );
 
-        let before = super::super::query::test_support::snapshot().3;
+        let before = super::super::test_support::snapshot().candidate_rows;
         let scope = path("Readme");
         let selection = scoped(&scope);
         let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
@@ -878,7 +847,7 @@ mod tests {
             names.previous(&path("models")).unwrap()[0].path(),
             &path("Models")
         );
-        let visited = super::super::query::test_support::snapshot().3 - before;
+        let visited = super::super::test_support::snapshot().candidate_rows - before;
         assert!(visited < 128, "{visited} rows visited");
 
         for (patterns, count) in [
@@ -887,12 +856,12 @@ mod tests {
             (&["Readme", "old", "OLD/2178", "models/one"][..], 3),
             (&["Models/**", "Rea*", "Readme"][..], 2),
         ] {
-            let before = super::super::query::test_support::snapshot().3;
+            let before = super::super::test_support::snapshot().candidate_rows;
             let selection = including(None, patterns);
             let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
             assert_eq!(names.retired().unwrap().len(), count);
             assert_eq!(names.desired(&path("Readme")).unwrap(), [path("README")]);
-            let visited = super::super::query::test_support::snapshot().3 - before;
+            let visited = super::super::test_support::snapshot().candidate_rows - before;
             assert!(visited < 128, "{patterns:?} visited {visited} rows");
         }
     }
@@ -922,7 +891,7 @@ mod tests {
             including(None, &["data/**/frame-4095", "data/Models"]),
             scoped(&path("data")),
         ] {
-            let before = super::super::query::test_support::snapshot().3;
+            let before = super::super::test_support::snapshot().candidate_rows;
             let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
             assert_eq!(
                 names.desired(&path("data/batch/frame-4095")).unwrap(),
@@ -933,7 +902,7 @@ mod tests {
                 &path("data/Models")
             );
             assert_eq!(names.retired().unwrap().len(), 2);
-            let visited = super::super::query::test_support::snapshot().3 - before;
+            let visited = super::super::test_support::snapshot().candidate_rows - before;
             assert!(visited < 256, "{visited} rows visited");
         }
     }
@@ -962,7 +931,7 @@ mod tests {
         store
             .upsert_desired_for_test(&current, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        let before = super::super::query::test_support::snapshot().3;
+        let before = super::super::test_support::snapshot().candidate_rows;
         let scope = GatPath::parse_canonical("donne\u{301}es/STRASSE/model").unwrap();
         let selection = scoped(&scope);
         let names = CheckoutSpellings::new(&store, None).in_selection(&selection);
@@ -978,7 +947,7 @@ mod tests {
         let names = CheckoutSpellings::new(&store, None).in_selection(&selected);
         assert_eq!(names.desired(&prior.path).unwrap(), [active.path]);
         assert_eq!(names.retired().unwrap().len(), 1);
-        let visited = super::super::query::test_support::snapshot().3 - before;
+        let visited = super::super::test_support::snapshot().candidate_rows - before;
         assert!(visited < 128, "{visited} rows visited");
     }
 
@@ -1011,7 +980,7 @@ mod tests {
         store
             .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
             .unwrap();
-        let before = super::super::query::test_support::snapshot().3;
+        let before = super::super::test_support::snapshot().candidate_rows;
         let names = CheckoutSpellings::new(&store, None);
         let parent = &entry("model").path;
         let owner = |path: &GatPath, _| path.as_str() == "Model";
@@ -1021,8 +990,34 @@ mod tests {
         for _ in 0..16 {
             assert!(names.has_owner(parent, owner).unwrap());
         }
-        let visited = super::super::query::test_support::snapshot().3 - before;
+        let visited = super::super::test_support::snapshot().candidate_rows - before;
         assert!(visited < 64, "{visited} rows visited");
+    }
+
+    #[test]
+    fn a_preview_finds_differently_spelled_owners_in_its_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_owned());
+        let store = StateStore::open(&layout).unwrap();
+        let path = |name: &str| GatPath::parse_canonical(name).unwrap();
+        let entries = [("Model", 1), ("STRASSE", 2), ("unrelated", 3)]
+            .map(|(name, byte)| Entry {
+                path: path(name),
+                oid: gat_core::oid::Oid::from_bytes([byte; 32]),
+            })
+            .to_vec();
+        let lock = validated_lock(&Lock { entries });
+        let preview = CheckoutSpellings::new(&store, Some(&lock));
+        for (parent, owner, byte) in [("model", "Model", 1), ("straße", "STRASSE", 2)] {
+            let parent = path(parent);
+            let matches = |found: &GatPath, oid: gat_core::oid::Oid| {
+                assert_eq!(found.as_str(), owner);
+                oid == gat_core::oid::Oid::from_bytes([byte; 32])
+            };
+            assert!(preview.has_owner(&parent, matches).unwrap());
+            assert!(!preview.has_owner(&parent, |_, _| false).unwrap());
+        }
+        assert!(!preview.has_owner(&path("other"), |_, _| true).unwrap());
     }
 
     #[test]
@@ -1135,14 +1130,14 @@ mod tests {
         );
 
         let names = CheckoutSpellings::new(&store, None);
-        let before = super::super::query::test_support::snapshot().3;
+        let before = super::super::test_support::snapshot().candidate_rows;
         assert_eq!(names.desired(&path("Readme")).unwrap(), [path("README")]);
         assert_eq!(
             names.previous(&path("models")).unwrap()[0].path(),
             &path("Models")
         );
         assert_eq!(names.retired().unwrap().len(), 2);
-        let visited = super::super::query::test_support::snapshot().3 - before;
+        let visited = super::super::test_support::snapshot().candidate_rows - before;
         assert!(visited < 64, "{visited} rows visited");
 
         // Density determines which side to read, even across a power of two.

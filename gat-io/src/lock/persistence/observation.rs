@@ -6,7 +6,7 @@ use super::{
     certify_shards, decode_resident_shard, list_shard_files, read_shard_bytes,
 };
 use crate::file_state::StatProof;
-use crate::lock::{ShardContentIdentity, ShardIdentityResolution, identity};
+use crate::lock::{ShardContentIdentity, ShardIdentityResolution, ValidatedLock, identity};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
@@ -15,6 +15,22 @@ pub(crate) struct ObservedShards {
     pub current_ids: HashSet<LockShardId>,
     pub changed: Vec<FullShardEvidence<'static>>,
     pub stat_only: Vec<(LockShardId, Option<StatProof>)>,
+}
+
+impl ObservedShards {
+    /// The complete lock, for an observation without prior evidence.
+    pub(crate) fn into_lock(self) -> (Vec<ShardEvidence>, ValidatedLock) {
+        let mut files = Vec::with_capacity(self.changed.len());
+        let evidence = self.changed.into_iter().map(|shard| {
+            let EvidenceRows::Validated(view) = shard.entries else {
+                unreachable!("an observation decodes the files it reads");
+            };
+            files.push((shard.evidence.shard_id, view));
+            shard.evidence
+        });
+        let evidence = evidence.collect();
+        (evidence, ValidatedLock { files })
+    }
 }
 
 enum Change {
@@ -43,7 +59,7 @@ pub(crate) fn observe_shards(
             Change::Content(shard) => changed.push(shard),
         }
     }
-    certify_shards(&mut changed)?;
+    certify_shards(&changed)?;
     Ok(ObservedShards {
         current_ids: files.into_iter().map(|file| file.shard_id).collect(),
         changed: changed

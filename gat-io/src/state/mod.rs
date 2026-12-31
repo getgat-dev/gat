@@ -33,13 +33,7 @@
 //! Read-only opens keep using the original logical path columns. Only
 //! version 2 and later have reconciliation records for the root `.gitignore`.
 //!
-//! ```sql
-//! CREATE INDEX state_dirty_path ON state(path) WHERE dirty = 1;
-//! CREATE INDEX state_by_desired_shard ON state(desired_shard_id)
-//!     WHERE desired_shard_id <> 'gat.lock' OR desired_shard_id IS NULL;
-//! CREATE INDEX state_desired_path ON state(path) WHERE desired_oid IS NOT NULL;
-//! CREATE INDEX state_by_oid_prefix ON state(substr(desired_oid,1,6)) WHERE desired_oid IS NOT NULL;
-//! ```
+//! `schema::install_indexes` defines the partial indexes used below.
 //!
 //! The shard index keeps retired paths under the null key even for flat
 //! locks. A clean flat lock contributes no keys. The dirty index also
@@ -63,20 +57,19 @@
 //!
 //! ## Query/mutation shapes
 //!
-//! Every mutation is one short, explicit transaction with chunked,
-//! set-based SQL (`INSERT ... VALUES (...), (...) ON CONFLICT DO UPDATE`,
-//! `DELETE ... WHERE path IN (...)`), not a per-row loop of prepared
-//! statement calls. Prefix removals and repository moves
-//! match a tracked path or anything nested under it using an explicit
-//! lexical byte-range (`path >= 'dir/' AND path < 'dir0'`) rather than
-//! `LIKE`/`GLOB`, so `%`, `_`, backslashes, and case are never
-//! reinterpreted -- `SQLite`'s default `BINARY` collation on `TEXT` already
-//! compares raw bytes the same way Rust's `str::starts_with` does, which
-//! is exactly the lexical, case-sensitive scope matching
+//! Every mutation is one short, explicit transaction. Bulk upserts and
+//! proof refreshes are chunked, set-based statements. Exact clears,
+//! invalidations and moves reuse a prepared statement per path. Prefix
+//! removals and repository moves match a tracked path or anything nested
+//! under it using an explicit lexical byte-range (`path >= 'dir/' AND path
+//! < 'dir0'`) rather than `LIKE`/`GLOB`, so `%`, `_`, backslashes, and case
+//! are never reinterpreted -- `SQLite`'s default `BINARY` collation on
+//! `TEXT` already compares raw bytes the same way Rust's `str::starts_with`
+//! does, which is exactly the lexical, case-sensitive scope matching
 //! [`gat_core::lexical_path::GatPath::is_or_under`] implements in memory.
 //!
 //! Because desired/materialized state share one row, every materialized
-//! mutation (`upsert_rows`/`remove_exact`/`apply_batch`)
+//! mutation (`apply_batch`, `remove_exact`)
 //! and every desired-state mutation (`apply_shard_refresh`) updates
 //! `dirty` as a side effect of the very same `UPDATE`/`INSERT` that
 //! changes the half it touches, inside the very same transaction --
@@ -91,8 +84,9 @@ use crate::repository_layout::RepositoryLayout;
 use crate::sql::{
     for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
 };
+use crate::worktree::FileIdentity;
 use gat_core::lexical_path::{GatPath, GatPathRef};
-use gat_core::lock::{CanonicalDesiredIdentity, Entry, EntryRef, Lock};
+use gat_core::lock::{CanonicalDesiredIdentity, CanonicalShardId, Entry, EntryRef, Lock};
 use gat_core::oid::Oid;
 use rusqlite::{Connection, OpenFlags, params_from_iter};
 use std::cell::RefCell;
@@ -115,20 +109,22 @@ mod error;
 mod maintenance;
 mod materialized;
 mod movement;
+mod observed;
 mod query;
 mod reconciliation;
 mod recovery;
 mod repository;
 mod schema;
 mod spelling;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub use self::spelling::CheckoutSpellings;
 
-pub use self::desired::DesiredRemoval;
 use self::error::{Result, StateResultExt};
 pub use self::error::{StateSqlError, StateSqlErrorKind, StateStoreError};
 pub use self::maintenance::{
-    StateDatabaseHealth, StateDatabaseUnreadable, StateMaintenanceError, count_stale_sidecars,
-    inspect_database, rebuild_atomically, remove_stale_sidecars,
+    StateDatabaseHealth, StateMaintenanceError, count_stale_sidecars, inspect_database,
+    rebuild_atomically, remove_stale_sidecars,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::maintenance::{
@@ -137,13 +133,12 @@ pub use self::maintenance::{
 };
 use self::schema::{Schema, configure};
 
-#[cfg(any(test, feature = "test-support"))]
-pub use self::query::test_support;
+pub use self::observed::ObservedDesired;
 pub(crate) use self::query::{CandidateBound, CopyQuery};
 pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]
-use self::reconciliation::{ChangedShard, RefreshScope, ShardIdentity};
-pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError, DirtyRow};
+use self::reconciliation::{ChangedShard, ChangedShardMeta, RefreshScope};
+pub use self::reconciliation::{DesiredRefresh, DesiredRefreshError};
 pub(crate) use self::reconciliation::{GitIgnoreRecord, RemovedShard, StoredShard};
 use self::recovery::RecoveryCheckpoint;
 pub(crate) use self::recovery::{PendingRecovery, ReplacementTargets};
@@ -151,10 +146,12 @@ pub use self::repository::{
     DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
     DesiredStateOpenError, DesiredStateSession, GitIgnoreProof, GitIgnoreState,
     MaterializationPreparationError, MountMutationSession, MountReplayResult, PinnedDesired,
-    PreparedMaterialization, PreparedRepositoryMove,
+    PreparedMaterialization, PreparedRepositoryMove, RemovalCheck,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use self::repository::{load_materialized_for_test, record_materialized_for_test};
+#[cfg(test)]
+use crate::lock::ShardContentIdentity;
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn shard_observation_for_test(
@@ -220,48 +217,6 @@ fn clear_exact_paths_tx<'path>(
     Ok(())
 }
 
-/// State-local stack buffer for binding canonical shard IDs to `SQLite`.
-///
-/// The representation is deliberately owned by this I/O boundary rather than
-/// exposed by `gat-core`; callers only need `LockShardId::write_canonical`.
-struct CanonicalShardIdBuf {
-    bytes: [u8; 32],
-    len: usize,
-}
-
-impl CanonicalShardIdBuf {
-    fn encode(shard_id: LockShardId) -> Self {
-        let mut buffer = Self {
-            bytes: [0; 32],
-            len: 0,
-        };
-        shard_id
-            .write_canonical(&mut buffer)
-            .expect("canonical shard id always fits in the state buffer");
-        buffer
-    }
-
-    fn as_bytes(&self) -> &[u8] {
-        &self.bytes[..self.len]
-    }
-
-    fn as_str(&self) -> &str {
-        std::str::from_utf8(self.as_bytes()).expect("canonical shard id is always ASCII")
-    }
-}
-
-impl std::fmt::Write for CanonicalShardIdBuf {
-    fn write_str(&mut self, text: &str) -> std::fmt::Result {
-        let end = self.len + text.len();
-        if end > self.bytes.len() {
-            return Err(std::fmt::Error);
-        }
-        self.bytes[self.len..end].copy_from_slice(text.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
 /// How long a connection waits for another process's write lock before
 /// giving up, so a busy database surfaces a bounded, actionable timeout
 /// consistent with the repository's other persistence capabilities.
@@ -280,6 +235,9 @@ pub struct StateStore {
     /// so the normal sync path consults an in-memory value instead of
     /// querying on every sync.
     validation_required: bool,
+    /// The database file and its stat when opened, if nothing but that stat
+    /// can tell that its content changed. See [`Self::is_unchanged`].
+    unlocked: Option<(std::path::PathBuf, StatProof)>,
     // The ordered planner borrows the store for its entire walk. Only the
     // owner of the mutation lock advances this checkpoint, between reads.
     pending_recovery: RefCell<PendingRecovery>,
@@ -394,10 +352,26 @@ impl MaterializedRow {
     }
 
     #[must_use]
+    pub fn identity(&self) -> FileIdentity {
+        self.into()
+    }
+
+    #[must_use]
     pub fn into_entry(self) -> Entry {
         Entry {
             path: self.path,
             oid: self.oid,
+        }
+    }
+
+    /// A row whose file no stat can vouch for.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub const fn for_test(path: GatPath, oid: Oid) -> Self {
+        Self {
+            path,
+            oid,
+            proof: None,
         }
     }
 
@@ -449,37 +423,20 @@ fn decode_shard_id(raw: &str, context: &str) -> Result<LockShardId> {
     })
 }
 
-/// Ordered shard queries encounter consecutive rows with the same spelling.
+/// Rows in path or shard order repeat a few shard spellings.
 /// Cache only the last certified ID, and revalidate every spelling change.
 #[derive(Default)]
-struct ShardRowDecoder(Option<(CanonicalShardIdBuf, LockShardId)>);
+struct ShardIdDecoder(Option<(CanonicalShardId, LockShardId)>);
 
-impl ShardRowDecoder {
-    /// Touched-shard publication selects the shard ID, canonical path
-    /// and desired object ID, in that order.
-    fn decode<'a>(&mut self, row: &'a rusqlite::Row<'_>) -> Result<(LockShardId, EntryRef<'a>)> {
-        let shard_value = row.get_ref(0).state_context("reading desired-state row")?;
-        let path = text_column(row, 1).state_context("reading desired-state row")?;
-        let raw = shard_value
-            .as_str_or_null()
-            .map_err(rusqlite::Error::from)
-            .state_context("reading desired-state row")?
-            .ok_or_else(|| StateStoreError::InvalidRow {
-                detail: format!("desired-state row {path:?} has no desired_shard_id"),
-            })?;
-        let id = self.decode_id(raw)?;
-        let oid = blob_column(row, 2).state_context("reading desired-state row")?;
-        Ok((id, decode_desired_row_raw(path, oid)?))
-    }
-
-    fn decode_id(&mut self, raw: &str) -> Result<LockShardId> {
+impl ShardIdDecoder {
+    fn decode(&mut self, raw: &str) -> Result<LockShardId> {
         if let Some((previous, id)) = &self.0
-            && previous.as_bytes() == raw.as_bytes()
+            && previous.as_str() == raw
         {
             return Ok(*id);
         }
         let id = decode_shard_id(raw, "desired_shard_id")?;
-        self.0 = Some((CanonicalShardIdBuf::encode(id), id));
+        self.0 = Some((id.canonical(), id));
         Ok(id)
     }
 }
@@ -595,6 +552,7 @@ fn sorted_unique_paths<'a>(paths: impl IntoIterator<Item = &'a GatPath>) -> Vec<
     keys
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn load_materialized_rows<P: rusqlite::Params>(
     conn: &Connection,
     sql: &str,
@@ -649,10 +607,10 @@ impl StateStore {
     pub fn observe_canonical_identity(
         repo: &RepositoryLayout,
     ) -> crate::lock::Result<CanonicalDesiredIdentity> {
-        let prior = Self::open_if_exists(repo)
-            .ok()
-            .flatten()
-            .and_then(|store| store.all_shard_identities().ok());
+        let prior = Self::open_if_exists(repo).ok().flatten().and_then(|store| {
+            let prior = store.all_shard_identities().ok()?;
+            store.is_unchanged().then_some(prior)
+        });
         match prior {
             Some(prior) => {
                 crate::lock::current_desired_identity_with_prior(repo.root_path(), |shard_id| {
@@ -669,12 +627,7 @@ impl StateStore {
     /// start of an operation and let it drop at the end, rather than
     /// holding a connection across a whole process's lifetime.
     pub fn open(repo: &RepositoryLayout) -> Result<Self> {
-        repo.local_directory()
-            .ensure()
-            .map_err(|error| StateStoreError::DirectoryUnavailable {
-                path: error.path,
-                source: error.source,
-            })?;
+        repo.local_directory().ensure()?;
         Self::open_at(&repo.materialized_db_path())
     }
 
@@ -696,7 +649,7 @@ impl StateStore {
         }
         let mut conn = Self::connect(db_path, OpenFlags::default())?;
         schema::ensure_current(&mut conn, db_path)?;
-        Self::from_connection(conn, Schema::Current)
+        Self::from_connection(conn, Schema::Current, None)
     }
 
     /// End the read transaction started by [`Self::pin_snapshot`], so this
@@ -747,23 +700,65 @@ impl StateStore {
     /// (`user_version` `0`) is likewise reported as `None` -- a writable
     /// [`Self::open`] would initialize it empty. Any other version this
     /// build does not support fails closed, the same as [`Self::open`].
-    /// Opens the connection read-only, so even a
-    /// bug that tried to write through it would fail loudly instead of
-    /// silently mutating database contents from a read path. Existing storage
-    /// is first protected by its self-ignore file because even read-only
-    /// connections can create WAL coordination files.
+    ///
+    /// Creates and changes no file, and works on a read-only volume. Rows
+    /// read outside the repository lock count only if [`Self::is_unchanged`]
+    /// still holds afterwards.
     pub fn open_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
-        Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        let db_path = repo.materialized_db_path();
+        if !Self::database_exists(&db_path)? {
+            return Ok(None);
+        }
+        let (mut conn, opened) = crate::sql::open_without_writing(&db_path).map_err(|source| {
+            StateStoreError::OpenFailed {
+                path: db_path.clone(),
+                source: StateSqlError::from_sqlite(source),
+            }
+        })?;
+        configure(&conn)?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY;
+        let Some(schema) = schema::open_existing(&mut conn, &db_path, flags)? else {
+            return Ok(None);
+        };
+        Self::from_connection(conn, schema, opened.map(|opened| (db_path, opened))).map(Some)
+    }
+
+    /// Whether the rows read so far come from a single version of the
+    /// database. Only a store from [`Self::open_if_exists`] can answer no.
+    #[must_use]
+    pub fn is_unchanged(&self) -> bool {
+        self.unlocked.as_ref().is_none_or(|(path, opened)| {
+            std::fs::metadata(path)
+                .ok()
+                .as_ref()
+                .and_then(crate::file_state::stat_proof_from_metadata)
+                .is_some_and(|now| now.matches(opened))
+        })
     }
 
     /// Pin an existing, read-only ledger to the generation visible under the
     /// caller's repository lock. Missing or uninitialized state stays absent.
+    ///
+    /// Without that lock, a writer that closes the database deletes the files
+    /// this open relies on or rewrites pages under it. That passes at once, so
+    /// a failure counts only if it persists.
     pub fn open_pinned_if_exists(repo: &RepositoryLayout) -> Result<Option<Self>> {
-        let store = Self::open_if_exists(repo)?;
-        if let Some(store) = &store {
-            store.pin_snapshot()?;
+        const RETRIES: usize = 2;
+        const PAUSE: std::time::Duration = std::time::Duration::from_millis(10);
+        let open = || {
+            let store = Self::open_if_exists(repo)?;
+            if let Some(store) = &store {
+                store.pin_snapshot()?;
+            }
+            Ok(store)
+        };
+        for _ in 0..RETRIES {
+            match open() {
+                Err(_) => std::thread::sleep(PAUSE),
+                opened => return opened,
+            }
         }
-        Ok(store)
+        open()
     }
 
     /// Cache repair can work without a ledger, including a database that
@@ -771,7 +766,7 @@ impl StateStore {
     /// we can retire disproved shortcuts before reading any working files.
     /// Never hold a write transaction across hashing or cache publication.
     pub fn open_for_cache_repair(repo: &RepositoryLayout) -> Result<Option<Self>> {
-        let opened = Self::open_existing(repo, OpenFlags::SQLITE_OPEN_READ_WRITE);
+        let opened = Self::open_existing_writable(repo);
         match opened {
             Err(
                 StateStoreError::OpenFailed { source, .. }
@@ -795,30 +790,27 @@ impl StateStore {
             .state_context("checking write access to materialized state")
     }
 
-    fn open_existing(repo: &RepositoryLayout, flags: OpenFlags) -> Result<Option<Self>> {
-        let db_path = repo.materialized_db_path();
-        if !db_path
+    fn database_exists(db_path: &Path) -> Result<bool> {
+        db_path
             .try_exists()
             .map_err(|source| StateStoreError::DirectoryUnavailable {
-                path: db_path.clone(),
+                path: db_path.to_path_buf(),
                 source,
-            })?
-        {
+            })
+    }
+
+    fn open_existing_writable(repo: &RepositoryLayout) -> Result<Option<Self>> {
+        let db_path = repo.materialized_db_path();
+        if !Self::database_exists(&db_path)? {
             return Ok(None);
         }
-        // Read-only SQLite connections can create WAL coordination files.
-        // Protect existing storage before opening, while leaving absent state absent.
-        repo.local_directory()
-            .ensure()
-            .map_err(|error| StateStoreError::DirectoryUnavailable {
-                path: error.path,
-                source: error.source,
-            })?;
+        repo.local_directory().ensure()?;
+        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE;
         let mut conn = Self::connect(&db_path, flags)?;
         let Some(schema) = schema::open_existing(&mut conn, &db_path, flags)? else {
             return Ok(None);
         };
-        Self::from_connection(conn, schema).map(Some)
+        Self::from_connection(conn, schema, None).map(Some)
     }
 
     fn connect(db_path: &Path, flags: OpenFlags) -> Result<Connection> {
@@ -830,10 +822,9 @@ impl StateStore {
         })?;
         // Check before configuring WAL. A read-only fallback can otherwise
         // create read-only sidecars that outlive the access problem.
-        if flags.contains(OpenFlags::SQLITE_OPEN_READ_WRITE)
-            && conn
-                .is_readonly(rusqlite::MAIN_DB)
-                .state_context("checking state access mode")?
+        if conn
+            .is_readonly(rusqlite::MAIN_DB)
+            .state_context("checking state access mode")?
         {
             return Err(StateStoreError::DirectoryUnavailable {
                 path: db_path.to_path_buf(),
@@ -844,12 +835,17 @@ impl StateStore {
         Ok(conn)
     }
 
-    fn from_connection(conn: Connection, schema: Schema) -> Result<Self> {
+    fn from_connection(
+        conn: Connection,
+        schema: Schema,
+        unlocked: Option<(std::path::PathBuf, StatProof)>,
+    ) -> Result<Self> {
         let checkpoint = RecoveryCheckpoint::load(&conn, schema)?;
         Ok(Self {
             conn,
             schema,
             validation_required: checkpoint.validation_required,
+            unlocked,
             pending_recovery: RefCell::new(checkpoint.pending),
         })
     }
@@ -866,8 +862,8 @@ impl StateStore {
     /// Persist (and update the cached copy of) `validation_required`.
     /// `gat system repair state` sets this to `true` in the same publish
     /// as a destructive materialized-ledger rebuild; a full, unrestricted,
-    /// clean `Validation::Validate` sync sets it back to `false` once it
-    /// has re-established trust (`engine::workspace::sync::sync_from_snapshot`).
+    /// clean `ReconciliationPolicy::Validate` sync sets it back to `false` once it
+    /// has re-established trust (`gat_engine::SyncPass`).
     pub fn set_validation_required(&mut self, value: bool) -> Result<()> {
         self.conn
             .execute(
@@ -915,6 +911,7 @@ fn fixture_rows(entries: Vec<Entry>) -> crate::lock::EvidenceRows<'static> {
 mod tests {
     use super::*;
     use crate::repository_layout::RepositoryLayout as Repo;
+    use gat_core::selection::Selection;
 
     fn git_repo() -> tempfile::TempDir {
         tempfile::tempdir().unwrap()
@@ -922,13 +919,13 @@ mod tests {
 
     #[test]
     fn shard_decoder_revalidates_a_changed_spelling() {
-        let mut decoder = ShardRowDecoder::default();
+        let mut decoder = ShardIdDecoder::default();
         let valid = "gat.lock/aa.tsv";
         let id = LockShardId::parse_canonical(valid).unwrap();
-        assert_eq!(decoder.decode_id(valid).unwrap(), id);
-        assert_eq!(decoder.decode_id(valid).unwrap(), id);
+        assert_eq!(decoder.decode(valid).unwrap(), id);
+        assert_eq!(decoder.decode(valid).unwrap(), id);
         assert!(matches!(
-            decoder.decode_id("gat.lock/az.tsv"),
+            decoder.decode("gat.lock/az.tsv"),
             Err(StateStoreError::InvalidRow { .. })
         ));
     }
@@ -1023,13 +1020,24 @@ mod tests {
         StatProof::for_test(size, mtime_secs, 0)
     }
 
-    fn load_scope_paths(store: &StateStore, scope: &str) -> Vec<String> {
+    fn in_scope(scope: &str) -> Selection {
+        Selection::from_scope_patterns(
+            gat_core::lexical_path::GatSubpath::Path(gp(scope)),
+            Vec::new(),
+            Vec::new(),
+        )
+    }
+
+    fn materialized_paths(store: &StateStore, selection: &Selection) -> Vec<String> {
         store
-            .load_scope(scope)
+            .with_materialized_rows(selection, |mut rows| -> Result<_> {
+                let mut paths = Vec::new();
+                while let Some(row) = rows.next()? {
+                    paths.push(row.path().to_string());
+                }
+                Ok(paths)
+            })
             .unwrap()
-            .into_iter()
-            .map(|entry| entry.path.to_string())
-            .collect()
     }
 
     fn seed_desired_shard(
@@ -1047,10 +1055,12 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id,
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([byte; 32]),
-                    proof,
+                    meta: ChangedShardMeta {
+                        shard_id,
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([byte; 32]),
+                        proof,
+                    },
                     entries: fixture_rows(entries),
                 }],
                 &[],
@@ -1086,14 +1096,6 @@ mod tests {
         let evidence =
             crate::lock::LockStore::publish_complete_with_evidence(repo, &lock, levels).unwrap();
         store.apply_full_lock_evidence(evidence).unwrap();
-    }
-
-    #[derive(Debug, thiserror::Error)]
-    enum DesiredPublishTestError {
-        #[error(transparent)]
-        State(#[from] StateStoreError),
-        #[error(transparent)]
-        Lock(#[from] crate::lock::LockError),
     }
 
     #[test]
@@ -1213,286 +1215,76 @@ mod tests {
     }
 
     #[test]
-    fn load_scope_returns_an_exact_file_match_only() {
+    fn materialized_rows_stream_in_path_order_with_their_proofs() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("data.bin", 1, 1),
-                entry("data.bin/nested", 2, 2),
-                entry("data.bin.bak", 3, 3),
-            ])
-            .unwrap();
+        let rows = ["a.bin", "dir/b.bin", "dir/nested/c.bin"].map(|path| MaterializedRow {
+            path: gp(path),
+            oid: Oid::from_bytes([1; 32]),
+            proof: Some(stat_proof(42, 1000)),
+        });
+        store.upsert_rows(&rows).unwrap();
 
-        assert_eq!(
-            load_scope_paths(&store, "data.bin"),
-            vec!["data.bin".to_string(), "data.bin/nested".to_string()]
-        );
-    }
-
-    #[test]
-    fn load_scope_returns_a_directory_subtree() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("other.bin", 4, 4),
-            ])
-            .unwrap();
-
-        assert_eq!(
-            load_scope_paths(&store, "data"),
-            vec![
-                "data".to_string(),
-                "data/a.bin".to_string(),
-                "data/nested/b.bin".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn load_scope_excludes_sibling_prefixes() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data.bin", 3, 3),
-                entry("database.bin", 4, 4),
-            ])
-            .unwrap();
-
-        assert_eq!(
-            load_scope_paths(&store, "data"),
-            vec!["data".to_string(), "data/a.bin".to_string()]
-        );
-    }
-
-    #[test]
-    fn load_scope_handles_mixed_case_and_unicode_paths() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("Data/ßeta.bin", 1, 1),
-                entry("Data/ßeta/nested.bin", 2, 2),
-                entry("data/ßeta.bin", 3, 3),
-            ])
-            .unwrap();
-
-        assert_eq!(
-            load_scope_paths(&store, "Data"),
-            vec![
-                "Data/ßeta.bin".to_string(),
-                "Data/ßeta/nested.bin".to_string()
-            ]
-        );
-    }
-
-    #[test]
-    fn load_scope_returns_empty_when_nothing_matches() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store.upsert_many(&[entry("a.bin", 1, 1)]).unwrap();
-
-        assert!(store.load_scope("missing").unwrap().is_empty());
-    }
-
-    #[test]
-    fn load_scope_accepts_a_trailing_slash_scope() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[entry("data/a.bin", 1, 1), entry("data/b.bin", 2, 2)])
-            .unwrap();
-
-        assert_eq!(
-            load_scope_paths(&store, "data/"),
-            vec!["data/a.bin".to_string(), "data/b.bin".to_string()]
-        );
-    }
-
-    #[test]
-    fn load_scope_matches_filtering_load_all_by_path_prefix() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        let datasets = vec![
-            vec![
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data.bin", 3, 3),
-                entry("other.bin", 4, 4),
-            ],
-            vec![
-                entry("Data/ßeta.bin", 5, 5),
-                entry("Data/ßeta/nested.bin", 6, 6),
-                entry("data/ßeta.bin", 7, 7),
-            ],
-        ];
-
-        for dataset in datasets {
-            store
-                .remove_exact(
-                    &store
-                        .load_all()
-                        .unwrap()
-                        .entries
-                        .into_iter()
-                        .map(|entry| entry.path)
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap();
-            store.upsert_many(&dataset).unwrap();
-            for scope in ["data", "Data", "Data/ßeta.bin", "missing"] {
-                let from_sql = store.load_scope(scope).unwrap();
-                let from_filter = store
-                    .load_all()
-                    .unwrap()
-                    .entries
-                    .into_iter()
-                    .filter(|entry| entry.path.is_or_under(&gp(scope)))
-                    .collect::<Vec<_>>();
-                assert_eq!(
-                    from_sql, from_filter,
-                    "scope {scope:?} should match in-memory filtering"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn load_all_raw_matches_load_all_decoded() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("a.bin", 1, 1),
-                entry("dir/b.bin", 2, 2),
-                entry("dir/nested/c.bin", 3, 3),
-            ])
-            .unwrap();
-
-        let raw: Vec<Entry> = store
-            .load_all_raw()
-            .unwrap()
-            .into_iter()
-            .map(MaterializedRow::into_entry)
-            .collect();
-        assert_eq!(raw, store.load_all().unwrap().entries);
-    }
-
-    #[test]
-    fn load_scope_raw_matches_load_scope_decoded() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ])
-            .unwrap();
-
-        for scope in ["data", "data/", "data.bin", "missing"] {
-            let raw: Vec<Entry> = store
-                .load_scope_raw(scope)
-                .unwrap()
-                .into_iter()
-                .map(MaterializedRow::into_entry)
-                .collect();
-            assert_eq!(
-                raw,
-                store.load_scope(scope).unwrap(),
-                "scope {scope:?} raw/decoded mismatch"
-            );
-        }
-    }
-
-    /// Characterization: streaming every row through
-    /// [`StateStore::with_materialized_rows`] with the root selection yields
-    /// the exact same rows, in the exact same order, as collecting the
-    /// whole table via [`StateStore::load_all_raw`] -- the cursor
-    /// path is not a second, divergent read implementation.
-    #[test]
-    fn with_materialized_rows_full_scan_matches_load_all_raw() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("a.bin", 1, 1),
-                entry("dir/b.bin", 2, 2),
-                entry("dir/nested/c.bin", 3, 3),
-            ])
-            .unwrap();
-
-        let expected = store.load_all_raw().unwrap();
         let streamed = store
-            .with_materialized_rows(
-                &gat_core::selection::Selection::root(),
-                |mut rows| -> Result<Vec<MaterializedRow>> {
-                    let mut collected = Vec::new();
-                    while let Some(row) = rows.next()? {
-                        collected.push(row);
-                    }
-                    Ok(collected)
-                },
-            )
+            .with_materialized_rows(&Selection::root(), |mut stream| -> Result<_> {
+                let mut collected = Vec::new();
+                while let Some(row) = stream.next()? {
+                    collected.push(row);
+                }
+                Ok(collected)
+            })
             .unwrap();
-        assert_eq!(streamed, expected);
+        assert_eq!(streamed, rows);
     }
 
-    /// Same equivalence as
-    /// [`with_materialized_rows_full_scan_matches_load_all_raw`], but for a
-    /// scoped scan against [`StateStore::load_scope_raw`], across
-    /// exact-file, subtree, and no-match scopes.
     #[test]
-    fn with_materialized_rows_scoped_scan_matches_load_scope_raw() {
+    fn a_materialized_scope_selects_its_path_and_descendants_literally() {
+        let paths = [
+            "Data/ßeta.bin",
+            "Data/ßeta/nested.bin",
+            "a%b.bin",
+            "a_b.bin",
+            "data",
+            "data%/a.bin",
+            "data.bin",
+            "data.bin.bak",
+            "data.bin/nested",
+            "data/a.bin",
+            "data/nested/b.bin",
+            "data/ßeta.bin",
+            "data_/b.bin",
+            "database.bin",
+        ];
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
         store
-            .upsert_many(&[
-                entry("data", 1, 1),
-                entry("data/a.bin", 2, 2),
-                entry("data/nested/b.bin", 3, 3),
-                entry("data.bin", 4, 4),
-            ])
+            .upsert_many(&paths.map(|path| entry(path, 1, 1)))
             .unwrap();
+        assert_eq!(materialized_paths(&store, &Selection::root()), paths);
 
-        for scope in ["data", "data/", "data.bin", "missing"] {
-            let expected = store.load_scope_raw(scope).unwrap();
-            let streamed = store
-                .with_materialized_rows(
-                    &gat_core::selection::Selection::from_scope_patterns(
-                        gat_core::lexical_path::GatSubpath::Path(gp(scope)),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    |mut rows| -> Result<Vec<MaterializedRow>> {
-                        let mut collected = Vec::new();
-                        while let Some(row) = rows.next()? {
-                            collected.push(row);
-                        }
-                        Ok(collected)
-                    },
-                )
-                .unwrap();
-            assert_eq!(streamed, expected, "scope {scope:?} cursor mismatch");
+        let expected: [(&str, &[&str]); 10] = [
+            (
+                "data",
+                &["data", "data/a.bin", "data/nested/b.bin", "data/ßeta.bin"],
+            ),
+            ("data.bin", &["data.bin", "data.bin/nested"]),
+            ("Data", &["Data/ßeta.bin", "Data/ßeta/nested.bin"]),
+            ("Data/ßeta.bin", &["Data/ßeta.bin"]),
+            ("data%", &["data%/a.bin"]),
+            ("data_", &["data_/b.bin"]),
+            ("a%b.bin", &["a%b.bin"]),
+            ("a%b", &[]),
+            ("a_b", &[]),
+            ("missing", &[]),
+        ];
+        for (scope, expected) in expected {
+            assert_eq!(
+                materialized_paths(&store, &in_scope(scope)),
+                expected,
+                "{scope}"
+            );
         }
     }
 
@@ -1615,7 +1407,7 @@ mod tests {
             let paths = [gp("a"), gp("b"), gp("a"), gp("missing"), gp("c")];
             let clear = |store: &mut StateStore| -> Result<()> {
                 if clear_desired {
-                    store.desired_write(|desired| desired.remove_paths(&paths))
+                    store.desired_write(|desired| desired.stage_removals(&paths, &[]).map(drop))
                 } else {
                     store.remove_exact(&paths)
                 }
@@ -1718,19 +1510,13 @@ mod tests {
                 .collect();
             store.remove_exact(&exact_paths).unwrap();
             assert_eq!(
-                store.load_scope("exact").unwrap(),
-                Vec::<Entry>::new(),
+                store.load_all().unwrap().entries.len(),
+                count + 1,
                 "count={count}"
             );
+            assert!(materialized_paths(&store, &in_scope("exact")).is_empty());
 
-            let mut removed = store.remove_prefix(&gp("prefix")).unwrap();
-            removed.sort();
-            assert_eq!(removed.len(), count, "count={count}");
-            assert_eq!(
-                store.load_scope("prefix").unwrap(),
-                Vec::<Entry>::new(),
-                "count={count}"
-            );
+            store.clear_materialized_prefix(&gp("prefix")).unwrap();
             assert_eq!(
                 store.load_all().unwrap().entries,
                 vec![entry("keep.bin", 7, 0)]
@@ -1739,27 +1525,27 @@ mod tests {
     }
 
     #[test]
-    fn remove_prefix_removes_exact_and_nested_but_not_siblings() {
+    fn clearing_a_materialized_prefix_keeps_siblings_and_other_cases() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
         store
             .upsert_many(&[
+                entry("Data/a.bin", 5, 5),
                 entry("data", 1, 1),
                 entry("data/a.bin", 2, 2),
                 entry("data/nested/b.bin", 3, 3),
                 entry("data.bin", 4, 4),
             ])
             .unwrap();
-        let mut removed = store.remove_prefix(&gp("data")).unwrap();
-        removed.sort();
-        assert_eq!(removed, vec!["data", "data/a.bin", "data/nested/b.bin"]);
-        let loaded = store.load_all().unwrap().entries;
-        assert_eq!(loaded, vec![entry("data.bin", 4, 0)]);
+        store.clear_materialized_prefix(&gp("data")).unwrap();
+        assert_eq!(
+            store.load_all().unwrap().entries,
+            [entry("Data/a.bin", 5, 0), entry("data.bin", 4, 0)]
+        );
     }
 
-    /// After clearing every materialized row named by `remove_exact`/
-    /// `remove_prefix`, a row with no desired half either must be
+    /// After `remove_exact` clears a materialized row, a row with no desired half either must be
     /// actually deleted from `state`, not merely left behind with both
     /// halves `NULL`; empty rows are deleted rather than retained as tombstones.
     #[test]
@@ -1783,235 +1569,22 @@ mod tests {
     }
 
     #[test]
-    fn remove_desired_prefix_removes_exact_and_nested_but_not_siblings() {
+    fn staging_a_subtree_removal_keeps_siblings() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
         seed_overlapping_desired_paths(&mut store);
 
-        let removed = store.remove_desired_prefix(&gp("data")).unwrap();
-        assert_eq!(removed, vec!["data", "data/a.bin", "data/nested/b.bin"]);
+        let removed = store
+            .desired_write(|write| {
+                write.stage_subtree_removal(&gp("data"), &mut std::collections::BTreeSet::new())
+            })
+            .unwrap();
+        assert_eq!(removed, 3);
         assert_eq!(
             store.load_desired_as_lock().unwrap().entries,
             vec![entry("data.bin", 4, 0)]
         );
-    }
-
-    #[test]
-    fn typed_desired_upsert_publishes_the_post_mutation_state() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let levels = LockShardLevels::new(2).unwrap();
-        let mut store = StateStore::open(&repo).unwrap();
-        seed_published_desired(&repo, &mut store, vec![entry("a.bin", 1, 1)], levels);
-        let shape_lock = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
-
-        store
-            .publish_desired_upsert::<DesiredPublishTestError>(
-                &repo,
-                &shape_lock,
-                &[entry("a.bin", 2, 2), entry("b.bin", 3, 3)],
-            )
-            .unwrap();
-
-        let mut published = crate::lock::LockStore::load_all(repo.root_path())
-            .unwrap()
-            .entries;
-        published.sort_by(|a, b| a.path.cmp(&b.path));
-        assert_eq!(published, vec![entry("a.bin", 2, 0), entry("b.bin", 3, 0)]);
-    }
-
-    #[test]
-    fn typed_desired_removal_combines_exact_and_prefix_mutations() {
-        for depth in [0, 2] {
-            let tmp = git_repo();
-            let repo = Repo::at(tmp.path().to_path_buf());
-            let levels = LockShardLevels::new(depth).unwrap();
-            let mut store = StateStore::open(&repo).unwrap();
-            seed_published_desired(
-                &repo,
-                &mut store,
-                vec![
-                    entry("exact.bin", 1, 1),
-                    entry("tree/a.bin", 2, 2),
-                    entry("tree/b.bin", 3, 3),
-                    entry("keep.bin", 4, 4),
-                ],
-                levels,
-            );
-            let shape_lock = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
-            let exact = [gp("exact.bin")];
-            let prefix = gp("tree");
-
-            crate::lock::flat_publish_test_support::reset_flat_shard_publish_counters();
-            store
-                .publish_desired_removals::<DesiredPublishTestError>(
-                    &repo,
-                    &shape_lock,
-                    &[
-                        DesiredRemoval::Exact(&exact),
-                        DesiredRemoval::Prefix(&prefix),
-                    ],
-                )
-                .unwrap();
-            if depth == 0 {
-                assert_eq!(
-                    crate::lock::flat_publish_test_support::flat_shard_publish_calls(),
-                    1
-                );
-                assert_eq!(
-                    crate::lock::flat_publish_test_support::max_retained_flat_publish_rows(),
-                    1
-                );
-            }
-
-            assert_eq!(
-                crate::lock::LockStore::load_all(repo.root_path())
-                    .unwrap()
-                    .entries,
-                vec![entry("keep.bin", 4, 0)]
-            );
-        }
-    }
-
-    #[test]
-    fn typed_desired_move_publishes_source_destination_and_collision_shards() {
-        for depth in [0, 2] {
-            let tmp = git_repo();
-            let repo = Repo::at(tmp.path().to_path_buf());
-            let levels = LockShardLevels::new(depth).unwrap();
-            let mut store = StateStore::open(&repo).unwrap();
-            seed_published_desired(
-                &repo,
-                &mut store,
-                vec![
-                    entry("source/a.bin", 1, 1),
-                    entry("source/nested/b.bin", 2, 2),
-                    entry("target/stale.bin", 3, 3),
-                    entry("keep.bin", 4, 4),
-                ],
-                levels,
-            );
-            let shape_lock = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
-
-            crate::lock::flat_publish_test_support::reset_flat_shard_publish_counters();
-            let owned = gat_core::lock::test_probes::owned_entries();
-            store
-                .publish_desired_move::<DesiredPublishTestError>(
-                    &repo,
-                    &shape_lock,
-                    &gp("source"),
-                    &gp("target"),
-                )
-                .unwrap();
-            if depth == 0 {
-                assert_eq!(
-                    gat_core::lock::test_probes::owned_entries(),
-                    owned,
-                    "the writer should encode every path directly from the SQLite cursor"
-                );
-                assert_eq!(
-                    crate::lock::flat_publish_test_support::flat_shard_publish_calls(),
-                    1
-                );
-                assert_eq!(
-                    crate::lock::flat_publish_test_support::max_retained_flat_publish_rows(),
-                    1
-                );
-            }
-
-            let mut published = crate::lock::LockStore::load_all(repo.root_path())
-                .unwrap()
-                .entries;
-            published.sort_by(|a, b| a.path.cmp(&b.path));
-            assert_eq!(
-                published,
-                vec![
-                    entry("keep.bin", 4, 0),
-                    entry("target/a.bin", 1, 0),
-                    entry("target/nested/b.bin", 2, 0),
-                ]
-            );
-        }
-    }
-
-    #[test]
-    fn desired_move_preserves_captured_rows_when_prefixes_overlap() {
-        for depth in [0, 2] {
-            for (src, dst, expected) in [
-                (
-                    "tree",
-                    "tree/sub",
-                    vec![
-                        entry("outside", 4, 0),
-                        entry("tree/sub/a", 1, 0),
-                        entry("tree/sub/sub/b", 2, 0),
-                        entry("tree/sub/sub/deep/c", 3, 0),
-                    ],
-                ),
-                (
-                    "tree/sub",
-                    "tree",
-                    vec![
-                        entry("outside", 4, 0),
-                        entry("tree/b", 2, 0),
-                        entry("tree/deep/c", 3, 0),
-                    ],
-                ),
-            ] {
-                let tmp = git_repo();
-                let repo = Repo::at(tmp.path().to_path_buf());
-                let levels = LockShardLevels::new(depth).unwrap();
-                let mut store = StateStore::open(&repo).unwrap();
-                seed_published_desired(
-                    &repo,
-                    &mut store,
-                    vec![
-                        entry("tree/a", 1, 0),
-                        entry("tree/sub/b", 2, 0),
-                        entry("tree/sub/deep/c", 3, 0),
-                        entry("outside", 4, 0),
-                    ],
-                    levels,
-                );
-                let shape = crate::lock::LockStore::acquire_matching_shape(&repo, levels).unwrap();
-                // Both no-ops preserve this seeded fixture; reuse it before
-                // the descending move instead of publishing two extra trees.
-                if src == "tree" {
-                    let original = store.load_desired_as_lock().unwrap().entries;
-                    for source in ["tree", "missing"] {
-                        store
-                            .publish_desired_move::<DesiredPublishTestError>(
-                                &repo,
-                                &shape,
-                                &gp(source),
-                                &gp("tree"),
-                            )
-                            .unwrap();
-                        let mut published = crate::lock::LockStore::load_all(repo.root_path())
-                            .unwrap()
-                            .entries;
-                        published.sort_by(|a, b| a.path.cmp(&b.path));
-                        assert_eq!(published, original, "depth={depth}, {source} -> tree");
-                        assert_eq!(store.load_desired_as_lock().unwrap().entries, original);
-                    }
-                }
-                store
-                    .publish_desired_move::<DesiredPublishTestError>(
-                        &repo,
-                        &shape,
-                        &gp(src),
-                        &gp(dst),
-                    )
-                    .unwrap();
-                let mut actual = crate::lock::LockStore::load_all(repo.root_path())
-                    .unwrap()
-                    .entries;
-                actual.sort_by(|a, b| a.path.cmp(&b.path));
-                assert_eq!(actual, expected, "depth={depth}, {src} -> {dst}");
-                assert_eq!(store.load_desired_as_lock().unwrap().entries, actual);
-            }
-        }
     }
 
     #[test]
@@ -2026,7 +1599,7 @@ mod tests {
         let paths = std::iter::repeat_n(&path, batch * 3).inspect(|_| {
             consumed.set(consumed.get() + 1);
         });
-        assert!(store.desired_shard_ids_for_paths(paths).is_err());
+        assert!(super::desired::desired_shard_ids_for_paths(&store.conn, paths).is_err());
         assert_eq!(consumed.get(), batch);
     }
 
@@ -2048,91 +1621,17 @@ mod tests {
         );
         let z = gp("z.bin");
         let missing = gp("missing.bin");
-        let ids = store
-            .desired_shard_ids_for_paths(
-                std::iter::once(&rows[0].path)
-                    .chain(std::iter::repeat_n(&missing, sql_chunk_size(1) * 2 + 3))
-                    .chain([&z]),
-            )
-            .unwrap();
+        let ids = super::desired::desired_shard_ids_for_paths(
+            &store.conn,
+            std::iter::once(&rows[0].path)
+                .chain(std::iter::repeat_n(&missing, sql_chunk_size(1) * 2 + 3))
+                .chain([&z]),
+        )
+        .unwrap();
         assert_eq!(
             ids,
             std::collections::BTreeSet::from([sid("gat.lock/aa.tsv"), sid("gat.lock/bb.tsv"),])
         );
-    }
-
-    #[test]
-    fn desired_rows_by_shard_ids_only_returns_the_named_current_shards() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![entry("a.bin", 1, 1)],
-        );
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/bb.tsv"),
-            2,
-            vec![entry("b.bin", 2, 2)],
-        );
-
-        let rows = store
-            .desired_rows_by_shard_ids(&std::collections::BTreeSet::from([sid("gat.lock/bb.tsv")]))
-            .unwrap();
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[&sid("gat.lock/bb.tsv")], vec![entry("b.bin", 2, 0)]);
-    }
-
-    #[test]
-    fn desired_rows_by_shard_ids_spans_bounded_sql_chunks() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let store = StateStore::open(&repo).unwrap();
-        let ids = (0..(u32::try_from(sql_chunk_size(1)).unwrap() + 3))
-            .map(nsid)
-            .collect::<std::collections::BTreeSet<_>>();
-
-        assert!(store.desired_rows_by_shard_ids(&ids).unwrap().is_empty());
-    }
-
-    /// `ORDER BY desired_shard_id, path` groups every row of one shard
-    /// contiguously: this exercises a shard with more than one row (so
-    /// the parse-once-per-group cache actually gets to reuse a decoded
-    /// `LockShardId` across rows) next to a second, later shard (so the
-    /// cache also correctly reparses on the group transition).
-    #[test]
-    fn desired_rows_by_shard_ids_groups_multiple_rows_under_the_same_shard() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/aa.tsv"),
-            1,
-            vec![
-                entry("a1.bin", 1, 1),
-                entry("a2.bin", 1, 1),
-                entry("a3.bin", 1, 1),
-            ],
-        );
-        seed_desired_shard(
-            &mut store,
-            sid("gat.lock/bb.tsv"),
-            2,
-            vec![entry("b1.bin", 2, 2), entry("b2.bin", 2, 2)],
-        );
-
-        let rows = store
-            .desired_rows_by_shard_ids(&std::collections::BTreeSet::from([
-                sid("gat.lock/aa.tsv"),
-                sid("gat.lock/bb.tsv"),
-            ]))
-            .unwrap();
-        assert_eq!(rows[&sid("gat.lock/aa.tsv")].len(), 3);
-        assert_eq!(rows[&sid("gat.lock/bb.tsv")].len(), 2);
     }
 
     #[test]
@@ -2165,55 +1664,6 @@ mod tests {
             .collect();
         expected.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(loaded, expected);
-    }
-
-    #[test]
-    fn load_scope_returns_correct_results_for_stored_paths_with_percent_and_underscore() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[
-                entry("data%/a.bin", 1, 1),
-                entry("data_/b.bin", 2, 2),
-                entry("data/d.bin", 4, 4),
-            ])
-            .unwrap();
-
-        assert_eq!(load_scope_paths(&store, "data%"), vec!["data%/a.bin"]);
-        assert_eq!(load_scope_paths(&store, "data_"), vec!["data_/b.bin"]);
-        assert_eq!(load_scope_paths(&store, "data"), vec!["data/d.bin"]);
-    }
-
-    #[test]
-    fn load_scope_with_percent_and_underscore_in_scope_argument() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[entry("a%b.bin", 1, 1), entry("a_b.bin", 2, 2)])
-            .unwrap();
-
-        assert!(store.load_scope("a%b").unwrap().is_empty());
-        assert!(store.load_scope("a_b").unwrap().is_empty());
-        assert_eq!(
-            load_scope_paths(&store, "a%b.bin"),
-            vec!["a%b.bin".to_string()]
-        );
-    }
-
-    #[test]
-    fn remove_prefix_is_case_sensitive() {
-        let tmp = git_repo();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-        store
-            .upsert_many(&[entry("Data/a.bin", 1, 1), entry("data/b.bin", 2, 2)])
-            .unwrap();
-        let removed = store.remove_prefix(&gp("data")).unwrap();
-        assert_eq!(removed, vec!["data/b.bin"]);
-        let loaded = store.load_all().unwrap().entries;
-        assert_eq!(loaded, vec![entry("Data/a.bin", 1, 0)]);
     }
 
     #[test]
@@ -2510,10 +1960,12 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock"),
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([0u8; 32]),
-                    proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock"),
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([0u8; 32]),
+                        proof: Some(crate::file_state::StatProof::for_test(0, 0, 0)),
+                    },
                     entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
@@ -2537,10 +1989,12 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([1u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock/aa.tsv"),
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([1u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
@@ -2556,16 +2010,18 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock/bb.tsv"),
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([2u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock/bb.tsv"),
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([2u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![e.clone()]),
                 }],
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: ShardIdentity::from_bytes([1u8; 32]),
+                    prior_identity: ShardContentIdentity::from_bytes([1u8; 32]),
                 }],
             )
             .unwrap();
@@ -2577,10 +2033,12 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock/bb.tsv"),
-                    prior_identity: Some(ShardIdentity::from_bytes([2u8; 32])),
-                    identity: ShardIdentity::from_bytes([3u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock/bb.tsv"),
+                        prior_identity: Some(ShardContentIdentity::from_bytes([2u8; 32])),
+                        identity: ShardContentIdentity::from_bytes([3u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![changed]),
                 }],
                 &[],
@@ -2602,7 +2060,7 @@ mod tests {
     }
 
     #[test]
-    fn dirty_rows_in_scope_only_returns_dirty_rows_under_the_given_scope() {
+    fn dirty_rows_only_returns_dirty_rows_under_the_given_scope() {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
@@ -2611,10 +2069,12 @@ mod tests {
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock"),
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([0u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock"),
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([0u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![
                         entry("data/a.bin", 1, 1),
                         entry("data/b.bin", 2, 2),
@@ -2626,21 +2086,26 @@ mod tests {
             )
             .unwrap();
 
+        let data = Selection::from_scope_patterns(
+            gat_core::lexical_path::GatSubpath::Path(gp("data")),
+            Vec::new(),
+            Vec::new(),
+        );
         // Unscoped: every dirty row.
         let all: Vec<String> = store
-            .dirty_rows_in_scope(None)
+            .dirty_rows(&Selection::root())
             .unwrap()
             .into_iter()
-            .map(|r| r.path.to_string())
+            .map(|row| row.path().to_string())
             .collect();
         assert_eq!(all, vec!["data/a.bin", "data/b.bin", "other.bin"]);
 
         // Scoped to `data`: only rows nested under it, not `other.bin`.
         let scoped: Vec<String> = store
-            .dirty_rows_in_scope(Some(&gp("data")))
+            .dirty_rows(&data)
             .unwrap()
             .into_iter()
-            .map(|r| r.path.to_string())
+            .map(|row| row.path().to_string())
             .collect();
         assert_eq!(scoped, vec!["data/a.bin", "data/b.bin"]);
 
@@ -2649,17 +2114,12 @@ mod tests {
         store
             .upsert_many(&[entry("data/a.bin", 1, 1), entry("data/b.bin", 2, 2)])
             .unwrap();
-        assert!(
-            store
-                .dirty_rows_in_scope(Some(&gp("data")))
-                .unwrap()
-                .is_empty()
-        );
+        assert!(store.dirty_rows(&data).unwrap().is_empty());
         let remaining: Vec<String> = store
-            .dirty_rows_in_scope(None)
+            .dirty_rows(&Selection::root())
             .unwrap()
             .into_iter()
-            .map(|r| r.path.to_string())
+            .map(|row| row.path().to_string())
             .collect();
         assert_eq!(remaining, vec!["other.bin"]);
     }
@@ -2682,7 +2142,7 @@ mod tests {
             })
             .collect();
         store.upsert_rows(&materialized).unwrap();
-        let fingerprint = store.desired_fingerprint().unwrap();
+        let fingerprint = store.desired_identity().unwrap();
         let target = Lock {
             entries: vec![
                 initial[0].clone(),
@@ -2712,9 +2172,9 @@ mod tests {
             ),
             "{failure:?}"
         );
-        assert_eq!(store.desired_fingerprint().unwrap(), fingerprint);
+        assert_eq!(store.desired_identity().unwrap(), fingerprint);
         assert_eq!(store.load_desired_as_lock().unwrap().entries, initial);
-        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
+        assert_eq!(store.load_all_raw().unwrap(), materialized);
         store
             .conn
             .execute_batch("DROP TRIGGER fail_import")
@@ -2722,19 +2182,22 @@ mod tests {
 
         store.refresh_desired_state(&repo).unwrap();
         assert_eq!(store.load_desired_as_lock().unwrap(), target);
-        assert_eq!(store.load_scope_raw("data").unwrap(), materialized);
-        let dirty = store.dirty_rows().unwrap();
+        assert_eq!(store.load_all_raw().unwrap(), materialized);
+        let dirty = store.dirty_rows(&Selection::root()).unwrap();
         assert_eq!(
             dirty
                 .iter()
-                .map(|row| row.path.as_str())
+                .map(|row| row.path().as_str())
                 .collect::<Vec<_>>(),
             ["data/0001", "data/0002", "new"]
         );
-        assert_eq!(dirty[0].materialized, Some(initial[1].oid));
-        assert_eq!(dirty[0].desired, Some(target.entries[1].oid));
-        assert_eq!(dirty[1].desired, None);
-        assert_eq!(dirty[2].materialized, None);
+        assert!(matches!(
+            &dirty[0],
+            CheckoutRow::Desired { entry, prior: Some(prior) }
+                if entry.oid == target.entries[1].oid && prior.oid == initial[1].oid
+        ));
+        assert!(matches!(dirty[1], CheckoutRow::Removed(_)));
+        assert!(matches!(dirty[2], CheckoutRow::Desired { prior: None, .. }));
         assert_eq!(
             store
                 .conn
@@ -2789,10 +2252,12 @@ mod tests {
         let stat = Some(crate::file_state::StatProof::for_test(1, 1, 0));
         let initial: Vec<ChangedShard<'_>> = (0..1_000usize)
             .map(|i| ChangedShard {
-                shard_id: nsid(u32::try_from(i).unwrap()),
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
-                proof: stat,
+                meta: ChangedShardMeta {
+                    shard_id: nsid(u32::try_from(i).unwrap()),
+                    prior_identity: None,
+                    identity: ShardContentIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
+                    proof: stat,
+                },
                 entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     (i % 256).to_le_bytes()[0],
@@ -2806,10 +2271,16 @@ mod tests {
 
         let changed: Vec<ChangedShard<'_>> = (0..500usize)
             .map(|i| ChangedShard {
-                shard_id: nsid(u32::try_from(i).unwrap()),
-                prior_identity: Some(ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32])),
-                identity: ShardIdentity::from_bytes([((i).to_le_bytes()[0]).wrapping_add(1); 32]),
-                proof: stat,
+                meta: ChangedShardMeta {
+                    shard_id: nsid(u32::try_from(i).unwrap()),
+                    prior_identity: Some(ShardContentIdentity::from_bytes(
+                        [(i).to_le_bytes()[0]; 32],
+                    )),
+                    identity: ShardContentIdentity::from_bytes(
+                        [((i).to_le_bytes()[0]).wrapping_add(1); 32],
+                    ),
+                    proof: stat,
+                },
                 entries: fixture_rows(vec![entry(
                     &format!("path-{i:04}.bin"),
                     ((i + 1) % 256).to_le_bytes()[0],
@@ -2820,14 +2291,14 @@ mod tests {
         let removed: Vec<RemovedShard> = (500..1_000usize)
             .map(|i| RemovedShard {
                 shard_id: nsid(u32::try_from(i).unwrap()),
-                prior_identity: ShardIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
+                prior_identity: ShardContentIdentity::from_bytes([(i).to_le_bytes()[0]; 32]),
             })
             .collect();
         store
             .apply_shard_refresh(RefreshScope::Incremental, changed, &[], &removed)
             .unwrap();
 
-        assert_eq!(store.all_shard_ids().unwrap().len(), 500);
+        assert_eq!(shard_ids_for_test(&store).unwrap().len(), 500);
         assert_eq!(store.load_desired_as_lock().unwrap().entries.len(), 500);
     }
 
@@ -2836,32 +2307,33 @@ mod tests {
         let tmp = git_repo();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-        let empty = store.desired_fingerprint().unwrap();
-        let empty_identity = crate::lock::CanonicalDesiredIdentity::empty();
+        let empty = store.desired_identity().unwrap();
         // Seeded from schema creation, not lazily computed on first
         // refresh: a repo with nothing ever tracked has no
         // shard change/removal to trigger a recompute, so this must
         // already agree with the empty identity element
-        // `current_desired_revision` independently computes for the same
+        // `current_desired_identity` independently computes for the same
         // (empty) state.
-        assert_eq!(empty, *empty_identity.as_bytes());
+        assert_eq!(empty, CanonicalDesiredIdentity::empty());
 
         let stat = Some(crate::file_state::StatProof::for_test(10, 1, 0));
         store
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([1u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock/aa.tsv"),
+                        prior_identity: None,
+                        identity: ShardContentIdentity::from_bytes([1u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![entry("a.bin", 1, 1)]),
                 }],
                 &[],
                 &[],
             )
             .unwrap();
-        let after_first = store.desired_fingerprint().unwrap();
+        let after_first = store.desired_identity().unwrap();
         assert_ne!(after_first, empty);
 
         // A stat-only refresh (identity unchanged) must not perturb the
@@ -2874,24 +2346,26 @@ mod tests {
                 &[],
             )
             .unwrap();
-        assert_eq!(store.desired_fingerprint().unwrap(), after_first);
+        assert_eq!(store.desired_identity().unwrap(), after_first);
 
         // Changing the shard's content identity changes the fingerprint.
         store
             .apply_shard_refresh(
                 RefreshScope::Incremental,
                 vec![ChangedShard {
-                    shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: Some(ShardIdentity::from_bytes([1u8; 32])),
-                    identity: ShardIdentity::from_bytes([2u8; 32]),
-                    proof: stat,
+                    meta: ChangedShardMeta {
+                        shard_id: sid("gat.lock/aa.tsv"),
+                        prior_identity: Some(ShardContentIdentity::from_bytes([1u8; 32])),
+                        identity: ShardContentIdentity::from_bytes([2u8; 32]),
+                        proof: stat,
+                    },
                     entries: fixture_rows(vec![entry("a.bin", 2, 1)]),
                 }],
                 &[],
                 &[],
             )
             .unwrap();
-        let after_change = store.desired_fingerprint().unwrap();
+        let after_change = store.desired_identity().unwrap();
         assert_ne!(after_change, after_first);
 
         // Removing the shard restores the fingerprint to the same
@@ -2903,11 +2377,11 @@ mod tests {
                 &[],
                 &[RemovedShard {
                     shard_id: sid("gat.lock/aa.tsv"),
-                    prior_identity: ShardIdentity::from_bytes([2u8; 32]),
+                    prior_identity: ShardContentIdentity::from_bytes([2u8; 32]),
                 }],
             )
             .unwrap();
-        assert_eq!(store.desired_fingerprint().unwrap(), empty);
+        assert_eq!(store.desired_identity().unwrap(), empty);
     }
 
     /// After a mix of new, changed, unchanged
@@ -2928,10 +2402,12 @@ mod tests {
         // Seed three shards.
         let seed: Vec<ChangedShard<'_>> = (0..3u8)
             .map(|i| ChangedShard {
-                shard_id: nsid(u32::from(i)),
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([i; 32]),
-                proof: stat,
+                meta: ChangedShardMeta {
+                    shard_id: nsid(u32::from(i)),
+                    prior_identity: None,
+                    identity: ShardContentIdentity::from_bytes([i; 32]),
+                    proof: stat,
+                },
                 entries: fixture_rows(vec![entry(&format!("path-{i}.bin"), i, u64::from(i))]),
             })
             .collect();
@@ -2944,24 +2420,28 @@ mod tests {
         // shard-3 is brand new.
         let changed_or_new: Vec<ChangedShard<'_>> = vec![
             ChangedShard {
-                shard_id: nsid(0),
-                prior_identity: Some(ShardIdentity::from_bytes([0u8; 32])),
-                identity: ShardIdentity::from_bytes([9u8; 32]),
-                proof: stat,
+                meta: ChangedShardMeta {
+                    shard_id: nsid(0),
+                    prior_identity: Some(ShardContentIdentity::from_bytes([0u8; 32])),
+                    identity: ShardContentIdentity::from_bytes([9u8; 32]),
+                    proof: stat,
+                },
                 entries: fixture_rows(vec![entry("path-0.bin", 9, 0)]),
             },
             ChangedShard {
-                shard_id: nsid(3),
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([3u8; 32]),
-                proof: stat,
+                meta: ChangedShardMeta {
+                    shard_id: nsid(3),
+                    prior_identity: None,
+                    identity: ShardContentIdentity::from_bytes([3u8; 32]),
+                    proof: stat,
+                },
                 entries: fixture_rows(vec![entry("path-3.bin", 3, 3)]),
             },
         ];
         let stat_only_updates = vec![(nsid(1), stat)];
         let removed: Vec<RemovedShard> = vec![RemovedShard {
             shard_id: nsid(2),
-            prior_identity: ShardIdentity::from_bytes([2u8; 32]),
+            prior_identity: ShardContentIdentity::from_bytes([2u8; 32]),
         }];
         store
             .apply_shard_refresh(
@@ -2972,14 +2452,14 @@ mod tests {
             )
             .unwrap();
 
-        let persisted = store.desired_fingerprint().unwrap();
+        let persisted = store.desired_identity().unwrap();
         let final_catalog = store.all_shard_identities().unwrap();
         let from_scratch = crate::lock::desired_identity_from_shards(
             final_catalog
                 .iter()
                 .map(|(id, stored)| (*id, &stored.identity)),
         );
-        assert_eq!(persisted, *from_scratch.as_bytes());
+        assert_eq!(persisted, from_scratch);
     }
 
     /// `record_published_shards` performs no SQL lookup of its own; callers
@@ -3000,10 +2480,12 @@ mod tests {
         // touches.
         let seed: Vec<ChangedShard<'_>> = (0..50u32)
             .map(|i| ChangedShard {
-                shard_id: nsid(i),
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([(i % 256).to_le_bytes()[0]; 32]),
-                proof: Some(stat),
+                meta: ChangedShardMeta {
+                    shard_id: nsid(i),
+                    prior_identity: None,
+                    identity: ShardContentIdentity::from_bytes([(i % 256).to_le_bytes()[0]; 32]),
+                    proof: Some(stat),
+                },
                 entries: fixture_rows(vec![]),
             })
             .collect();
@@ -3017,13 +2499,13 @@ mod tests {
             .desired_write(|write| write.shard_identities(&touched))
             .unwrap();
 
-        let before = super::query::test_support::snapshot();
+        let before = super::test_support::snapshot();
         store
             .desired_write(|write| {
                 write.record_published_shards(
                     &[crate::lock::flat_publish_test_support::shard_evidence(
                         nsid(0),
-                        ShardIdentity::from_bytes([200u8; 32]),
+                        ShardContentIdentity::from_bytes([200u8; 32]),
                         stat,
                     )],
                     &[nsid(1)],
@@ -3031,12 +2513,12 @@ mod tests {
                 )
             })
             .unwrap();
-        let after = super::query::test_support::snapshot();
+        let after = super::test_support::snapshot();
 
         // No statements prepared for a prior-identity lookup: the whole
         // scoped fetch happened once, above, via `shard_identities`.
         assert_eq!(
-            after.0 - before.0,
+            after.statements - before.statements,
             0,
             "record_published_shards must not query for prior identity itself"
         );
@@ -3048,7 +2530,7 @@ mod tests {
         assert!(!catalog.contains_key(&nsid(1)));
         assert_eq!(
             catalog.get(&nsid(0)).unwrap().identity,
-            ShardIdentity::from_bytes([200u8; 32])
+            ShardContentIdentity::from_bytes([200u8; 32])
         );
         assert_eq!(catalog.len(), 49);
     }
@@ -3059,85 +2541,69 @@ mod tests {
         let repo = Repo::at(tmp.path().to_path_buf());
         let store = StateStore::open(&repo).unwrap();
 
-        // Nothing recorded yet -- every field reads back empty.
-        let empty = store.gitignore_record().unwrap();
-        assert_eq!(empty.fingerprint(), None);
-        assert_eq!(empty.count(), 0);
-        assert_eq!(empty.block_identity(), None);
-        assert!(empty.proof().is_none());
+        assert_eq!(store.gitignore_record().unwrap(), None);
 
         let proof = crate::file_state::StatProof::for_test(3, 100, 0);
-        let first = *blake3::hash(b"/one\n").as_bytes();
-        let second = *blake3::hash(b"/two\n").as_bytes();
+        let digest = |lines: &str| *blake3::hash(lines.as_bytes()).as_bytes();
         store
             .record_gitignore_output(
                 [7u8; 32],
                 3,
-                crate::git::GitIgnoreUpdate::for_test(Some(proof), "/one\n"),
+                crate::git::GitIgnoreUpdate::for_test(Some(proof), Some("/one\n")),
             )
             .unwrap();
-        let record = store.gitignore_record().unwrap();
-        assert_eq!(record.fingerprint(), Some([7u8; 32]));
-        assert_eq!(record.count(), 3);
-        assert_eq!(record.block_identity(), Some(first));
-        assert!(record.proof().is_some());
+        let first = GitIgnoreRecord {
+            fingerprint: [7; 32],
+            count: 3,
+            block: Some(digest("/one\n")),
+            proof: Some(proof),
+        };
+        assert_eq!(store.gitignore_record().unwrap(), Some(first));
 
-        // A different fingerprint/count/identity fully replaces the prior
-        // record rather than merging with it.
+        // A later reconciliation replaces the record rather than merging.
         store
             .record_gitignore_output(
                 [8u8; 32],
                 5,
-                crate::git::GitIgnoreUpdate::for_test(None, "/two\n"),
+                crate::git::GitIgnoreUpdate::for_test(None, Some("/two\n")),
             )
             .unwrap();
-        let record = store.gitignore_record().unwrap();
-        assert_eq!(record.fingerprint(), Some([8u8; 32]));
-        assert_eq!(record.count(), 5);
-        assert_eq!(record.block_identity(), Some(second));
-        assert!(record.proof().is_none());
+        let second = GitIgnoreRecord {
+            fingerprint: [8; 32],
+            count: 5,
+            block: Some(digest("/two\n")),
+            proof: None,
+        };
+        assert_eq!(store.gitignore_record().unwrap(), Some(second.clone()));
 
-        // Refreshing a verification only touches the proof column, leaving
-        // fingerprint/count/block_identity untouched -- the "confirmed
-        // unchanged" step of proving the block current.
+        // Confirming the block refreshes only the proof.
         store.refresh_gitignore_proof(proof).unwrap();
-        let record = store.gitignore_record().unwrap();
-        assert_eq!(record.fingerprint(), Some([8u8; 32]));
-        assert_eq!(record.count(), 5);
-        assert_eq!(record.block_identity(), Some(second));
-        assert!(record.proof().is_some());
+        assert_eq!(
+            store.gitignore_record().unwrap(),
+            Some(GitIgnoreRecord {
+                proof: Some(proof),
+                ..second
+            })
+        );
+
+        store
+            .record_gitignore_output(
+                [9u8; 32],
+                0,
+                crate::git::GitIgnoreUpdate::for_test(Some(proof), None),
+            )
+            .unwrap();
+        assert_eq!(
+            store.gitignore_record().unwrap(),
+            Some(GitIgnoreRecord {
+                fingerprint: [9; 32],
+                count: 0,
+                block: None,
+                proof: Some(proof),
+            })
+        );
     }
 
-    /// Stress test for the pinned desired snapshot's effect on WAL lifetime.
-    ///
-    /// One `StateStore` pins a desired-state snapshot (as a
-    /// long-running fetch/pull operation does before its remote-I/O phase)
-    /// and holds that pinned read transaction open for the duration of a
-    /// simulated "slow multi-window transfer". Meanwhile a second,
-    /// independent connection to the same database performs many desired
-    /// row commits (simulating concurrent `gat add`/`gat mv` activity from
-    /// another process). We then measure:
-    ///
-    /// 1. Whether `wal_checkpoint(TRUNCATE)` from the writer connection is
-    ///    blocked while the reader's snapshot is pinned (it must be, since
-    ///    `SQLite` cannot truncate WAL frames a live reader still needs).
-    /// 2. How large the WAL file grows while blocked, proportional to the
-    ///    concurrent writer activity -- not to the reader's own work.
-    /// 3. That once the pinned reader is dropped (rolling back its
-    ///    read-only transaction), a subsequent checkpoint from the writer
-    ///    can truncate the WAL back down.
-    ///
-    /// A pinned reader spanning a slow network operation can hold back WAL
-    /// truncation for
-    /// as long as remote I/O takes, and WAL growth during that window is
-    /// proportional to unrelated concurrent desired-state writes rather
-    /// than bounded by the pinned operation itself. The measured behavior
-    /// here (checkpoint blocked while pinned, unblocked after drop) is the
-    /// reason the engine's desired-state operation provides an explicit
-    /// consuming boundary
-    /// that releases the pin before a composite operation enters mutating
-    /// reconciliation. Read-only operations may retain the pin while
-    /// streaming remote I/O and release it when the operation ends.
     #[test]
     fn pinned_desired_snapshot_blocks_wal_checkpoint_until_dropped() {
         let tmp = git_repo();

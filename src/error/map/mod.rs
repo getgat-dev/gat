@@ -3,15 +3,13 @@
 //! subsystem's `impl From<SubsystemError> for Failure`.
 //!
 //! This is the *only* place (besides `crate::error` itself) permitted to
-//! construct a `Diagnostic`/`Failure` -- `Diagnostic::new`,
-//! `Failure::expected`, `Failure::with_source`, and `Failure::internal`
-//! are all `pub(in crate::error)`, so lower layers cannot construct
+//! construct a `Diagnostic`/`Failure` -- `Diagnostic::new` and
+//! `Failure::new` are `pub(in crate::error)`, so lower layers cannot construct
 //! application diagnostics; that boundary is a compiler error, not just a
 //! lint finding.
 
 #[cfg(test)]
 mod adversarial_injection_tests;
-mod app;
 mod commands;
 mod config;
 mod desired_revision;
@@ -21,7 +19,6 @@ mod interpolate;
 mod lexical_path;
 mod lock;
 mod mount;
-mod oid;
 mod output;
 mod path_policy;
 pub mod problem;
@@ -43,6 +40,15 @@ use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
 
 /// The summary for a local object cache that could not be accessed.
 const CACHE_UNAVAILABLE_SUMMARY: &str = "Could not access the local object cache";
+
+/// The cache is shared, so its user can be working in another repository.
+fn cache_in_use_diagnostic() -> Diagnostic {
+    Diagnostic::new(
+        ErrorCode::CacheUnavailable,
+        "Another Gat process is using the local object cache",
+    )
+    .with_hint("Wait for it to finish, then retry the command.")
+}
 
 // Classify the typed OS category only; raw messages and source chains are private.
 fn io_code(source: &std::io::Error) -> ErrorCode {
@@ -128,7 +134,6 @@ const fn lock_code(kind: LockFailureKind) -> ErrorCode {
         LockFailureKind::Unavailable => ErrorCode::StateUnavailable,
         LockFailureKind::RepairRequired => ErrorCode::RepairRequired,
         LockFailureKind::RepositoryLocked => ErrorCode::RepositoryLocked,
-        LockFailureKind::InvalidArgument => ErrorCode::InvalidArgumentValue,
     }
 }
 
@@ -156,25 +161,5 @@ fn assert_sentinel_hidden(failure: &super::Failure, sentinel: &str) {
     assert!(
         !rendered.contains(sentinel),
         "`{sentinel}` leaked into rendered output: {rendered}"
-    );
-}
-
-/// Asserts that `sentinel`, planted only in a mapped error's technical
-/// source, stays hidden (see [`assert_sentinel_hidden`]) while the retained
-/// technical source chain still carries it.
-#[cfg(test)]
-#[track_caller]
-fn assert_sentinel_hidden_but_retained(failure: &super::Failure, sentinel: &str) {
-    assert_sentinel_hidden(failure, sentinel);
-    let technical = failure
-        .technical_source()
-        .expect("the mapped failure retains its technical source");
-    assert!(
-        std::iter::successors(
-            Some(technical as &(dyn std::error::Error + 'static)),
-            |error| error.source()
-        )
-        .any(|error| error.to_string().contains(sentinel)),
-        "`{sentinel}` is missing from the retained technical source chain"
     );
 }

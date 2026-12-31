@@ -16,14 +16,14 @@ use gat_core::progress::{
     with_progress,
 };
 use gat_io::{AtomicError, RepoLock};
-use gat_io::{DesiredStateOpenError, PinnedDesired, StateStore, StateStoreError};
+use gat_io::{DesiredStateOpenError, PinnedDesired, StateStoreError};
 
 use crate::mount::MountWorkflowError;
+use crate::operation_config::OperationConfig;
 use crate::repository_access::{
     AtomicFailureKind, RepositoryAccessFailureKind, classify_atomic as classify_repository_atomic,
     classify_io,
 };
-use crate::snapshot::Snapshot;
 use crate::workspace::sync::{PreviewState, SyncError, SyncOptions, SyncOutcome};
 
 use crate::repository_access::classify_state;
@@ -71,6 +71,7 @@ pub enum RepoSnapshotErrorKind {
     RepositoryLocked,
     RepositoryLock(FilesystemFailureKind),
     MountRecovery(MountRecoveryFailureKind),
+    MountPending,
     Configuration(
         Option<gat_core::config::ConfigScope>,
         crate::ConfigAccessFailureKind,
@@ -81,9 +82,7 @@ pub enum RepoSnapshotErrorKind {
     Filesystem(FilesystemFailureKind),
     Cache,
     InvalidPath,
-    InvalidArgument,
     Conflict,
-    Internal,
 }
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -125,6 +124,9 @@ impl std::fmt::Display for RepoSnapshotError {
                 "acquire repository state"
             }
             RepoSnapshotErrorKind::MountRecovery(_) => "recover an interrupted mount mutation",
+            RepoSnapshotErrorKind::MountPending => {
+                "read a repository with an unfinished mount change"
+            }
             RepoSnapshotErrorKind::Configuration(_, _) => "load repository configuration",
             RepoSnapshotErrorKind::State(_) => "open repository state",
             RepoSnapshotErrorKind::Lock(_) => "read gat.lock",
@@ -132,9 +134,7 @@ impl std::fmt::Display for RepoSnapshotError {
             RepoSnapshotErrorKind::Filesystem(_) => "access repository files",
             RepoSnapshotErrorKind::Cache => "access the local object cache",
             RepoSnapshotErrorKind::InvalidPath => "validate a repository path",
-            RepoSnapshotErrorKind::InvalidArgument => "validate repository selection",
             RepoSnapshotErrorKind::Conflict => "capture a stable desired state",
-            RepoSnapshotErrorKind::Internal => "acquire repository state",
         };
         write!(formatter, "could not {stage}")
     }
@@ -168,6 +168,7 @@ fn classify_repository(source: &RepositoryError) -> RepoSnapshotErrorKind {
         RepositoryError::PendingMountRecovery(source) => {
             RepoSnapshotErrorKind::MountRecovery(source.recovery_failure_kind())
         }
+        RepositoryError::PendingMount => RepoSnapshotErrorKind::MountPending,
         RepositoryError::CurrentDirectory(source) => {
             RepoSnapshotErrorKind::Filesystem(classify_io(source))
         }
@@ -234,9 +235,9 @@ fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
     };
 
     match source.kind() {
-        SyncErrorKind::Filesystem(kind)
-        | SyncErrorKind::WorktreeMutation { kind, .. }
-        | SyncErrorKind::Prune(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
+        SyncErrorKind::Filesystem(kind) | SyncErrorKind::WorktreeMutation { kind, .. } => {
+            RepoSnapshotErrorKind::Filesystem(*kind)
+        }
         SyncErrorKind::Lock(kind) => RepoSnapshotErrorKind::Lock(*kind),
         SyncErrorKind::State(kind) => RepoSnapshotErrorKind::State(*kind),
         SyncErrorKind::Cache(kind) => match kind {
@@ -249,7 +250,6 @@ fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
             _ => RepoSnapshotErrorKind::Cache,
         },
         SyncErrorKind::WorktreePath { kind, .. } => match kind {
-            WorktreePathFailureKind::Internal => RepoSnapshotErrorKind::Internal,
             WorktreePathFailureKind::Filesystem(kind) => RepoSnapshotErrorKind::Filesystem(*kind),
             _ => RepoSnapshotErrorKind::InvalidPath,
         },
@@ -279,27 +279,18 @@ fn classify_sync(source: &SyncError) -> RepoSnapshotErrorKind {
             MutationAuthorityFailureKind::Configuration(scope, kind) => {
                 RepoSnapshotErrorKind::Configuration(*scope, kind.clone())
             }
-            MutationAuthorityFailureKind::InvalidArgument => RepoSnapshotErrorKind::InvalidArgument,
             MutationAuthorityFailureKind::Conflict => RepoSnapshotErrorKind::Conflict,
         },
     }
 }
 
-fn classify_desired_revision(
-    source: &crate::repository_state::DesiredRevisionError,
+const fn classify_desired_revision(
+    source: &crate::desired_revision::DesiredRevisionError,
 ) -> RepoSnapshotErrorKind {
-    use crate::repository::RepoError;
-    use crate::repository_state::DesiredRevisionError;
+    use crate::desired_revision::DesiredRevisionError;
 
     match source {
-        DesiredRevisionError::Access(source)
-        | DesiredRevisionError::Repository(RepoError::Access(source)) => {
-            classify_repository_access(source.kind())
-        }
-        DesiredRevisionError::Repository(RepoError::Config(source)) => classify_repository(source),
-        DesiredRevisionError::Repository(RepoError::RemoteConfig(_)) => {
-            RepoSnapshotErrorKind::Configuration(None, crate::ConfigAccessFailureKind::Invalid)
-        }
+        DesiredRevisionError::Access(source) => classify_repository_access(source.kind()),
         DesiredRevisionError::Stale(_) => RepoSnapshotErrorKind::Conflict,
     }
 }
@@ -323,15 +314,14 @@ impl From<StateStoreError> for RepoSnapshotError {
     }
 }
 
-impl From<crate::snapshot::SnapshotError> for RepoSnapshotError {
-    fn from(source: crate::snapshot::SnapshotError) -> Self {
-        use crate::snapshot::SnapshotError;
+impl From<crate::operation_config::OperationConfigError> for RepoSnapshotError {
+    fn from(source: crate::operation_config::OperationConfigError) -> Self {
+        use crate::operation_config::OperationConfigError;
         let kind = match &source {
-            SnapshotError::RemoteCatalog(crate::RemoteCatalogError::UnknownDefault { name })
-            | SnapshotError::PathPolicy(crate::PathPolicyError::UnknownDefault { name }) => {
-                SnapshotFailureKind::UnknownDefaultRemote(name.as_str().into())
-            }
-            SnapshotError::PathPolicy(crate::PathPolicyError::UnknownRouteRemote {
+            OperationConfigError::RemoteCatalog(crate::RemoteCatalogError::UnknownDefault {
+                name,
+            }) => SnapshotFailureKind::UnknownDefaultRemote(name.as_str().into()),
+            OperationConfigError::PathPolicy(crate::PathPolicyError::UnknownRouteRemote {
                 route_name,
                 remote,
                 ..
@@ -339,15 +329,15 @@ impl From<crate::snapshot::SnapshotError> for RepoSnapshotError {
                 route: route_name.as_str().into(),
                 remote: remote.as_str().into(),
             },
-            SnapshotError::RemoteCatalog(_) => SnapshotFailureKind::RemoteConfiguration,
-            SnapshotError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
+            OperationConfigError::RemoteCatalog(_) => SnapshotFailureKind::RemoteConfiguration,
+            OperationConfigError::PathPolicy(_) => SnapshotFailureKind::PathPolicy,
         };
         Self::new(RepoSnapshotErrorKind::Snapshot(kind), source)
     }
 }
 
-impl From<crate::repository_state::DesiredRevisionError> for RepoSnapshotError {
-    fn from(source: crate::repository_state::DesiredRevisionError) -> Self {
+impl From<crate::desired_revision::DesiredRevisionError> for RepoSnapshotError {
+    fn from(source: crate::desired_revision::DesiredRevisionError) -> Self {
         let kind = classify_desired_revision(&source);
         Self::new(kind, source)
     }
@@ -376,14 +366,37 @@ impl From<SyncError> for RepoSnapshotError {
 
 type Result<T> = std::result::Result<T, RepoSnapshotError>;
 
+/// Report the potentially blocking acquisition separately from recovery,
+/// which may open its own progress tasks once authority is held.
+pub(crate) fn waiting_for_repository<L>(
+    progress: &dyn ProgressReporter,
+    acquire: impl FnOnce() -> std::result::Result<L, AtomicError>,
+) -> std::result::Result<L, AtomicError> {
+    with_progress(
+        progress,
+        ProgressSpec::indeterminate(ProgressOperation::WaitingForRepository),
+        |_| acquire(),
+    )
+}
+
+/// Acquire the repository lock with no mount mutation left to complete.
 pub(crate) fn lock_after_recovery(
     repo: &Repo,
     progress: &dyn ProgressReporter,
 ) -> Result<RepoLock> {
-    let guard = repo.acquire_configuration_lock_with_progress(progress)?;
-    repo.mounts().recover_pending_locked(&guard, progress)?;
-    repo.check_cancelled()?;
-    Ok(guard)
+    loop {
+        let guard = waiting_for_repository(progress, || repo.acquire_repository_lock())?;
+        if !repo.mounts().is_pending() {
+            repo.check_cancelled()?;
+            return Ok(guard);
+        }
+        // Recovery publishes configuration, whose lock comes first in the
+        // lock order. The mount may be complete once both are held.
+        drop(guard);
+        let lock = waiting_for_repository(progress, || repo.acquire_configuration_lock())?;
+        crate::mount::recover_pending_locked(repo, lock, progress)?;
+        repo.check_cancelled()?;
+    }
 }
 
 fn lock_and_load_config(
@@ -395,41 +408,14 @@ fn lock_and_load_config(
     Ok((guard, config))
 }
 
-/// The repository synchronization barrier a command crosses to obtain its
-/// one coherent generation of effective config *and* desired state:
-/// recovery, effective-config capture, and the desired-state mirror's
-/// refresh against the current on-disk
-/// `gat.lock` all happen inside a single [`gat_io::RepoLock`]
-/// acquisition, so a mount mutation can never advance the repository
-/// generation in the gap between "recovery observed nothing pending" and
-/// "this command's config/desired-state snapshot is captured" -- the exact
-/// TOCTOU window this barrier closes. Every step here is already cheap when
-/// uncontended (recovery is a single `stat`, refresh is a fast up-to-date
-/// check when nothing changed): this does not hold the lock around any
-/// remote/network work, only around these three local, bounded steps.
+/// The barrier a command crosses to obtain one coherent generation of
+/// effective configuration *and* desired state. Mount recovery, the
+/// configuration read and the refresh of the desired mirror share a single
+/// [`gat_io::RepoLock`] acquisition. Done separately, a mount command could
+/// complete between them and pair old configuration with new desired rows.
 ///
-/// A caller that needs config+rows from one generation (a route/ownership
-/// planner like `push`/`fetch`, or
-/// [`crate::desired_operation::DesiredOperation::acquire`])
-/// should call this instead of separately recovering a pending mount and
-/// then loading config and refreshing desired state:
-/// those two steps, called separately, are exactly the gap a concurrent
-/// mount mutation could complete inside of, combining an old config
-/// generation with new desired-state rows (or vice versa). Reentrant: a
-/// caller that already holds the repo lock (e.g. `mount()` itself) can call
-/// this without blocking on itself.
-pub(crate) fn recover_and_open_coherent_snapshot(
-    repo: &Repo,
-    progress: &dyn ProgressReporter,
-) -> Result<(Snapshot, StateStore)> {
-    let (config, pinned) = recover_and_pin_state(repo, progress)?;
-    let desired_revision =
-        crate::repository_state::DesiredRevision::from_identity(pinned.refresh().identity());
-    let snapshot = repo.snapshot(config, desired_revision)?;
-    Ok((snapshot, pinned.into_store()))
-}
-
-/// Capture local configuration and desired state without resolving remote services.
+/// All three steps are local and cheap when nothing changed. The lock is
+/// never held around network work.
 pub(crate) fn recover_and_pin_state(
     repo: &Repo,
     progress: &dyn ProgressReporter,
@@ -448,10 +434,10 @@ pub(crate) fn recover_and_pin_state(
 }
 
 impl Repo {
-    /// Capture the configuration, validated lock, and optional materialized
-    /// ledger together. Release repository coordination before resolving
-    /// selection or inspecting the cache and working files. The caller's
-    /// selection scope travels back with the preview.
+    /// Preview a sync without taking a lock or writing anything. The
+    /// configuration, validated lock and optional materialized ledger are
+    /// observed together. The caller's selection scope travels back with the
+    /// preview.
     pub fn preview_sync<T, E>(
         &self,
         progress: &dyn ProgressReporter,
@@ -460,13 +446,13 @@ impl Repo {
     where
         E: From<RepoSnapshotError> + From<RepositoryError> + From<SyncError>,
     {
-        let (guard, config) = lock_and_load_config(self, progress)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
-        let state = PreviewState::open(self, Some(&loading.handle()))?;
-        drop(guard);
+        let (config, state) = crate::observation::observe(self, |_| {
+            PreviewState::open(self, Some(&loading.handle())).map_err(RepoSnapshotError::from)
+        })?;
         loading.finish();
 
-        Snapshot::compile_policy(&config).map_err(RepoSnapshotError::from)?;
+        OperationConfig::compile_policy(&config).map_err(RepoSnapshotError::from)?;
         let (options, scope) = resolve(&config)?;
         let task = progress.begin(ProgressSpec::items(
             ProgressOperation::Synchronizing,
@@ -475,11 +461,10 @@ impl Repo {
         ));
         self.check_cancelled()?;
         let cache_root = self.resolved_cache_root_from(&config);
-        let mut session = crate::session::Session::new(self, &config);
         let outcome = state.plan(
             &config,
             &cache_root,
-            &mut session,
+            &crate::limits::ExecutionLimits::from_network(config.network.resolve()),
             &options,
             Some(&task.handle()),
         )?;
@@ -502,7 +487,7 @@ impl Repo {
         progress: &dyn ProgressReporter,
         run: impl FnOnce(
             &gat_core::config::Config,
-            crate::DesiredState<'_, '_>,
+            crate::AddPreparation<'_, '_>,
         ) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
     where
@@ -515,19 +500,21 @@ impl Repo {
             .map_err(RepoSnapshotError::from)?;
         let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
         loading.set_activity(ProgressActivity::RefreshingDesiredState);
-        let desired = crate::DesiredState::open(self, &config, force)?;
+        let desired = crate::AddPreparation::open(self, &config, force)?;
         drop(guard);
         loading.finish();
         run(&config.effective, desired)
     }
 
     /// Capture config and mutation state coherently, retaining repository
-    /// authority through selection, worktree changes, and publication.
+    /// authority through selection, worktree changes, and publication. Every
+    /// change needs the callback to [`confirm`](crate::PinnedConfig::confirm)
+    /// the configuration first.
     pub fn with_desired_mutation<T, E>(
         &self,
         progress: &dyn ProgressReporter,
         run: impl FnOnce(
-            &gat_core::config::Config,
+            &crate::PinnedConfig,
             crate::DesiredMutation<'_, '_>,
         ) -> std::result::Result<T, E>,
     ) -> std::result::Result<T, E>
@@ -536,17 +523,21 @@ impl Repo {
     {
         // The nested mutation guard is reentrant; this outer guard owns the
         // OS lock and must remain alive until the callback returns.
-        let (_guard, config) = lock_and_load_config(self, progress)?;
+        let _guard = lock_after_recovery(self, progress)?;
+        let config = self
+            .load_config_layers()
+            .and_then(crate::ConfigLayers::into_pinned)
+            .map_err(RepoSnapshotError::from)?;
         let desired = with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-            |_| self.desired_mutation(&config),
+            |_| crate::DesiredMutation::acquire(self, config.config()),
         )?;
         run(&config, desired)
     }
 }
 
-/// Build a revision-bearing test operation without refreshing the desired mirror.
+/// Build a test operation without refreshing the desired mirror.
 #[cfg(any(test, feature = "test-support"))]
 pub fn acquire_operation_without_desired_state<'repo>(
     repo: &'repo Repo,
@@ -557,11 +548,13 @@ pub fn acquire_operation_without_desired_state<'repo>(
     // task; recovery has already finished any task it opened.
     let loading = progress.begin(ProgressSpec::indeterminate(ProgressOperation::LoadingState));
     loading.set_activity(ProgressActivity::RefreshingDesiredState);
-    let desired_revision = repo.current_desired_revision()?;
+    let desired = repo.current_desired_identity()?;
     loading.finish();
-    let snapshot = repo.snapshot(config, desired_revision)?;
-    let session = crate::session::Session::new(repo, snapshot.config());
-    Ok(crate::operation::Operation::new(repo, snapshot, session))
+    let config = OperationConfig::compile(repo, config)?;
+    let session = crate::session::Session::new(repo, config.config());
+    Ok(crate::operation::Operation::new(
+        repo, config, desired, session,
+    ))
 }
 
 #[cfg(test)]
@@ -587,53 +580,47 @@ mod tests {
         (tmp, repo)
     }
 
-    /// The `DesiredRevision` stored
-    /// in the returned `Snapshot` must exactly equal the
-    /// `CanonicalDesiredIdentity` the paired desired-state refresh
-    /// actually persisted -- with no second, independent filesystem
-    /// identity observation involved in producing either half of the pair.
     #[test]
-    fn coherent_snapshot_desired_revision_matches_the_refresh_that_produced_it() {
-        let (tmp, repo) = tracked_repo();
-
-        let (snapshot, desired) =
-            recover_and_open_coherent_snapshot(&repo, &gat_core::progress::NoopProgress).unwrap();
-
-        let persisted = desired.desired_fingerprint().unwrap();
-        let persisted = gat_core::lock::CanonicalDesiredIdentity::from_bytes(persisted);
-
+    fn pinned_refresh_keeps_the_comparison_on_one_desired_generation() {
+        let (_tmp, repo) = tracked_repo();
+        let (_, pinned) = recover_and_pin_state(&repo, &gat_core::progress::NoopProgress).unwrap();
         assert_eq!(
-            snapshot.desired_revision().identity(),
-            persisted,
-            "Snapshot's DesiredRevision must be exactly the identity the paired \
-             desired-state refresh persisted -- not a second, independently \
-             observed value"
+            pinned.refresh().shard_levels(),
+            gat_core::lock::LockShardLevels::FLAT
         );
-        drop(tmp);
+
+        let mut writer = gat_io::StateStore::open(repo.layout()).unwrap();
+        writer
+            .upsert_desired_for_test(
+                &[gat_core::lock::Entry {
+                    path: GatPath::parse_canonical("later.bin").unwrap(),
+                    oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
+                }],
+                gat_core::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+
+        let lock = pinned.store().load_desired_as_lock().unwrap();
+        assert_eq!(lock.entries.len(), 1);
+        assert_eq!(lock.entries[0].path, "a.bin");
     }
 
-    /// A warm `recover_and_open_coherent_snapshot` call performs no full
-    /// canonical desired-state observation; its `DesiredRevision` comes from
-    /// the refresh it already runs.
+    /// The operation must compare against exactly the generation whose rows it
+    /// reads, not a second observation that could already differ.
     #[test]
-    fn warm_coherent_snapshot_performs_no_full_canonical_observation() {
-        let (tmp, repo) = tracked_repo();
-
-        // Warm up first (both the mirror and any incidental counter
-        // activity from setup) so only the call under test is measured.
-        recover_and_open_coherent_snapshot(&repo, &gat_core::progress::NoopProgress).unwrap();
-
+    fn an_operation_captures_the_generation_of_its_own_refresh() {
+        let (_tmp, repo) = tracked_repo();
         crate::test_support::reset_canonical_observations();
-        recover_and_open_coherent_snapshot(&repo, &gat_core::progress::NoopProgress).unwrap();
 
+        let operation =
+            crate::DesiredOperation::acquire(&repo, &gat_core::progress::NoopProgress).unwrap();
+
+        assert_eq!(crate::test_support::canonical_observations(), 0);
+        let store = gat_io::StateStore::open(repo.layout()).unwrap();
         assert_eq!(
-            crate::test_support::canonical_observations(),
-            0,
-            "recover_and_open_coherent_snapshot must never call the full canonical \
-             current_desired_revision() observation -- it should build its \
-             DesiredRevision directly from the pinned refresh"
+            operation.operation().desired_identity(),
+            store.desired_identity().unwrap()
         );
-        drop(tmp);
     }
 
     #[derive(Debug, thiserror::Error)]
@@ -707,11 +694,13 @@ mod tests {
 
     #[test]
     fn invalid_snapshot_configuration_retains_the_typed_snapshot_error() {
-        let err = RepoSnapshotError::from(crate::snapshot::SnapshotError::RemoteCatalog(
-            crate::remote_catalog::RemoteCatalogError::UnknownDefault {
-                name: "missing".to_string(),
-            },
-        ));
+        let err = RepoSnapshotError::from(
+            crate::operation_config::OperationConfigError::RemoteCatalog(
+                crate::remote_catalog::RemoteCatalogError::UnknownDefault {
+                    name: "missing".to_string(),
+                },
+            ),
+        );
 
         assert_eq!(
             *err.kind(),
@@ -721,7 +710,9 @@ mod tests {
         );
         assert!(
             err.source()
-                .and_then(|source| source.downcast_ref::<crate::snapshot::SnapshotError>())
+                .and_then(
+                    |source| source.downcast_ref::<crate::operation_config::OperationConfigError>()
+                )
                 .is_some()
         );
     }

@@ -3,14 +3,16 @@ mod common;
 #[cfg(unix)]
 use common::commit_all;
 use common::{RecordingProgress, add_paths, git, repository};
-use gat_command::{
-    LsFilesError, LsFilesRequest, StatusError, StatusOutcome, StatusRequest, status, visit_ls_files,
-};
+use gat_command::{LsFilesError, StatusError, StatusOutcome, status, visit_ls_files};
 use gat_core::lexical_path::{GatPath, GatSubpath};
-use gat_core::progress::{NoopProgress, ProgressOperation, ProgressUnit};
+use gat_core::progress::{
+    ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
+    ProgressSpec, ProgressTask, ProgressUnit,
+};
 use gat_core::selection::Selection;
 use gat_engine::Repository;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn scoped_selection(path: &Path) -> Selection {
     Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
@@ -21,13 +23,7 @@ fn run_status(
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<StatusOutcome, StatusError> {
-    status(
-        repo,
-        StatusRequest {
-            selection: Some(selection),
-        },
-        progress,
-    )
+    status(repo, Some(&selection), progress)
 }
 
 fn run_ls_files(
@@ -36,15 +32,59 @@ fn run_ls_files(
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<Vec<GatPath>, LsFilesError> {
     let mut paths = Vec::new();
-    visit_ls_files(
-        repo,
-        LsFilesRequest {
-            selection: Some(selection),
-        },
-        progress,
-        |entry| paths.push(entry.into_owned().path),
-    )?;
+    visit_ls_files(repo, Some(&selection), progress, |entry| {
+        paths.push(entry.into_owned().path);
+    })?;
     Ok(paths)
+}
+
+/// Cancels the invocation as soon as a task reports finished work.
+struct CancelOnProgress(gat_engine::TransferCancellation);
+
+impl ActivityBackend for CancelOnProgress {
+    fn inc(&self, _delta: u64) {
+        self.0.cancel();
+    }
+
+    fn set_activity(&self, _activity: &ProgressActivity) {}
+
+    fn finish(&self) {}
+}
+
+impl ProgressReporter for CancelOnProgress {
+    fn begin(&self, _spec: ProgressSpec) -> ProgressTask {
+        ProgressTask::from_backend(Arc::new(Self(self.0.clone())))
+    }
+}
+
+#[test]
+fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
+    let (temp, repo) = repository();
+    let paths = ["a.bin", "b.bin", "c.bin"].map(PathBuf::from);
+    for path in &paths {
+        std::fs::write(temp.path().join(path), b"payload").unwrap();
+    }
+    add_paths(&repo, &paths);
+    let cancellable = || {
+        let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
+        let progress = CancelOnProgress(invocation.cancellation());
+        (invocation.repository_at(temp.path().to_owned()), progress)
+    };
+
+    let (repo, progress) = cancellable();
+    let mut listed = 0;
+    let error = visit_ls_files(&repo, None, &progress, |_| listed += 1).unwrap_err();
+    assert!(matches!(
+        error,
+        LsFilesError::Repository(gat_engine::RepositoryError::Cancelled)
+    ));
+    assert_eq!(listed, 1);
+
+    let (repo, progress) = cancellable();
+    assert!(matches!(
+        status(&repo, None, &progress).unwrap_err(),
+        StatusError::Repository(gat_engine::RepositoryError::Cancelled)
+    ));
 }
 
 #[cfg(unix)]
@@ -151,14 +191,13 @@ fn status_reports_sequential_acquisition_comparison_and_cache_progress() {
     assert_eq!(
         progress.operations(),
         vec![
-            ProgressOperation::WaitingForRepository,
             ProgressOperation::LoadingState,
             ProgressOperation::ComparingState,
             ProgressOperation::InspectingCache,
         ]
     );
     for operation in [
-        ProgressOperation::WaitingForRepository,
+        ProgressOperation::LoadingState,
         ProgressOperation::ComparingState,
     ] {
         let task = progress.only(operation);

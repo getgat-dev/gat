@@ -86,13 +86,13 @@ impl WorktreeSource {
             let full = resolve_worktree_path(&self.root, path).ok()?;
             let parent = full.parent()?;
             if occupied.as_deref() == Some(parent) {
-                return (entry_kind(&full).ok()? == EntryKind::Missing)
+                return (entry_kind(&full, path).ok()? == EntryKind::Missing)
                     .then_some(DesiredWalk::Next);
             }
-            let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
+            let ancestry = check_ancestors(&self.root, path, Access::Read).ok()?;
             let directory = match &ancestry {
                 Ancestry::Missing(parent) => parent.as_path(),
-                Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
+                Ancestry::Directories if entry_kind(&full, path).ok()? == EntryKind::Missing => {
                     if parent == self.root.as_ref()
                         || std::fs::read_dir(parent).ok()?.next().is_some()
                     {
@@ -1590,13 +1590,12 @@ mod tests {
                     }])
                     .unwrap();
             }
-            store
-                .publish_desired_complete::<crate::DesiredPublicationError>(
-                    &repo,
-                    &Lock { entries },
-                    crate::lock::LockShardLevels::FLAT,
-                )
-                .unwrap();
+            StateStore::publish_repository_for_test(
+                &repo,
+                &Lock { entries },
+                crate::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
             assert!(store.has_dirty().unwrap());
             // A transfer for a alone still makes the same object available
             // to a subsequent checkout of z outside this selection.
@@ -1659,7 +1658,7 @@ mod tests {
                 |_| true,
             );
             let before = status_probes();
-            let visited = crate::state::test_support::snapshot().3;
+            let visited = crate::state::test_support::snapshot().candidate_rows;
             let mut replies = Vec::new();
             sources.recover_selected(
                 &root.writer(),
@@ -1671,7 +1670,7 @@ mod tests {
             );
             assert_eq!(replies, [(17, !winner.is_empty())]);
             assert_eq!(status_probes() - before, probes);
-            let scanned = crate::state::test_support::snapshot().3 - visited;
+            let scanned = crate::state::test_support::snapshot().candidate_rows - visited;
             // The alternate query excludes the representative in SQL.
             assert_eq!(scanned, if winner == "b" { 0 } else { entries.len() - 1 });
         }

@@ -4,7 +4,7 @@ fn supported() -> Vec<Kernel> {
     [
         Some(Backend::Scalar),
         #[cfg(target_arch = "x86_64")]
-        std::is_x86_feature_detected!("sse2").then_some(Backend::Sse2),
+        Some(Backend::Sse2),
         #[cfg(target_arch = "x86_64")]
         std::is_x86_feature_detected!("avx2").then_some(Backend::Avx2),
         #[cfg(target_arch = "aarch64")]
@@ -152,7 +152,7 @@ fn every_alignment_tail_and_special_position_respects_first_lf() {
 fn simd_certifies_path_structure_across_blocks() {
     let mut kernels = supported();
     kernels.retain(|kernel| !matches!(kernel.0, Backend::Scalar));
-    // AArch64 can also run on targets without NEON.
+    // NEON is detected at run time, so an AArch64 list may be empty.
     #[cfg(target_arch = "x86_64")]
     assert!(!kernels.is_empty());
     for len in 0..=32 {
@@ -188,7 +188,7 @@ fn simd_certifies_path_structure_across_blocks() {
 #[test]
 fn component_checks_span_blocks_and_preserve_decoded_paths() {
     use crate::lexical_path::GatPathRef;
-    use crate::lock::{LockDomainError, LockError, VERSION};
+    use crate::lock::{LockDomainError, VERSION};
 
     let kernels = supported();
     let hash = "0".repeat(64);
@@ -229,10 +229,9 @@ fn component_checks_span_blocks_and_preserve_decoded_paths() {
                         assert!(
                             matches!(
                                 result,
-                                Err(LockError::Domain(
-                                    LockDomainError::NonCanonicalPath { line: 2, path }
-                                    | LockDomainError::InvalidRowPath { line: 2, path, .. }
-                                )) if path == decoded
+                                Err(LockDomainError::NonCanonicalPath { line: 2, path }
+                                    | LockDomainError::InvalidRowPath { line: 2, path, .. })
+                                    if path == decoded
                             ),
                             "{field:?}"
                         );
@@ -245,7 +244,7 @@ fn component_checks_span_blocks_and_preserve_decoded_paths() {
 
 #[test]
 fn raw_controls_still_require_a_terminator_before_path_validation() {
-    use crate::lock::{LockDomainError, LockError, MalformedRowReason, VERSION};
+    use crate::lock::{LockDomainError, MalformedRowReason, VERSION};
 
     let kernels = supported();
     for field in [
@@ -259,17 +258,17 @@ fn raw_controls_still_require_a_terminator_before_path_validation() {
         for kernel in &kernels {
             assert!(matches!(
                 kernel.decode(Cow::Borrowed(&text)),
-                Err(LockError::Domain(LockDomainError::MalformedRow {
+                Err(LockDomainError::MalformedRow {
                     line: 2,
                     reason: MalformedRowReason::MissingLineFeed,
-                }))
+                })
             ));
         }
         text.push_str("\r\n");
         for kernel in &kernels {
             assert!(matches!(
                 kernel.decode(Cow::Borrowed(&text)),
-                Err(LockError::Domain(LockDomainError::NonCanonicalPath { line: 2, path }))
+                Err(LockDomainError::NonCanonicalPath { line: 2, path })
                     if path == field
             ));
         }

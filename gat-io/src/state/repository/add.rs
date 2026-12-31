@@ -537,7 +537,11 @@ mod tests {
         let store = StateStore::open(&layout).unwrap();
         for entry in entries {
             let name = entry.path.as_str();
-            assert!(store.load_scope_raw(name).unwrap()[0].proof().is_none());
+            assert!(
+                store.materialized_rows_for([&entry.path]).unwrap()[0]
+                    .proof()
+                    .is_none()
+            );
             assert_eq!(
                 fs::read(crate::cache::object::cache_path_oid(&objects, &entry.oid)).unwrap(),
                 name.to_uppercase().repeat(3).as_bytes()

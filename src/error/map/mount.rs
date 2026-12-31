@@ -1,6 +1,7 @@
 //! Shared diagnostics for mount mutation and snapshot-barrier recovery failures.
 
 use super::super::{Diagnostic, ErrorCode, Failure};
+use crate::presentation::UserLine;
 use gat_engine::{MountRecoveryFailureKind, MountWorkflowError};
 
 impl From<MountWorkflowError> for Failure {
@@ -8,8 +9,21 @@ impl From<MountWorkflowError> for Failure {
         if let MountWorkflowError::Path(error) = error {
             return error.into();
         }
-        Self::with_source(recovery_diagnostic(error.recovery_failure_kind()), error)
+        Self::new(recovery_diagnostic(error.recovery_failure_kind()))
     }
+}
+
+/// Commands that change nothing cannot finish the mount change themselves.
+pub(super) fn pending_diagnostic() -> Diagnostic {
+    Diagnostic::new(ErrorCode::Conflict, "A mount change is unfinished")
+        .with_detail(
+            "Another Gat command is still applying it, or was interrupted. Until it completes, \
+             the configuration and `gat.lock` may not match.",
+        )
+        .with_hint(UserLine::run_hint(
+            "gat mount list",
+            " to complete it, then retry.",
+        ))
 }
 
 pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic {
@@ -42,7 +56,7 @@ pub(super) fn recovery_diagnostic(kind: MountRecoveryFailureKind) -> Diagnostic 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
 
     #[test]
     fn reserved_mount_rows_report_an_invalid_path() {
@@ -58,16 +72,16 @@ mod tests {
     fn mount_paths_use_the_worktree_diagnostic_without_rendering_io_details() {
         let error = MountWorkflowError::Path(gat_engine::WorktreePathError::Io {
             operation: "opening",
-            path: "SENTINEL_PATH".into(),
+            path: gat_core::lexical_path::GatPath::parse_canonical("data/a.bin").unwrap(),
             source: std::io::Error::other("SENTINEL_SOURCE"),
         });
         let failure = Failure::from(error);
-        assert_sentinel_hidden_but_retained(&failure, "SENTINEL_SOURCE");
-        assert_eq!(failure.diagnostic().subject(), None);
+        assert_sentinel_hidden(&failure, "SENTINEL_SOURCE");
+        assert_eq!(failure.diagnostic().subject(), Some("data/a.bin"));
     }
 
     #[test]
-    fn workflow_sources_hide_their_technical_text_but_retain_it() {
+    fn workflow_sources_hide_their_technical_text() {
         const SENTINEL: &str = "SENTINEL-mount-workflow-technical";
         let source = || -> Box<dyn std::error::Error + Send + Sync> {
             Box::new(std::io::Error::other(SENTINEL))
@@ -89,7 +103,7 @@ mod tests {
         for (error, expected) in cases {
             let failure = Failure::from(error);
             assert_eq!(failure.diagnostic().code(), expected);
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 }

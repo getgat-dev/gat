@@ -44,7 +44,7 @@ public sealed class InstallerHttpPeer : IDisposable {
         var reader = new StreamReader(stream);
         while (!String.IsNullOrEmpty(reader.ReadLine())) { }
         if (mode == "redirect_loop" || mode == "redirect_missing" ||
-            (mode == "redirect" && Requests == 1)) {
+            ((mode == "redirect" || mode == "redirect_file") && Requests == 1)) {
           string location = mode == "redirect_missing" ? "" : "Location: /target\r\n";
           byte[] redirect = Encoding.ASCII.GetBytes("HTTP/1.1 302 Found\r\n" + location +
             "Content-Length: 1000000\r\nConnection: close\r\n\r\n");
@@ -53,7 +53,7 @@ public sealed class InstallerHttpPeer : IDisposable {
         }
         bool truncate = mode == "reset_always" || (mode == "reset_once" && Requests == 1);
         if (mode == "headers") { stop.WaitOne(); return; }
-        byte[] data = Encoding.ASCII.GetBytes("{\"tag_name\":\"v0.1.0\"}");
+        byte[] data = Encoding.ASCII.GetBytes("release payload");
         int size = (mode == "body" || mode == "trickle" || truncate) ? 1000000 : data.Length;
         string status = mode == "missing" ? "404 Not Found" : "200 OK";
         byte[] headers = Encoding.ASCII.GetBytes("HTTP/1.1 " + status + "\r\nContent-Length: " + size + "\r\nConnection: close\r\n\r\n");
@@ -80,12 +80,12 @@ public sealed class InstallerHttpPeer : IDisposable {
 }
 '@
 
-foreach ($mode in @('json', 'file', 'missing', 'headers', 'body', 'trickle', 'redirect', 'redirect_loop', 'redirect_missing')) {
+foreach ($mode in @('resolve', 'file', 'missing', 'headers', 'body', 'trickle', 'redirect', 'redirect_file', 'redirect_loop', 'redirect_missing')) {
   $peer = [InstallerHttpPeer]::new($mode)
   $outputPath = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
   try {
     $arguments = @{ Uri = $peer.Uri; TimeoutMilliseconds = 2000 }
-    if ($mode -eq 'file') { $arguments.OutFile = $outputPath }
+    if ($mode -in @('file', 'redirect_file', 'body', 'trickle')) { $arguments.OutFile = $outputPath }
     $failure = $null
     try { $result = Invoke-ReleaseRequest @arguments } catch { $failure = $_ }
     if ($mode -in @('headers', 'body', 'trickle')) {
@@ -109,9 +109,13 @@ foreach ($mode in @('json', 'file', 'missing', 'headers', 'body', 'trickle', 're
       }
     } else {
       if ($null -ne $failure) { throw $failure }
-      if ($mode -eq 'file') { $result = [IO.File]::ReadAllText($outputPath) | ConvertFrom-Json }
-      if ($mode -eq 'redirect' -and $peer.Requests -ne 2) { throw 'redirect was not followed' }
-      if ($result.tag_name -cne 'v0.1.0') { throw 'response was not fully downloaded' }
+      if ($mode -like 'redirect*' -and $peer.Requests -ne 2) { throw 'redirect was not followed' }
+      if ($mode -like '*file') {
+        if ([IO.File]::ReadAllText($outputPath) -cne 'release payload') { throw 'response was not fully downloaded' }
+      } else {
+        $expected = if ($mode -eq 'redirect') { $peer.Uri + 'target' } else { $peer.Uri }
+        if ($result -cne $expected) { throw "resolved $result instead of $expected" }
+      }
     }
     Write-Output "PASS: HTTP $mode"
   } finally {
@@ -131,8 +135,7 @@ foreach ($mode in @('reset_once', 'reset_always', 'disk_failure')) {
     try { Get-ReleaseResource -Uri $peer.Uri -OutFile $outputPath } catch { $failure = $_ }
     if ($mode -eq 'reset_once') {
       if ($null -ne $failure) { throw $failure }
-      $result = [IO.File]::ReadAllText($outputPath) | ConvertFrom-Json
-      if ($result.tag_name -cne 'v0.1.0' -or $peer.Requests -ne 2) { throw 'body retry did not recover' }
+      if ([IO.File]::ReadAllText($outputPath) -cne 'release payload' -or $peer.Requests -ne 2) { throw 'body retry did not recover' }
     } elseif ($mode -eq 'reset_always') {
       if ($null -eq $failure -or $peer.Requests -ne 3) { throw 'body retry budget was not enforced' }
     } elseif ($null -eq $failure -or $peer.Requests -ne 1) {

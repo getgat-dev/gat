@@ -16,15 +16,16 @@ mod merge;
 mod reader;
 mod shard;
 
-pub(crate) use codec::EscapedPath;
 pub use codec::{Entry, EntryBuffer, EntryRef, Lock, LockEntry, VERSION};
 pub use diff::{ChangedRow, LockDiff, RowChange, Unchanged};
-pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
+pub use error::{LockDomainError, MalformedRowReason, Result};
 pub use identity::{
     CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,
 };
-pub use merge::{Conflict, MergeConflict, merge_three_way};
-pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsError};
+pub use merge::{Conflict, MergeConflict};
+pub use shard::{
+    CanonicalShardId, LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsError,
+};
 
 /// Validated, allocation-conscious row access for storage implementations.
 ///
@@ -44,15 +45,6 @@ pub mod validated {
     };
     pub use super::merge::merge_validated_files;
     pub use super::reader::ValidatedLockFile;
-
-    /// Compute the shard identity for a canonical path from a [`ValidatedLockFile`].
-    ///
-    /// This hashes the borrowed row directly, avoiding a temporary
-    /// [`crate::lexical_path::GatPath`] allocation in storage readers.
-    #[must_use]
-    pub fn shard_id_for_path(path: &str, levels: super::LockShardLevels) -> super::LockShardId {
-        super::LockShardId::for_validated_path(path, levels)
-    }
 }
 
 #[cfg(any(test, feature = "test-support"))]

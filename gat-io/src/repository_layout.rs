@@ -7,7 +7,7 @@ use crate::CacheRoot;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gat_core::lexical_path::{GatSubpath, LexicalPathError};
+use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::{cache_location::CacheLocation, config::ConfigScope, pathspec::PathspecBase};
 
 /// Typed failures from repository discovery and layout-path resolution.
@@ -51,12 +51,13 @@ fn is_git_marker(path: &Path) -> bool {
 /// Anchors path arguments at `start`, where discovery of `root` began.
 /// Discovery only pops trailing components, so the anchor is lexical: a
 /// start inside repository infrastructure (such as `.git/`) or with a
-/// name Gat cannot represent anchors nothing.
+/// name Gat cannot represent anchors nothing. Its components are the host's:
+/// a backslash in a Unix directory name is no separator, unlike in user input.
 fn anchor_path_arguments(root: PathBuf, start: &Path) -> PathspecBase {
     let relative = start
         .strip_prefix(&root)
         .expect("discovery pops trailing components of its start");
-    match GatSubpath::normalize(relative) {
+    match host_subpath(relative) {
         Ok(GatSubpath::Path(directory))
             if crate::worktree::is_infrastructure_path(directory.as_str()) =>
         {
@@ -69,6 +70,29 @@ fn anchor_path_arguments(root: PathBuf, start: &Path) -> PathspecBase {
         Ok(directory) => PathspecBase::in_directory(root, directory),
         Err(reason) => PathspecBase::unanchored(root, reason),
     }
+}
+
+fn host_subpath(relative: &Path) -> Result<GatSubpath, LexicalPathError> {
+    let mut path = String::new();
+    for component in relative {
+        let name = component
+            .to_str()
+            .ok_or_else(|| LexicalPathError::NonUtf8 {
+                display: relative.display().to_string(),
+            })?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+    }
+    if path.is_empty() {
+        return Ok(GatSubpath::Root);
+    }
+    GatPath::from_canonical_string(path)
+        .map(GatSubpath::Path)
+        .map_err(|_| LexicalPathError::WorkingDirectoryNotInWorkTree {
+            directory: relative.display().to_string(),
+        })
 }
 
 /// The physical layout of a `gat` repository: its root directory and the
@@ -232,9 +256,9 @@ impl RepositoryLayout {
         Ok(match scope {
             ConfigScope::Global => global_config_dir
                 .ok_or(LayoutError::ConfigPathUnavailable)?
-                .join("gat.yaml"),
+                .join(CONFIG),
             ConfigScope::Project => self.config_path(),
-            ConfigScope::Local => self.local_directory.path().join("gat.yaml"),
+            ConfigScope::Local => self.local_directory.path().join(CONFIG),
         })
     }
 }
@@ -470,6 +494,26 @@ mod tests {
             }
         );
         let absolute = dir.path().join("data").join("a.bin");
+        assert_eq!(base.subpath(&absolute).unwrap().to_string(), "data/a.bin");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_the_start_directory_is_not_a_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let start = dir.path().join("a\\b");
+        std::fs::create_dir(&start).unwrap();
+
+        let (_, base) = RepositoryLayout::discover_from(start).unwrap();
+        assert_eq!(base.working_directory(), None);
+        assert_eq!(
+            base.subpath(Path::new("x.bin")).unwrap_err(),
+            LexicalPathError::WorkingDirectoryNotInWorkTree {
+                directory: "a\\b".to_owned()
+            }
+        );
+        let absolute = dir.path().join("data/a.bin");
         assert_eq!(base.subpath(&absolute).unwrap().to_string(), "data/a.bin");
     }
 

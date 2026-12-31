@@ -1,24 +1,10 @@
-use std::path::Path;
+mod common;
 
+use common::repository;
 use gat_command::{GcError, GcRequest, gc};
 use gat_core::history::HistoryRequest;
 use gat_core::name::RemoteName;
 use gat_core::progress::NoopProgress;
-use gat_engine::Repository;
-
-fn git(dir: &Path, args: &[&str]) {
-    test_support_git::run_git(dir, args);
-}
-
-fn repository() -> (tempfile::TempDir, Repository) {
-    let temp = test_support_git::empty_git_repo();
-    git(
-        temp.path(),
-        &["commit", "-q", "--allow-empty", "-m", "initial"],
-    );
-    let repo = gat_engine::test_support::repository(temp.path());
-    (temp, repo)
-}
 
 #[test]
 fn gc_maps_engine_report_into_command_outcome() {
@@ -61,9 +47,7 @@ fn gc_preserves_typed_remote_errors() {
 
         assert!(matches!(
             error,
-            GcError::Engine(gat_engine::GcError::RemoteCatalog(
-                gat_engine::RemoteCatalogError::UnknownOverride(_)
-            ))
+            GcError::RemoteCatalog(gat_engine::RemoteCatalogError::UnknownOverride(_))
         ));
     }
 }

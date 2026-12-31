@@ -864,17 +864,12 @@ fn render_named_schema(section: ConfigSection, out: &mut String) {
     let specs = config_fields()
         .filter(|spec| spec.section == section)
         .collect::<Vec<_>>();
-    if !specs
-        .iter()
-        .any(|spec| matches!(spec.path, ConfigPath::ResourceField(_)))
-    {
+    // Resource keys are spelled `<section>.<name>.<field>`.
+    let Some(section_name) = specs.iter().find_map(|spec| match spec.path {
+        ConfigPath::ResourceField(field) => field.canonical().split('.').next(),
+        ConfigPath::Setting(_) | ConfigPath::ResourceDefault(_) => None,
+    }) else {
         return;
-    }
-    let section_name = match section {
-        ConfigSection::Remotes => "remotes",
-        ConfigSection::Mounts => "mounts",
-        ConfigSection::Routes => "routes",
-        _ => return,
     };
     out.push_str("```yaml\n");
     out.push_str(section_name);
@@ -1396,6 +1391,31 @@ mod tests {
         assert!(mdx.contains(r#"<Badge color="orange" size="sm">Deprecated</Badge>"#));
         assert!(mdx.contains(r#"<ResponseField name="lock.shard_levels" type="integer">"#));
         assert!(!mdx.contains("#### `"));
+    }
+
+    #[test]
+    fn every_section_with_named_resources_renders_its_schema() {
+        for (section, name) in [
+            (ConfigSection::Remotes, Some("remotes")),
+            (ConfigSection::Cache, None),
+            (ConfigSection::Sync, None),
+            (ConfigSection::Selection, Some("selections")),
+            (ConfigSection::Lock, None),
+            (ConfigSection::Mounts, Some("mounts")),
+            (ConfigSection::Routes, Some("routes")),
+            (ConfigSection::GitIntegration, None),
+            (ConfigSection::Network, None),
+        ] {
+            let mut out = String::new();
+            render_named_schema(section, &mut out);
+            match name {
+                Some(name) => {
+                    assert!(out.starts_with(&format!("```yaml\n{name}:\n")), "{out}");
+                    assert!(out.contains("  <name>:\n"), "{out}");
+                }
+                None => assert!(out.is_empty(), "{out}"),
+            }
+        }
     }
 
     #[test]

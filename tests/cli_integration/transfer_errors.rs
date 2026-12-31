@@ -12,35 +12,28 @@ use crate::common::{
     add_default_file_remote, assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok,
     commit_all, gat, init_repo, stderr,
 };
-use test_support::file_remote_url;
 
 /// A remote root nested underneath what is, on disk, actually a *file*
 /// (not a directory) can never be reached: the parent path segment itself
-/// isn't a directory, so no amount of retrying makes it valid. This is
-/// the "unreachable file remote" scenario, characterized here at `remote
-/// add` time, whose validation rejects this eagerly, before any
-/// push/fetch is ever attempted.
+/// isn't a directory, so no amount of retrying makes it valid. Configuring
+/// it touches no storage, so the first transfer reports it.
 #[test]
-fn adding_an_unreachable_file_remote_fails_cleanly() {
+fn pushing_to_an_unreachable_file_remote_fails_cleanly() {
     let tmp = init_repo();
     let dir = tmp.path();
     let remote_parent = tempfile::tempdir().unwrap();
     let blocking_file = remote_parent.path().join("not_a_directory");
     std::fs::write(&blocking_file, b"i am a file, not a directory").unwrap();
-    let unreachable_root = blocking_file.join("remote_root");
 
-    let out = gat(
-        dir,
-        &[
-            "remote",
-            "add",
-            "origin",
-            &file_remote_url(&unreachable_root),
-        ],
-    );
-    assert!(
-        !out.status.success(),
-        "adding an unreachable file remote must fail"
+    add_default_file_remote(dir, &blocking_file.join("remote_root"));
+    std::fs::write(dir.join("big.bin"), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
+
+    let out = gat(dir, &["push"]);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "pushing to an unreachable file remote must fail"
     );
     assert!(
         !stderr(&out).is_empty(),

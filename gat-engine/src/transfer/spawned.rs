@@ -44,6 +44,16 @@ pub(super) struct Spawned<C> {
     running: usize,
 }
 
+/// Reports early completions of [`Spawned::spawn_reporting`] work.
+pub(super) struct Reporter<C>(mpsc::UnboundedSender<Event<C>>);
+
+impl<C> Reporter<C> {
+    pub(super) fn report(&self, completion: C) {
+        // The receiver lives as long as the task set.
+        let _ = self.0.send(Event::Completion(completion));
+    }
+}
+
 impl<C: Send + 'static> Default for Spawned<C> {
     fn default() -> Self {
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -60,6 +70,16 @@ impl<C: Send + 'static> Spawned<C> {
     /// Spawns `work`; its output becomes one completion.
     pub(super) fn spawn(&mut self, work: impl Future<Output = C> + Send + 'static) {
         self.spawn_stream(futures::stream::once(work));
+    }
+
+    /// Spawns the work `work` returns, which can report completions of its own
+    /// before its output, from any thread.
+    pub(super) fn spawn_reporting<F>(&mut self, work: impl FnOnce(Reporter<C>) -> F)
+    where
+        F: Future<Output = C> + Send + 'static,
+    {
+        let reporter = Reporter(self.sender.clone());
+        self.spawn(work(reporter));
     }
 
     /// Spawns `work`; each item becomes one completion. The task reports
@@ -169,6 +189,20 @@ mod tests {
         }
         assert_eq!(items, [1, 2, 3]);
         assert!(spawned.is_idle());
+    }
+
+    #[test]
+    fn reported_completions_precede_the_output() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let _entered = runtime.enter();
+        let mut spawned = Spawned::default();
+        spawned.spawn_reporting(|reporter| async move {
+            reporter.report(1);
+            reporter.report(2);
+            3
+        });
+        let items: Vec<_> = std::iter::from_fn(|| runtime.block_on(spawned.next())).collect();
+        assert_eq!(items, [1, 2, 3]);
     }
 
     #[test]

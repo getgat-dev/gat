@@ -197,6 +197,15 @@ impl From<rusqlite::Error> for StateStoreError {
     }
 }
 
+impl From<crate::local_directory::PreparationError> for StateStoreError {
+    fn from(error: crate::local_directory::PreparationError) -> Self {
+        Self::DirectoryUnavailable {
+            path: error.path,
+            source: error.source,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

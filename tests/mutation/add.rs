@@ -72,7 +72,9 @@ fn refreshed_store(repo: &Repo, root: &Path) -> gat_io::StateStore {
 }
 
 fn staged_lock(root: &Path) -> gat_io::ValidatedLock {
-    gat_io::LockSnapshot::staged(&layout(root))
+    gat_io::GitReader::open(&layout(root))
+        .unwrap()
+        .staged_lock_snapshot()
         .expect("staged lock snapshot")
         .read_lock()
         .expect("valid staged lock")
@@ -837,11 +839,6 @@ fn speculative_staging_reports_the_strategy_even_when_the_object_is_reused() {
         let mut config = repo.load_config().unwrap();
         config.cache.ingest_strategy = Some(strategy);
         repo.write_config_fixture(&config).unwrap();
-        std::fs::write(&path, b"old").unwrap();
-        add(&repo, &[PathBuf::from("model")], &NoopProgress).unwrap();
-        repo.publish_lock_fixture(&checkout).unwrap();
-        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
-
         let notices = std::cell::Cell::new(0);
         let observe = |surface: Surface<'_>| {
             assert_eq!(
@@ -857,6 +854,11 @@ fn speculative_staging_reports_the_strategy_even_when_the_object_is_reused() {
             paths: vec![repo.pathspec_base().pathspec(Path::new("model")).unwrap()],
             force: false,
         };
+        std::fs::write(&path, b"old").unwrap();
+        gat_command::add(&repo, request.clone(), &NoopProgress, &observe).unwrap();
+        assert_eq!(notices.get(), 0, "small files use buffered streaming");
+        repo.publish_lock_fixture(&checkout).unwrap();
+        std::fs::File::create(&path).unwrap().set_len(size).unwrap();
         gat_command::add(&repo, request.clone(), &NoopProgress, &observe).unwrap();
         assert_eq!(notices.get(), 1);
         gat_command::add(&repo, request, &NoopProgress, &observe).unwrap();
@@ -2657,7 +2659,7 @@ fn remove(repo: &Repo, paths: &[&str]) {
         .collect();
     let request = gat_command::RemoveRequest {
         paths,
-        cached: true,
+        files: gat_command::RemovedFiles::Keep,
     };
     gat_command::remove(repo, request, &NoopProgress).unwrap();
 }
@@ -2935,7 +2937,7 @@ fn add_dot_reads_reuse_state_once_per_batch() {
         let before = gat_io::state_test_support::snapshot();
         let outcome = add(&repo, paths, &NoopProgress).unwrap();
         assert_eq!(outcome.added_count, 50);
-        gat_io::state_test_support::snapshot().1 - before.1
+        gat_io::state_test_support::snapshot().row_queries - before.row_queries
     };
 
     let root = [PathBuf::from(".")];
@@ -3212,8 +3214,17 @@ fn add_in_a_flat_repo_uses_the_sparse_pipeline_and_stays_a_single_file() {
     );
 }
 
+fn reshape(
+    repo: &gat_engine::Repository,
+) -> std::result::Result<Option<gat_core::lock::LockShardLevels>, gat_engine::DesiredRevisionError>
+{
+    gat_engine::acquire_operation_without_desired_state(repo, &NoopProgress)
+        .unwrap()
+        .reshape_lock_if_needed(|| {})
+}
+
 /// Coordinated writer-vs-reshape race: `add`'s shape-selection-through-
-/// publication window and `Repo::reshape_lock`'s transactional reshape
+/// publication window and `Operation::reshape_lock_if_needed`'s transactional reshape
 /// both serialize through the same `RepoLock`, so a reshape
 /// racing an `add` must never land in between shape selection and
 /// publication and make the touched-shard ids/rows `add` computed
@@ -3264,7 +3275,11 @@ fn add_and_reshape_racing_concurrently_never_corrupts_the_lock() {
             });
             s.spawn(|| {
                 barrier.wait();
-                repo.reshape_lock().unwrap();
+                // The add can publish between observing and reshaping.
+                assert!(matches!(
+                    reshape(repo),
+                    Ok(_) | Err(gat_engine::DesiredRevisionError::Stale(_))
+                ));
             });
             add.join().unwrap()
         });
@@ -3314,7 +3329,7 @@ fn add_and_reshape_racing_concurrently_never_corrupts_the_lock() {
 /// `recv()` *while still holding the guard*, and only resumes once
 /// the same thread-scoped `gat_io::atomic_test_support::with_acquire_attempt_hook`
 /// used elsewhere in this crate confirms the
-/// reshape thread's `RepoLock::acquire` inside `reshape_lock` has
+/// reshape thread's `RepoLock::acquire` inside that reshape has
 /// actually reached and blocked on the real OS-level
 /// `flock`/`LockFileEx` -- guaranteed by that handshake, not a fixed
 /// sleep guessing how long the reshape thread takes to get there.
@@ -3335,27 +3350,19 @@ fn writer_holds_the_shape_selection_guard_across_a_concurrent_reshape_attempt() 
     let (resume_writer_tx, resume_writer_rx) = std::sync::mpsc::channel::<()>();
     let (acquire_attempted_tx, acquire_attempted_rx) = std::sync::mpsc::channel::<()>();
 
-    let repo_ref = &repo;
+    // A target that differs from the live lock makes the reshape reach the
+    // repository lock.
+    let mut config = repo.load_config().unwrap();
+    config.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(2).unwrap());
+    repo.write_config_fixture(&config).unwrap();
+    let mut operation =
+        gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
+
     let root = tmp.path();
     std::thread::scope(|s| {
         let reshaper = s.spawn(move || {
             writer_ready_rx.recv().unwrap();
-            // Flip the config to a shape that actually differs from
-            // what's on disk, so `reshape_lock` below has real work
-            // to do rather than a no-op that never touches the live
-            // path at all -- safe to do without the guard, since
-            // config isn't part of the on-disk lock state it protects.
-            gat_command::config(
-                repo_ref,
-                gat_command::ConfigRequest::new(
-                    gat_core::config_keys::SettingKey::LockShardLevels,
-                    gat_command::ConfigAction::Set(vec!["2".to_string()]),
-                    gat_core::config::ConfigScope::Project,
-                ),
-                &|_| {},
-            )
-            .unwrap();
-            repo_ref.reshape_lock().unwrap()
+            operation.reshape_lock_if_needed(|| {})
         });
 
         // Same thread-scoped acquire-attempt hook as
@@ -3370,19 +3377,13 @@ fn writer_holds_the_shape_selection_guard_across_a_concurrent_reshape_attempt() 
             || {
                 let writer = s.spawn(move || {
                     let io_layout = layout(root);
-                    let mut store = gat_io::StateStore::open(&io_layout).unwrap();
-                    gat_engine::test_support::refresh_desired_index(repo_ref, &mut store).unwrap();
-                    // Same guard `add` holds from shape selection through
-                    // publication (`LockWriteGuard`).
-                    let shape_lock = gat_io::lock_test_support::acquire_matching_shape(
+                    // A mount session holds the same guard as `add` from
+                    // shape selection through publication.
+                    let mut session = gat_io::MountMutationSession::acquire(
                         &io_layout,
-                        repo_ref.lock_shard_levels().unwrap(),
+                        gat_core::lock::LockShardLevels::FLAT,
                     )
                     .unwrap();
-                    assert!(
-                        shape_lock.can_publish_incrementally(),
-                        "flat shape must already match config"
-                    );
 
                     // Tell the reshape thread it's safe to attempt now --
                     // the guard above is guaranteed still held at this
@@ -3395,24 +3396,24 @@ fn writer_holds_the_shape_selection_guard_across_a_concurrent_reshape_attempt() 
                     // guard's underlying lock for the whole wait.
                     resume_writer_rx.recv().unwrap();
 
-                    let new_entries = vec![Entry {
+                    let mut new_entries = Some(vec![Entry {
                         path: gp("race.bin"),
                         oid: oid(&"d".repeat(64)),
-                    }];
-                    store
-                        .publish_desired_upsert::<gat_io::DesiredPublicationError>(
-                            &io_layout,
-                            &shape_lock,
-                            &new_entries,
+                    }]);
+                    session
+                        .replay_windows::<gat_io::DesiredPublicationError>(
+                            || Ok(new_entries.take()),
+                            &mut gat_io::MountReplayResult::default(),
+                            || Ok(()),
+                            || Ok(()),
                         )
                         .unwrap();
-                    drop(shape_lock);
                 });
 
                 acquire_attempted_rx
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .expect(
-                        "reshape_lock must reach RepoLock::acquire's OS-lock boundary \
+                        "the reshape must reach RepoLock::acquire's OS-lock boundary \
                          while the writer still holds the shape-selection guard",
                     );
                 resume_writer_tx.send(()).unwrap();
@@ -3422,24 +3423,14 @@ fn writer_holds_the_shape_selection_guard_across_a_concurrent_reshape_attempt() 
         );
 
         writer.join().unwrap();
-        let reshaped_to = reshaper.join().unwrap();
-        assert_eq!(
-            reshaped_to,
-            Some(gat_core::lock::LockShardLevels::new(2).unwrap()),
-            "reshape must still have run once the writer released the guard"
-        );
+        assert!(matches!(
+            reshaper.join().unwrap(),
+            Err(gat_engine::DesiredRevisionError::Stale(_))
+        ));
     });
 
-    let levels = gat_io::LockStore::current_repository_shard_levels(&gat_io::RepositoryLayout::at(
-        tmp.path().to_path_buf(),
-    ))
-    .unwrap()
-    .unwrap();
-    assert_eq!(
-        levels,
-        gat_core::lock::LockShardLevels::new(2).unwrap(),
-        "the reshape that was forced to wait for the writer's guard must still land cleanly"
-    );
+    // Once it holds the lock, the reshape sees a generation it never captured.
+    assert!(tmp.path().join("gat.lock").is_file());
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     let paths: Vec<_> = lock.entries.iter().map(|e| e.path.as_str()).collect();
     assert!(

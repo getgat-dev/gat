@@ -14,6 +14,7 @@ pub use mount::{
     MountRouteBootstrap, MountUpdateRequest, mount,
 };
 mod resource;
+pub(crate) use resource::defining_scope;
 pub use resource::{ResourceKind, ResourceScopeError};
 
 /// An exclusive action on a named-resource default.

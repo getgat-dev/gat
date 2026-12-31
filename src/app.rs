@@ -5,22 +5,22 @@
 //! this separate from process bootstrap means every command can be
 //! exercised end-to-end (dispatch included) without going through real
 //! bootstrap (opendal registry init, a Tokio runtime, actual argv), and
-//! it's the one place command-selection policy -- which commands sync
-//! `.gitignore` first, which suppress routine sync output, how
-//! `gat sync`'s validation/fetch defaults are resolved -- lives, instead
-//! of being spread across process adapters and individual commands.
+//! it's the one place command-selection policy -- which commands stay
+//! silent, recover a pending mount first or offer the integration hint --
+//! lives, instead of being spread across process adapters and individual
+//! commands.
 //! Process adapters render an `Outcome` through `output::render` and obtain
 //! its completion status through `exit_code`. Dispatch never prints.
 
 use crate::cli::{
     Cli, Command, HistoryArgs, MountAction, MountRecovery, RemoteAction, RepositorySelectionArgs,
-    RouteAction, SelectionAction, SelectionArgs, SystemAction, SystemScope as CliSystemScope,
+    RouteAction, SelectionAction, SelectionArgs,
 };
 use crate::error::Failure;
-use crate::lifecycle::{Lifecycle, LifecycleObserve};
+use crate::lifecycle::Lifecycle;
 use gat_command::{
-    AddRequest, DiffRequest, DiffTarget, GcRequest, LsFilesRequest, MountAddRequest, MountRequest,
-    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RouteRequest, StatusRequest,
+    AddRequest, DiffRequest, DiffTarget, GcRequest, MountAddRequest, MountRequest,
+    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RemovedFiles, RouteRequest,
     SyncRequest, TransferRequest,
 };
 use gat_core::endpoint::RemoteUrlTemplate;
@@ -39,47 +39,8 @@ use gat_engine::{DefaultAction, Repository, parse_cli_date};
 /// Every dispatch/policy function in this module returns this alias
 /// rather than spelling out `Failure` everywhere: every typed subsystem
 /// command error propagates through it via `?` (each has its own
-/// `From<SubsystemError> for Failure` in `crate::error::map`), while this
-/// module's own app-level policy errors ([`AppError`]) construct a typed
-/// [`Failure`] directly instead of ever formatting an anonymous error
-/// string.
+/// `From<SubsystemError> for Failure` in `crate::error::map`).
 type Result<T> = std::result::Result<T, Failure>;
-
-/// Typed application-level policy errors: cross-flag/cross-command policy
-/// decisions `app::run`'s dispatch enforces itself, independent of any
-/// subsystem command, kept separately constructible/testable from the
-/// full CLI dispatch path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppError {
-    /// `gat status` was given a history-selection flag
-    /// (`--rev`/`--branches`/`--tags`/`--all-history`/`--ancestors`/
-    /// `--depth`/`--since`/`--until`/`--first-parent`/`--exclude-rev`)
-    /// without `--remote`: history only has meaning when comparing
-    /// against a remote's history, not the local working tree.
-    HistoryRequiresRemote,
-    /// `gat sync --dry-run --fetch`: dry-run's whole point is "touch
-    /// nothing", so an explicit `--fetch` alongside it is a contradiction,
-    /// not a stricter request.
-    DryRunConflictsWithFetch,
-    /// `gat sync --dry-run --repair`, for the same reason.
-    DryRunConflictsWithRepair,
-}
-
-/// Rejects `gat sync --dry-run` combined with an explicit `--fetch`/
-/// `--repair`.
-/// Kept as app-level policy (not a `commands::sync` concern) since it's a
-/// cross-flag contradiction, not anything about executing a sync;
-/// `AppError`'s variants make it independently testable without going
-/// through the full CLI dispatch path.
-fn reject_dry_run_conflicts(dry_run: bool, fetch: bool, repair: bool) -> Result<()> {
-    if dry_run && fetch {
-        return Err(AppError::DryRunConflictsWithFetch.into());
-    }
-    if dry_run && repair {
-        return Err(AppError::DryRunConflictsWithRepair.into());
-    }
-    Ok(())
-}
 
 /// Resolve an explicit repository selection: `--path` against the current
 /// directory (the root when omitted), with patterns relative to it.
@@ -239,40 +200,6 @@ fn resolve_remote_request(action: RemoteAction) -> RemoteRequest {
             name: RemoteName::from_string(name),
             url: url.map(RemoteUrlTemplate::from_string),
             scope: scope.resolve(),
-        },
-    }
-}
-
-fn resolve_system_scope(scope: Option<CliSystemScope>) -> gat_command::SystemScope {
-    match scope.unwrap_or(CliSystemScope::All) {
-        CliSystemScope::Lock => gat_command::SystemScope::Lock,
-        CliSystemScope::State => gat_command::SystemScope::State,
-        CliSystemScope::Cache => gat_command::SystemScope::Cache,
-        CliSystemScope::Git => gat_command::SystemScope::Git,
-        CliSystemScope::All => gat_command::SystemScope::All,
-    }
-}
-
-fn resolve_system_request(action: SystemAction) -> gat_command::SystemRequest {
-    match action {
-        SystemAction::Inspect(args) => gat_command::SystemRequest::Inspect {
-            scope: resolve_system_scope(args.scope),
-        },
-        SystemAction::Repair(args) => gat_command::SystemRequest::Repair {
-            scope: resolve_system_scope(args.scope),
-            transaction: args.transaction,
-            recovery: if args.restore_backup {
-                Some(gat_command::RecoveryChoice::RestoreBackup)
-            } else if args.promote_staged {
-                Some(gat_command::RecoveryChoice::PromoteStaged)
-            } else {
-                None
-            },
-        },
-        SystemAction::Clean(args) => gat_command::SystemRequest::Clean {
-            scope: resolve_system_scope(args.scope),
-            purge_temporary: args.purge_temporary,
-            purge_objects: args.purge_objects,
         },
     }
 }
@@ -452,6 +379,13 @@ const fn history_requires_ancestry(args: &HistoryArgs) -> bool {
 /// (`gat_core::history`), so the conversion lives here rather than
 /// as an inherent method on either type.
 ///
+/// An explicit scope selector (`--rev`, `--branches`, `--tags`) on its own
+/// selects only those commits ([`HistoryTraversal::Tips`]): naming a revision
+/// does not mean all of its ancestors too. Ancestors are walked when the user
+/// asks for them (`--ancestors`, `--depth`, `--all-history`) or a flag needs
+/// history to act on (`--since`/`--until`, `--first-parent`,
+/// `--exclude-rev`).
+///
 /// Scope mutual exclusivity (`--all-history` vs. `--rev`/`--branches`/
 /// `--tags`) and traversal mutual exclusivity (`--ancestors` vs.
 /// `--depth`) are enforced by `clap` itself (`conflicts_with` on the
@@ -564,16 +498,7 @@ pub enum Outcome {
         listing: crate::output::FileListing,
     },
     Pushed(gat_command::PushOutcome),
-    /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
-    /// `count` objects; rendered as the "sync complete" summary line.
-    Fetched {
-        scope: gat_command::SelectionScope,
-        count: usize,
-        /// Whether an explicit historical selection may be incomplete
-        /// because the repository is a shallow clone. Always `false` for
-        /// no-history fetch and the implicit fetch inside `sync`.
-        shallow: bool,
-    },
+    Fetched(gat_command::FetchOutcome),
     Pulled(gat_command::SyncOutcome),
     Synced(gat_command::SyncOutcome),
     Hooked(gat_command::SyncOutcome),
@@ -655,11 +580,19 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             progress,
             &|surface| lifecycle_sink.observe(surface),
         )?)),
-        Command::Rm { paths, cached } => Ok(Outcome::Removed(gat_command::remove(
+        Command::Rm {
+            paths,
+            cached,
+            force,
+        } => Ok(Outcome::Removed(gat_command::remove(
             repo,
             RemoveRequest {
                 paths: resolve_pathspecs(&paths, repo.pathspec_base())?,
-                cached,
+                files: match (cached, force) {
+                    (true, _) => RemovedFiles::Keep,
+                    (false, false) => RemovedFiles::Delete,
+                    (false, true) => RemovedFiles::ForceDelete,
+                },
             },
             progress,
         )?)),
@@ -701,15 +634,11 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             remote,
             history,
         } => {
-            let history_selection = resolve_history_selection(history)?;
-            if remote.is_none() && history_selection.is_some() {
-                return Err(AppError::HistoryRequiresRemote.into());
-            }
             let selection = resolve_default_selection(repo, selection)?;
             match remote {
                 None => Ok(Outcome::Status(gat_command::status(
                     repo,
-                    StatusRequest { selection },
+                    selection.as_ref(),
                     progress,
                 )?)),
                 Some(remote) => Ok(Outcome::RemoteStatus(gat_command::remote_status(
@@ -717,7 +646,7 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
                     TransferRequest {
                         selection,
                         remote: remote.map(RemoteName::from_string),
-                        history: history_selection,
+                        history: resolve_history_selection(history.selection)?,
                     },
                     progress,
                 )?)),
@@ -743,12 +672,11 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
         }
         Command::LsFiles { format, selection } => {
-            let request = LsFilesRequest {
-                selection: resolve_default_selection(repo, selection)?,
-            };
+            let selection = resolve_default_selection(repo, selection)?;
             let mut listing = format.listing(cli.full_output);
-            let scope =
-                gat_command::visit_ls_files(repo, request, progress, |entry| listing.push(entry))?;
+            let scope = gat_command::visit_ls_files(repo, selection.as_ref(), progress, |entry| {
+                listing.push(entry);
+            })?;
             Ok(Outcome::ListedFiles { scope, listing })
         }
         Command::Push {
@@ -764,18 +692,11 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             selection,
             remote,
             history,
-        } => {
-            let outcome = gat_command::fetch(
-                repo,
-                resolve_transfer_request(repo, selection, remote, history)?,
-                progress,
-            )?;
-            Ok(Outcome::Fetched {
-                scope: outcome.scope,
-                count: outcome.fetched,
-                shallow: outcome.shallow,
-            })
-        }
+        } => Ok(Outcome::Fetched(gat_command::fetch(
+            repo,
+            resolve_transfer_request(repo, selection, remote, history)?,
+            progress,
+        )?)),
         Command::Pull {
             selection,
             remote,
@@ -794,35 +715,28 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             repair,
             remote,
             rematerialize,
-        } => {
-            reject_dry_run_conflicts(dry_run, fetch, repair)?;
-            Ok(Outcome::Synced(gat_command::sync(
-                repo,
-                SyncRequest {
-                    selection: resolve_default_selection(repo, selection)?,
-                    force,
-                    dry_run,
-                    trust_state,
-                    fetch,
-                    repair,
-                    remote: remote.map(RemoteName::from_string),
-                    rematerialize,
-                },
-                progress,
-            )?))
-        }
-        Command::System { action } => Ok(Outcome::System(gat_command::system(
+        } => Ok(Outcome::Synced(gat_command::sync(
             repo,
-            resolve_system_request(action),
+            SyncRequest {
+                selection: resolve_default_selection(repo, selection)?,
+                force,
+                dry_run,
+                trust_state,
+                fetch,
+                repair,
+                remote: remote.map(RemoteName::from_string),
+                rematerialize,
+            },
             progress,
         )?)),
-        Command::Hook { name, args: _ } => {
-            if name == "post-rewrite" {
-                // Git pipes the rewritten-commit list to this hook. Drain it so
-                // Git never sees a broken pipe; its content is not needed and
-                // a read failure must not fail the hook.
-                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            }
+        Command::System { action } => Ok(Outcome::System(gat_command::system(
+            repo,
+            action.into(),
+            progress,
+        )?)),
+        // Git pipes the rewritten commits to `post-rewrite`. They are left for
+        // the user's code in the same hook; Git tolerates an unread pipe.
+        Command::Hook { name: _, args: _ } => {
             Ok(Outcome::Hooked(gat_command::hook(repo, progress)?))
         }
         Command::MergeDriver {
@@ -1066,10 +980,9 @@ mod tests {
         }
 
         #[test]
-        fn preserves_invalid_glob_context_and_source_chain() {
+        fn preserves_invalid_glob_context() {
             let failure = resolve_selection(&args(".", &["data/["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("data/["));
-            assert!(failure.technical_source().is_some());
         }
 
         #[cfg(unix)]
@@ -1295,13 +1208,6 @@ mod tests {
                 error.diagnostic().code(),
                 crate::error::ErrorCode::InvalidArgumentValue
             );
-            assert!(
-                error
-                    .technical_source()
-                    .unwrap()
-                    .is::<gat_core::history::ReversedTimeWindow>()
-            );
-
             let selection = resolve_history_selection(HistoryArgs {
                 since: Some("2025-01-01T00:00:00Z".to_string()),
                 until: Some("2025-01-01T01:00:00+01:00".to_string()),
@@ -1548,7 +1454,7 @@ mod tests {
         commit_all(tmp.path(), "add a.bin");
 
         let remote_dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(remote_dir.path());
+        let url = test_support_git::file_remote_url(remote_dir.path());
         remote_add_with_default(&repo, "origin", url).unwrap();
         gat_command::push(
             &repo,
@@ -1573,61 +1479,6 @@ mod tests {
              sync, and any implicit repair) must load effective config \
              exactly once"
         );
-    }
-
-    /// Every [`AppError`] variant converts to a [`Failure`] whose
-    /// diagnostic is specific, stable, and mentions no low-level/
-    /// third-party text (there is none to mention -- `AppError` carries
-    /// no technical source at all), directly, without going through the
-    /// full CLI dispatch path.
-    #[test]
-    fn every_app_error_variant_converts_to_a_specific_diagnostic() {
-        let history: Failure = AppError::HistoryRequiresRemote.into();
-        assert_eq!(
-            history.diagnostic().summary(),
-            "History flags require `--remote`"
-        );
-        assert!(!history.diagnostic().detail_lines().is_empty());
-        assert_eq!(history.diagnostic().hint_lines().len(), 1);
-
-        let fetch: Failure = AppError::DryRunConflictsWithFetch.into();
-        assert!(fetch.diagnostic().summary().contains("--dry-run"));
-        assert!(fetch.diagnostic().summary().contains("--fetch"));
-
-        let repair: Failure = AppError::DryRunConflictsWithRepair.into();
-        assert!(repair.diagnostic().summary().contains("--dry-run"));
-        assert!(repair.diagnostic().summary().contains("--repair"));
-    }
-
-    /// Every `Failure` produced from an `AppError` still exits `1`, same
-    /// as any other application failure: app-level policy
-    /// errors don't get their own exit-code carve-out.
-    #[test]
-    fn app_error_failures_still_exit_code_one() {
-        let failure: Failure = AppError::HistoryRequiresRemote.into();
-        assert_eq!(failure.exit_code(), 1);
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_allows_every_non_conflicting_combination() {
-        assert!(reject_dry_run_conflicts(false, false, false).is_ok());
-        assert!(reject_dry_run_conflicts(true, false, false).is_ok());
-        assert!(reject_dry_run_conflicts(false, true, false).is_ok());
-        assert!(reject_dry_run_conflicts(false, false, true).is_ok());
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_rejects_dry_run_with_fetch() {
-        let err = reject_dry_run_conflicts(true, true, false).unwrap_err();
-        assert_eq!(err.exit_code(), 1);
-        assert!(err.diagnostic().summary().contains("--fetch"));
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_rejects_dry_run_with_repair() {
-        let err = reject_dry_run_conflicts(true, false, true).unwrap_err();
-        assert_eq!(err.exit_code(), 1);
-        assert!(err.diagnostic().summary().contains("--repair"));
     }
 
     #[test]

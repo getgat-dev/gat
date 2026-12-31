@@ -146,7 +146,7 @@ impl Names {
             let mut rows = statement.query([&lower])?;
             while let Some(row) = rows.next()? {
                 #[cfg(any(test, feature = "test-support"))]
-                crate::state::query::test_support::record_candidate_row_visited();
+                crate::state::test_support::record_candidate_row_visited();
                 let path = text_column(row, 0)?;
                 match select(path)? {
                     Candidate::Keep => {

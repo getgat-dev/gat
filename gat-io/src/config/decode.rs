@@ -9,9 +9,13 @@
 //! the boundary where it was raised, so the library still attaches the
 //! position of the offending node; the key path is collected while the
 //! failure unwinds. Parser messages are never inspected.
+//!
+//! The adapter also rejects a repeated mapping key, which the YAML library
+//! accepts in typed maps by keeping the last value.
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use gat_core::config::{
@@ -65,6 +69,7 @@ fn location(error: &yaml_serde::Error) -> Option<ConfigDocumentLocation> {
 #[derive(Debug, Clone, Copy)]
 enum Rejected {
     UnknownKey,
+    DuplicateKey,
     MissingKey(&'static str),
     InvalidValue,
 }
@@ -96,6 +101,9 @@ impl Trail {
         match self.rejected.get() {
             Some(Rejected::UnknownKey) => {
                 ConfigDocumentProblem::UnknownKey(ConfigKeyPath::from_segments(segments))
+            }
+            Some(Rejected::DuplicateKey) => {
+                ConfigDocumentProblem::DuplicateKey(ConfigKeyPath::from_segments(segments))
             }
             Some(Rejected::MissingKey(field)) => {
                 segments.push(ConfigKeySegment::Key(field.to_owned()));
@@ -170,11 +178,20 @@ impl<E: de::Error> de::Error for Probe<E> {
     }
 }
 
-/// Where a mapping key's text is captured while it is decoded.
-type KeySlot<'a, 'de> = Option<&'a mut Option<Cow<'de, str>>>;
+/// The keys of one mapping, recorded as they are decoded and borrowed from
+/// the document whenever the parser allows.
+#[derive(Default)]
+struct Keys<'de> {
+    /// The key of the entry being decoded.
+    current: Option<Cow<'de, str>>,
+    seen: BTreeSet<Cow<'de, str>>,
+}
+
+/// Where a mapping key is recorded while it is decoded.
+type KeySlot<'a, 'de> = Option<&'a mut Keys<'de>>;
 
 /// Decodes one value through the adapter. For a mapping key, `key`
-/// receives the key's text for the key path.
+/// records the key's text.
 struct TrackedSeed<'a, 'de, S> {
     seed: S,
     trail: &'a Trail,
@@ -272,10 +289,18 @@ struct TrackedVisitor<'a, 'de, V> {
 }
 
 impl<'de, V> TrackedVisitor<'_, 'de, V> {
-    fn capture(&mut self, key: Cow<'de, str>) {
-        if let Some(slot) = self.key.as_deref_mut() {
-            *slot = Some(key);
+    /// Records the text of a mapping key. Rejecting a repeated key here
+    /// gives the failure the position and key path of the repetition.
+    fn record_key<E: de::Error>(&mut self, key: impl FnOnce() -> Cow<'de, str>) -> Result<(), E> {
+        if let Some(keys) = self.key.as_deref_mut() {
+            let key = key();
+            keys.current = Some(key.clone());
+            if !keys.seen.insert(key) {
+                self.trail.record(Rejected::DuplicateKey);
+                return Err(E::custom("duplicate key"));
+            }
         }
+        Ok(())
     }
 }
 
@@ -302,25 +327,21 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for TrackedVisitor<'_, 'de, V> {
     }
 
     fn visit_str<E: de::Error>(mut self, value: &str) -> Result<V::Value, E> {
-        if self.key.is_some() {
-            self.capture(Cow::Owned(value.to_owned()));
-        }
+        self.record_key(|| Cow::Owned(value.to_owned()))?;
         self.inner
             .visit_str::<Probe<E>>(value)
             .map_err(|error| error.lower(self.trail))
     }
 
     fn visit_borrowed_str<E: de::Error>(mut self, value: &'de str) -> Result<V::Value, E> {
-        self.capture(Cow::Borrowed(value));
+        self.record_key(|| Cow::Borrowed(value))?;
         self.inner
             .visit_borrowed_str::<Probe<E>>(value)
             .map_err(|error| error.lower(self.trail))
     }
 
     fn visit_string<E: de::Error>(mut self, value: String) -> Result<V::Value, E> {
-        if self.key.is_some() {
-            self.capture(Cow::Owned(value.clone()));
-        }
+        self.record_key(|| Cow::Owned(value.clone()))?;
         self.inner
             .visit_string::<Probe<E>>(value)
             .map_err(|error| error.lower(self.trail))
@@ -368,7 +389,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for TrackedVisitor<'_, 'de, V> {
             .visit_map(TrackedMap {
                 inner: map,
                 trail: self.trail,
-                key: None,
+                keys: Keys::default(),
             })
             .map_err(|error| error.lower(self.trail))
     }
@@ -415,9 +436,7 @@ impl<'de, A: de::SeqAccess<'de>> de::SeqAccess<'de> for TrackedSeq<'_, A> {
 struct TrackedMap<'a, 'de, A> {
     inner: A,
     trail: &'a Trail,
-    /// The key of the entry being decoded, borrowed from the document
-    /// whenever the parser allows.
-    key: Option<Cow<'de, str>>,
+    keys: Keys<'de>,
 }
 
 impl<'de, A> TrackedMap<'_, 'de, A> {
@@ -425,7 +444,7 @@ impl<'de, A> TrackedMap<'_, 'de, A> {
     where
         A: de::MapAccess<'de>,
     {
-        if let Some(key) = self.key.take() {
+        if let Some(key) = self.keys.current.take() {
             self.trail.push(ConfigKeySegment::Key(key.into_owned()));
         }
         Probe::Inner(error)
@@ -439,11 +458,11 @@ impl<'de, A: de::MapAccess<'de>> de::MapAccess<'de> for TrackedMap<'_, 'de, A> {
         &mut self,
         seed: K,
     ) -> Result<Option<K::Value>, Self::Error> {
-        self.key = None;
+        self.keys.current = None;
         let result = self.inner.next_key_seed(TrackedSeed {
             seed,
             trail: self.trail,
-            key: Some(&mut self.key),
+            key: Some(&mut self.keys),
         });
         result.map_err(|error| self.unwind(error))
     }
@@ -638,6 +657,14 @@ mod tests {
                 (2, 17),
             ),
             (
+                "lock:\n  shard_levels: 3\n",
+                ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_keys([
+                    "lock",
+                    "shard_levels",
+                ])),
+                (2, 3),
+            ),
+            (
                 "cache:\n  materialization_strategy: [copy, teleport]\n",
                 ConfigDocumentProblem::InvalidValue(ConfigKeyPath::from_segments(vec![
                     ConfigKeySegment::Key("cache".to_owned()),
@@ -653,6 +680,56 @@ mod tests {
             ),
         ] {
             assert_eq!(reject(text), (problem, Some(location)), "{text:?}");
+        }
+    }
+
+    /// The YAML library keeps the last of several equal keys, which would
+    /// drop the others from the file on the next write.
+    #[test]
+    fn repeated_keys_are_rejected_in_every_mapping() {
+        for (text, keys, location) in [
+            (
+                "remotes:\n  a: {url: s3://x}\n  a: {url: s3://y}\n",
+                &["remotes", "a"][..],
+                (3, 3),
+            ),
+            (
+                "remotes:\n  default: a\n  default: b\n",
+                &["remotes", "default"],
+                (3, 3),
+            ),
+            (
+                "selections:\n  a: {}\n  \"\\x61\": {}\n",
+                &["selections", "a"],
+                (3, 3),
+            ),
+            (
+                "mounts:\n  a: {url: x, target: x}\n  a: {url: y, target: y}\n",
+                &["mounts", "a"],
+                (3, 3),
+            ),
+            (
+                "routes:\n  a: {path: x, remote: r}\n  a: {path: y, remote: r}\n",
+                &["routes", "a"],
+                (3, 3),
+            ),
+            (
+                "routes:\n  a:\n    path: x\n    path: y\n    remote: r\n",
+                &["routes", "a", "path"],
+                (4, 5),
+            ),
+            ("sync: {}\nsync: {}\n", &["sync"], (2, 1)),
+        ] {
+            assert_eq!(
+                reject(text),
+                (
+                    ConfigDocumentProblem::DuplicateKey(ConfigKeyPath::from_keys(
+                        keys.iter().copied()
+                    )),
+                    Some(location)
+                ),
+                "{text:?}"
+            );
         }
     }
 

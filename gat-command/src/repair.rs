@@ -5,7 +5,9 @@ use gat_core::lexical_path::GatPath;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
-use gat_engine::{Operation, ReceiveError, ReceiveObject, UnknownRemoteOverrideError, repair};
+use gat_engine::{
+    Operation, ReceiveError, ReceiveObject, SyncError, UnknownRemoteOverrideError, repair,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -42,13 +44,16 @@ pub struct RepairOutcome {
 ///
 /// Work and route resolution are deduplicated globally by OID using the first
 /// path. Progress and final outcomes account for every original path entry.
+///
+/// # Errors
+/// Returns an error if garbage collection keeps the cache in use.
 pub fn repair_with_operation(
     operation: &mut Operation<'_>,
     request: RepairRequest<'_>,
     progress: &ProgressHandle,
-) -> RepairOutcome {
+) -> Result<RepairOutcome, SyncError> {
     if request.corrupted.is_empty() {
-        return RepairOutcome::default();
+        return Ok(RepairOutcome::default());
     }
 
     let mut errors = HashMap::new();
@@ -71,7 +76,7 @@ pub fn repair_with_operation(
             }
         }
     }
-    let results = repair(operation, &objects, progress);
+    let results = repair(operation, &objects, progress)?;
     // Release representative paths before expanding failures to all paths.
     drop(objects);
     for gat_engine::RepairResult { oid, result } in results {
@@ -81,10 +86,10 @@ pub fn repair_with_operation(
     }
 
     if errors.is_empty() {
-        return RepairOutcome {
+        return Ok(RepairOutcome {
             repaired: request.corrupted.len(),
             failures: Vec::new(),
-        };
+        });
     }
 
     let failures: Vec<_> = request
@@ -99,8 +104,8 @@ pub fn repair_with_operation(
             })
         })
         .collect();
-    RepairOutcome {
+    Ok(RepairOutcome {
         repaired: request.corrupted.len() - failures.len(),
         failures,
-    }
+    })
 }

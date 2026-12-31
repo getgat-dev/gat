@@ -8,7 +8,6 @@ use gat_core::lock::{Entry, Lock};
 use gat_core::name::{MountName, RemoteName};
 use gat_core::oid::Oid;
 use gat_core::progress::NoopProgress;
-use gat_core::selection::Selection;
 use gat_engine::{Repository, RepositoryError};
 use test_support_git::{commit_all, run_git};
 
@@ -98,11 +97,9 @@ fn update_fields(target: Option<&str>) -> MountUpdateRequest {
 }
 
 fn desired_paths(repo: &Repository) -> Vec<GatPath> {
-    let mut paths = Vec::new();
-    repo.visit_current_desired_entries(&Selection::root(), |entry| {
-        paths.push(entry.into_owned().path);
-    })
-    .unwrap();
+    let lock = repo.load_lock_fixture().unwrap();
+    let mut paths: Vec<_> = lock.entries.into_iter().map(|entry| entry.path).collect();
+    paths.sort();
     paths
 }
 
@@ -186,6 +183,44 @@ fn add_show_list_update_and_remove_share_the_authoritative_path() {
         }
     ));
     assert!(desired_paths(&repo).is_empty());
+}
+
+#[test]
+fn show_reads_the_lock_without_state_or_repository_authority() {
+    let destination = git_repo();
+    let repo = gat_engine::test_support::repository(destination.path());
+    let mut config = Config::default();
+    config
+        .mounts
+        .by_name
+        .insert("vendor".into(), mount_config("data"));
+    repo.write_config_fixture(&config).unwrap();
+    let entries = ["data.bin", "data/a.bin", "data/b/c.bin", "database/d.bin"]
+        .map(|path| Entry {
+            path: gp(path),
+            oid: Oid::from_bytes([7; 32]),
+        })
+        .to_vec();
+    std::fs::write(
+        destination.path().join("gat.lock"),
+        Lock { entries }.to_string(),
+    )
+    .unwrap();
+
+    let show = |name: &str| {
+        mount(
+            &repo,
+            MountRequest::Show { name: name.into() },
+            &NoopProgress,
+        )
+    };
+    let MountOutcome::Show(details) = show("vendor").unwrap() else {
+        panic!("expected mount details");
+    };
+    assert_eq!(details.tracked_rows, 2);
+    assert!(matches!(show("other"), Err(MountError::NotFound { .. })));
+    // Neither the repository lock file nor the state database.
+    assert!(!destination.path().join(".gat").exists());
 }
 
 #[test]
@@ -308,7 +343,7 @@ fn mount_rejects_reserved_targets_and_projected_git_metadata_before_publication(
         ".GaT",
     );
     assert!(
-        repo.load_project_config()
+        repo.load_config_scoped(ConfigScope::Project)
             .unwrap()
             .mounts
             .by_name
@@ -322,14 +357,17 @@ fn mount_rejects_reserved_targets_and_projected_git_metadata_before_publication(
         &NoopProgress,
     )
     .unwrap();
-    let config = repo.load_project_config().unwrap();
+    let config = repo.load_config_scoped(ConfigScope::Project).unwrap();
     let broken = source_repo(&[("nested/.Git/config", 'b')]);
     let request = MountUpdateRequest {
         location: Some(broken.path().display().to_string().into()),
         ..update_fields(Some("new"))
     };
     reject(MountRequest::Update(request), "new/nested/.Git/config");
-    assert_eq!(repo.load_project_config().unwrap(), config);
+    assert_eq!(
+        repo.load_config_scoped(ConfigScope::Project).unwrap(),
+        config
+    );
     assert_eq!(desired_paths(&repo), [gp("old/model.bin")]);
 }
 
@@ -352,7 +390,7 @@ fn a_preexisting_mount_on_a_reserved_target_can_still_be_removed() {
     mount(&repo, request, &NoopProgress).unwrap();
     assert!(desired_paths(&repo).is_empty());
     assert!(
-        repo.load_project_config()
+        repo.load_config_scoped(ConfigScope::Project)
             .unwrap()
             .mounts
             .by_name
@@ -653,7 +691,10 @@ fn malformed_effective_mounts_fail_without_touching_desired_rows() {
             MountError::Repository(source)
                 if matches!(*source, RepositoryError::InvalidEffectiveMounts(_))
         ));
-        assert_eq!(repo.load_project_config().unwrap(), project);
+        assert_eq!(
+            repo.load_config_scoped(ConfigScope::Project).unwrap(),
+            project
+        );
         assert_eq!(desired_paths(&repo), [gp("vendor/nested/file.bin")]);
     }
     // Detaching the parent repairs the overlap without deleting the child's rows.
@@ -707,8 +748,10 @@ fn source_with_default_remote(source: &std::path::Path) -> Config {
     source_config.remotes.default = Some(remote.clone());
     source_config.remotes.by_name.insert(
         remote,
-        gat_core::endpoint::RemoteUrlTemplate::from_string(format!("file://{}", source.display()))
-            .into(),
+        gat_core::endpoint::RemoteUrlTemplate::from_string(test_support_git::file_remote_url(
+            source,
+        ))
+        .into(),
     );
     source_config
 }
@@ -746,7 +789,7 @@ fn mount_reads_configuration_and_rows_from_the_resolved_commit() {
             ..add_fields(source.path(), Some("vendor"), ConfigScope::Project)
         };
         mount(&repo, MountRequest::Add(request), &NoopProgress).unwrap();
-        let config = repo.load_project_config().unwrap();
+        let config = repo.load_config_scoped(ConfigScope::Project).unwrap();
         assert_eq!(config.mounts.by_name["vendor"].rev_lock, Some(original));
         assert!(config.remotes.by_name.is_empty());
         assert_eq!(desired_paths(&repo), [gp("vendor/original.bin")]);
@@ -756,7 +799,7 @@ fn mount_reads_configuration_and_rows_from_the_resolved_commit() {
             ..update_fields(None)
         };
         mount(&repo, MountRequest::Update(request), &NoopProgress).unwrap();
-        let config = repo.load_project_config().unwrap();
+        let config = repo.load_config_scoped(ConfigScope::Project).unwrap();
         assert_eq!(config.mounts.by_name["vendor"].rev_lock, Some(latest));
         assert_eq!(config.routes.by_name["vendor"].remote.as_str(), "archive");
         assert_eq!(desired_paths(&repo), [gp("vendor/latest.bin")]);
@@ -769,7 +812,7 @@ fn mount_recovery_preserves_conflicting_checkouts_and_accepts_replayed_rows() {
     let destination = git_repo();
     let repo = gat_engine::test_support::repository(destination.path());
     {
-        let _fault = gat_core::fault::armed("add.journaled");
+        let _fault = gat_core::fault::armed("mount.journaled");
         let request = add_request(source.path(), Some("root/vendor"), ConfigScope::Project);
         assert!(mount(&repo, request, &NoopProgress).is_err());
     }
@@ -791,7 +834,7 @@ fn mount_recovery_preserves_conflicting_checkouts_and_accepts_replayed_rows() {
         assert!(journal.exists());
         assert_eq!(std::fs::read_to_string(&lock).unwrap(), checkout);
         assert!(
-            repo.load_project_config()
+            repo.load_config_scoped(ConfigScope::Project)
                 .unwrap()
                 .mounts
                 .by_name
@@ -826,8 +869,8 @@ fn interrupted_retarget(fault: &'static str) -> (tempfile::TempDir, Repository) 
 
 #[test]
 fn recovery_checks_the_new_target_before_removing_the_old_mount() {
-    let (destination, repo) = interrupted_retarget("update.journaled");
-    let config = repo.load_project_config().unwrap();
+    let (destination, repo) = interrupted_retarget("mount.journaled");
+    let config = repo.load_config_scoped(ConfigScope::Project).unwrap();
     publish_lock(&repo, &[("old/a.bin", 'a'), ("root", 'b')]);
     let lock = destination.path().join("gat.lock");
     let before = std::fs::read(&lock).unwrap();
@@ -836,7 +879,10 @@ fn recovery_checks_the_new_target_before_removing_the_old_mount() {
         Err(gat_engine::MountWorkflowError::RecoveryConflict)
     ));
     assert_eq!(std::fs::read(&lock).unwrap(), before);
-    assert_eq!(repo.load_project_config().unwrap(), config);
+    assert_eq!(
+        repo.load_config_scoped(ConfigScope::Project).unwrap(),
+        config
+    );
 
     publish_lock(&repo, &[("old/a.bin", 'a')]);
     repo.mounts().recover_pending(&NoopProgress).unwrap();
@@ -845,7 +891,7 @@ fn recovery_checks_the_new_target_before_removing_the_old_mount() {
 
 #[test]
 fn recovery_leaves_a_different_checkout_and_its_files_untouched() {
-    let (destination, repo) = interrupted_retarget("update.journaled");
+    let (destination, repo) = interrupted_retarget("mount.journaled");
     repo.write_config_fixture(&Default::default()).unwrap();
     publish_lock(&repo, &[("old/user.bin", 'b')]);
     let lock = destination.path().join("gat.lock");
@@ -855,7 +901,10 @@ fn recovery_leaves_a_different_checkout_and_its_files_untouched() {
         Err(gat_engine::MountWorkflowError::RecoveryConflict)
     ));
     assert_eq!(std::fs::read(&lock).unwrap(), before);
-    assert_eq!(repo.load_project_config().unwrap(), Default::default());
+    assert_eq!(
+        repo.load_config_scoped(ConfigScope::Project).unwrap(),
+        Default::default()
+    );
 }
 
 fn assert_recovery_preserves_checkout(repo: &Repository) {
@@ -876,9 +925,9 @@ fn assert_recovery_preserves_checkout(repo: &Repository) {
 #[test]
 fn recovery_rechecks_ownership_before_deleting_and_before_importing() {
     for (fault, name, target) in [
-        ("update.journaled", "vendor", "other"),
-        ("update.config_published", "vendor", "other"),
-        ("update.journaled", "nested", "old/child"),
+        ("mount.journaled", "vendor", "other"),
+        ("mount.config_published", "vendor", "other"),
+        ("mount.journaled", "nested", "old/child"),
     ] {
         let (_destination, repo) = interrupted_retarget(fault);
         publish_lock(&repo, &[("old/child/user.bin", 'b')]);
@@ -910,7 +959,7 @@ fn recovery_rechecks_lower_priority_mounts_on_add_and_remove() {
         .insert("vendor".into(), mount_config("data"));
     publish_lock(&repo, &[("data/user.bin", 'b')]);
     {
-        let _fault = gat_core::fault::armed("add.journaled");
+        let _fault = gat_core::fault::armed("mount.journaled");
         let request = add_request(source.path(), Some("old"), ConfigScope::Local);
         assert!(mount(&repo, request, &NoopProgress).is_err());
     }
@@ -920,7 +969,7 @@ fn recovery_rechecks_lower_priority_mounts_on_add_and_remove() {
     repo.mounts().recover_pending(&NoopProgress).unwrap();
     assert_eq!(desired_paths(&repo), [gp("data/user.bin"), gp("old/a.bin")]);
     {
-        let _fault = gat_core::fault::armed("remove.journaled");
+        let _fault = gat_core::fault::armed("mount.journaled");
         let request = MountRequest::Remove {
             name: "vendor".into(),
             detach_only: false,
@@ -1004,7 +1053,10 @@ fn updates_retry_only_when_the_saved_source_changes_during_preparation() {
         assert_eq!(desired_paths(&repo), [gp(expected)]);
         if replace.is_none() {
             assert_eq!(
-                repo.load_project_config().unwrap().mounts.by_name["vendor"]
+                repo.load_config_scoped(ConfigScope::Project)
+                    .unwrap()
+                    .mounts
+                    .by_name["vendor"]
                     .url
                     .as_location_str(),
                 "vendor-src"
@@ -1022,7 +1074,7 @@ fn recovering_removal_preserves_a_mount_when_the_revealed_target_has_a_tracked_p
     let add = add_request(source.path(), Some("old"), ConfigScope::Local);
     mount(&repo, add, &NoopProgress).unwrap();
     {
-        let _fault = gat_core::fault::armed("remove.journaled");
+        let _fault = gat_core::fault::armed("mount.journaled");
         let request = MountRequest::Remove {
             name: "vendor".into(),
             detach_only: false,
@@ -1100,7 +1152,7 @@ fn removal_can_reveal_overlapping_targets_only_when_it_deletes_the_conflicting_r
         let before = desired_paths(&repo);
         assert_eq!(before, [gp(&format!("{old}/child/a.bin")), gp("other.bin")]);
         {
-            let _fault = gat_core::fault::armed("remove.journaled");
+            let _fault = gat_core::fault::armed("mount.journaled");
             assert!(mount(&repo, remove(false), &NoopProgress).is_err());
         }
         assert_eq!(desired_paths(&repo), before);
@@ -1111,7 +1163,7 @@ fn removal_can_reveal_overlapping_targets_only_when_it_deletes_the_conflicting_r
 
 #[test]
 fn recovery_does_not_repeat_deletion_after_publishing_the_new_target() {
-    let (_destination, repo) = interrupted_retarget("update.config_published");
+    let (_destination, repo) = interrupted_retarget("mount.config_published");
     publish_lock(&repo, &[("old/user.bin", 'b')]);
     repo.mounts().recover_pending(&NoopProgress).unwrap();
     assert_eq!(
@@ -1229,4 +1281,73 @@ fn automatic_setup_imports_reuses_and_can_be_skipped() {
         );
         assert_eq!(config.remotes.default, expected_default);
     }
+}
+
+#[test]
+fn an_update_replaces_unedited_files_and_a_removal_leaves_them() {
+    let source = git_repo();
+    let source_repo = gat_engine::test_support::repository(source.path());
+    let dest = git_repo();
+    let repo = gat_engine::test_support::repository(dest.path());
+    let release = |entries: &[(&str, &str)]| {
+        let writer = gat_engine::test_support::cache_root(&repo).writer();
+        let entries = entries
+            .iter()
+            .map(|(path, bytes)| Entry {
+                path: gp(path),
+                oid: writer.ingest(bytes.as_bytes()).unwrap().0.oid,
+            })
+            .collect();
+        source_repo.publish_lock_fixture(&Lock { entries }).unwrap();
+        commit_all(source.path(), "release");
+    };
+    let update = |target| {
+        let request = MountRequest::Update(update_fields(target));
+        mount(&repo, request, &NoopProgress).unwrap();
+    };
+    let sync = || {
+        let request = gat_command::SyncRequest {
+            selection: Some(gat_core::selection::Selection::root()),
+            force: false,
+            dry_run: false,
+            trust_state: false,
+            fetch: false,
+            repair: false,
+            remote: None,
+            rematerialize: false,
+        };
+        gat_command::sync(&repo, request, &NoopProgress)
+            .unwrap()
+            .outcome
+    };
+    let read = |path: &str| std::fs::read_to_string(dest.path().join(path)).ok();
+
+    release(&[("changed", "one"), ("dropped", "one"), ("edited", "one")]);
+    let add = add_request(source.path(), Some("vendor"), ConfigScope::Project);
+    mount(&repo, add, &NoopProgress).unwrap();
+    assert!(sync().is_clean());
+    std::fs::write(dest.path().join("vendor/edited"), "mine").unwrap();
+
+    release(&[("changed", "two"), ("edited", "two")]);
+    update(None);
+    assert_eq!(sync().conflicts, [gp("vendor/edited")]);
+    assert_eq!(read("vendor/changed").as_deref(), Some("two"));
+    assert_eq!(read("vendor/dropped"), None);
+    assert_eq!(read("vendor/edited").as_deref(), Some("mine"));
+
+    std::fs::write(dest.path().join("vendor/edited"), "two").unwrap();
+    assert!(sync().is_clean());
+    update(Some("moved"));
+    assert!(sync().is_clean());
+    assert_eq!(read("vendor/changed"), None);
+    assert_eq!(read("moved/changed").as_deref(), Some("two"));
+
+    let remove = MountRequest::Remove {
+        name: "vendor".into(),
+        detach_only: false,
+        scope: ConfigScope::Project,
+    };
+    mount(&repo, remove, &NoopProgress).unwrap();
+    assert!(sync().is_clean());
+    assert_eq!(read("moved/changed").as_deref(), Some("two"));
 }

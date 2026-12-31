@@ -94,26 +94,6 @@ fn bulk_upsert_handles_empty_and_single_entry_batches() {
 }
 
 #[test]
-fn prefix_removal_keeps_sibling_prefixes_distinct() {
-    let mut lock = Lock {
-        entries: vec![
-            entry("data/a.bin", 'a'),
-            entry("data/nested/b.bin", 'b'),
-            entry("data.bin", 'c'),
-            entry("other.bin", 'd'),
-        ],
-    };
-
-    let removed = lock.remove_prefix(&path("data"));
-
-    assert_eq!(removed, vec![path("data/a.bin"), path("data/nested/b.bin")]);
-    assert_eq!(
-        lock.entries,
-        vec![entry("data.bin", 'c'), entry("other.bin", 'd')]
-    );
-}
-
-#[test]
 fn escaped_paths_roundtrip_in_decoded_order() {
     let paths = [
         "a\tfile", "a\nfile", "a\rfile", "a\"file", "a/file", "aZfile", "é file",

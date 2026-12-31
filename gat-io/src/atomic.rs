@@ -1,13 +1,9 @@
-//! Shared atomic-file-write helper for repo-local state that must never be
-//! observed half-written, including `gat.lock` and `gat.yaml`. Also exposes [`persist_with_retry`] directly
-//! for callers (cache publication) that build their own `NamedTempFile`
-//! but still need the same Windows-safe atomic-rename publish. Writes go
-//! to a same-directory, collision-safe temp file (so concurrent writers to
-//! the same path never clobber each other's temp file the way a fixed
-//! `.tmp` suffix could), are flushed to disk, then published via an atomic
-//! rename -- a reader can never observe a partially-written file, and a
-//! process killed mid-write leaves the previous (or no) file untouched at
-//! `path`.
+//! Atomic publication of repository files such as `gat.lock` and `gat.yaml`.
+//! A complete temporary file is synced, then renamed into place, so a reader
+//! never observes a partial file and an interrupted write leaves the previous
+//! file untouched. Temporary names never collide between concurrent writers.
+//! Temporary files sit beside their destination unless the caller names
+//! another staging directory on the same filesystem.
 //!
 //! This module owns atomic publication alongside [`RepoLock`], the
 //! repository-wide advisory lock guarding this same
@@ -15,14 +11,15 @@
 //! path, cleanup, and operating-system failure invariants stay here;
 //! higher layers classify them into semantic operation failures.
 
-use fs2::FileExt as _;
+use crate::advisory_lock::{self, LockMode, LockWaitError};
+use crate::file_state::StatProof;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Local filesystem failures from atomically publishing a file
 /// (`write_atomic`/`write_atomic_if_absent`/`write_atomic_with_proof`) or
@@ -41,8 +38,7 @@ pub enum AtomicError {
         #[source]
         source: std::io::Error,
     },
-    /// The same-directory, collision-safe temp file itself could not be
-    /// created.
+    /// The temp file itself could not be created.
     #[error("could not create a temporary file in `{}`", dir.display())]
     TempFileUnavailable {
         dir: PathBuf,
@@ -56,17 +52,15 @@ pub enum AtomicError {
         #[source]
         source: std::io::Error,
     },
-    /// The temp file (or, for `persist_finalized_with_proof`, reading
-    /// its metadata to mint a proof) could not be synced/finalized before
-    /// publishing.
+    /// The temp file could not be synced, or its metadata could not be read
+    /// for a proof, before publishing.
     #[error("could not sync the temporary file publishing `{}`", path.display())]
     SyncFailed {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    /// The completed temp file could not be published (renamed, or -- for
-    /// [`write_atomic_if_absent`] -- hard-linked) into place at `path`.
+    /// The completed temp file could not be renamed into place at `path`.
     #[error("could not publish `{}`", path.display())]
     PublishFailed {
         path: PathBuf,
@@ -117,47 +111,105 @@ impl AtomicError {
 /// Result of an atomic filesystem operation.
 pub type Result<T> = std::result::Result<T, AtomicError>;
 
-/// How many times to retry a transient Windows publish failure before giving
-/// up (see [`persist_with_retry`]).
-const PUBLISH_RETRIES: u32 = 10;
+/// How many times [`retry_transient`] repeats a failed rename.
+const RENAME_RETRIES: u32 = 10;
 
-/// Every crate-internal `NamedTempFile::persist` goes through this rename.
-/// The payload is either the open file or a sealed file's proof.
+/// Run `rename`, which publishes at `destination`, retrying transient Windows
+/// failures with a short backoff.
 ///
-/// Windows can't atomically replace a file that another handle has open
-/// without `FILE_SHARE_DELETE` (e.g. a concurrent writer's own rename of a
-/// same-named temp file, or a scanning AV), and briefly fails the rename
-/// with "Access is denied" even though the destination is free again
-/// microseconds later. The rename is retried with a short backoff before
-/// surfacing that error, so concurrent publishers don't spuriously fail on
-/// Windows. Unix renames never fail this way and are never retried.
-///
-/// [`FinalizedFile`] binds the proof to the temp file before the rename.
-pub(crate) fn persist_with_retry<T>(
-    mut tmp: tempfile::NamedTempFile<T>,
-    path: &Path,
-) -> std::result::Result<T, tempfile::PersistError<T>> {
+/// Windows refuses to replace a file while another handle has it open without
+/// `FILE_SHARE_DELETE`, such as a virus scanner's or a concurrent writer's,
+/// and reports "Access is denied" although the destination is free moments
+/// later. A directory at `destination` causes the same error but is a real
+/// obstruction, so it fails at once. Unix renames never fail transiently.
+pub(crate) fn retry_transient<T>(
+    destination: &Path,
+    mut rename: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
-        match tmp.persist(path) {
-            Ok(value) => return Ok(value),
-            Err(err) => {
-                let transient =
-                    cfg!(windows) && err.error.kind() == std::io::ErrorKind::PermissionDenied;
-                if !transient || attempt == PUBLISH_RETRIES {
-                    return Err(err);
-                }
+        match rename() {
+            Err(error)
+                if cfg!(windows)
+                    && error.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempt < RENAME_RETRIES
+                    && !destination.is_dir() =>
+            {
                 attempt += 1;
-                tmp = err.file;
                 std::thread::sleep(Duration::from_millis(10 * u64::from(attempt)));
             }
+            result => return result,
         }
     }
 }
 
-/// Create a collision-safe temp file beside the eventual destination.
-pub(crate) fn create_atomic_tmp(path: &Path) -> Result<tempfile::NamedTempFile> {
-    let dir = match path.parent() {
+/// Rename `from` to `to` through [`retry_transient`].
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    retry_transient(to, || std::fs::rename(from, to))
+}
+
+/// Publish `tmp` at `path` with [`retry_transient`], replacing any file there.
+/// The payload is either the open file or a sealed file's proof.
+pub(crate) fn persist_with_retry<T>(
+    tmp: tempfile::NamedTempFile<T>,
+    path: &Path,
+) -> std::result::Result<T, tempfile::PersistError<T>> {
+    persist_retrying(tmp, path, |tmp, path| tmp.persist(path))
+}
+
+fn persist_retrying<T>(
+    tmp: tempfile::NamedTempFile<T>,
+    path: &Path,
+    persist: impl Fn(
+        tempfile::NamedTempFile<T>,
+        &Path,
+    ) -> std::result::Result<T, tempfile::PersistError<T>>,
+) -> std::result::Result<T, tempfile::PersistError<T>> {
+    // A failed attempt hands the file back for the next one.
+    let mut pending = Some(tmp);
+    retry_transient(path, || {
+        let tmp = pending.take().expect("a failed attempt returns its file");
+        persist(tmp, path).map_err(|failed| {
+            pending = Some(failed.file);
+            failed.error
+        })
+    })
+    .map_err(|error| tempfile::PersistError {
+        error,
+        file: pending.expect("a failed attempt returns its file"),
+    })
+}
+
+/// Create a private staging file whose published mode follows the umask, like
+/// any ordinarily created file. `tempfile` defaults to owner-only access, which
+/// a rename would carry over to repository files and shared remotes.
+pub(crate) fn publishable_tempfile(
+    prefix: &str,
+    dir: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder.tempfile_in(dir)
+}
+
+impl From<crate::local_directory::PreparationError> for AtomicError {
+    fn from(error: crate::local_directory::PreparationError) -> Self {
+        Self::DirectoryUnavailable {
+            path: error.path,
+            source: error.source,
+        }
+    }
+}
+
+/// The directory holding `path`, created if missing. Staging there keeps the
+/// final rename on one filesystem.
+pub(crate) fn staging_beside(path: &Path) -> Result<&Path> {
+    match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => {
             std::fs::create_dir_all(parent).map_err(|source| {
                 AtomicError::DirectoryUnavailable {
@@ -165,53 +217,127 @@ pub(crate) fn create_atomic_tmp(path: &Path) -> Result<tempfile::NamedTempFile> 
                     source,
                 }
             })?;
-            parent
+            Ok(parent)
         }
-        _ => Path::new("."),
-    };
-    tempfile::Builder::new()
-        .prefix(".tmp-")
-        .tempfile_in(dir)
+        _ => Ok(Path::new(".")),
+    }
+}
+
+/// Create a temp file in `staging` for eventual publication at `path`. It
+/// takes over the mode of a regular file already there, so a replacement
+/// neither widens nor revokes access.
+pub(crate) fn create_atomic_tmp(staging: &Path, path: &Path) -> Result<tempfile::NamedTempFile> {
+    replacement(staging, path, publishable_tempfile(".tmp-", staging))
+}
+
+/// Gives a newly `created` temp file the mode of the file it will replace.
+fn replacement(
+    staging: &Path,
+    path: &Path,
+    created: std::io::Result<tempfile::NamedTempFile>,
+) -> Result<tempfile::NamedTempFile> {
+    created
+        .and_then(|tmp| inherit_mode(tmp.as_file(), path).map(|()| tmp))
         .map_err(|source| AtomicError::TempFileUnavailable {
-            dir: dir.to_path_buf(),
+            dir: staging.to_path_buf(),
             source,
         })
 }
 
-fn prepare_atomic_tmp(path: &Path, contents: &str) -> Result<tempfile::NamedTempFile> {
-    let mut tmp = create_atomic_tmp(path)?;
-    tmp.write_all(contents.as_bytes())
+/// Gives `file` the mode of the regular file at `existing`, if there is one.
+#[cfg(unix)]
+pub(crate) fn inherit_mode(file: &std::fs::File, existing: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    // An unreadable or non-regular destination is left for the rename to report.
+    let Some(existing) = std::fs::symlink_metadata(existing)
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+    else {
+        return Ok(());
+    };
+    let mode = |metadata: &std::fs::Metadata| metadata.permissions().mode() & 0o777;
+    if mode(&existing) != mode(&file.metadata()?) {
+        file.set_permissions(std::fs::Permissions::from_mode(mode(&existing)))?;
+    }
+    Ok(())
+}
+
+/// Permissions here come from the containing directory, not a file mode.
+#[cfg(not(unix))]
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "Only Unix files have a mode; callers share one cross-platform API"
+)]
+pub(crate) const fn inherit_mode(_file: &std::fs::File, _existing: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn stage_open(staging: &Path, path: &Path, contents: &[u8]) -> Result<tempfile::NamedTempFile> {
+    fill(create_atomic_tmp(staging, path)?, path, contents)
+}
+
+fn fill(
+    mut tmp: tempfile::NamedTempFile,
+    path: &Path,
+    contents: &[u8],
+) -> Result<tempfile::NamedTempFile> {
+    tmp.write_all(contents)
         .map_err(|source| AtomicError::WriteFailed {
             path: tmp.path().to_path_buf(),
             source,
         })?;
+    sync_atomic_tmp(&tmp, path)?;
     Ok(tmp)
 }
 
-/// Atomically write `contents` to `path` (temp file in the same directory,
-/// then rename into place), so a process interrupted mid-write never
-/// leaves a truncated file at `path`. Collects no
-/// `crate::file_state::StatProof`; use `write_atomic_with_proof` when the
-/// caller needs one.
+/// Atomically write `contents` to `path`, replacing any file there.
 pub fn write_atomic(path: &Path, contents: &str) -> Result<()> {
-    let tmp = prepare_atomic_tmp(path, contents)?;
-    sync_atomic_tmp(&tmp, path)?;
-    persist_finalized(tmp, path)
+    publish(
+        stage_open(staging_beside(path)?, path, contents.as_bytes())?,
+        path,
+    )
+    .map(drop)
 }
 
-/// Durably sync a fully written temp file before it is published at `path`.
-pub(crate) fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
+/// As [`write_atomic`], but only the owner can access a file that did not
+/// exist before. Use this for files that can hold credentials.
+pub(crate) fn write_atomic_private(path: &Path, contents: &str) -> Result<()> {
+    let staging = staging_beside(path)?;
+    // Temporary files are private unless a mode is requested.
+    let private = tempfile::Builder::new()
+        .prefix(".tmp-")
+        .tempfile_in(staging);
+    let tmp = replacement(staging, path, private)?;
+    publish(fill(tmp, path, contents.as_bytes())?, path).map(drop)
+}
+
+/// As [`write_atomic`], but the published file is executable by everyone who
+/// may read it. Windows has no executable bit.
+pub(crate) fn write_atomic_executable(path: &Path, contents: &[u8]) -> Result<()> {
+    let tmp = stage_open(staging_beside(path)?, path, contents)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let file = tmp.as_file();
+        let marked = file.metadata().and_then(|metadata| {
+            let mode = metadata.permissions().mode() & 0o777;
+            file.set_permissions(std::fs::Permissions::from_mode(mode | (mode & 0o444) >> 2))
+        });
+        marked.map_err(|source| AtomicError::WriteFailed {
+            path: tmp.path().to_path_buf(),
+            source,
+        })?;
+    }
+    publish(tmp, path).map(drop)
+}
+
+fn sync_atomic_tmp(tmp: &tempfile::NamedTempFile, path: &Path) -> Result<()> {
     tmp.as_file()
         .sync_all()
         .map_err(|source| AtomicError::SyncFailed {
             path: path.to_path_buf(),
             source,
         })
-}
-
-/// Publish a fully written and synced temp file at `path` by atomic rename.
-pub(crate) fn persist_finalized(tmp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    publish(tmp, path).map(drop)
 }
 
 fn publish<T>(tmp: tempfile::NamedTempFile<T>, path: &Path) -> Result<T> {
@@ -221,65 +347,49 @@ fn publish<T>(tmp: tempfile::NamedTempFile<T>, path: &Path) -> Result<T> {
     })
 }
 
-/// Create `path` with `contents` only if nothing exists there yet, with
-/// no race window between an existence check and the write -- unlike
-/// [`write_atomic`], this never overwrites a file that another process
-/// (or a concurrent call in the same process) publishes at `path` after
-/// this call starts. Returns `true` if this call created the file,
-/// `false` if `path` already existed (left completely untouched -- not
-/// even read, so its content is irrelevant).
-///
-/// Implemented as a same-directory temp file (written and synced exactly
-/// like [`write_atomic`]'s) published via [`std::fs::hard_link`] instead
-/// of a rename: `link(2)`/`CreateHardLink` atomically fail with
-/// `AlreadyExists` rather than replacing an existing destination, which
-/// is exactly the create-if-absent semantics a rename can't provide (a
-/// rename always succeeds by silently replacing whatever was there).
-/// The temp file itself is then discarded -- the hard link at `path`
-/// keeps the published bytes alive independently of it.
+/// Create `path` with `contents` unless something already exists there, which
+/// is left untouched and unread. Returns whether this call created the file.
+/// The check and the publication are one atomic step, so exactly one of
+/// several racing callers creates it.
 pub fn write_atomic_if_absent(path: &Path, contents: &str) -> Result<bool> {
-    let tmp = prepare_atomic_tmp(path, contents)?;
-    sync_atomic_tmp(&tmp, path)?;
-    match std::fs::hard_link(tmp.path(), path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(source) => Err(AtomicError::PublishFailed {
+    let tmp = stage_open(staging_beside(path)?, path, contents.as_bytes())?;
+    match persist_retrying(tmp, path, |tmp, path| tmp.persist_noclobber(path)) {
+        Ok(_) => Ok(true),
+        Err(failed) if failed.error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(failed) => Err(AtomicError::PublishFailed {
             path: path.to_path_buf(),
-            source,
+            source: failed.error,
         }),
     }
 }
 
-/// A successful atomic publish, together with a
-/// `crate::file_state::StatProof` describing exactly the bytes just
-/// published (see [`persist_finalized_with_proof`]).
-pub(crate) struct PublishedFile {
-    pub(crate) proof: crate::file_state::StatProof,
+/// As [`write_atomic`], but also returns the proof of the bytes just written.
+pub(crate) fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<StatProof> {
+    stage_atomic(staging_beside(path)?, path, contents)?.publish(path)
 }
 
-/// As [`write_atomic`], but also returns a [`PublishedFile`] carrying the
-/// proof of the bytes just written -- the atomic-publish counterpart of
-/// [`crate::file_state::coherent_observation`] on the read side.
-pub(crate) fn write_atomic_with_proof(path: &Path, contents: &str) -> Result<PublishedFile> {
-    let tmp = prepare_atomic_tmp(path, contents)?;
-    sync_atomic_tmp(&tmp, path)?;
-    persist_finalized_with_proof(tmp, path)
-}
-
-/// Publish a synced file and return the proof taken from its own handle.
-pub(crate) fn persist_finalized_with_proof(
-    tmp: tempfile::NamedTempFile,
-    path: &Path,
-) -> Result<PublishedFile> {
-    FinalizedFile::new(tmp, path)?.publish(path)
+/// Write and sync `contents` in `staging` for later publication at `path`.
+pub(crate) fn stage_atomic(staging: &Path, path: &Path, contents: &str) -> Result<FinalizedFile> {
+    FinalizedFile::new(stage_open(staging, path, contents.as_bytes())?, path)
 }
 
 /// A closed, fully written temporary file. The temporary path still owns
 /// cleanup. Keeping the proof as its payload lets a batch postpone rename
 /// without holding one descriptor per object or reopening any path.
-pub(crate) struct FinalizedFile(tempfile::NamedTempFile<crate::file_state::StatProof>);
+pub(crate) struct FinalizedFile(tempfile::NamedTempFile<StatProof>);
 
 impl FinalizedFile {
+    /// Sync a fully written file, then seal it.
+    pub(crate) fn sync(tmp: tempfile::NamedTempFile, path: &Path) -> Result<Self> {
+        sync_atomic_tmp(&tmp, path)?;
+        Self::new(tmp, path)
+    }
+
+    /// The proof of the staged bytes, which publication preserves.
+    pub(crate) fn proof(&self) -> StatProof {
+        *self.0.as_file()
+    }
+
     /// All writes, permission changes and durability syncs must be complete.
     /// Capture the proof on the writing handle. A rename (including retries)
     /// preserves size and modification time, so no destination stat is needed.
@@ -305,34 +415,31 @@ impl FinalizedFile {
         )))
     }
 
-    pub(crate) fn publish(self, path: &Path) -> Result<PublishedFile> {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn size(&self) -> u64 {
+        self.0.as_file().size
+    }
+
+    /// Returns the proof of exactly the bytes published.
+    pub(crate) fn publish(self, path: &Path) -> Result<StatProof> {
         let proof = publish(self.0, path)?;
         #[cfg(test)]
         tests::after_publish(path);
-        Ok(PublishedFile { proof })
+        Ok(proof)
     }
 
     /// Attempt to publish without replacing anything. On failure return the
     /// sealed file so the caller can check the destination and fall back to
     /// ordinary publication, including its Windows retries.
-    pub(crate) fn try_publish_new(self, path: &Path) -> std::result::Result<PublishedFile, Self> {
+    pub(crate) fn try_publish_new(self, path: &Path) -> std::result::Result<StatProof, Self> {
         self.0
             .persist_noclobber(path)
-            .map(|proof| PublishedFile { proof })
             .map_err(|error| Self(error.file))
     }
 }
 
-/// Best-effort `fsync` of a directory's own metadata (as opposed to a
-/// file's contents), so a rename into/out of `dir` -- e.g. `gat.lock`
-/// reshape's transaction-record publish and its two commit renames (see
-/// `crate::LockStore::publish_complete_with_evidence`) -- survives a power
-/// loss, not just an ordinary process kill (which a completed `rename(2)`
-/// already survives on its own). Silently a no-op wherever directory
-/// `fsync` either isn't meaningful (Windows) or fails (e.g. `dir` no
-/// longer exists or cannot be opened) -- callers rely on the transaction
-/// record plus an intact backup for recoverability, not on this being
-/// infallible.
+/// Best-effort sync of a directory's entries after a rename, for callers that
+/// remain recoverable if the rename does not survive a power loss.
 pub(crate) fn sync_dir(dir: &Path) {
     let _ = crate::directory_sync::DirectorySync::Required.sync(dir);
 }
@@ -374,47 +481,13 @@ thread_local! {
 pub struct RepoLock {
     file: Rc<std::fs::File>,
     identity: Arc<PathBuf>,
-    global: Option<Box<Self>>,
 }
 
 impl RepoLock {
-    /// Serialize configuration-dependent mutations across repositories sharing a
-    /// global scope. Always acquire global authority before repository authority.
-    pub fn acquire_configuration(
-        layout: &crate::RepositoryLayout,
-        global: Option<&Path>,
-    ) -> Result<Self> {
-        let global = global
-            .map(|directory| {
-                std::fs::create_dir_all(directory).map_err(|source| {
-                    AtomicError::DirectoryUnavailable {
-                        path: directory.to_path_buf(),
-                        source,
-                    }
-                })?;
-                let identity = std::fs::canonicalize(directory)
-                    .map_err(|source| AtomicError::DirectoryUnavailable {
-                        path: directory.to_path_buf(),
-                        source,
-                    })?
-                    .join("configuration.lock");
-                Self::acquire_at(identity.clone(), Arc::new(identity))
-            })
-            .transpose()?;
-        let mut repository = Self::acquire_repository(layout)?;
-        repository.global = global.map(Box::new);
-        Ok(repository)
-    }
-
-    /// Acquire this repository's mutation lock without exposing its path.
+    /// Acquire this repository's mutation lock without exposing its path. See
+    /// [`crate::CacheLease`] for the order of every lock Gat waits for.
     pub fn acquire_repository(layout: &crate::RepositoryLayout) -> Result<Self> {
-        layout
-            .local_directory()
-            .ensure()
-            .map_err(|error| AtomicError::DirectoryUnavailable {
-                path: error.path,
-                source: error.source,
-            })?;
+        layout.local_directory().ensure()?;
         let identity = layout.local_directory().lock_identity().map_err(|source| {
             AtomicError::DirectoryUnavailable {
                 path: layout.cache_root_path().to_path_buf(),
@@ -424,24 +497,28 @@ impl RepoLock {
         Self::acquire_at(layout.sync_lock_path(), identity)
     }
 
+    /// Whether this thread already owns `layout`'s lock.
+    fn is_held(layout: &crate::RepositoryLayout) -> bool {
+        layout
+            .local_directory()
+            .lock_identity()
+            .is_ok_and(|identity| {
+                HELD_LOCKS.with(|locks| {
+                    locks
+                        .borrow()
+                        .get(&identity)
+                        .is_some_and(|file| file.strong_count() > 0)
+                })
+            })
+    }
+
     fn acquire_at(path: PathBuf, identity: Arc<PathBuf>) -> Result<Self> {
         if let Some(file) =
             HELD_LOCKS.with(|locks| locks.borrow().get(&identity).and_then(Weak::upgrade))
         {
-            return Ok(Self {
-                file,
-                identity,
-                global: None,
-            });
+            return Ok(Self { file, identity });
         }
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|source| {
-                AtomicError::DirectoryUnavailable {
-                    path: parent.to_path_buf(),
-                    source,
-                }
-            })?;
-        }
+        staging_beside(&path)?;
         let file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -455,35 +532,18 @@ impl RepoLock {
         #[cfg(any(test, feature = "test-support"))]
         test_support::notify_acquire_attempt();
 
-        let deadline = Instant::now() + LOCK_WAIT;
-        loop {
-            match file.try_lock_exclusive() {
-                Ok(()) => {
-                    let file = Rc::new(file);
-                    HELD_LOCKS.with(|locks| {
-                        locks
-                            .borrow_mut()
-                            .insert(Arc::clone(&identity), Rc::downgrade(&file))
-                    });
-                    return Ok(Self {
-                        file,
-                        identity,
-                        global: None,
-                    });
-                }
-                Err(e) if e.kind() == fs2::lock_contended_error().kind() => {
-                    // The OS confirms another process actively holds the lock.
-                    // Poll until the deadline; the lock is released automatically
-                    // when that process finishes or its file descriptor closes.
-                    if Instant::now() >= deadline {
-                        return Err(AtomicError::LockTimedOut { path });
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(source) => {
-                    return Err(AtomicError::LockAcquireFailed { path, source });
-                }
+        match advisory_lock::acquire(&file, LockMode::Exclusive, LOCK_WAIT) {
+            Ok(()) => {
+                let file = Rc::new(file);
+                HELD_LOCKS.with(|locks| {
+                    locks
+                        .borrow_mut()
+                        .insert(Arc::clone(&identity), Rc::downgrade(&file))
+                });
+                Ok(Self { file, identity })
             }
+            Err(LockWaitError::TimedOut) => Err(AtomicError::LockTimedOut { path }),
+            Err(LockWaitError::Io(source)) => Err(AtomicError::LockAcquireFailed { path, source }),
         }
     }
 }
@@ -495,11 +555,71 @@ impl Drop for RepoLock {
             // by a concurrent fork, until that child execs or exits. Unlock the
             // shared open file description as soon as our final guard is done.
             // If unlocking fails, closing the file remains the fallback.
-            let _ = fs2::FileExt::unlock(self.file.as_ref());
+            let _ = self.file.unlock();
             // A guard may outlive the registry during thread-local teardown.
             // The OS lock is still released in that case.
             let _ = HELD_LOCKS.try_with(|locks| locks.borrow_mut().remove(&self.identity));
         }
+    }
+}
+
+/// Authority to publish configuration. Every repository of a user shares the
+/// global scope, so a candidate validated against it needs the user-wide lock
+/// besides the repository's own. Nothing else takes the user-wide lock: other
+/// operations would make unrelated repositories wait for each other.
+pub struct ConfigurationLock {
+    // Released before the user-wide lock, which was acquired first.
+    _repository: RepoLock,
+    global: Result<Option<RepoLock>>,
+}
+
+impl ConfigurationLock {
+    /// Take the user-wide lock in `global`, then `layout`'s repository lock.
+    /// The calling thread must not own the repository lock yet.
+    ///
+    /// A `global` directory that cannot be locked, such as a read-only home,
+    /// only prevents publishing the global scope. See [`Self::for_scope`].
+    ///
+    /// # Errors
+    /// Fails if either lock stays contended or the repository lock is
+    /// unusable.
+    pub fn acquire(layout: &crate::RepositoryLayout, global: Option<&Path>) -> Result<Self> {
+        debug_assert!(
+            !RepoLock::is_held(layout),
+            "the configuration lock must be taken before the repository lock"
+        );
+        let global = match global.map(Self::acquire_global).transpose() {
+            Err(error @ AtomicError::LockTimedOut { .. }) => return Err(error),
+            global => global,
+        };
+        Ok(Self {
+            _repository: RepoLock::acquire_repository(layout)?,
+            global,
+        })
+    }
+
+    /// Require the authority that publishing `scope` needs.
+    ///
+    /// # Errors
+    /// Returns why the user-wide lock could not be used, if `scope` is global.
+    pub fn for_scope(self, scope: gat_core::config::ConfigScope) -> Result<Self> {
+        if scope == gat_core::config::ConfigScope::Global {
+            let global = Ok(self.global?);
+            return Ok(Self { global, ..self });
+        }
+        Ok(self)
+    }
+
+    fn acquire_global(directory: &Path) -> Result<RepoLock> {
+        let unavailable = |source| AtomicError::DirectoryUnavailable {
+            path: directory.to_path_buf(),
+            source,
+        };
+        std::fs::create_dir_all(directory).map_err(unavailable)?;
+        let path = std::fs::canonicalize(directory)
+            .map_err(unavailable)?
+            .join("configuration.lock");
+        RepoLock::acquire_at(path.clone(), Arc::new(path))
     }
 }
 
@@ -603,7 +723,7 @@ mod tests {
             .write(true)
             .open(layout.sync_lock_path())
             .unwrap();
-        probe.try_lock_exclusive().unwrap();
+        probe.try_lock().unwrap();
     }
 
     #[test]
@@ -622,10 +742,10 @@ mod tests {
             .write(true)
             .open(b.sync_lock_path())
             .unwrap();
-        assert_eq!(
-            probe.try_lock_exclusive().unwrap_err().kind(),
-            fs2::lock_contended_error().kind()
-        );
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
     }
 
     #[test]
@@ -639,12 +759,12 @@ mod tests {
             .write(true)
             .open(layout.sync_lock_path())
             .unwrap();
-        assert_eq!(
-            probe.try_lock_exclusive().unwrap_err().kind(),
-            fs2::lock_contended_error().kind()
-        );
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         drop(inner);
-        probe.try_lock_exclusive().unwrap();
+        probe.try_lock().unwrap();
         assert!(HELD_LOCKS.with(|locks| locks.borrow().is_empty()));
     }
 
@@ -663,13 +783,62 @@ mod tests {
             .open(layout.sync_lock_path())
             .unwrap();
         drop(outer);
-        assert_eq!(
-            probe.try_lock_exclusive().unwrap_err().kind(),
-            fs2::lock_contended_error().kind()
-        );
+        assert!(matches!(
+            probe.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         drop(inner);
-        probe.try_lock_exclusive().unwrap();
+        probe.try_lock().unwrap();
         drop(duplicate);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn published_files_follow_the_umask() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let mode = |name: &str| {
+            let path = temp.path().join(name);
+            std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        };
+        std::fs::File::create(temp.path().join("ordinary")).unwrap();
+        write_atomic(&temp.path().join("published"), "contents").unwrap();
+        assert_eq!(mode("published"), mode("ordinary"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_preserves_its_mode() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("file");
+        for mode in [0o600, 0o664, 0o444] {
+            std::fs::write(&path, "before").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+            for (write, contents) in [
+                (write_atomic as fn(&Path, &str) -> Result<()>, "after"),
+                (write_atomic_private, "private"),
+            ] {
+                write(&path, contents).unwrap();
+                assert_eq!(std::fs::read_to_string(&path).unwrap(), contents);
+                let actual = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+                assert_eq!(actual, mode);
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_persist_returns_its_file_for_reuse() {
+        let temp = tempfile::tempdir().unwrap();
+        let obstruction = temp.path().join("directory");
+        std::fs::create_dir(&obstruction).unwrap();
+        let tmp = publishable_tempfile(".tmp-", temp.path()).unwrap();
+        std::fs::write(tmp.path(), "contents").unwrap();
+        let failed = persist_with_retry(tmp, &obstruction).unwrap_err();
+        let path = temp.path().join("file");
+        persist_with_retry(failed.file, &path).unwrap();
+        assert_eq!(std::fs::read(path).unwrap(), b"contents");
     }
 
     #[cfg(unix)]
@@ -724,10 +893,10 @@ mod tests {
         let path = tmp.path().join("f.txt");
         let published = write_atomic_with_proof(&path, "hello, proof").unwrap();
 
-        assert_eq!(published.proof.size, "hello, proof".len() as u64);
+        assert_eq!(published.size, "hello, proof".len() as u64);
         assert_eq!(
             crate::file_state::observe_regular_file_no_follow(&path),
-            Some(published.proof)
+            Some(published)
         );
     }
 
@@ -783,8 +952,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), replacement);
         let current = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
         assert_eq!(current.size, replacement.len() as u64);
-        assert_eq!(published.proof.size, original.len() as u64);
-        assert_ne!(published.proof, current);
+        assert_eq!(published.size, original.len() as u64);
+        assert_ne!(published, current);
     }
 
     #[test]

@@ -34,7 +34,6 @@ pub enum LockFailureKind {
     Unavailable,
     RepairRequired,
     RepositoryLocked,
-    InvalidArgument,
 }
 
 /// Application-facing category for repository state access.
@@ -161,16 +160,18 @@ pub(crate) fn classify_cache_filesystem(source: &gat_io::CacheError) -> Filesyst
         | CacheError::PathUnreadable { source, .. }
         | CacheError::SourceUnreadable { source }
         | CacheError::EntryUnwritable { source, .. }
-        | CacheError::EntryUnreadable { source, .. } => classify_io(source),
+        | CacheError::EntryUnreadable { source, .. }
+        | CacheError::CopyFailed { source, .. }
+        | CacheError::LeaseUnavailable { source, .. } => classify_io(source),
         CacheError::Atomic(source) => classify_atomic_filesystem(source),
         CacheError::WorktreeState(source) => match classify_state(source) {
             StateFailureKind::PermissionDenied => FilesystemFailureKind::PermissionDenied,
             StateFailureKind::StorageExhausted => FilesystemFailureKind::StorageExhausted,
             _ => FilesystemFailureKind::Unavailable,
         },
-        CacheError::MaterializationFailed { .. } | CacheError::State(_) => {
-            FilesystemFailureKind::Unavailable
-        }
+        CacheError::InUse { .. }
+        | CacheError::MaterializationFailed { .. }
+        | CacheError::FileState(_) => FilesystemFailureKind::Unavailable,
     }
 }
 
@@ -184,9 +185,7 @@ pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
         LockError::Domain(LockDomainError::UnsupportedVersion { .. }) => {
             LockFailureKind::Incompatible
         }
-        LockError::Domain(LockDomainError::InvalidRowPath { .. }) | LockError::LexicalPath(_) => {
-            LockFailureKind::InvalidPath
-        }
+        LockError::Domain(LockDomainError::InvalidRowPath { .. }) => LockFailureKind::InvalidPath,
         LockError::Domain(_)
         | LockError::CorruptShard { .. }
         | LockError::MixedShardTopology { .. }

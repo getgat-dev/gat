@@ -1,3 +1,6 @@
+mod common;
+
+use common::repository;
 use gat_command::{
     RemoteRequest, RouteError, RouteOutcome, RouteRecord, RouteRequest, remote, route,
 };
@@ -6,12 +9,6 @@ use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 use gat_engine::Repository;
-
-fn repository() -> (tempfile::TempDir, Repository) {
-    let temp = test_support_git::empty_git_repo();
-    let repo = gat_engine::test_support::repository(temp.path());
-    (temp, repo)
-}
 
 fn route_name(name: &str) -> RouteName {
     RouteName::from_string(name.to_string())

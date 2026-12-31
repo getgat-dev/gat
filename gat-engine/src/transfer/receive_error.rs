@@ -4,7 +4,7 @@
 use super::receive::{ReceiveObject, WorkerError};
 use super::{
     ReceiveRemoteFailureKind, TransferCacheError, TransferCacheOperation, TransferRoute,
-    diagnostic_remote,
+    diagnostic_remote, remote_context,
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
@@ -146,21 +146,21 @@ impl std::fmt::Display for ReceiveError {
                 route,
                 path,
                 ..
-            } => {
-                f.write_str("could not resolve/open ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
+            } => write!(
+                f,
+                "could not resolve/open {} for `{path}`",
+                remote_context(remote_name, route.as_ref())
+            ),
             Self::RemoteRead {
                 remote_name,
                 route,
                 path,
                 ..
-            } => {
-                f.write_str("could not read from ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " selected by `{path}`")
-            }
+            } => write!(
+                f,
+                "could not read from {} selected by `{path}`",
+                remote_context(remote_name, route.as_ref())
+            ),
             Self::Cache(error) => error.fmt(f),
             Self::HashMismatch {
                 path,

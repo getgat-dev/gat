@@ -24,7 +24,9 @@ Gat stores recent validation results in `gat-validated-locks` in the local
 Git directory. It can skip unchanged shards when a previous validation and
 the changed paths rule out conflicts. The first comparison of unfamiliar
 revisions may read every shard. You can delete this file at any time.
-Comparisons also work in read-only repositories.
+Diff changes no Gat state, so comparisons also work in a read-only repository.
+If a mount change was interrupted, a comparison with the working lock stops and
+asks you to run `gat mount list`, which finishes that change.
 
 To compare the working lock with Git’s staged lock, use [gat status](/commands/status). For the commit and upload sequence,
 see [Branching and merging](/guides/branching-and-merging#typical-workflows).

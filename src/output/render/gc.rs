@@ -45,6 +45,24 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
     let summary = UserLine::compose([UserLine::authored(action), objects]);
     ui::status_heading(output, Stream::Stderr, status, &label, &summary)?;
 
+    if report.abandoned_uploads > 0 {
+        explanation(
+            output,
+            UserLine::compose([
+                UserLine::authored(if outcome.dry_run {
+                    "Would remove "
+                } else {
+                    "Removed "
+                }),
+                UserLine::counted(
+                    report.abandoned_uploads,
+                    "unfinished upload",
+                    "unfinished uploads",
+                ),
+                UserLine::authored(" older than 7 days."),
+            ]),
+        )?;
+    }
     if report.shallow {
         explanation(
             output,
@@ -66,7 +84,9 @@ pub(super) fn render(output: &mut Output<'_>, outcome: &GcOutcome) -> Result<(),
     }
     match decision {
         GcDecision::Delete
-            if outcome.dry_run && outcome.remote.is_some() && report.candidates > 0 =>
+            if outcome.dry_run
+                && outcome.remote.is_some()
+                && (report.candidates > 0 || report.abandoned_uploads > 0) =>
         {
             ui::hints(
                 output,
@@ -164,6 +184,7 @@ mod tests {
             remote: None,
             report: GcReport {
                 candidates: 0,
+                abandoned_uploads: 0,
                 shallow: false,
                 incomplete_repositories: vec![
                     Inspection,
@@ -193,6 +214,7 @@ mod tests {
             remote: None,
             report: GcReport {
                 candidates: 1,
+                abandoned_uploads: 0,
                 shallow: false,
                 incomplete_repositories: Vec::new(),
                 unsafe_override: false,
@@ -241,5 +263,29 @@ mod tests {
             assert!(text.contains("`--unsafe`"));
             assert!(!text.contains("unreferenced"));
         }
+    }
+
+    #[test]
+    fn reclaimed_uploads_are_reported_apart_from_objects() {
+        let mut outcome = GcOutcome {
+            dry_run: true,
+            remote: Some("origin".into()),
+            report: GcReport {
+                candidates: 0,
+                abandoned_uploads: 1,
+                shallow: false,
+                incomplete_repositories: Vec::new(),
+                unsafe_override: true,
+            },
+        };
+        let text = displayed(&outcome, 80);
+        assert!(text.contains("would delete 0 objects"), "{text}");
+        assert!(text.contains("Would remove 1 unfinished upload older than 7 days."));
+        assert!(text.contains("Remote deletion requires `--unsafe`."));
+        outcome.dry_run = false;
+        outcome.report.abandoned_uploads = 2;
+        assert!(
+            displayed(&outcome, 80).ends_with("Removed 2 unfinished uploads older than 7 days.")
+        );
     }
 }

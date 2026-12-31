@@ -1,4 +1,3 @@
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use super::BoxedSource;
@@ -58,7 +57,6 @@ pub enum GitIntegrationStatus {
 pub enum GitIntegrationErrorKind {
     OpenRepository,
     Read,
-    NonUtf8,
     Write,
     Config,
     ConfigLocked,
@@ -121,29 +119,11 @@ impl GitIntegrationError {
         error.io_kind = io_kind;
         error
     }
-
-    fn non_utf8(path: &Path) -> Self {
-        Self {
-            kind: GitIntegrationErrorKind::NonUtf8,
-            path: path.to_path_buf(),
-            operation: format!("reading {}", path.display()),
-            source: None,
-            io_kind: None,
-        }
-    }
 }
 
 impl std::fmt::Display for GitIntegrationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.kind == GitIntegrationErrorKind::NonUtf8 {
-            write!(
-                f,
-                "hook script `{}` is not valid UTF-8",
-                self.path.display()
-            )
-        } else {
-            write!(f, "{} failed", self.operation)
-        }
+        write!(f, "{} failed", self.operation)
     }
 }
 
@@ -158,6 +138,7 @@ impl std::error::Error for GitIntegrationError {
 /// Physical access to files in a repository's common Git directory.
 #[derive(Debug)]
 pub struct GitIntegration {
+    root: PathBuf,
     common_dir: PathBuf,
 }
 
@@ -165,6 +146,7 @@ impl GitIntegration {
     pub fn open(layout: &RepositoryLayout) -> Result<Self, GitIntegrationError> {
         let repo = open_repository(layout.root_path())?;
         Ok(Self {
+            root: layout.root_path().to_path_buf(),
             common_dir: repo.common_dir().to_path_buf(),
         })
     }
@@ -194,68 +176,62 @@ impl GitIntegration {
     ///     integration.read_hook("../config");
     /// }
     /// ```
-    pub fn read_hook(&self, name: ManagedHook) -> Result<Option<String>, GitIntegrationError> {
-        read_optional_text(&self.hook_path(name), true)
-    }
-
-    fn hook_path(&self, name: ManagedHook) -> PathBuf {
-        self.common_dir.join("hooks").join(name.as_str())
-    }
-
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "Repository hook paths are constructed with a parent directory"
-    )]
-    pub fn write_hook(&self, name: ManagedHook, contents: &str) -> Result<(), GitIntegrationError> {
+    ///
+    /// A hook need not be text: it may be a compiled program.
+    pub fn read_hook(&self, name: ManagedHook) -> Result<Option<Vec<u8>>, GitIntegrationError> {
         let path = self.hook_path(name);
-        let dir = path.parent().expect("hook path has a parent");
-        std::fs::create_dir_all(dir).map_err(|source| {
-            GitIntegrationError::io(
-                GitIntegrationErrorKind::Write,
-                dir,
-                format!("creating {}", dir.display()),
-                source,
-            )
-        })?;
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".tmp-")
-            .tempfile_in(dir)
+        if_present(&path, std::fs::read(&path))
+    }
+
+    /// The directory Git runs hooks from when `core.hooksPath` points away
+    /// from this repository's own, which [`Self::write_hook`] publishes to.
+    ///
+    /// The setting is often a user-wide one, so this reads the complete Git
+    /// configuration, unlike [`Self::open`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the configuration cannot be read or the configured
+    /// path cannot be resolved.
+    pub fn overriding_hooks_dir(&self) -> Result<Option<PathBuf>, GitIntegrationError> {
+        let configured = gix::open(&self.root)
+            .and_then(|repo| repo.config_snapshot().trusted_path("core.hooksPath"))
             .map_err(|source| {
-                GitIntegrationError::io(
-                    GitIntegrationErrorKind::Write,
-                    dir,
-                    format!("creating temp file in {}", dir.display()),
+                GitIntegrationError::new(
+                    GitIntegrationErrorKind::Config,
+                    &self.root,
+                    "resolving core.hooksPath",
                     source,
                 )
             })?;
-        tmp.write_all(contents.as_bytes()).map_err(|source| {
-            GitIntegrationError::io(
-                GitIntegrationErrorKind::Write,
-                &path,
-                format!("writing {}", path.display()),
-                source,
-            )
-        })?;
-        tmp.as_file().sync_all().map_err(|source| {
-            GitIntegrationError::io(
-                GitIntegrationErrorKind::Write,
-                &path,
-                format!("syncing {}", path.display()),
-                source,
-            )
-        })?;
-        // Windows has no executable bit; Git runs hooks there regardless.
-        #[cfg(unix)]
-        make_executable(tmp.path())?;
-        crate::atomic::persist_with_retry(tmp, &path).map_err(|source| {
-            GitIntegrationError::io(
-                GitIntegrationErrorKind::Write,
-                &path,
-                format!("publishing {}", path.display()),
-                source.error,
-            )
-        })?;
-        Ok(())
+        // Git runs hooks at the worktree root, where a relative path starts.
+        let Some(configured) = configured.map(|path| self.root.join(path)) else {
+            return Ok(None);
+        };
+        let own = self.common_dir.join("hooks");
+        let same = std::path::absolute(&configured).ok() == std::path::absolute(&own).ok()
+            || matches!(
+                (configured.canonicalize(), own.canonicalize()),
+                (Ok(configured), Ok(own)) if configured == own
+            );
+        Ok((!same).then_some(configured))
+    }
+
+    #[must_use]
+    pub fn hook_path(&self, name: ManagedHook) -> PathBuf {
+        self.common_dir.join("hooks").join(name.as_str())
+    }
+
+    /// Publishes an executable hook. A replaced hook keeps its other
+    /// permissions.
+    pub fn write_hook(
+        &self,
+        name: ManagedHook,
+        contents: &[u8],
+    ) -> Result<(), GitIntegrationError> {
+        let path = self.hook_path(name);
+        crate::atomic::write_atomic_executable(&path, contents)
+            .map_err(|source| write_error(&path, source))
     }
 
     pub fn remove_hook(&self, name: ManagedHook) -> Result<(), GitIntegrationError> {
@@ -346,47 +322,6 @@ impl GitIntegration {
         })
     }
 
-    /// Whether the common Git directory still holds the block written before
-    /// v0.1.0. The user owns the rest of the file, so inspection accepts what
-    /// Git does: a symlink, or patterns that are not UTF-8.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file exists but cannot be read.
-    pub fn has_legacy_excludes(&self) -> Result<bool, GitIntegrationError> {
-        let path = self.legacy_excludes_path();
-        match std::fs::read(&path) {
-            Ok(contents) => {
-                Ok(managed_block::extract_body(&String::from_utf8_lossy(&contents)).is_some())
-            }
-            Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(source) => Err(GitIntegrationError::io(
-                GitIntegrationErrorKind::Read,
-                &path,
-                format!("reading {}", path.display()),
-                source,
-            )),
-        }
-    }
-
-    fn legacy_excludes_path(&self) -> PathBuf {
-        self.common_dir.join("info").join("exclude")
-    }
-
-    /// Removes the block written before v0.1.0 from the common Git
-    /// directory shared by all linked worktrees. Returns whether it existed.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file cannot be safely read or updated.
-    pub fn remove_legacy_excludes(&self) -> Result<bool, super::GitIgnoreFileError> {
-        let path = self.legacy_excludes_path();
-        let (update, ()) = super::gitignore::mutate_at(path, None, |existing| {
-            Ok::<_, super::GitIgnoreFileError>((managed_block::converge(existing, ""), ()))
-        })?;
-        Ok(update.changed())
-    }
-
     /// Converges Gat's block in `info/attributes` on exactly the `wanted`
     /// attributes; with none wanted the block goes, and the file with it
     /// once nothing else is left.
@@ -395,10 +330,11 @@ impl GitIntegration {
         wanted: MergeAttributes,
     ) -> Result<GitIntegrationStatus, GitIntegrationError> {
         let path = self.common_dir.join("info").join("attributes");
-        let existing = read_optional_text(&path, false)?.unwrap_or_default();
+        let existing = if_present(&path, std::fs::read_to_string(&path))?.unwrap_or_default();
         match managed_block::converge(&existing, &wanted.body()) {
             Edit::Unchanged => return Ok(GitIntegrationStatus::Unchanged),
-            Edit::Replace(updated) => write_text(&path, &updated)?,
+            Edit::Replace(updated) => crate::atomic::write_atomic(&path, &updated)
+                .map_err(|source| write_error(&path, source))?,
             Edit::Remove => remove_file(&path)?,
         }
         Ok(GitIntegrationStatus::Changed)
@@ -415,16 +351,11 @@ fn open_repository(root: &Path) -> Result<gix::Repository, GitIntegrationError> 
     })
 }
 
-fn read_optional_text(
-    path: &Path,
-    non_utf8_is_hook: bool,
-) -> Result<Option<String>, GitIntegrationError> {
-    match std::fs::read_to_string(path) {
+/// The contents `read` from `path`, or `None` without a file there.
+fn if_present<T>(path: &Path, read: std::io::Result<T>) -> Result<Option<T>, GitIntegrationError> {
+    match read {
         Ok(contents) => Ok(Some(contents)),
         Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(source) if non_utf8_is_hook && source.kind() == std::io::ErrorKind::InvalidData => {
-            Err(GitIntegrationError::non_utf8(path))
-        }
         Err(source) => Err(GitIntegrationError::io(
             GitIntegrationErrorKind::Read,
             path,
@@ -434,28 +365,16 @@ fn read_optional_text(
     }
 }
 
-fn write_text(path: &Path, contents: &str) -> Result<(), GitIntegrationError> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|source| {
-            GitIntegrationError::io(
-                GitIntegrationErrorKind::Write,
-                parent,
-                format!("creating {}", parent.display()),
-                source,
-            )
-        })?;
-    }
-    crate::atomic::write_atomic(path, contents).map_err(|source| {
-        let io_kind = source.io_kind();
-        let mut error = GitIntegrationError::new(
-            GitIntegrationErrorKind::Write,
-            path,
-            format!("writing {}", path.display()),
-            source,
-        );
-        error.io_kind = io_kind;
-        error
-    })
+fn write_error(path: &Path, source: crate::AtomicError) -> GitIntegrationError {
+    let io_kind = source.io_kind();
+    let mut error = GitIntegrationError::new(
+        GitIntegrationErrorKind::Write,
+        path,
+        format!("writing {}", path.display()),
+        source,
+    );
+    error.io_kind = io_kind;
+    error
 }
 
 fn remove_file(path: &Path) -> Result<(), GitIntegrationError> {
@@ -505,15 +424,15 @@ fn load_config(path: &Path) -> Result<gix::config::File, GitIntegrationError> {
 
 /// Takes Git's `config.lock` for `path`, failing immediately when it is held.
 ///
-/// The lock file keeps the umask-derived mode, as
-/// gix does for its own config edits.
+/// Like Git, follows a symlinked configuration to the file it names.
 fn lock_config(path: &Path) -> Result<gix::lock::File, gix::Error> {
-    gix::lock::File::acquire_to_update_resource(
+    gix::lock::File::acquire(
         path,
         gix::lock::acquire::Fail::Immediately,
         None,
         // `SharedPermissions::Umask`; gix does not re-export the type.
         Default::default(),
+        Some(&gix::lock::acquire::resolve_symlink),
     )
 }
 
@@ -539,14 +458,19 @@ fn mutate_config(
     if edit(&mut file)? == GitIntegrationStatus::Unchanged {
         return Ok(GitIntegrationStatus::Unchanged);
     }
-    file.write_to(&mut lock).map_err(|source| {
-        GitIntegrationError::io(
-            GitIntegrationErrorKind::Config,
-            path,
-            format!("writing {}", path.display()),
-            source,
-        )
-    })?;
+    // The lock file becomes the configuration. Take over the old mode before
+    // writing, so a file kept private for its credentials is never exposed.
+    let existing = lock.resource_path();
+    lock.with_mut(|lock| crate::atomic::inherit_mode(lock, &existing))
+        .and_then(|()| file.write_to(&mut lock))
+        .map_err(|source| {
+            GitIntegrationError::io(
+                GitIntegrationErrorKind::Config,
+                path,
+                format!("writing {}", path.display()),
+                source,
+            )
+        })?;
     lock.commit().map_err(|source| {
         GitIntegrationError::io(
             GitIntegrationErrorKind::Config,
@@ -556,19 +480,6 @@ fn mutate_config(
         )
     })?;
     Ok(GitIntegrationStatus::Changed)
-}
-
-#[cfg(unix)]
-fn make_executable(path: &Path) -> Result<(), GitIntegrationError> {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).map_err(|source| {
-        GitIntegrationError::io(
-            GitIntegrationErrorKind::Write,
-            path,
-            format!("marking {} executable", path.display()),
-            source,
-        )
-    })
 }
 
 #[cfg(test)]
@@ -620,6 +531,73 @@ mod error_tests {
         assert_eq!(body.unwrap(), "/.gitignore merge=union\n");
         assert_eq!(block(neither), (GitIntegrationStatus::Changed, None));
         assert!(!path.exists(), "a file holding nothing else goes too");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn config_edits_keep_the_mode_and_a_symlinked_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = test_support_git::empty_git_repo();
+        let integration = GitIntegration::open(&RepositoryLayout::at(temp.path().into())).unwrap();
+        let config = temp.path().join(".git/config");
+        let target = temp.path().join("private-config");
+        std::fs::rename(&config, &target).unwrap();
+        std::os::unix::fs::symlink(&target, &config).unwrap();
+        for mode in [0o600, 0o640] {
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+            for edit in [
+                GitIntegration::install_merge_driver,
+                GitIntegration::uninstall_merge_driver,
+            ] {
+                assert_eq!(edit(&integration).unwrap(), GitIntegrationStatus::Changed);
+                assert_eq!(
+                    std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                    mode
+                );
+            }
+        }
+        assert!(config.is_symlink());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn writing_a_hook_only_adds_execute_access_for_its_readers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = test_support_git::empty_git_repo();
+        let integration = GitIntegration::open(&RepositoryLayout::at(temp.path().into())).unwrap();
+        let hook = ManagedHook::PostMerge;
+        let path = integration.hook_path(hook);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for (existing, published) in [(0o600, 0o700), (0o700, 0o700), (0o644, 0o755)] {
+            std::fs::write(&path, "old").unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(existing)).unwrap();
+            integration.write_hook(hook, b"new").unwrap();
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, published, "{existing:o} became {mode:o}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        integration.write_hook(hook, b"new").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o700, 0o700);
+    }
+
+    #[test]
+    fn only_a_hooks_path_naming_another_directory_overrides_the_repository_hooks() {
+        let temp = test_support_git::empty_git_repo();
+        let integration = GitIntegration::open(&RepositoryLayout::at(temp.path().into())).unwrap();
+        let own = temp.path().join(".git/hooks");
+        for (configured, expected) in [
+            (".githooks", Some(temp.path().join(".githooks"))),
+            (".git/hooks", None),
+            (own.to_str().unwrap(), None),
+        ] {
+            test_support_git::run_git(
+                temp.path(),
+                &["config", "--local", "core.hooksPath", configured],
+            );
+            assert_eq!(integration.overriding_hooks_dir().unwrap(), expected);
+        }
     }
 
     #[test]

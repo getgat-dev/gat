@@ -22,6 +22,9 @@ remote on one machine, add the same name with `--local`.
   Read-only commands redact sensitive values without expanding templates or
   contacting storage. Redaction does not remove secrets from the saved file.
 
+  The directory of a file remote must exist before you use it. Gat never creates
+  it, so a push cannot fill the local disk while network storage is unmounted.
+
   File remotes accept only the optional `root` and
   [`dir_sync`](/references/remote-providers) query settings. Uploads publish by
   atomic rename and may replace an existing object at the same key.

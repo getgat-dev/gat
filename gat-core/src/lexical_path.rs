@@ -23,6 +23,9 @@ pub enum LexicalPathError {
     /// A `..` component would escape the repository root.
     #[error("`{input}` escapes the repository root (contains `..`)")]
     ParentTraversal { input: String },
+    /// The input contains a NUL, which no supported filesystem can store.
+    #[error("`{}` contains a NUL character", input.escape_debug())]
+    Nul { input: String },
     /// A path argument resolved against the invocation's current directory
     /// (see [`crate::pathspec::PathspecBase`]) names a location outside the
     /// working tree: `..` climbs above the root, or an absolute path lies
@@ -168,13 +171,11 @@ impl GatPath {
     /// Gat's own lexical parser rather than host-dependent `std::path`
     /// component classification. Returns [`LexicalPathError::EmptyPath`] if
     /// the input normalizes to the repository root itself (`.`, `./`, or
-    /// empty); callers that need to allow the root (e.g. path-scope
-    /// normalization) should use `normalize_relative_path` directly and
-    /// handle `LexicalPath::Empty` themselves.
+    /// empty); use [`GatSubpath::normalize`] where the root is allowed.
     pub fn normalize<P: AsRef<Path>>(path: P) -> Result<Self> {
-        match normalize_relative_path(&path)? {
-            LexicalPath::Path(path) => Ok(path),
-            LexicalPath::Empty => {
+        match GatSubpath::normalize(&path)? {
+            GatSubpath::Path(path) => Ok(path),
+            GatSubpath::Root => {
                 let display = path.as_ref().to_string_lossy().into_owned();
                 Err(LexicalPathError::EmptyPath { input: display })
             }
@@ -314,14 +315,20 @@ pub enum GatSubpath {
 
 impl GatSubpath {
     /// Normalize user/CLI/config-supplied [`Path`] input into a
-    /// [`GatSubpath`], mapping `.`, `./`, and the empty string to
-    /// [`GatSubpath::Root`] and everything else through
-    /// [`GatPath::normalize`]'s lexical rules.
+    /// [`GatSubpath`] using Gat's own lexical parser rather than
+    /// host-dependent `std::path` component classification. `.`, `./`, and
+    /// the empty string are [`GatSubpath::Root`].
     pub fn normalize<P: AsRef<Path>>(path: P) -> Result<Self> {
-        match normalize_relative_path(path)? {
-            LexicalPath::Empty => Ok(Self::Root),
-            LexicalPath::Path(path) => Ok(Self::Path(path)),
-        }
+        let path = path.as_ref();
+        let raw = path.to_str().ok_or_else(|| LexicalPathError::NonUtf8 {
+            display: path.to_string_lossy().into_owned(),
+        })?;
+        let normalized = normalize_lexical(raw)?;
+        Ok(if normalized.is_empty() {
+            Self::Root
+        } else {
+            Self::Path(GatPath(normalized))
+        })
     }
 
     /// Strictly parse text that is already claimed to be canonical (e.g. a
@@ -399,46 +406,27 @@ impl<'de> serde::Deserialize<'de> for GatSubpath {
 
 /// Non-allocating validation that `raw` is already in `GatPath`'s exact
 /// canonical form: non-empty, not rooted, `/`-separated only (no `\`), no
-/// `.`/`..` components, and no redundant/leading/trailing separators.
-/// TAB/LF/CR are valid component characters. Used by [`GatPath::parse_canonical`] and
+/// `.`/`..` components, no redundant/leading/trailing separators, and no
+/// NUL. TAB/LF/CR are valid component characters. Used by [`GatPath::parse_canonical`] and
 /// [`GatPath::from_canonical_string`] so validating already-canonical,
 /// machine-owned text (a persisted `gat.lock` row, a SQLite/JSON value)
 /// never has to build a second temporary string just to prove the
 /// invariant it already satisfies.
 pub(crate) fn validate_canonical_str(raw: &str) -> Result<()> {
+    let input = || raw.to_owned();
     if raw.is_empty() {
-        return Err(LexicalPathError::EmptyPath {
-            input: raw.to_string(),
-        });
+        return Err(LexicalPathError::EmptyPath { input: input() });
     }
-    if raw.starts_with('/') {
-        return Err(LexicalPathError::NotRelative {
-            input: raw.to_string(),
-        });
+    reject_nul(raw)?;
+    if raw.contains('\\') {
+        return Err(LexicalPathError::NotRelative { input: input() });
     }
     for component in raw.split('/') {
         match component {
-            "" => {
-                return Err(LexicalPathError::NotRelative {
-                    input: raw.to_string(),
-                });
-            }
-            "." => {
-                return Err(LexicalPathError::NotRelative {
-                    input: raw.to_string(),
-                });
-            }
-            ".." => {
-                return Err(LexicalPathError::ParentTraversal {
-                    input: raw.to_string(),
-                });
-            }
+            // An empty component is a leading, trailing or repeated separator.
+            "" | "." => return Err(LexicalPathError::NotRelative { input: input() }),
+            ".." => return Err(LexicalPathError::ParentTraversal { input: input() }),
             _ => {}
-        }
-        if component.contains('\\') {
-            return Err(LexicalPathError::NotRelative {
-                input: raw.to_string(),
-            });
         }
     }
     Ok(())
@@ -533,35 +521,11 @@ impl std::borrow::Borrow<str> for GatPath {
     }
 }
 
-/// Structural result of Gat's lexical relative-path normalization: either a
-/// canonical [`GatPath`], or no components at all after collapsing `.` and
-/// redundant separators (the repository root itself).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum LexicalPath {
-    Empty,
-    Path(GatPath),
-}
-
-/// Normalize a user-supplied path into Gat's canonical root-relative form,
-/// using Gat's own lexical parser rather than host-dependent `std::path`
-/// component classification.
-pub(crate) fn normalize_relative_path<P: AsRef<Path>>(path: P) -> Result<LexicalPath> {
-    let path = path.as_ref();
-    let raw = path.to_str().ok_or_else(|| LexicalPathError::NonUtf8 {
-        display: path.to_string_lossy().into_owned(),
-    })?;
-    let path = normalize_lexical(raw)?;
-    Ok(if path.is_empty() {
-        LexicalPath::Empty
-    } else {
-        LexicalPath::Path(GatPath(path))
-    })
-}
-
 /// Normalize separators and components using Gat's host-independent path rules.
 /// Returns an empty string when `raw` names the root itself.
 pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
     reject_rooted(raw)?;
+    reject_nul(raw)?;
     let mut normalized = String::with_capacity(raw.len());
     for component in lexical_components(raw) {
         let LexicalComponent::Normal(component) = component else {
@@ -581,6 +545,15 @@ pub(crate) fn normalize_lexical(raw: &str) -> Result<String> {
 pub(crate) fn reject_rooted(raw: &str) -> Result<()> {
     if raw.starts_with(['/', '\\']) {
         return Err(LexicalPathError::NotRelative {
+            input: raw.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn reject_nul(raw: &str) -> Result<()> {
+    if raw.contains('\0') {
+        return Err(LexicalPathError::Nul {
             input: raw.to_owned(),
         });
     }
@@ -612,10 +585,7 @@ mod tests {
     use super::*;
 
     fn normalized(input: &str) -> String {
-        match normalize_relative_path(input).unwrap() {
-            LexicalPath::Path(path) => path.as_str().to_string(),
-            LexicalPath::Empty => panic!("expected a canonical path"),
-        }
+        GatPath::normalize(input).unwrap().as_str().to_string()
     }
 
     #[test]
@@ -656,6 +626,26 @@ mod tests {
             std::mem::size_of::<GatPathRef<'_>>(),
             std::mem::size_of::<&str>()
         );
+    }
+
+    #[test]
+    fn nul_is_rejected_by_every_constructor() {
+        for raw in ["\0", "a\0b", "data/a\0", "\0/a"] {
+            let nul = |result: Result<()>| {
+                assert_eq!(
+                    result,
+                    Err(LexicalPathError::Nul {
+                        input: raw.to_owned()
+                    })
+                );
+            };
+            nul(GatPath::normalize(raw).map(drop));
+            nul(GatPath::parse_canonical(raw).map(drop));
+            nul(GatPath::from_canonical_string(raw.to_owned()).map(drop));
+            nul(GatPathRef::parse_canonical(raw).map(drop));
+            nul(GatSubpath::normalize(raw).map(drop));
+            nul(normalize_lexical(raw).map(drop));
+        }
     }
 
     #[test]
@@ -708,7 +698,7 @@ mod tests {
     fn rooted_and_unc_forms_are_rejected_on_every_host() {
         for input in ["//server/share", "\\\\server\\share", "\\foo", "/foo"] {
             assert!(
-                normalize_relative_path(input).is_err(),
+                GatSubpath::normalize(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -744,7 +734,7 @@ mod tests {
             "data/..\\secret",
         ] {
             assert!(
-                normalize_relative_path(input).is_err(),
+                GatSubpath::normalize(input).is_err(),
                 "{input:?} should be rejected"
             );
         }
@@ -807,11 +797,11 @@ mod tests {
     #[test]
     fn errors_are_distinguishable_by_variant() {
         assert!(matches!(
-            normalize_relative_path("/etc/passwd").unwrap_err(),
+            GatSubpath::normalize("/etc/passwd").unwrap_err(),
             LexicalPathError::NotRelative { .. }
         ));
         assert!(matches!(
-            normalize_relative_path("../secret").unwrap_err(),
+            GatSubpath::normalize("../secret").unwrap_err(),
             LexicalPathError::ParentTraversal { .. }
         ));
     }

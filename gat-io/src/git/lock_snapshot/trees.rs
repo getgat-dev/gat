@@ -37,16 +37,14 @@ impl<'a> TreeReader<'a> {
         &mut self,
         revision: &GitRevisionSpec,
     ) -> Result<LockSnapshot, LockSnapshotError> {
-        let root = &self.reader.root;
-        let revision = revision.as_str();
-        let commit =
-            crate::git::resolve_commit_object(&self.reader.repo, revision).map_err(|source| {
-                LockSnapshotError::revision_with_boxed_source(root, revision, source)
-            })?;
-        let tree = commit
-            .tree()
-            .map_err(|source| LockSnapshotError::revision(root, revision, source))?;
-        self.at_tree(&tree, revision)
+        let error = |source| LockSnapshotError::Revision {
+            revision: revision.clone(),
+            source,
+        };
+        let commit = crate::git::resolve_commit_object(&self.reader.repo, revision.as_str())
+            .map_err(error)?;
+        let tree = commit.tree().map_err(|source| error(Box::new(source)))?;
+        self.at_tree(&tree, revision.as_str())
     }
 
     pub(in crate::git) fn at_tree(
@@ -81,15 +79,13 @@ impl<'a> TreeReader<'a> {
         label: &str,
     ) -> Result<Vec<SnapshotShard>, LockSnapshotError> {
         let mut shards = Vec::new();
-        let entry = crate::git::find_unique_entry(tree, "gat.lock").map_err(|source| {
-            LockSnapshotError::object(&self.reader.root, label, "reading commit tree", source)
-        })?;
+        let entry = crate::git::find_unique_entry(tree, "gat.lock")
+            .map_err(|source| LockSnapshotError::object("reading commit tree", source))?;
         if let Some(entry) = entry {
             if entry.mode().is_tree() {
                 self.collect_shards(label, "gat.lock", entry.object_id(), &mut shards)?;
             } else {
                 shards.push(SnapshotShard::from_entry(
-                    &self.reader.root,
                     label,
                     "gat.lock",
                     entry.mode().into(),
@@ -109,28 +105,21 @@ impl<'a> TreeReader<'a> {
         tree_id: gix::ObjectId,
         shards: &mut Vec<SnapshotShard>,
     ) -> Result<(), LockSnapshotError> {
-        let root = &self.reader.root;
         // Keep one path buffer per pending directory. A wide lock can contain
         // thousands of leaves, none of which need an owned path after parsing.
         let mut pending = VecDeque::from([(tree_id, prefix.trim_end_matches('/').to_owned())]);
         while let Some((id, mut path)) = pending.pop_front() {
             let tree = self.find_tree(id).map_err(|source| {
-                LockSnapshotError::object(root, label, format!("reading {label} tree"), source)
+                LockSnapshotError::object(format!("reading {label} tree"), source)
             })?;
             path.push('/');
             let base = path.len();
             for entry in tree.iter() {
                 let entry = entry.map_err(|source| {
-                    LockSnapshotError::object(
-                        root,
-                        label,
-                        format!("traversing {label} tree"),
-                        source,
-                    )
+                    LockSnapshotError::object(format!("traversing {label} tree"), source)
                 })?;
                 let name = std::str::from_utf8(entry.filename()).map_err(|source| {
                     LockSnapshotError::invalid_with_detail(
-                        root,
                         label,
                         "gat.lock path is not valid UTF-8",
                         source,
@@ -142,7 +131,6 @@ impl<'a> TreeReader<'a> {
                     pending.push_back((entry.object_id(), path.clone()));
                 } else {
                     shards.push(SnapshotShard::from_entry(
-                        root,
                         label,
                         &path,
                         entry.mode().into(),

@@ -46,7 +46,7 @@
 //!   rather than ever failing the invocation that asked for it;
 //! - a malformed/unknown proof BLOB decodes as "no proof", exactly like
 //!   a missing row -- see [`crate::file_state::decode_stat_proof`];
-//! - [`crate::CacheClient::verify`] never lets a [`CacheState`] read/write
+//! - [`crate::CacheClient`] never lets a [`CacheState`] read/write
 //!   failure turn into a failure to access an object whose bytes are
 //!   otherwise verified: every store call it makes on the caller's
 //!   behalf is best-effort.
@@ -63,13 +63,13 @@
 //! destination with no reusable proof is replaced by an already-verified
 //! temp rather than being re-hashed. [`ObjectVerification`] is consumed
 //! through the operation-scoped [`crate::CacheClient`] capability.
-use crate::cache::object::{cache_path_oid, hash_file_oid};
+use crate::cache::object::{CacheError, cache_path_oid, hash_file_oid};
 use crate::file_state::{
     IdentityCheck, StatProof, check_known_oid, decode_stat_proof, encode_stat_proof,
 };
 use crate::sql::{sql_chunk_size, sql_placeholders};
 use gat_core::oid::Oid;
-use rusqlite::{Connection, OptionalExtension, params, params_from_iter};
+use rusqlite::{Connection, params_from_iter};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -81,7 +81,7 @@ type Result<T> = std::result::Result<T, CacheStateError>;
 ///
 /// Almost every one of these is caught and
 /// degraded to a disabled, always-successful no-op cache by
-/// [`CacheState::open_prepared`]/[`crate::CacheClient::verify`] rather than ever
+/// [`CacheState::open_prepared`]/[`crate::CacheClient`] rather than ever
 /// reaching a caller -- this type exists so that degrade-gracefully
 /// decision, and the few paths that *do* propagate (`open_strict`, an
 /// explicit [`CacheState::apply_many`] flush), have a real typed
@@ -125,72 +125,20 @@ pub(crate) enum CacheStateError {
         #[source]
         source: rusqlite::Error,
     },
-    /// A filesystem-level (not `SQLite`) failure verifying an
-    /// already-published cache entry -- reuses
-    /// [`crate::cache::object::CacheError`]'s own classification
-    /// directly rather than duplicating it.
-    #[error(transparent)]
-    Cache(#[from] crate::cache::object::CacheError),
-
-    /// A coherent hash of an object's cache path detected the file
-    /// changed out from under it, or vanished/became irregular between
-    /// the pre- and post-hash stat.
-    #[error(transparent)]
-    FileState(#[from] crate::file_state::FileStateError),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheProofErrorKind {
-    Unavailable,
-    Incompatible,
-    Corrupt,
-}
-
-#[derive(Debug)]
-pub struct CacheProofError {
-    kind: CacheProofErrorKind,
-    source: Box<dyn std::error::Error + Send + Sync>,
-}
-
-impl CacheProofError {
-    #[must_use]
-    pub const fn kind(&self) -> CacheProofErrorKind {
-        self.kind
-    }
-}
-
-impl From<CacheStateError> for CacheProofError {
-    fn from(source: CacheStateError) -> Self {
-        let kind = match source {
-            CacheStateError::UnsupportedSchemaVersion { .. } => CacheProofErrorKind::Incompatible,
-            CacheStateError::IntegrityCheckFailed { .. } => CacheProofErrorKind::Corrupt,
-            CacheStateError::ConnectionFailed { .. }
-            | CacheStateError::QueryFailed { .. }
-            | CacheStateError::Cache(_)
-            | CacheStateError::FileState(_) => CacheProofErrorKind::Unavailable,
-        };
-        Self {
-            kind,
-            source: Box::new(source),
-        }
-    }
-}
-
-impl std::fmt::Display for CacheProofError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "local cache proof store is {:?}", self.kind)
-    }
-}
-
-impl std::error::Error for CacheProofError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&*self.source)
-    }
-}
+/// A failure that maintenance of the proof database reports. Its physical
+/// cause is available only as a technical source.
+#[derive(Debug, thiserror::Error)]
+#[error("could not maintain the local cache proof store")]
+pub struct CacheProofError(#[from] CacheStateError);
 
 /// The filename the shared proof cache always uses, directly under the
 /// content-addressed objects directory it accelerates.
 pub(super) const CACHE_DB_FILENAME: &str = "cache.sqlite3";
+
+/// Suffixes of the files `SQLite` keeps beside the database.
+pub(super) const CACHE_DB_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// The schema version this build of `gat` writes and requires. Unlike
 /// the repository-local materialized-state database, an
@@ -421,8 +369,28 @@ impl CacheState {
         Self::open_at(directory.path())
     }
 
+    /// Use existing proofs without creating or changing any file. New proofs
+    /// are dropped. Like any proof failure, an unreadable database is only
+    /// disabled; a proof read while another process rewrites the database
+    /// still has to match the stat of its object.
+    pub(crate) fn open_without_writing(objects_dir: &Path) -> Self {
+        let path = objects_dir.join(CACHE_DB_FILENAME);
+        let conn = path
+            .is_file()
+            .then(|| crate::sql::open_without_writing(&path).ok())
+            .flatten()
+            .map(|(conn, _)| conn)
+            .filter(|conn| {
+                configure(conn).is_ok()
+                    && conn
+                        .query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                        .is_ok_and(|version| version == SCHEMA_VERSION)
+            });
+        Self { conn }
+    }
+
     /// Raw-path constructor for isolated proof-store fixtures.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(test)]
     pub fn open_for_test(objects_dir: &Path) -> Self {
         Self::open_at(objects_dir)
     }
@@ -467,43 +435,12 @@ impl CacheState {
         Ok(Self { conn: Some(conn) })
     }
 
-    /// Look up the persisted proof for `oid`, if any. A
-    /// disabled state, an absent row, or a malformed/unrecognised proof
-    /// BLOB (see [`decode_stat_proof`]) are all indistinguishable here:
-    /// each simply means "no proof", never an error.
-    pub fn lookup(&self, oid: &Oid) -> Result<Option<StatProof>> {
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_proof_lookup_request();
-        let Some(conn) = &self.conn else {
-            return Ok(None);
-        };
-        #[cfg(any(test, feature = "test-support"))]
-        test_support::record_proof_lookup_statement();
-        let bytes: Option<Vec<u8>> = conn
-            .prepare_cached("SELECT proof FROM objects WHERE oid = ?1")
-            .and_then(|mut stmt| {
-                stmt.query_row(params![oid.as_bytes().as_slice()], |row| row.get(0))
-                    .optional()
-            })
-            .map_err(|source| CacheStateError::QueryFailed {
-                operation: "looking up cache proof",
-                source,
-            })?;
-        #[cfg(any(test, feature = "test-support"))]
-        if bytes.is_some() {
-            test_support::record_proof_lookup_row();
-        }
-        Ok(bytes.and_then(|bytes| decode_stat_proof(&bytes)))
-    }
-
     /// Look up the persisted proofs for exactly `oids` in one logical
     /// request, mapped onto `O(N / SQL_CHUNK)` bounded set-based
     /// `SELECT ... WHERE oid IN (...)` statements rather than one point
     /// query per oid. A disabled state yields an empty map;
     /// oids with no row, or a malformed/unrecognised proof BLOB, are
-    /// simply absent from the result, exactly like [`lookup`].
-    ///
-    /// [`lookup`]: CacheState::lookup
+    /// simply absent from the result.
     pub fn exact_many(&self, oids: &[Oid]) -> Result<HashMap<Oid, StatProof>> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_proof_lookup_request();
@@ -553,6 +490,11 @@ impl CacheState {
         Ok(found)
     }
 
+    #[cfg(test)]
+    pub fn lookup(&self, oid: &Oid) -> Result<Option<StatProof>> {
+        Ok(self.exact_many(&[*oid])?.remove(oid))
+    }
+
     /// Persist (inserting or replacing) `proof` for `oid`. A disabled
     /// state makes this a no-op success.
     #[cfg(test)]
@@ -579,6 +521,19 @@ impl CacheState {
             .map(|oid| CachePublication::remove(*oid))
             .collect();
         self.apply_many(&deltas)
+    }
+
+    /// Remove every persisted proof.
+    pub(super) fn clear(&self) -> Result<()> {
+        let Some(conn) = &self.conn else {
+            return Ok(());
+        };
+        conn.execute("DELETE FROM objects", [])
+            .map(drop)
+            .map_err(|source| CacheStateError::QueryFailed {
+                operation: "clearing cache proofs",
+                source,
+            })
     }
 
     /// Test-only fault injection: makes every subsequent read/write on
@@ -617,6 +572,9 @@ impl CacheState {
         let Some(conn) = &self.conn else {
             return Ok(());
         };
+        if conn.is_readonly(rusqlite::MAIN_DB).unwrap_or(false) {
+            return Ok(());
+        }
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_proof_deltas(deltas.len());
         let mut coalesced = HashMap::with_capacity(deltas.len());
@@ -700,7 +658,7 @@ impl CacheState {
     }
 }
 
-/// The outcome of [`crate::CacheClient::verify`]: whether the on-disk object
+/// The outcome of [`crate::CacheClient`]: whether the on-disk object
 /// at `oid`'s cache path is absent, verified to contain `oid`'s exact
 /// bytes, or present but proven *not* to be `oid` (or not even a regular
 /// file at all).
@@ -736,13 +694,6 @@ impl CacheObservation {
             Self::Valid { .. } => ObjectVerification::Valid,
         }
     }
-
-    pub(super) const fn verified_size(self) -> Option<u64> {
-        match self {
-            Self::Valid { size } => Some(size),
-            Self::Missing | Self::Corrupt => None,
-        }
-    }
 }
 
 /// The pure filesystem/content step of cache-object verification,
@@ -771,7 +722,7 @@ pub(super) fn verify_object_fs(
     objects_dir: &Path,
     oid: &Oid,
     prior: Option<&StatProof>,
-) -> Result<(CacheObservation, Option<CachePublication>)> {
+) -> std::result::Result<(CacheObservation, Option<CachePublication>), CacheError> {
     let path = cache_path_oid(objects_dir, oid);
     verify_object_path_fs(&path, oid, prior)
 }
@@ -780,18 +731,17 @@ pub(super) fn verify_object_path_fs(
     path: &Path,
     oid: &Oid,
     prior: Option<&StatProof>,
-) -> Result<(CacheObservation, Option<CachePublication>)> {
+) -> std::result::Result<(CacheObservation, Option<CachePublication>), CacheError> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Ok((CacheObservation::Missing, None));
         }
         Err(e) => {
-            return Err(crate::cache::object::CacheError::EntryUnreadable {
+            return Err(CacheError::EntryUnreadable {
                 path: path.to_path_buf(),
                 source: e,
-            }
-            .into());
+            });
         }
     };
     if !meta.is_file() {
@@ -806,7 +756,7 @@ pub(super) fn verify_object_path_fs(
 
     let observed = crate::file_state::stat_proof_from_metadata(&meta);
     let check = check_known_oid(path, *oid, prior, observed, |path| {
-        hash_file_oid(path, meta.len()).map_err(CacheStateError::from)
+        hash_file_oid(path, meta.len())
     })?;
     Ok(match check {
         IdentityCheck::Proven => (CacheObservation::Valid { size: meta.len() }, None),
@@ -982,6 +932,7 @@ mod tests {
     use crate::cache::object::{
         cache_path_oid, hash_file_call_count, race_test_hooks, with_exclusive_hash_file_call_count,
     };
+    use rusqlite::params;
     use std::fs;
 
     /// Writes `bytes` straight to their content-addressed cache path,
@@ -1746,5 +1697,22 @@ mod tests {
         let proof = StatProof::for_test(1, 1, 0);
         let deltas = vec![CachePublication::upsert(oid_from_index(0), proof)];
         assert!(state.apply_many(&deltas).is_err());
+    }
+
+    #[test]
+    fn an_object_changing_while_it_is_hashed_is_not_a_proof_store_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let oid = fixture::CacheFixture::new(tmp.path()).publish_cold(b"original");
+        let path = cache_path_oid(tmp.path(), &oid);
+        let _hook = race_test_hooks::install(path, |path| {
+            std::fs::remove_file(path).unwrap();
+            std::fs::write(path, b"replaced content").unwrap();
+        });
+        assert!(matches!(
+            verify_object_fs(tmp.path(), &oid, None),
+            Err(CacheError::FileState(
+                crate::file_state::FileStateError::Observed { .. }
+            ))
+        ));
     }
 }

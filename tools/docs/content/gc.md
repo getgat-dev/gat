@@ -36,6 +36,13 @@ Start with `--dry-run`. If history is shallow or a repository cannot be inspecte
 the preview counts uncertain objects separately. Restore access, or run
 `git fetch --unshallow` in a shallow clone, then preview again.
 
+Local deletion waits up to ten seconds for other Gat commands that are using the
+cache, such as {{command:add}} or {{command:fetch}}, including those in other
+repositories. If they are still running, it stops without deleting anything. Commands
+that start during a collection wait in the same way. Previews wait for nothing. This
+protects an object only until its command finishes: another repository's result is
+kept afterwards only if you list that repository.
+
 Remote deletion requires `--unsafe`. Preview with the **same options** first:
 
 ```sh
@@ -43,12 +50,16 @@ gat gc --remote origin --dry-run --unsafe --repository ../other-project
 gat gc --remote origin --unsafe --repository ../other-project
 ```
 
+On a `file://` remote, this also removes the partial files that interrupted
+pushes left behind, once they are older than 7 days. They are reported separately
+from objects.
+
 If remote deletion stops early, some objects may already be gone. Preview again
 before retrying.
 
 <Danger>
 An inspection failure or shallow history blocks deletion. `--unsafe` overrides
 this and can delete objects still in use, including everything a repository that
-failed inspection needs. It does not protect against concurrent uploads or
-unlisted repositories sharing storage.
+failed inspection needs. It does not protect against concurrent uploads to a
+remote or unlisted repositories sharing storage.
 </Danger>

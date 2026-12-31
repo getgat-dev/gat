@@ -106,7 +106,6 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
     .unwrap();
 
     let config_loads_before = gat_engine::test_support::config_loads();
-    let scoped_loads_before = gat_engine::test_support::scoped_config_loads();
     let outcome = app::run(
         parse(&[
             "route",
@@ -132,11 +131,6 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
         gat_engine::test_support::config_loads() - config_loads_before,
         1,
         "route add should read the effective config once"
-    );
-    assert_eq!(
-        gat_engine::test_support::scoped_config_loads() - scoped_loads_before,
-        0,
-        "route add should reuse the selected scope from its layer snapshot"
     );
     assert!(
         ::test_support::repository(tmp.path())
@@ -419,103 +413,6 @@ fn sync_rejects_unknown_transfer_remote_on_a_clean_tree() {
     }
 }
 
-/// `gat sync --dry-run --fetch` is rejected before any fetch is attempted
-/// (there is no remote configured, so a real fetch attempt would fail
-/// with a different error): `--dry-run` never fetches,
-/// and an explicit `--fetch` alongside it is a clear usage error rather
-/// than a silently-ignored flag.
-#[test]
-fn sync_dry_run_rejects_explicit_fetch() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["sync", "--dry-run", "--fetch"]),
-        &context,
-        &NoopProgress,
-    );
-
-    let Err(err) = result else {
-        panic!("expected --dry-run --fetch to be rejected");
-    };
-    let diagnostic = err.diagnostic();
-    assert!(diagnostic.summary().contains("--dry-run"), "{diagnostic:?}");
-    assert!(diagnostic.summary().contains("--fetch"), "{diagnostic:?}");
-}
-
-/// `gat sync --dry-run --repair` is likewise rejected: dry-run never
-/// repairs, so combining it with an explicit `--repair` is a clear usage
-/// error instead of a silently-ignored flag.
-#[test]
-fn sync_dry_run_rejects_explicit_repair() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["sync", "--dry-run", "--repair"]),
-        &context,
-        &NoopProgress,
-    );
-
-    let Err(err) = result else {
-        panic!("expected --dry-run --repair to be rejected");
-    };
-    let diagnostic = err.diagnostic();
-    assert!(diagnostic.summary().contains("--dry-run"), "{diagnostic:?}");
-    assert!(diagnostic.summary().contains("--repair"), "{diagnostic:?}");
-}
-
-/// `gat status --rev <rev>` (any history-selection flag) without
-/// `--remote` is rejected as an app-level policy error: local `gat
-/// status` has no history concept. The resulting diagnostic is specific
-/// and stable, and explains the history requirement without a raw error
-/// string.
-#[test]
-fn status_history_flag_without_remote_is_rejected() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(parse(&["status", "--rev", "HEAD"]), &context, &NoopProgress);
-
-    let Err(err) = result else {
-        panic!("expected a history-flag-without-remote error");
-    };
-    let diagnostic = err.diagnostic();
-    assert_eq!(diagnostic.summary(), "History flags require `--remote`");
-    assert!(
-        diagnostic
-            .detail_lines()
-            .iter()
-            .any(|detail| detail.as_str().contains("history")),
-        "{diagnostic:?}"
-    );
-}
-
-/// The same history-flag-without-remote policy error, reached with a
-/// different history flag (`--branches`) and `Diagnostic::hint_lines()`
-/// asserted directly, exercising `AppError::HistoryRequiresRemote`'s
-/// `Failure` conversion independently of the specific flag combination
-/// reaches it.
-#[test]
-fn status_history_flag_diagnostic_has_an_actionable_hint() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(parse(&["status", "--branches"]), &context, &NoopProgress);
-
-    let Err(err) = result else {
-        panic!("expected a history-flag-without-remote error");
-    };
-    let diagnostic = err.diagnostic();
-    let hints = diagnostic.hint_lines();
-    assert_eq!(hints.len(), 1);
-    assert!(hints[0].as_str().contains("--remote"), "{diagnostic:?}");
-}
-
 /// `gat sync --dry-run` with `sync.auto_fetch=true` configured must not
 /// fetch: unlike an explicit `--fetch`, the implicit config-driven fetch
 /// is silently suppressed for the run rather than rejected, and the sync
@@ -579,19 +476,12 @@ fn rejected_experimental_command_still_returns_its_notice() {
     let tmp = test_repo();
     let context = Context::new(::test_support::repository(tmp.path()));
 
-    for (args, subject) in [
-        (
-            &["system", "repair", "--transaction", "txn"][..],
-            "`gat system`",
-        ),
-        (&["gc", "--dry-run", "--remote", "missing"], "`gat gc`"),
-    ] {
-        assert!(app::run(parse(args), &context, &NoopProgress).is_err());
-        let notices = context.lifecycle.take_notices();
-        assert_eq!(notices.len(), 1, "{args:?}");
-        assert_eq!(notices[0].kind, NoticeKind::Experimental);
-        assert_eq!(notices[0].subject, subject);
-    }
+    let cli = parse(&["gc", "--dry-run", "--remote", "missing"]);
+    assert!(app::run(cli, &context, &NoopProgress).is_err());
+    let notices = context.lifecycle.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    assert_eq!(notices[0].subject, "`gat gc`");
 }
 
 /// An explicitly empty `--remote` name is an unknown remote, not a request

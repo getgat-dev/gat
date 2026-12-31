@@ -11,6 +11,11 @@
 //! the raw wire DTOs, document version, filesystem reads/writes, and
 //! route-name/path normalization performed at config-load time.
 
+mod named_section;
+
+pub use named_section::NamedSection;
+
+use crate::settings::SettingValueError;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -31,36 +36,6 @@ pub enum ConfigError {
     },
     #[error("no selection named `{name}`")]
     UnknownSelection { name: crate::name::SelectionName },
-    /// A standalone route path (not yet attached to a named route in a
-    /// config file, e.g. a `gat route add <path>` CLI argument) is not a
-    /// valid Gat-lexical relative path.
-    #[error("`{input}` is not a valid path")]
-    InvalidPath {
-        input: String,
-        #[source]
-        source: Box<crate::lexical_path::LexicalPathError>,
-    },
-
-    /// A named route's `path` (loaded from a `gat.yaml`) is not a valid
-    /// Gat-lexical relative path.
-    #[error("route `{name}` has an invalid path `{path}`")]
-    InvalidRoutePath {
-        name: String,
-        path: String,
-        #[source]
-        source: Box<crate::lexical_path::LexicalPathError>,
-    },
-
-    /// A named mount's `path` (the source subpath it pulls from, loaded
-    /// from a `gat.yaml`) is not a valid Gat-lexical subpath.
-    #[error("mount `{name}` has an invalid path `{path}`")]
-    InvalidMountSourcePath {
-        name: String,
-        path: String,
-        #[source]
-        source: Box<crate::lexical_path::LexicalPathError>,
-    },
-
     /// A route is named `*`, which is reserved for `gat route list`'s
     /// synthetic default-remote row.
     #[error("route name `*` is reserved for gat route list's synthetic default-remote row")]
@@ -74,11 +49,6 @@ pub enum ConfigError {
         path: String,
     },
 
-    /// A mount's target is `.` (the repository root), which a mount can
-    /// never own.
-    #[error("mount target cannot be `.` (the repository root)")]
-    MountTargetIsRoot { name: Option<String> },
-
     /// A mount's target equals, contains, or is contained within another
     /// mount's target.
     #[error("mount target `{target}` overlaps mount `{other_name}`'s target `{other_target}`")]
@@ -88,37 +58,6 @@ pub enum ConfigError {
         other_name: String,
         other_target: String,
     },
-
-    /// `cache.materialization_strategy`/a link-mode CLI value names a mode
-    /// gat does not know.
-    #[error("unknown materialization mode `{value}`")]
-    InvalidLinkMode { value: String },
-
-    /// `cache.materialization_strategy` lists the same mode more than
-    /// once.
-    #[error("duplicate materialization mode `{mode}` in cache.materialization_strategy")]
-    DuplicateLinkMode { mode: String },
-
-    /// `cache.materialization_strategy` was given an empty list.
-    #[error("cache.materialization_strategy must list at least one mode")]
-    EmptyLinkModeList,
-
-    /// `cache.ingest_strategy`'s value names a strategy gat does not
-    /// know.
-    #[error("unknown ingest strategy `{value}`")]
-    InvalidIngestStrategy { value: String },
-
-    /// `lock.shard_levels`'s value is not a valid number.
-    #[error("invalid lock.shard_levels value `{value}` (expected a number)")]
-    InvalidShardLevels {
-        value: String,
-        #[source]
-        source: std::num::ParseIntError,
-    },
-
-    /// `lock.shard_levels`'s value exceeds the maximum supported depth.
-    #[error("lock.shard_levels `{levels}` exceeds the maximum of {max}")]
-    ShardLevelsExceedsMaximum { levels: u8, max: u8 },
 
     /// One configured Git ignore pattern is invalid.
     #[error(transparent)]
@@ -134,10 +73,6 @@ pub enum ConfigError {
         #[source]
         source: Box<crate::globs::GlobError>,
     },
-
-    /// The requested remote name is not defined in `remotes:`.
-    #[error("no remote named `{name}`")]
-    UnknownRemote { name: String },
 }
 
 /// One step in a [`ConfigKeyPath`]: a mapping key or a list index.
@@ -275,6 +210,8 @@ pub enum ConfigDocumentProblem {
     UnknownKey(ConfigKeyPath),
     /// A required key is absent.
     MissingKey(ConfigKeyPath),
+    /// A mapping defines the same key more than once.
+    DuplicateKey(ConfigKeyPath),
     /// A value has the wrong shape or is not accepted for its key. A root
     /// path means the parser could not attribute the value to a key.
     InvalidValue(ConfigKeyPath),
@@ -423,130 +360,7 @@ pub struct Config {
 }
 
 /// Named object-storage endpoints and the default remote's name.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct RemotesConfig {
-    pub default: Option<crate::name::RemoteName>,
-    pub by_name: BTreeMap<crate::name::RemoteName, RemoteConfig>,
-}
-
-impl Serialize for RemotesConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        defaulted_section::serialize(serializer, self.default.as_ref(), &self.by_name)
-    }
-}
-
-impl<'de> Deserialize<'de> for RemotesConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (default, by_name) = defaulted_section::deserialize(deserializer)?;
-        Ok(Self { default, by_name })
-    }
-}
-
-/// The persisted shape of a named-resource section with a default
-/// (`remotes:`, `selections:`): an optional `default` key naming one entry,
-/// and one key per named entry. Written out instead of derived with
-/// `#[serde(flatten)]`, which buffers the entries and so loses the key path
-/// and position of any error inside one.
-mod defaulted_section {
-    use serde::de::{self, DeserializeSeed, IntoDeserializer, MapAccess, Visitor};
-    use serde::ser::SerializeMap;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::BTreeMap;
-    use std::marker::PhantomData;
-
-    const DEFAULT_KEY: &str = "default";
-
-    /// The default entry's name and the entries by name.
-    type Section<N, E> = (Option<N>, BTreeMap<N, E>);
-
-    pub(super) fn serialize<S, N, E>(
-        serializer: S,
-        default: Option<&N>,
-        by_name: &BTreeMap<N, E>,
-    ) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-        N: Serialize,
-        E: Serialize,
-    {
-        let mut map =
-            serializer.serialize_map(Some(usize::from(default.is_some()) + by_name.len()))?;
-        if let Some(default) = default {
-            map.serialize_entry(DEFAULT_KEY, default)?;
-        }
-        for (name, entry) in by_name {
-            map.serialize_entry(name, entry)?;
-        }
-        map.end()
-    }
-
-    pub(super) fn deserialize<'de, D, N, E>(deserializer: D) -> Result<Section<N, E>, D::Error>
-    where
-        D: Deserializer<'de>,
-        N: Deserialize<'de> + Ord,
-        E: Deserialize<'de>,
-    {
-        deserializer.deserialize_map(SectionVisitor(PhantomData))
-    }
-
-    struct SectionVisitor<N, E>(PhantomData<(N, E)>);
-
-    impl<'de, N, E> Visitor<'de> for SectionVisitor<N, E>
-    where
-        N: Deserialize<'de> + Ord,
-        E: Deserialize<'de>,
-    {
-        type Value = Section<N, E>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a map of named entries and an optional default")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut default = None;
-            let mut by_name = BTreeMap::new();
-            while let Some(key) = map.next_key_seed(KeySeed::<N>(PhantomData))? {
-                match key {
-                    Key::Default => default = map.next_value()?,
-                    Key::Name(name) => {
-                        by_name.insert(name, map.next_value()?);
-                    }
-                }
-            }
-            Ok((default, by_name))
-        }
-    }
-
-    enum Key<N> {
-        Default,
-        Name(N),
-    }
-
-    struct KeySeed<N>(PhantomData<N>);
-
-    impl<'de, N: Deserialize<'de>> DeserializeSeed<'de> for KeySeed<N> {
-        type Value = Key<N>;
-
-        fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Key<N>, D::Error> {
-            deserializer.deserialize_str(self)
-        }
-    }
-
-    impl<'de, N: Deserialize<'de>> Visitor<'de> for KeySeed<N> {
-        type Value = Key<N>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an entry name")
-        }
-
-        fn visit_str<Er: de::Error>(self, key: &str) -> Result<Key<N>, Er> {
-            if key == DEFAULT_KEY {
-                return Ok(Key::Default);
-            }
-            N::deserialize(key.into_deserializer()).map(Key::Name)
-        }
-    }
-}
+pub type RemotesConfig = NamedSection<crate::name::RemoteName, RemoteConfig>;
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -570,24 +384,6 @@ impl From<crate::endpoint::RemoteUrlTemplate> for RemoteConfig {
 impl From<String> for RemoteConfig {
     fn from(url: String) -> Self {
         Self::new(crate::endpoint::RemoteUrlTemplate::from_string(url))
-    }
-}
-
-impl RemotesConfig {
-    fn is_empty(&self) -> bool {
-        self.default.is_none() && self.by_name.is_empty()
-    }
-
-    /// Layers `override_` over `self`: entries in `override_.by_name` win
-    /// on a name collision. An explicitly selected default replaces the
-    /// lower-scope default. Combines the global/project/local `remotes:` sections into one
-    /// effective set (see [`Config::merge_layers`]).
-    fn merged_with(mut self, override_: Self) -> Self {
-        self.by_name.extend(override_.by_name);
-        Self {
-            default: override_.default.or(self.default),
-            by_name: self.by_name,
-        }
     }
 }
 
@@ -652,16 +448,23 @@ impl MaterializationMode {
     }
 }
 
+/// The spelling of every variant of a closed setting value, in `ALL` order.
+macro_rules! spellings {
+    ($ty:ty) => {
+        &{
+            let mut names = [""; <$ty>::ALL.len()];
+            let mut index = 0;
+            while index < names.len() {
+                names[index] = <$ty>::ALL[index].as_str();
+                index += 1;
+            }
+            names
+        }
+    };
+}
+
 /// Valid materialization mode spellings, in [`MaterializationMode::ALL`] order.
-pub const MATERIALIZATION_MODES: &[&str] = &{
-    let mut names = [""; MaterializationMode::ALL.len()];
-    let mut index = 0;
-    while index < names.len() {
-        names[index] = MaterializationMode::ALL[index].as_str();
-        index += 1;
-    }
-    names
-};
+pub const MATERIALIZATION_MODES: &[&str] = spellings!(MaterializationMode);
 
 impl std::fmt::Display for MaterializationMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -670,15 +473,13 @@ impl std::fmt::Display for MaterializationMode {
 }
 
 impl std::str::FromStr for MaterializationMode {
-    type Err = ConfigError;
+    type Err = SettingValueError;
 
-    fn from_str(s: &str) -> std::result::Result<Self, ConfigError> {
+    fn from_str(s: &str) -> std::result::Result<Self, SettingValueError> {
         Self::ALL
             .into_iter()
             .find(|mode| mode.as_str() == s)
-            .ok_or_else(|| ConfigError::InvalidLinkMode {
-                value: s.to_owned(),
-            })
+            .ok_or(SettingValueError::InvalidValue)
     }
 }
 
@@ -690,7 +491,8 @@ impl std::str::FromStr for MaterializationMode {
 /// use gat_core::config::MaterializationStrategy;
 /// let invalid = MaterializationStrategy(Vec::new());
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<MaterializationMode>")]
 pub struct MaterializationStrategy(Vec<MaterializationMode>);
 
 impl MaterializationStrategy {
@@ -699,36 +501,35 @@ impl MaterializationStrategy {
         &self.0
     }
 
-    /// Order is preserved: it is the fallback try-order.
-    fn validate(modes: Vec<MaterializationMode>) -> std::result::Result<Self, ConfigError> {
-        if modes.is_empty() {
-            return Err(ConfigError::EmptyLinkModeList);
-        }
-        for (i, mode) in modes.iter().enumerate() {
-            if modes[..i].contains(mode) {
-                return Err(ConfigError::DuplicateLinkMode {
-                    mode: mode.to_string(),
-                });
-            }
-        }
-        Ok(Self(modes))
-    }
-
     /// Parses one mode per value, preserving order; never splits on `,`.
-    pub fn from_values<S: AsRef<str>>(values: &[S]) -> std::result::Result<Self, ConfigError> {
-        let modes = values
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SettingValueError`] for an unknown or repeated mode and for
+    /// an empty list.
+    pub fn from_values<S: AsRef<str>>(
+        values: &[S],
+    ) -> std::result::Result<Self, SettingValueError> {
+        values
             .iter()
-            .map(|v| v.as_ref().parse())
-            .collect::<std::result::Result<Vec<MaterializationMode>, ConfigError>>()?;
-        Self::validate(modes)
+            .map(|value| value.as_ref().parse())
+            .collect::<std::result::Result<Vec<MaterializationMode>, _>>()?
+            .try_into()
     }
 }
 
+/// Order is preserved: it is the fallback try-order.
 impl TryFrom<Vec<MaterializationMode>> for MaterializationStrategy {
-    type Error = ConfigError;
+    type Error = SettingValueError;
 
     fn try_from(modes: Vec<MaterializationMode>) -> Result<Self, Self::Error> {
-        Self::validate(modes)
+        if modes.is_empty() {
+            return Err(SettingValueError::EmptyList);
+        }
+        if (1..modes.len()).any(|i| modes[..i].contains(&modes[i])) {
+            return Err(SettingValueError::DuplicateElement);
+        }
+        Ok(Self(modes))
     }
 }
 
@@ -742,25 +543,6 @@ impl From<MaterializationMode> for MaterializationStrategy {
 impl Default for MaterializationStrategy {
     fn default() -> Self {
         Self::from(MaterializationMode::Copy)
-    }
-}
-
-impl Serialize for MaterializationStrategy {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        self.0.serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for MaterializationStrategy {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        let modes = Vec::<MaterializationMode>::deserialize(deserializer)?;
-        Self::validate(modes).map_err(serde::de::Error::custom)
     }
 }
 
@@ -804,15 +586,7 @@ pub enum IngestStrategy {
 
 /// Valid `cache.ingest_strategy` values, in the order `gat config` should
 /// list them.
-pub const INGEST_STRATEGIES: &[&str] = &{
-    let mut names = [""; IngestStrategy::ALL.len()];
-    let mut index = 0;
-    while index < names.len() {
-        names[index] = IngestStrategy::ALL[index].as_str();
-        index += 1;
-    }
-    names
-};
+pub const INGEST_STRATEGIES: &[&str] = spellings!(IngestStrategy);
 
 /// `cache.ingest_strategy`'s default when unset: the only strategy whose
 /// published bytes always match their oid, even if the source changes
@@ -840,15 +614,13 @@ impl std::fmt::Display for IngestStrategy {
 }
 
 impl std::str::FromStr for IngestStrategy {
-    type Err = ConfigError;
+    type Err = SettingValueError;
 
-    fn from_str(s: &str) -> std::result::Result<Self, ConfigError> {
+    fn from_str(s: &str) -> std::result::Result<Self, SettingValueError> {
         Self::ALL
             .into_iter()
             .find(|strategy| strategy.as_str() == s)
-            .ok_or_else(|| ConfigError::InvalidIngestStrategy {
-                value: s.to_owned(),
-            })
+            .ok_or(SettingValueError::InvalidValue)
     }
 }
 
@@ -860,36 +632,9 @@ impl CacheConfig {
 
 /// Named selections merge by name, replacing complete definitions on collision.
 /// The optional default pointer inherits independently of the definitions.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct SelectionsConfig {
-    pub default: Option<crate::name::SelectionName>,
-    pub by_name: BTreeMap<crate::name::SelectionName, SelectionConfig>,
-}
-
-impl Serialize for SelectionsConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        defaulted_section::serialize(serializer, self.default.as_ref(), &self.by_name)
-    }
-}
-
-impl<'de> Deserialize<'de> for SelectionsConfig {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let (default, by_name) = defaulted_section::deserialize(deserializer)?;
-        Ok(Self { default, by_name })
-    }
-}
+pub type SelectionsConfig = NamedSection<crate::name::SelectionName, SelectionConfig>;
 
 impl SelectionsConfig {
-    fn is_empty(&self) -> bool {
-        self.default.is_none() && self.by_name.is_empty()
-    }
-
-    fn merged_with(mut self, override_: Self) -> Self {
-        self.by_name.extend(override_.by_name);
-        self.default = override_.default.or(self.default);
-        self
-    }
-
     pub fn validate_effective(&self) -> Result<(), ConfigError> {
         if let Some(name) = &self.default
             && !self.by_name.contains_key(name)
@@ -942,12 +687,11 @@ impl From<SelectionConfig> for crate::selection::Selection {
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(deny_unknown_fields)]
 pub struct SyncConfig {
-    /// Whether `gat sync` trusts cached desired/materialized state
-    /// without touching the working tree when no `--trust-state` flag is
-    /// given. Unset means inherit from lower-priority config layers; the
-    /// built-in default is `false`, which keeps validation enabled.
-    /// `true` opts into the trust-state fast path. Set with `gat config
-    /// sync.trust_state <true|false>`.
+    /// Whether `gat sync` skips checking files whose desired content already
+    /// matches the recorded state when no `--trust-state` flag is given.
+    /// Unset means inherit from lower-priority config layers; the built-in
+    /// default is `false`, which checks every selected file. Set with `gat
+    /// config sync.trust_state <true|false>`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trust_state: Option<bool>,
     /// Download the objects that `gat sync` and Git hooks need but the
@@ -987,9 +731,13 @@ pub struct LockConfig {
     /// of shard files, e.g. `N=1` gives `gat.lock/xx.tsv`, `N=2` gives
     /// `gat.lock/xx/yy.tsv`. Set with `gat config lock.shard_levels <n>`.
     ///
-    /// Configuration loading and [`parse_shard_levels`] validate this against
-    /// [`MAX_SHARD_LEVELS`], which is stricter than the type's structural limit.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Validated against [`MAX_SHARD_LEVELS`], which is stricter than the
+    /// type's structural limit.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_shard_levels",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub shard_levels: Option<crate::lock::LockShardLevels>,
 }
 
@@ -1004,40 +752,24 @@ impl LockConfig {
     }
 }
 
-/// Validate a shard depth against both the product and structural limits.
-/// Shared by [`parse_shard_levels`] and configuration decoding in `gat-io`.
-pub fn validate_shard_levels(
-    levels: u8,
-) -> std::result::Result<crate::lock::LockShardLevels, ConfigError> {
-    if levels > MAX_SHARD_LEVELS {
-        return Err(ConfigError::ShardLevelsExceedsMaximum {
-            levels,
-            max: MAX_SHARD_LEVELS,
-        });
-    }
-    crate::lock::LockShardLevels::new(levels).map_err(|source| {
-        ConfigError::ShardLevelsExceedsMaximum {
-            levels: source.depth,
-            max: source.max,
-        }
-    })
+/// Validates a configured shard depth against [`MAX_SHARD_LEVELS`].
+pub(crate) fn validate_shard_levels(
+    levels: u32,
+) -> std::result::Result<crate::lock::LockShardLevels, SettingValueError> {
+    u8::try_from(levels)
+        .ok()
+        .filter(|&levels| levels <= MAX_SHARD_LEVELS)
+        .and_then(|levels| crate::lock::LockShardLevels::new(levels).ok())
+        .ok_or(SettingValueError::OutOfRange)
 }
 
-/// Parses and validates a `lock.shard_levels` value, as set via
-/// `gat config lock.shard_levels <n>`. Rejects anything above
-/// [`MAX_SHARD_LEVELS`] at the config boundary, the same place
-/// `MaterializationStrategy`/`IngestStrategy` validate their own settings, rather than
-/// deep inside `Lock`'s file I/O.
-pub fn parse_shard_levels(
-    s: &str,
-) -> std::result::Result<crate::lock::LockShardLevels, ConfigError> {
-    let levels: u8 = s
-        .parse()
-        .map_err(|source| ConfigError::InvalidShardLevels {
-            value: s.to_string(),
-            source,
-        })?;
-    validate_shard_levels(levels)
+fn deserialize_shard_levels<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<crate::lock::LockShardLevels>, D::Error> {
+    Option::<u32>::deserialize(deserializer)?
+        .map(validate_shard_levels)
+        .transpose()
+        .map_err(serde::de::Error::custom)
 }
 
 /// How Gat keeps its tracked paths out of Git, nested under `git:` in
@@ -1102,8 +834,8 @@ pub struct MountsConfig {
 }
 
 /// The mount that owns a given path: its stable `name` (the `mounts:`
-/// config key) and the `target` it owns. Returned by
-/// [`MountsConfig::owner_of`] so ownership diagnostics can name both.
+/// config key) and the `target` it owns, so ownership diagnostics can name
+/// both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MountOwner<'a> {
     pub name: &'a crate::name::MountName,
@@ -1115,27 +847,8 @@ impl MountsConfig {
         self.by_name.is_empty()
     }
 
-    /// The mount that owns `path` (a `gat.lock`-style root-relative,
-    /// `/`-separated path), if any -- i.e. `path` is equal to, or nested
-    /// beneath, some mount's `target`. `None` means `path` is root-owned.
-    ///
-    /// This is a low-frequency configuration-inspection API. Runtime
-    /// mutation and reconciliation paths compile mount ownership into
-    /// `gat-engine`'s indexed path policy instead of scanning the configured
-    /// map once per selected row.
-    #[must_use]
-    pub fn owner_of(&self, path: &crate::lexical_path::GatPath) -> Option<MountOwner<'_>> {
-        self.by_name
-            .iter()
-            .find(|(_, src)| path.is_or_under(&src.target))
-            .map(|(name, src)| MountOwner {
-                name,
-                target: &src.target,
-            })
-    }
-
     /// Layers `override_` over `self`: mounts in `override_` win on a
-    /// name collision, same as [`RemotesConfig::merged_with`].
+    /// name collision, as for [`NamedSection`].
     fn merged_with(mut self, override_: Self) -> Self {
         self.by_name.extend(override_.by_name);
         self
@@ -1382,7 +1095,7 @@ impl Config {
     /// Layers `override_` over `self`: for each nested section, uses that
     /// section's own rules (whole named definitions or
     /// individual scalar settings -- see [`crate::settings::SettingsLayer`],
-    /// [`RemotesConfig::merged_with`], etc.). Document metadata is absent
+    /// [`MountsConfig::merged_with`], etc.). Document metadata is absent
     /// from this semantic operation.
     fn merged_with(mut self, mut override_: Self) -> Self {
         crate::settings::merge_settings(&mut self, &mut override_);
@@ -1631,24 +1344,15 @@ mod tests {
     }
 
     #[test]
-    fn materialization_mode_from_str_reports_invalid_link_mode_with_the_invalid_value() {
-        let err = "bogus".parse::<MaterializationMode>().unwrap_err();
-        let ConfigError::InvalidLinkMode { value } = err else {
-            panic!("expected ConfigError::InvalidLinkMode");
-        };
-        assert_eq!(value, "bogus");
-    }
-
-    #[test]
     fn typed_materialization_strategies_validate_and_preserve_fallback_order() {
         use MaterializationMode::{Copy, Hardlink, Reflink};
         assert!(matches!(
             MaterializationStrategy::try_from(Vec::new()),
-            Err(ConfigError::EmptyLinkModeList),
+            Err(SettingValueError::EmptyList),
         ));
         assert!(matches!(
             MaterializationStrategy::try_from(vec![Copy, Reflink, Copy]),
-            Err(ConfigError::DuplicateLinkMode { .. }),
+            Err(SettingValueError::DuplicateElement),
         ));
         let strategy = MaterializationStrategy::try_from(vec![Reflink, Copy, Hardlink]).unwrap();
         assert_eq!(strategy.modes(), &[Reflink, Copy, Hardlink]);
@@ -1659,15 +1363,18 @@ mod tests {
     }
 
     #[test]
-    fn materialization_strategy_from_values_rejects_an_empty_list() {
-        let err = MaterializationStrategy::from_values::<&str>(&[]).unwrap_err();
-        assert!(matches!(err, ConfigError::EmptyLinkModeList));
-    }
-
-    #[test]
-    fn materialization_strategy_from_values_rejects_a_duplicate_mode() {
-        let err = MaterializationStrategy::from_values(&["copy", "copy"]).unwrap_err();
-        assert!(matches!(err, ConfigError::DuplicateLinkMode { mode } if mode == "copy"));
+    fn text_values_report_why_they_were_rejected() {
+        for (values, reason) in [
+            (&[][..], SettingValueError::EmptyList),
+            (&["copy", "copy"], SettingValueError::DuplicateElement),
+            (&["bogus"], SettingValueError::InvalidValue),
+        ] {
+            assert_eq!(MaterializationStrategy::from_values(values), Err(reason));
+        }
+        assert_eq!(
+            "bogus".parse::<IngestStrategy>(),
+            Err(SettingValueError::InvalidValue)
+        );
     }
 
     #[test]
@@ -1681,28 +1388,6 @@ mod tests {
             );
             assert_eq!(yaml_serde::to_string(&strategy).unwrap().trim(), name);
         }
-    }
-
-    #[test]
-    fn ingest_strategy_from_str_reports_invalid_ingest_strategy_with_the_invalid_value() {
-        let err = "bogus".parse::<IngestStrategy>().unwrap_err();
-        let ConfigError::InvalidIngestStrategy { value } = err else {
-            panic!("expected ConfigError::InvalidIngestStrategy");
-        };
-        assert_eq!(value, "bogus");
-    }
-
-    #[test]
-    fn parse_shard_levels_rejects_a_non_numeric_value() {
-        let err = parse_shard_levels("not-a-number").unwrap_err();
-        assert!(matches!(err, ConfigError::InvalidShardLevels { .. }));
-    }
-
-    #[test]
-    fn parse_shard_levels_rejects_a_value_above_the_maximum() {
-        let too_many = (u16::from(MAX_SHARD_LEVELS) + 1).to_string();
-        let err = parse_shard_levels(&too_many).unwrap_err();
-        assert!(matches!(err, ConfigError::ShardLevelsExceedsMaximum { .. }));
     }
 
     #[test]
@@ -1882,7 +1567,7 @@ mod tests {
         });
         let local = cfg(|c| {
             c.cache.materialization_strategy = Some(
-                MaterializationStrategy::validate(vec![
+                MaterializationStrategy::try_from(vec![
                     MaterializationMode::Symlink,
                     MaterializationMode::Copy,
                 ])
@@ -1932,7 +1617,7 @@ mod tests {
     fn cache_materialization_strategy_yaml_round_trips_through_load_and_save() {
         let cache = CacheConfig {
             materialization_strategy: Some(
-                MaterializationStrategy::validate(vec![
+                MaterializationStrategy::try_from(vec![
                     MaterializationMode::Symlink,
                     MaterializationMode::Copy,
                 ])
@@ -2133,23 +1818,6 @@ mod tests {
         };
         let merged = global.merged_with(local);
         assert!(merged.validate_effective().is_err());
-    }
-
-    #[test]
-    fn owner_of_reports_mount_name_and_target() {
-        let mounts = MountsConfig {
-            by_name: BTreeMap::from([(
-                MountName::from_string("pytorch".to_string()),
-                make_mount("../models", "vendor/pytorch"),
-            )]),
-        };
-        let owner = mounts.owner_of(&gp("vendor/pytorch/model.bin")).unwrap();
-        assert_eq!(owner.name, "pytorch");
-        assert_eq!(owner.target, "vendor/pytorch");
-        assert_eq!(mounts.owner_of(&gp("vendor/pytorch")), Some(owner));
-        assert_eq!(mounts.owner_of(&gp("other/file.bin")), None);
-        // Segment-aware: `vendor/pytorch2` is not owned by `vendor/pytorch`.
-        assert_eq!(mounts.owner_of(&gp("vendor/pytorch2/x.bin")), None);
     }
 
     #[test]

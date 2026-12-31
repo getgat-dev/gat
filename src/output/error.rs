@@ -1,11 +1,10 @@
 //! Renders a [`crate::error::Diagnostic`] as a `✗ error: ...` block on
 //! stderr -- the *only* place in the crate that turns an application
 //! failure into user-visible text. This module intentionally
-//! has no function that accepts `&dyn std::error::Error`,
-//! `&anyhow::Error`, or a whole [`crate::error::Failure`]: it only ever
-//! sees a `&Diagnostic`, which by construction cannot carry a hidden
-//! technical source, so there is no way for third-party/OS/parser error
-//! text to reach this renderer even by mistake.
+//! has no function that accepts `&dyn std::error::Error`: it only ever
+//! sees a `&Diagnostic`, which by construction carries no technical error,
+//! so there is no way for third-party/OS/parser error text to reach this
+//! renderer even by mistake.
 
 use crate::error::Diagnostic;
 use crate::output::terminal;
@@ -66,8 +65,7 @@ fn render_subject_aware(summary: &'static str, subject: Option<&str>, width: usi
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::{ErrorCode, Failure};
-    use std::fmt;
+    use crate::error::ErrorCode;
 
     fn rendered_lines(diagnostic: &Diagnostic) -> Vec<String> {
         let mut stderr = Vec::new();
@@ -273,39 +271,10 @@ mod tests {
         assert!(rendered.contains(long_path));
     }
 
-    #[derive(Debug)]
-    struct ScaryTechnicalError(&'static str);
-
-    impl fmt::Display for ScaryTechnicalError {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            write!(f, "{}", self.0)
-        }
-    }
-
-    impl std::error::Error for ScaryTechnicalError {}
-
     #[test]
-    fn diagnostic_with_no_hidden_source_renders_only_its_own_text() {
-        let failure = Failure::expected_for_test(Diagnostic::new_for_test(
-            ErrorCode::NotRepository,
-            "Not a Gat repository",
-        ));
-        let lines = rendered_lines(failure.diagnostic());
+    fn diagnostic_renders_only_its_own_text() {
+        let diagnostic = Diagnostic::new_for_test(ErrorCode::NotRepository, "Not a Gat repository");
+        let lines = rendered_lines(&diagnostic);
         assert_eq!(lines, vec!["error: Not a Gat repository".to_string()]);
-    }
-
-    #[test]
-    fn rendering_never_surfaces_a_hidden_scary_technical_source() {
-        const SCARY: &str = "SqliteFailure(Error { code: DatabaseCorrupt }, Some(\"database disk image is malformed\"))";
-        let failure = Failure::with_source_for_test(
-            Diagnostic::new_for_test(ErrorCode::StateCorrupt, "Can't read Gat's local state")
-                .with_hint_for_test("Run `gat system repair` to rebuild it."),
-            ScaryTechnicalError(SCARY),
-        );
-        let lines = rendered_lines(failure.diagnostic());
-        let rendered = lines.join("\n");
-        assert!(!rendered.contains(SCARY));
-        assert!(!rendered.contains("SqliteFailure"));
-        assert!(!rendered.contains("DatabaseCorrupt"));
     }
 }

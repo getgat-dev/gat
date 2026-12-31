@@ -8,6 +8,7 @@ use gat_core::lifecycle::Surface;
 use gat_core::lock::LockShardLevels;
 use gat_engine::Repository;
 
+/// Configuration does not need a Git repository.
 fn repository() -> (tempfile::TempDir, Repository) {
     let temp = tempfile::tempdir().unwrap();
     let repo = gat_engine::test_support::repository(temp.path());
@@ -181,7 +182,10 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
             )
         ),
         Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidLinkMode { .. }
+            gat_core::config::ConfigError::InvalidSettingValue {
+                reason: gat_core::settings::SettingValueError::InvalidValue,
+                ..
+            }
         ))
     ));
     assert!(matches!(
@@ -193,7 +197,10 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
             )
         ),
         Err(ConfigError::Config(
-            gat_core::config::ConfigError::DuplicateLinkMode { .. }
+            gat_core::config::ConfigError::InvalidSettingValue {
+                reason: gat_core::settings::SettingValueError::DuplicateElement,
+                ..
+            }
         ))
     ));
     assert!(matches!(
@@ -296,7 +303,10 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
             )
         ),
         Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidIngestStrategy { .. }
+            gat_core::config::ConfigError::InvalidSettingValue {
+                reason: gat_core::settings::SettingValueError::InvalidValue,
+                ..
+            }
         ))
     ));
 }

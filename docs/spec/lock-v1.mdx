@@ -84,14 +84,15 @@ Spaces within a path are data and MUST be preserved.
 
 Paths are unquoted UTF-8 with control-only escaping:
 
-- U+0000–U+001F MUST use `\xhh`, with exactly two lowercase hexadecimal digits.
+- U+0001–U+001F MUST use `\xhh`, with exactly two lowercase hexadecimal digits.
 - All other permitted Unicode scalar values MUST appear literally, including
   quotes, spaces, `/`, U+007F, U+2028, and U+2029.
 - Backslash is only an escape introducer; decoded backslashes are invalid.
+- NUL (U+0000) is invalid in any form; no filesystem can store it in a name.
 
 Readers MUST reject invalid UTF-8, raw controls, incomplete or unknown escapes,
-uppercase escape digits, and escapes outside U+0000–U+001F. For example, `\t`, `\n`,
-`\u0009`, `\x2f`, and `\"` are invalid.
+uppercase escape digits, and escapes outside U+0001–U+001F. For example, `\t`, `\n`,
+`\x00`, `\u0009`, `\x2f`, and `\"` are invalid.
 
 | Encoded path | Decoded meaning |
 |---|---|
@@ -99,7 +100,6 @@ uppercase escape digits, and escapes outside U+0000–U+001F. For example, `\t`,
 | `data/a"b.bin` | Literal quote |
 | `data/a\x09b.bin` | Embedded TAB |
 | `data/a\x0ab.bin` | Embedded LF; still one physical record |
-| `data/a\x00b.bin` | Embedded NUL |
 
 The decoded path MUST be non-empty and repository-relative, with `/` separators.
 Empty segments, `.` segments, `..` segments, leading or trailing `/`, and backslashes

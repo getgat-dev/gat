@@ -874,16 +874,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "fs_extra"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -997,12 +987,10 @@ dependencies = [
  "clap",
  "console",
  "criterion",
- "fs2",
  "gat-command",
  "gat-core",
  "gat-engine",
  "gat-io",
- "gix",
  "gix-url",
  "indicatif",
  "opendal",
@@ -1089,6 +1077,7 @@ dependencies = [
  "gat-core",
  "gat-io",
  "rayon",
+ "serde_json",
  "tempfile",
  "test-support-git",
  "thiserror",
@@ -1101,7 +1090,6 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "bytes",
- "fs2",
  "futures",
  "gat-core",
  "gix",
@@ -2773,7 +2761,6 @@ dependencies = [
  "opendal-layer-retry",
  "opendal-layer-timeout",
  "opendal-service-azblob",
- "opendal-service-fs",
  "opendal-service-gcs",
  "opendal-service-oss",
  "opendal-service-s3",
@@ -2906,22 +2893,6 @@ checksum = "b6b11d51b7cf63d3f905023f46abd5fb9188b08f95de5615d4b24ee1f6403b6f"
 dependencies = [
  "http",
  "opendal-core",
-]
-
-[[package]]
-name = "opendal-service-fs"
-version = "0.60.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af301a0e6a301cdbbe1959899007cc2ff8310836d8f833cb906d28237b6664e6"
-dependencies = [
- "bytes",
- "libc",
- "log",
- "opendal-core",
- "rustix",
- "serde",
- "tokio",
- "xattr",
 ]
 
 [[package]]
@@ -4660,16 +4631,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "xattr"
-version = "1.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
-dependencies = [
- "libc",
- "rustix",
-]
 
 [[package]]
 name = "yaml_serde"

@@ -1,8 +1,8 @@
 //! Enforces that `src/lifecycle.rs`'s static tables stay
 //! in sync with the three places that can otherwise drift independently:
 //! concise Clap `--help` text, `app::run`'s runtime notices, and command
-//! reference metadata. Every entry in
-//! `lifecycle::commands()` is enumerated here so a status
+//! reference metadata. Every command in
+//! `lifecycle::REGISTRY` is enumerated here so a status
 //! change added to the table without updating `cli.rs`/regenerating docs
 //! fails a test immediately instead of silently drifting.
 
@@ -38,7 +38,7 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
 }
 
 /// Every [`Status::Experimental`] command in
-/// [`lifecycle::experimental_commands`] must have concise `--help` text
+/// [`lifecycle::REGISTRY`] must have concise `--help` text
 /// without lifecycle wording, dispatch to exactly one
 /// [`NoticeKind::Experimental`] notice naming it, and have command
 /// reference metadata with `tag: "Experimental"` and the standard callout
@@ -48,15 +48,12 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
 fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
     let root = Cli::command();
 
-    for spec in lifecycle::experimental_commands() {
-        assert_eq!(
-            spec.status,
-            Status::Experimental,
-            "experimental_commands() must only yield Experimental-status commands"
-        );
-        let name = match spec.surface {
-            lifecycle::Surface::Command(name) => name,
-            other => panic!("unexpected non-command surface in lifecycle::commands(): {other:?}"),
+    let experimental = lifecycle::REGISTRY
+        .iter()
+        .filter(|spec| spec.status == Status::Experimental);
+    for spec in experimental {
+        let lifecycle::Surface::Command(name) = spec.surface else {
+            continue;
         };
 
         // 1. `--help` text.
@@ -69,8 +66,7 @@ fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
             .unwrap_or_else(|| panic!("`{name}` has no about/long_about text"))
             .to_string();
         assert!(
-            !about.contains(lifecycle::EXPERIMENTAL_COMMAND_HELP_PREFIX)
-                && !about.contains("Experimental"),
+            !about.contains("Experimental"),
             "`gat {name} --help` must leave lifecycle rendering to the registry, got: {about}"
         );
 
@@ -125,7 +121,7 @@ fn no_command_help_duplicates_the_experimental_lifecycle_prefix() {
             .map(std::string::ToString::to_string)
             .unwrap_or_default();
         assert!(
-            !about.contains(lifecycle::EXPERIMENTAL_COMMAND_HELP_PREFIX),
+            !about.contains("Experimental"),
             "`gat {}` duplicates lifecycle wording in clap help",
             sub.get_name()
         );

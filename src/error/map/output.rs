@@ -9,10 +9,7 @@ impl From<WriteFailure> for Failure {
             Stream::Stdout => "Could not write command output to stdout",
             Stream::Stderr => "Could not write command output to stderr",
         };
-        Self::with_source(
-            Diagnostic::new(super::io_code(&failure.source), summary),
-            failure,
-        )
+        Self::new(Diagnostic::new(super::io_code(&failure.source), summary))
     }
 }
 
@@ -37,7 +34,6 @@ mod tests {
             assert_eq!(failure.diagnostic().code(), code);
             assert!(failure.diagnostic().summary().contains("stdout"));
             assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-            assert!(failure.technical_source().is_some());
         }
     }
 }

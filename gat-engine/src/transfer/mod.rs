@@ -39,7 +39,7 @@ pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
 pub use selection::{visit_history_entries, visit_transfer_entries};
 pub use upload::{
-    FileUploadFailure, UploadCacheFailureKind, UploadError, UploadRemoteFailureKind,
+    FileUploadFailure, UploadCacheFailureKind, UploadError, UploadPhase, UploadRemoteFailureKind,
     UploadWriteFailureKind,
 };
 
@@ -92,16 +92,14 @@ pub struct TransferRoute {
     pub path: gat_core::lexical_path::GatPath,
 }
 
-fn write_remote_context(
-    f: &mut std::fmt::Formatter<'_>,
-    remote_name: &str,
-    route: Option<&TransferRoute>,
-) -> std::fmt::Result {
-    write!(f, "remote `{remote_name}`")?;
-    if let Some(route) = route {
-        write!(f, " via route `{}` (`{}`)", route.name, route.path)?;
-    }
-    Ok(())
+fn remote_context(remote_name: &str, route: Option<&TransferRoute>) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(f, "remote `{remote_name}`")?;
+        if let Some(route) = route {
+            write!(f, " via route `{}` (`{}`)", route.name, route.path)?;
+        }
+        Ok(())
+    })
 }
 
 fn diagnostic_remote(
@@ -227,7 +225,7 @@ mod tests {
         let mut config = gat_core::config::Config::default();
         config.remotes.by_name.insert(
             available.clone(),
-            RemoteConfig::from(gat_io::remote_file_url_for_test(file_remote.path())),
+            RemoteConfig::from(test_support_git::file_remote_url(file_remote.path())),
         );
         config.remotes.by_name.insert(
             unavailable.clone(),
@@ -244,7 +242,7 @@ mod tests {
             let oid = Oid::from_bytes([u8::try_from(index).unwrap(); 32]);
             ReceiveObject::new(oid, path.clone(), objects[index])
         });
-        let results = repair(&mut operation, &objects, &ProgressHandle::default());
+        let results = repair(&mut operation, &objects, &ProgressHandle::default()).unwrap();
         assert_eq!(results.len(), objects.len());
         for (index, result) in results.into_iter().enumerate() {
             assert_eq!(
@@ -287,6 +285,7 @@ mod tests {
         assert!(matches!(
             operation
                 .downloader(ProgressHandle::default())
+                .unwrap()
                 .download(ReceiveObject::new(oid, path.clone(), remote))
                 .map_err(|error| *error),
             Err(DownloadFailure {
@@ -300,8 +299,7 @@ mod tests {
 
         let object = RemoteCopy::new(oid, path.clone(), remote);
         assert!(matches!(
-            operation
-                .presence_check(ProgressHandle::default())
+            PresenceCheck::new(operation.transfer_services(), ProgressHandle::default())
                 .check(CopyRequest::First(object.clone()), &mut |_, _| panic!(
                     "foreign object reported"
                 )),
@@ -311,8 +309,7 @@ mod tests {
         ));
 
         assert!(matches!(
-            operation
-                .publisher(ProgressHandle::default())
+            Publisher::new(operation.transfer_services(), ProgressHandle::default())
                 .publish(CopyRequest::First(object), &mut |_, _| panic!(
                     "foreign object retired"
                 )),
@@ -326,7 +323,7 @@ mod tests {
             ReceiveObject::new(oid, path.clone(), remote),
             ReceiveObject::new(second_oid, path, remote),
         ];
-        let outcome = repair(&mut operation, &repairs, &ProgressHandle::default());
+        let outcome = repair(&mut operation, &repairs, &ProgressHandle::default()).unwrap();
         assert_eq!(
             outcome.iter().map(|result| result.oid).collect::<Vec<_>>(),
             [oid, second_oid]

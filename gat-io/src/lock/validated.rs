@@ -86,6 +86,14 @@ impl ValidatedLock {
             .map(move |(id, file)| (*id, file.selected_entries(selection)))
     }
 
+    /// Borrow the entries of one shard, or none if it does not exist.
+    pub(crate) fn shard_entries(&self, id: LockShardId) -> impl Iterator<Item = EntryRef<'_>> {
+        self.files
+            .binary_search_by_key(&id, |(id, _)| *id)
+            .into_iter()
+            .flat_map(|index| self.files[index].1.entries())
+    }
+
     /// Reparenting needs each selected name relative to its scope. Keep
     /// the original path as the merge key and filter before the merge.
     pub(crate) fn relative_entries<'a>(
@@ -123,13 +131,16 @@ impl ValidatedLock {
             .flat_map(|(_, file)| file.into_oids())
     }
 
-    pub(crate) fn find(&self, path: &str) -> Option<EntryRef<'_>> {
+    pub(crate) fn find(
+        &self,
+        path: gat_core::lexical_path::GatPathRef<'_>,
+    ) -> Option<EntryRef<'_>> {
         let (first, _) = self.files.first()?;
         let levels = first.levels();
-        let id = gat_core::lock::validated::shard_id_for_path(path, levels);
+        let id = gat_core::lock::LockShardId::for_path(path, levels);
         let index = self.files.binary_search_by_key(&id, |(id, _)| *id).ok()?;
         let (_, file) = &self.files[index];
-        file.find(path)
+        file.find(path.as_str())
     }
 
     /// Materialize mutable entries in storage order, releasing each source

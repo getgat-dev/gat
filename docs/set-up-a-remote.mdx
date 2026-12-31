@@ -18,15 +18,17 @@ For the relationship between commits, storage, and working files, see
 
     <Tabs>
       <Tab title="Local directory">
-        Use an absolute path with three slashes. The directory must be accessible
-        to each machine that will use this remote.
+        Use an absolute path with three slashes. Create the directory first; it
+        must be accessible to each machine that will use this remote.
 
         <CodeGroup>
           ```sh macOS / Linux
+          mkdir -p /mnt/shared/gat-storage
           gat remote add origin 'file:///mnt/shared/gat-storage'
           ```
 
           ```powershell Windows PowerShell
+          New-Item -ItemType Directory -Force C:/gat-storage
           gat remote add origin 'file:///C:/gat-storage'
           ```
         </CodeGroup>

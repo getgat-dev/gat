@@ -28,8 +28,10 @@ use std::sync::{Mutex, OnceLock};
 
 type Result<T> = std::result::Result<T, WorktreeMutationError>;
 
+/// Content last recorded for a file, with the private stat proof that can
+/// spare a read of it. The path always comes from the row that carries it.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) struct FileIdentity {
+pub struct FileIdentity {
     pub(crate) oid: Oid,
     pub(crate) proof: Option<StatProof>,
 }
@@ -44,6 +46,11 @@ impl From<&MaterializedRow> for FileIdentity {
 }
 
 impl FileIdentity {
+    #[must_use]
+    pub const fn oid(&self) -> Oid {
+        self.oid
+    }
+
     pub(super) fn contradicted_by(self, actual: Oid, stat: StatProof) -> bool {
         self.oid != actual && self.proof.is_some_and(|proof| proof.matches(&stat))
     }
@@ -74,9 +81,15 @@ impl FileIdentity {
 pub enum WorktreeCheck<'a> {
     Desired {
         entry: &'a Entry,
-        prior: Option<&'a MaterializedRow>,
+        prior: Option<&'a FileIdentity>,
     },
     Removed(&'a MaterializedRow),
+    /// A path about to leave the lock. Nothing publishes its content again,
+    /// so either identity makes the file expendable, cached or not.
+    Untracked {
+        entry: &'a Entry,
+        prior: Option<&'a FileIdentity>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -169,13 +182,13 @@ impl ProofPolicy {
             && !(desired && (self.rematerialize || matches!(self.pending, PendingRecovery::Cache)))
     }
 
-    fn accepts_previous(&self, target: &Oid, availability: Availability) -> bool {
-        availability == Availability::Warm
-            && match &self.pending {
-                PendingRecovery::None => true,
-                PendingRecovery::Replacements(ids) => !ids.may_contain(target),
-                PendingRecovery::Cache | PendingRecovery::Files => false,
-            }
+    fn accepts_previous(&self, target: &Oid, desired: bool) -> bool {
+        match &self.pending {
+            PendingRecovery::None => true,
+            PendingRecovery::Replacements(ids) => !ids.may_contain(target),
+            PendingRecovery::Cache => !desired,
+            PendingRecovery::Files => false,
+        }
     }
 
     fn requires_bytes(&self, availability: Availability) -> bool {
@@ -184,10 +197,8 @@ impl ProofPolicy {
 }
 
 impl<'a> WorktreeValidation<'a> {
-    /// A trusted ledger needs only the pending cache checks. It has no
-    /// working-file recovery or checkpoint to discharge.
-    #[must_use]
-    pub fn trusted(cache: &'a CacheClient) -> Self {
+    /// Read-only checks with no ledger, and so nothing to resume or record.
+    pub(crate) fn unscoped(cache: &'a CacheClient) -> Self {
         Self {
             cache,
             mode: RecoveryMode::Preview,
@@ -213,7 +224,7 @@ impl<'a> WorktreeValidation<'a> {
                 pending: PendingRecovery::Cache,
                 ..ProofPolicy::default()
             },
-            ..Self::trusted(cache)
+            ..Self::unscoped(cache)
         }
     }
 
@@ -265,7 +276,7 @@ impl<'a> WorktreeValidation<'a> {
             mode,
             policy,
             checkpoint,
-            ..Self::trusted(cache)
+            ..Self::unscoped(cache)
         })
     }
 
@@ -421,8 +432,7 @@ impl WorktreeFileStatus {
             (FileEvidence::Change(_), WorktreeCheck::Desired { entry, .. }) => entry.oid,
             _ => return None,
         };
-        let prior = check.prior()?;
-        FileIdentity::from(prior).disproved_by(prior.path(), actual, observed)
+        check.prior()?.disproved_by(check.path(), actual, observed)
     }
 
     /// A newly desired name may refer to a managed file under its former
@@ -780,7 +790,7 @@ impl<'a> SiblingChecks<'a> {
             && let Some((parent, proof)) = check.sibling()
             && let Some(checked) = self.parents.get(parent)
         {
-            let parent = checked.get_or_init(|| match check_ancestors(root, &full, Access::Read) {
+            let parent = checked.get_or_init(|| match check_ancestors(root, path, Access::Read) {
                 Ok(Ancestry::Missing(_)) => SharedParent::Missing,
                 Ok(Ancestry::Directories) => SharedParent::Directory,
                 Ok(Ancestry::Obstructed(_)) | Err(_) => SharedParent::CheckIndividually,
@@ -809,12 +819,12 @@ impl<'a> SiblingChecks<'a> {
 
 impl<'a> WorktreeCheck<'a> {
     fn sibling(self) -> Option<(&'a str, Option<&'a StatProof>)> {
-        let Self::Desired { entry, .. } = self else {
+        let (Self::Desired { entry, prior } | Self::Untracked { entry, prior }) = self else {
             return None;
         };
-        let proof = match self.prior() {
+        let proof = match prior {
             None => None,
-            Some(prior) if entry.oid == prior.oid() => Some(prior.proof()?),
+            Some(prior) if entry.oid == prior.oid => Some(prior.proof.as_ref()?),
             Some(_) => return None,
         };
         let path = entry.path.as_str();
@@ -822,10 +832,17 @@ impl<'a> WorktreeCheck<'a> {
         Some((prefix, proof))
     }
 
-    fn prior(self) -> Option<&'a MaterializedRow> {
+    const fn path(self) -> &'a GatPath {
         match self {
-            Self::Desired { entry, prior } => prior.filter(|row| row.path() == &entry.path),
-            Self::Removed(row) => Some(row),
+            Self::Desired { entry, .. } | Self::Untracked { entry, .. } => &entry.path,
+            Self::Removed(row) => row.path(),
+        }
+    }
+
+    fn prior(self) -> Option<FileIdentity> {
+        match self {
+            Self::Desired { prior, .. } | Self::Untracked { prior, .. } => prior.copied(),
+            Self::Removed(row) => Some(row.into()),
         }
     }
 
@@ -835,7 +852,7 @@ impl<'a> WorktreeCheck<'a> {
         root: &std::sync::Arc<Path>,
         read: &FileRead,
     ) {
-        let prior = self.prior().map(FileIdentity::from);
+        let prior = self.prior();
         if let Self::Desired { entry, .. } = self
             && let Some(observation) = read.observation(entry.oid, prior)
         {
@@ -855,18 +872,19 @@ impl<'a> WorktreeCheck<'a> {
         if recovery.source.is_cancelled() {
             return Err(WorktreeMutationError::Cancelled);
         }
-        let (path, target) = match self {
-            Self::Desired { entry, .. } => (&entry.path, entry.oid),
-            Self::Removed(row) => (row.path(), row.oid()),
+        let path = self.path();
+        let target = match self {
+            Self::Desired { entry, .. } | Self::Untracked { entry, .. } => entry.oid,
+            Self::Removed(row) => row.oid(),
         };
         let prior = self.prior();
-        let previous = prior.map(MaterializedRow::oid).filter(|oid| *oid != target);
+        let previous = prior.map(|prior| prior.oid).filter(|oid| *oid != target);
         let desired = matches!(self, Self::Desired { .. });
         let mut observed_file = None;
         let mut evidence = FileEvidence::None;
         let mut destination = Destination::Vacant;
         let inspected = siblings.inspect(&recovery.source.root, path, self, || {
-            policy.accepts_match(desired) || recovery.can_skip_read(&target, policy)
+            policy.accepts_match(desired) || (desired && recovery.can_skip_read(&target, policy))
         })?;
         let kind = match inspected {
             File::Absent => Kind::Absent,
@@ -920,11 +938,14 @@ impl<'a> WorktreeCheck<'a> {
                 if let Some(read) = observed {
                     classify(read.value, Kind::MatchesPendingCache)
                 } else {
-                    match file.compare(target, prior.map(FileIdentity::from)) {
-                        // Only a warm target with no outstanding publication
-                        // can rely on the previous checkout's metadata.
+                    match file.compare(target, prior) {
+                        // Only a target with no outstanding publication can rely
+                        // on the previous checkout's metadata. One that is to
+                        // be published must be warm as well.
                         FileMatch::Previous
-                            if policy.accepts_previous(&target, recovery.availability(&target)) =>
+                            if policy.accepts_previous(&target, desired)
+                                && (!desired
+                                    || recovery.availability(&target) == Availability::Warm) =>
                         {
                             Kind::MatchesPrior
                         }
@@ -932,7 +953,7 @@ impl<'a> WorktreeCheck<'a> {
                         FileMatch::Desired(_) if policy.accepts_match(desired) => Kind::Matches,
                         known => {
                             let read = if desired {
-                                recovery.verify(&file, target, known, policy)?
+                                recovery.verify(path, &file, target, known, policy)?
                             } else {
                                 CandidateRead::Read(file.hash()?)
                             };
@@ -993,17 +1014,17 @@ impl<'a> WorktreeCheck<'a> {
 /// Rebuilding the cache from an unchanged file leaves its proof intact.
 fn record_match(
     entry: &Entry,
-    prior: Option<&MaterializedRow>,
+    prior: Option<FileIdentity>,
     observed: Option<StatProof>,
 ) -> Option<StateMutation> {
-    let Some(prior) = prior.filter(|row| row.oid() == entry.oid) else {
+    let Some(prior) = prior.filter(|prior| prior.oid == entry.oid) else {
         return Some(StateMutation::upsert(MaterializedRow::from_entry(
             entry.clone(),
             observed,
         )));
     };
     let proof = observed?;
-    if prior.proof().is_some_and(|old| proof.matches(old)) {
+    if prior.proof.is_some_and(|old| proof.matches(&old)) {
         return None;
     }
     Some(StateMutation::refresh_stat(entry.path.clone(), proof))
@@ -1075,7 +1096,7 @@ impl RegularFile {
     }
 
     fn hash(&self) -> Result<FileRead> {
-        self.hash_with(|path, size| Ok(object::hash_file_oid(path, size)?))
+        self.hash_with(|path, size| Ok(object::hash_live_file_oid(path, size)?))
     }
 
     fn hash_with(&self, hash: impl FnOnce(&Path, u64) -> Result<Oid>) -> Result<FileRead> {
@@ -1144,7 +1165,7 @@ fn inspect_leaf(
     full: PathBuf,
     probe: Option<std::io::Result<std::fs::Metadata>>,
 ) -> Result<File> {
-    match check_ancestors(root, &full, Access::Read)? {
+    match check_ancestors(root, path, Access::Read)? {
         Ancestry::Missing(_) => return Ok(File::Absent),
         Ancestry::Obstructed(ancestor) => return Ok(File::Blocked(ancestor)),
         Ancestry::Directories => {}
@@ -1244,6 +1265,7 @@ impl WorktreeSource {
         }
         let candidate = RecoveryCandidate {
             source: self,
+            path,
             file: &file,
             writer,
             target: expected,
@@ -1336,6 +1358,7 @@ impl Stage {
 /// shared claim among workers. Only the latter needs synchronization.
 struct RecoveryCandidate<'a> {
     source: &'a WorktreeSource,
+    path: &'a GatPath,
     file: &'a RegularFile,
     writer: Option<&'a CacheWriter>,
     target: Oid,
@@ -1383,7 +1406,7 @@ impl RecoveryCandidate<'_> {
             if let Some(writer) = self.writer {
                 // The first read may have finished well before we acquired
                 // the claim. Recheck confinement before reopening the file.
-                check_ancestors(&self.source.root, &self.file.full, Access::Read)?;
+                check_ancestors(&self.source.root, self.path, Access::Read)?;
                 return self.publish(state, writer, Some(read.proof));
             }
             state.attempt = Attempt::Recovered;
@@ -1492,6 +1515,7 @@ impl<'a> Recovery<'a> {
     /// check their own bytes, even after another source wins.
     fn verify(
         &self,
+        path: &GatPath,
         file: &RegularFile,
         target: Oid,
         known: FileMatch,
@@ -1518,6 +1542,7 @@ impl<'a> Recovery<'a> {
         // must always validate its own bytes, even after another copy wins.
         let candidate = RecoveryCandidate {
             source: self.source,
+            path,
             file,
             writer: self.writer.as_ref(),
             target,
@@ -1597,13 +1622,10 @@ mod tests {
         };
         let file = tmp.path().join("file");
         std::fs::write(&file, b"old").unwrap();
-        let prior = MaterializedRow::from_entry(
-            Entry {
-                path: desired.path.clone(),
-                oid: Oid::from_bytes(*blake3::hash(b"old").as_bytes()),
-            },
-            crate::file_state::observe_regular_file_no_follow(&file),
-        );
+        let prior = FileIdentity {
+            oid: Oid::from_bytes(*blake3::hash(b"old").as_bytes()),
+            proof: crate::file_state::observe_regular_file_no_follow(&file),
+        };
         let checks = [WorktreeCheck::Desired {
             entry: &desired,
             prior: Some(&prior),
@@ -1646,7 +1668,7 @@ mod tests {
                 };
                 assert_eq!(validation.verify_cache(&[object.oid]).unwrap(), [expected]);
                 assert_eq!(
-                    cache.object(&object.oid).verified_size(),
+                    cache.memoized_size(&object.oid),
                     (!rematerialize && !stale).then_some(3)
                 );
             }
@@ -1688,7 +1710,7 @@ mod tests {
             root.make_object_writable_for_test(&entry.oid).unwrap();
             std::fs::remove_file(root.object_path_for_test(&entry.oid)).unwrap();
             let next = root.open_client();
-            let mut other = WorktreeValidation::trusted(&next);
+            let mut other = WorktreeValidation::unscoped(&next);
             let pass = if foreign {
                 other.window = validation.window.take();
                 &mut other
@@ -1787,9 +1809,10 @@ mod tests {
                 oid: Oid::from_bytes([1; 32]),
             });
         let proof = StatProof::for_test(1, 0, 0);
-        let rows = entries
-            .each_ref()
-            .map(|entry| MaterializedRow::from_entry(entry.clone(), Some(proof)));
+        let rows = entries.each_ref().map(|entry| FileIdentity {
+            oid: entry.oid,
+            proof: Some(proof),
+        });
         let checks = [0, 1, 2, 3, 4].map(|i| WorktreeCheck::Desired {
             entry: &entries[i],
             prior: Some(&rows[i]),
@@ -1845,8 +1868,10 @@ mod tests {
         let rows = entries.each_ref().map(|entry| {
             let full = root.join(entry.path.as_str());
             std::fs::write(&full, b"data").unwrap();
-            let proof = crate::file_state::observe_regular_file_no_follow(&full);
-            MaterializedRow::from_entry(entry.clone(), proof)
+            FileIdentity {
+                oid: entry.oid,
+                proof: crate::file_state::observe_regular_file_no_follow(&full),
+            }
         });
         let checks = [0, 1].map(|i| WorktreeCheck::Desired {
             entry: &entries[i],

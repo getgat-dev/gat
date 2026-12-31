@@ -133,8 +133,9 @@ local bookkeeping stay out of Git.
 
     The first command that opens the database for writing upgrades version 1
     (Gat v0.0.15) or version 2 (Gat v0.1.0) directly to version 3.
-    `gat system inspect state` and `gat sync --dry-run` can read either older
-    format without upgrading it.
+    Commands that only read, such as `gat status`, `gat diff`, and
+    `gat sync --dry-run`, never write to this directory. They
+    can read either older format without upgrading it.
     The upgrade preserves file records and leaves `gat.lock` and cached objects
     unchanged. If it fails, the original database remains available for a retry.
 

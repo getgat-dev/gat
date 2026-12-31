@@ -104,18 +104,18 @@ impl<'root> WorktreeCheckout<'root> {
             let Some(to) = destination else {
                 continue;
             };
-            let Some(relative) = to
-                .strip_prefix(self.root)
-                .ok()
-                .and_then(|path| super::GatPath::normalize(path).ok())
-            else {
+            let relative = |path: &Path| {
+                let path = path.strip_prefix(self.root).ok()?;
+                super::GatPath::normalize(path).ok()
+            };
+            let (Some(source), Some(target)) = (relative(&from), relative(&to)) else {
                 continue;
             };
-            if super::check_ancestors(self.root, &from, super::Access::Mutate)?
+            if super::check_ancestors(self.root, &source, super::Access::Mutate)?
                 != super::Ancestry::Directories
-                || super::entry_kind(&from)? != super::EntryKind::Directory
+                || super::entry_kind(&from, &source)? != super::EntryKind::Directory
                 || !same_directory(&from, &to).unwrap_or(false)
-                || !super::directory_matches::<E>(&from, relative.as_str(), &mut |path, kind| {
+                || !super::directory_matches::<E>(&from, &target, &mut |path, kind| {
                     Ok(spellings.owns_child(committed, path, kind.is_dir())?)
                 })?
             {
@@ -123,11 +123,7 @@ impl<'root> WorktreeCheckout<'root> {
             }
             fs::rename(&from, &to).map_err(|source| super::WorktreeMutationError::Io {
                 operation: "renaming",
-                path: from
-                    .strip_prefix(self.root)
-                    .unwrap_or(&from)
-                    .display()
-                    .to_string(),
+                path: source.to_string(),
                 source,
             })?;
         }
@@ -180,6 +176,29 @@ impl<'root> WorktreeCheckout<'root> {
         }
         #[cfg(unix)]
         self.same_link(selected, candidate, left.id.1)
+    }
+
+    /// Whether `other` is a different spelling of the very entry at `path`,
+    /// be it a file, a symlink or a directory, so that renaming one to the
+    /// other replaces nothing. Both paths are already confined.
+    pub(super) fn respells(
+        &mut self,
+        path: &super::GatPath,
+        other: &super::GatPath,
+    ) -> super::PathResult<bool> {
+        // Hard links are only told apart among equivalent spellings.
+        if path == other || spelling_key(path.as_str()) != spelling_key(other.as_str()) {
+            return Ok(false);
+        }
+        let selected = super::resolve_worktree_path(self.root, path)?;
+        let candidate = super::resolve_worktree_path(self.root, other)?;
+        same_directory(&selected, &candidate)
+            .and_then(|same| Ok(same || self.same_physical_entry(&selected, &candidate)?))
+            .map_err(|source| super::WorktreePathError::Io {
+                operation: "comparing directory entries for",
+                path: path.clone(),
+                source,
+            })
     }
 }
 

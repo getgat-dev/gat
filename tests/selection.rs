@@ -2,9 +2,8 @@
 mod common;
 
 use gat_command::{
-    DiffOutcome, DiffRequest, DiffTarget, LsFilesRequest, SelectionScope, StatusOutcome,
-    StatusRequest, SyncRequest, TransferRequest, diff, fetch, hook, pull, push, remote_status,
-    status, sync, visit_ls_files,
+    DiffOutcome, DiffRequest, DiffTarget, SelectionScope, StatusOutcome, SyncRequest,
+    TransferRequest, diff, fetch, hook, pull, push, remote_status, status, sync, visit_ls_files,
 };
 use gat_core::config::{Config, SelectionConfig};
 use gat_core::globs::GatGlobPattern;
@@ -47,14 +46,9 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         (Some(root.clone()), 3, SelectionScope::Unrestricted),
     ] {
         let mut listed = Vec::new();
-        let listed_scope = visit_ls_files(
-            &repo,
-            LsFilesRequest {
-                selection: selection.clone(),
-            },
-            &NoopProgress,
-            |entry| listed.push(entry.into_owned().path),
-        )
+        let listed_scope = visit_ls_files(&repo, selection.as_ref(), &NoopProgress, |entry| {
+            listed.push(entry.into_owned().path);
+        })
         .unwrap();
         assert_eq!(listed.len(), count);
         assert_eq!(listed_scope, scope);
@@ -62,7 +56,7 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
             rows,
             scope: status_scope,
             ..
-        } = status(&repo, StatusRequest { selection }, &NoopProgress).unwrap()
+        } = status(&repo, selection.as_ref(), &NoopProgress).unwrap()
         else {
             panic!("expected rows")
         };
@@ -92,7 +86,7 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
+        test_support_git::file_remote_url(remote.path()),
     )
     .unwrap();
     let published = push(&repo, TransferRequest::default(), &NoopProgress).unwrap();

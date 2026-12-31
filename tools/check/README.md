@@ -31,7 +31,10 @@ The rules inspect syntax: grouped/renamed imports, block-local imports, inline
 modules, explicit test gates, and expression arguments in macros. Comments and
 literals are not API references. Cargo supplies dependency metadata, including
 renamed, target-specific, optional, and build dependencies; dev-dependencies are
-handled separately. Every package must declare the same MSRV as the application.
+handled separately. Files under `tests/` or `test-support-*`, and out-of-line
+test modules named `tests.rs`, `*_tests.rs`, `test_fixtures.rs`, or
+`test_support.rs`, count as test code. Every package must declare the same MSRV
+as the application.
 
 Hygiene checks operations, not every URL/path-shaped string. Filesystem calls
 check path arguments (including both paths for copy/rename/hard-link), not
@@ -49,7 +52,7 @@ preceding four lines. These are review aids, not a security boundary.
 
 This is not a Rust compiler or network sandbox. It does not resolve arbitrary
 re-exports, local variable/type shadowing, method receiver types, computed paths,
-external-module cfg inheritance, or macro-generated code. Unrecognized macro DSLs
+cfg gates on out-of-line modules with other names, or macro-generated code. Unrecognized macro DSLs
 are skipped. Crate dependencies and opaque APIs remain the primary enforcement;
 these checks catch common regressions. Fixture isolation still needs review.
 

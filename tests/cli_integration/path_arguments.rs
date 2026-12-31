@@ -292,3 +292,32 @@ fn git_tracking_hint_keeps_a_subdirectory_path_literal_and_root_relative() {
     assert_eq!(selected.lines().count(), 1, "{selected}");
     assert!(selected.contains("dir/two words.bin"), "{selected}");
 }
+
+/// The name fails in the filesystem itself, whoever runs the test. The error
+/// names the path as the repository tracks it, not where the clone lives.
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_path_is_named_relative_to_the_repository() {
+    let repo = init_repo();
+    let dir = repo.path();
+    std::fs::write(dir.join("a.bin"), b"a").unwrap();
+    run(dir, &["add", "a.bin"]);
+    let unusable = format!("{}/a.bin", "x".repeat(300));
+
+    let moved = gat(dir, &["mv", "a.bin", &unusable]);
+    let lock = std::fs::read_to_string(dir.join("gat.lock")).unwrap();
+    std::fs::write(
+        dir.join("gat.lock"),
+        lock.replace("\ta.bin", &format!("\t{unusable}")),
+    )
+    .unwrap();
+    let synced = gat(dir, &["sync"]);
+
+    for output in [moved, synced] {
+        assert_eq!(output.status.code(), Some(1));
+        let message = crate::common::stderr(&output);
+        assert!(message.contains("Could not access this path"), "{message}");
+        assert!(message.contains(&unusable), "{message}");
+        assert!(!message.contains(dir.to_str().unwrap()), "{message}");
+    }
+}

@@ -1,11 +1,12 @@
 //! The output boundary: everything that decides *how* (and whether)
 //! something is shown to the user lives under this module, kept separate
-//! from `commands` (which only returns data) and `app` (which only
+//! from `gat-command` (which only returns data) and `app` (which only
 //! dispatches). `progress` is the transient, stderr-only sibling of
 //! `render`'s durable `Outcome` rendering, and `records` is its
 //! machine-readable sibling: unstyled data written past the presentation
 //! stream's filtering.
 
+pub(crate) mod cleanup;
 pub mod error;
 mod flow;
 mod layout;

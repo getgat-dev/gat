@@ -1,7 +1,7 @@
 //! Streaming current- and history-aware fetch orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer::TransferRequest;
+use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
 use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
@@ -13,9 +13,8 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
-    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
-    visit_history_entries,
+    DesiredOperation, DownloadFailure, Downloader, ObjectDemand, Operation, ReceiveObject,
+    Repository, visit_history_entries,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,25 +27,11 @@ pub struct FetchOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error(transparent)]
-    Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
-    #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
-    #[error(transparent)]
-    History(#[from] HistoryError),
-    #[error(transparent)]
-    Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    RemoteCatalog(#[from] RemoteCatalogError),
-    #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
-    #[error(transparent)]
-    UnknownOverride(#[from] UnknownRemoteOverrideError),
-    #[error(transparent)]
-    MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
+    Setup(TransferSetupError),
     #[error(transparent)]
     Download(#[from] gat_engine::ReceiveError),
+    #[error(transparent)]
+    Cache(#[from] gat_engine::SyncError),
     /// Objects reached the cache before a transfer, routing or history failure.
     #[error("{source}")]
     Partial {
@@ -54,6 +39,15 @@ pub enum FetchError {
         #[source]
         source: Box<Self>,
     },
+}
+
+impl<E> From<E> for FetchError
+where
+    TransferSetupError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Setup(error.into())
+    }
 }
 
 impl From<Box<DownloadFailure>> for FetchError {
@@ -82,31 +76,11 @@ impl FetchError {
     #[must_use]
     pub const fn is_remote_failure(&self) -> bool {
         match self {
-            Self::RemoteCatalog(error) => match error {
-                RemoteCatalogError::UnknownDefault { .. }
-                | RemoteCatalogError::NoRemoteConfigured
-                | RemoteCatalogError::UnknownOverride(_) => true,
-                RemoteCatalogError::Identity(_) => false,
-            },
-            Self::RemoteSession(error) => match error {
-                RemoteSessionError::Open { .. } => true,
-                RemoteSessionError::Identity(_) => false,
-            },
-            Self::UnknownOverride(_) | Self::MissingRemoteConfig(_) => true,
+            Self::Setup(error) => error.is_remote_failure(),
             Self::Download(error) => error.is_remote(),
             Self::Partial { source, .. } => source.is_remote_failure(),
-            Self::Repository(_)
-            | Self::Acquisition(_)
-            | Self::DesiredState(_)
-            | Self::History(_)
-            | Self::Lock(_) => false,
+            Self::Cache(_) => false,
         }
-    }
-}
-
-impl From<gat_engine::RepoSnapshotError> for FetchError {
-    fn from(error: gat_engine::RepoSnapshotError) -> Self {
-        Self::Acquisition(Box::new(error))
     }
 }
 
@@ -183,7 +157,7 @@ pub(crate) fn fetch_selected(
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (result, saw_any) = {
-        let mut downloader = transfers.downloader(task);
+        let mut downloader = transfers.downloader(task)?;
         if let Some(policy) = checkout {
             downloader = downloader.with_worktree_recovery(desired_view, selection, policy);
         }
@@ -231,17 +205,6 @@ pub(crate) fn fetch_selected(
         objects: outcome,
         shallow,
     })
-}
-
-/// Resolves and validates an explicit `--remote` override without opening it,
-/// so an unknown or unusable name fails even when nothing is transferred.
-pub(crate) fn validate_remote_override(
-    operation: &Operation<'_>,
-    name: &RemoteName,
-) -> Result<(), FetchError> {
-    let id = operation.remotes_catalog().resolve(Some(name))?;
-    operation.validate_remote(id)?;
-    Ok(())
 }
 
 /// Route a sync's outstanding objects through the same downloader as
@@ -320,11 +283,5 @@ impl<'op, 'a> Downloads<'op, 'a> {
         }
         self.downloader = Some(downloader.download(object)?);
         Ok(())
-    }
-}
-
-impl From<gat_engine::RepositoryError> for FetchError {
-    fn from(error: gat_engine::RepositoryError) -> Self {
-        Self::Repository(Box::new(error))
     }
 }

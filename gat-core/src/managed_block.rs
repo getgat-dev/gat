@@ -1,6 +1,7 @@
 //! Pure editing of marked blocks inside user-owned text files.
 
 use crate::newline::Eol;
+use std::ops::Range;
 
 /// The line opening every block Gat manages in a file it shares with the
 /// user: `.gitignore`, Git's attributes, a hook.
@@ -23,47 +24,56 @@ fn push_body_with_eol(out: &mut String, body: &str, eol: Eol) {
     }
 }
 
-fn strip_leading_terminator(s: &str) -> &str {
-    s.strip_prefix("\r\n")
-        .or_else(|| s.strip_prefix('\n'))
-        .unwrap_or(s)
+/// Where a file holds its first complete marked block.
+struct Markers {
+    /// Both marker lines, including the closing one's terminator.
+    block: Range<usize>,
+    /// Between the marker lines.
+    body: Range<usize>,
 }
 
-/// Find the first complete pair of marker lines. Restarting at an unmatched
-/// opening marker preserves malformed user text before an appended valid block.
-fn marker_offsets(existing: &str) -> Option<(usize, usize)> {
-    let mut start = None;
-    let mut offset = 0;
-    for line in existing.split_inclusive('\n') {
-        let text = crate::newline::strip_terminator(line);
-        if text == BEGIN {
-            start = Some(offset);
-        } else if text == END
-            && let Some(start) = start
-        {
-            return Some((start, offset));
+impl Markers {
+    /// Restarting at an unmatched opening marker preserves malformed user text
+    /// before an appended valid block.
+    fn find(existing: &[u8]) -> Option<Self> {
+        let mut opened = None;
+        let mut offset = 0;
+        for line in existing.split_inclusive(|byte| *byte == b'\n') {
+            let end = offset + line.len();
+            let is_marker = |marker: &str| {
+                line.strip_prefix(marker.as_bytes())
+                    .is_some_and(|rest| matches!(rest, b"" | b"\n" | b"\r\n"))
+            };
+            if is_marker(BEGIN) {
+                opened = Some((offset, end));
+            } else if is_marker(END)
+                && let Some((start, body)) = opened
+            {
+                return Some(Self {
+                    block: start..end,
+                    body: body..offset,
+                });
+            }
+            offset = end;
         }
-        offset += line.len();
+        None
     }
-    None
 }
 
-/// A file around its first complete marked block.
+/// A text file around its first complete marked block.
 struct Marked<'a> {
     before: &'a str,
-    /// Between the marker lines, without the opening one's terminator.
     body: &'a str,
-    /// After the closing marker line and its terminator.
     after: &'a str,
 }
 
 impl<'a> Marked<'a> {
     fn find(existing: &'a str) -> Option<Self> {
-        let (start, end_at) = marker_offsets(existing)?;
+        let Markers { block, body } = Markers::find(existing.as_bytes())?;
         Some(Self {
-            before: &existing[..start],
-            body: strip_leading_terminator(&existing[start + BEGIN.len()..end_at]),
-            after: strip_leading_terminator(&existing[end_at + END.len()..]),
+            before: &existing[..block.start],
+            body: &existing[body],
+            after: &existing[block.end..],
         })
     }
 
@@ -72,17 +82,14 @@ impl<'a> Marked<'a> {
     }
 }
 
-/// `existing` with `body` in the block `marked` found there, or in a new
-/// one appended to it.
-fn with_body(existing: &str, marked: Option<&Marked<'_>>, body: &str) -> String {
-    let eol = Eol::detect(existing);
+/// `before` and `after` with `body` in a marked block between them.
+fn with_body(before: &str, body: &str, after: &str, eol: Eol) -> String {
     let nl = eol.as_str();
-    let (before, after) = marked.map_or((existing, ""), |marked| (marked.before, marked.after));
     let mut out = String::with_capacity(
         before.len() + body.len() + after.len() + BEGIN.len() + END.len() + 3 * nl.len(),
     );
     out.push_str(before);
-    if marked.is_none() && !before.is_empty() && !before.ends_with('\n') {
+    if !before.is_empty() && !before.ends_with('\n') {
         out.push_str(nl);
     }
     out.push_str(BEGIN);
@@ -94,22 +101,32 @@ fn with_body(existing: &str, marked: Option<&Marked<'_>>, body: &str) -> String 
     out
 }
 
-/// Replaces a marked block or appends it using the file's detected line endings.
+/// Replaces the marked block, or inserts one at byte `new_at` when there is
+/// none, using the file's detected line endings.
 /// `body` uses LF terminators and includes its final newline when nonempty.
 /// Markers must occupy complete lines. Unmatched markers and inline marker
-/// text are preserved; when no complete pair exists, a new block is appended.
+/// text are preserved and do not count as a block.
+///
+/// # Panics
+///
+/// Panics if a block is inserted and `new_at` is not on a character boundary
+/// of `existing`.
 #[must_use]
-pub fn upsert(existing: &str, body: &str) -> String {
-    let marked = Marked::find(existing);
-    with_body(existing, marked.as_ref(), body)
+pub fn upsert(existing: &str, body: &str, new_at: usize) -> String {
+    let (before, after) = Marked::find(existing).map_or_else(
+        || existing.split_at(new_at),
+        |marked| (marked.before, marked.after),
+    );
+    with_body(before, body, after, Eol::detect(existing))
 }
 
 /// Removes a marked block and its following line terminator, preserving
-/// all other bytes. `None` means no complete pair of marker lines was present;
+/// all other bytes, which need not be text. `None` means no complete pair of marker lines was present;
 /// that case allocates nothing and requires no filesystem update.
 #[must_use]
-pub fn remove(existing: &str) -> Option<String> {
-    Marked::find(existing).map(|marked| marked.without_block())
+pub fn remove(existing: &[u8]) -> Option<Vec<u8>> {
+    let Markers { block, .. } = Markers::find(existing)?;
+    Some([&existing[..block.start], &existing[block.end..]].concat())
 }
 
 /// Returns the body between a complete pair of marker lines, excluding one line
@@ -158,7 +175,8 @@ pub fn converge(existing: &str, body: &str) -> Edit {
     {
         return Edit::Unchanged;
     } else {
-        with_body(existing, marked.as_ref(), body)
+        let (before, after) = marked.map_or((existing, ""), |marked| (marked.before, marked.after));
+        with_body(before, body, after, Eol::detect(existing))
     };
     if updated.is_empty() {
         Edit::Remove
@@ -170,6 +188,31 @@ pub fn converge(existing: &str, body: &str) -> Edit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remove(existing: &str) -> Option<String> {
+        super::remove(existing.as_bytes()).map(|rest| String::from_utf8(rest).unwrap())
+    }
+
+    fn append(existing: &str, body: &str) -> String {
+        upsert(existing, body, existing.len())
+    }
+
+    #[test]
+    fn a_new_block_goes_where_asked_and_an_existing_one_stays_put() {
+        for newline in ["\n", "\r\n"] {
+            let first = format!("first{newline}");
+            let user = format!("{first}second{newline}");
+            let block = |body| format!("{BEGIN}{newline}{body}{newline}{END}{newline}");
+            let inserted = upsert(&user, "a\n", first.len());
+            assert_eq!(inserted, format!("{first}{}second{newline}", block("a")));
+            assert_eq!(
+                upsert(&inserted, "b\n", 0),
+                format!("{first}{}second{newline}", block("b"))
+            );
+            assert_eq!(remove(&inserted), Some(user));
+        }
+        assert_eq!(upsert("#!", "a\n", 2), format!("#!\n{BEGIN}\na\n{END}\n"));
+    }
 
     #[test]
     fn converging_edits_only_when_the_block_differs() {
@@ -200,10 +243,10 @@ mod tests {
             let user = format!("echo '{BEGIN}'{newline}keep this{newline}# example {END}{newline}");
             assert_eq!(extract_body(&user), None);
             assert_eq!(remove(&user), None);
-            let installed = upsert(&user, "managed\n");
+            let installed = append(&user, "managed\n");
             assert!(installed.starts_with(&user));
             assert_eq!(remove(&installed), Some(user));
-            assert_eq!(upsert(&installed, "managed\n"), installed);
+            assert_eq!(append(&installed, "managed\n"), installed);
         }
     }
 
@@ -216,8 +259,8 @@ mod tests {
             format!("{BEGIN} suffix\nuser content\n{END} suffix\n"),
         ] {
             assert_eq!(remove(&existing), None);
-            let installed = upsert(&existing, "managed\n");
-            assert_eq!(upsert(&installed, "managed\n"), installed);
+            let installed = append(&existing, "managed\n");
+            assert_eq!(append(&installed, "managed\n"), installed);
             assert_eq!(remove(&installed), Some(existing));
         }
     }
@@ -245,20 +288,20 @@ mod tests {
 
     #[test]
     fn upsert_appends_when_no_markers_present() {
-        let out = upsert("", "big.bin\n");
+        let out = append("", "big.bin\n");
         assert_eq!(out, format!("{BEGIN}\nbig.bin\n{END}\n"));
     }
 
     #[test]
     fn upsert_preserves_content_around_markers() {
         let existing = format!("*.log\n{BEGIN}\nold.bin\n{END}\nkeep-me\n");
-        let out = upsert(&existing, "new.bin\n");
+        let out = append(&existing, "new.bin\n");
         assert_eq!(out, format!("*.log\n{BEGIN}\nnew.bin\n{END}\nkeep-me\n"));
     }
 
     #[test]
     fn upsert_adds_newline_before_block_if_missing() {
-        let out = upsert("*.log", "big.bin\n");
+        let out = append("*.log", "big.bin\n");
         assert_eq!(out, format!("*.log\n{BEGIN}\nbig.bin\n{END}\n"));
     }
 
@@ -285,7 +328,7 @@ mod tests {
     #[test]
     fn upsert_appends_using_crlf_when_existing_file_is_crlf() {
         let existing = "*.log\r\nkeep-me\r\n";
-        let out = upsert(existing, "big.bin\n");
+        let out = append(existing, "big.bin\n");
         assert_eq!(
             out,
             format!("*.log\r\nkeep-me\r\n{BEGIN}\r\nbig.bin\r\n{END}\r\n")
@@ -295,7 +338,7 @@ mod tests {
     #[test]
     fn upsert_replaces_in_place_preserving_crlf_around_the_block() {
         let existing = format!("*.log\r\n{BEGIN}\r\nold.bin\r\n{END}\r\nkeep-me\r\n");
-        let out = upsert(&existing, "new.bin\n");
+        let out = append(&existing, "new.bin\n");
         assert_eq!(
             out,
             format!("*.log\r\n{BEGIN}\r\nnew.bin\r\n{END}\r\nkeep-me\r\n")
@@ -304,7 +347,7 @@ mod tests {
 
     #[test]
     fn upsert_on_crlf_file_without_trailing_newline_adds_matching_terminator() {
-        let out = upsert("*.log\r\nno-final-newline", "big.bin\n");
+        let out = append("*.log\r\nno-final-newline", "big.bin\n");
         assert_eq!(
             out,
             format!("*.log\r\nno-final-newline\r\n{BEGIN}\r\nbig.bin\r\n{END}\r\n")
@@ -314,7 +357,7 @@ mod tests {
     #[test]
     fn upsert_never_introduces_a_bare_lf_line_into_a_crlf_file() {
         let existing = format!("*.log\r\n{BEGIN}\r\nold.bin\r\n{END}\r\nkeep-me\r\n");
-        let out = upsert(&existing, "a.bin\nb.bin\n");
+        let out = append(&existing, "a.bin\nb.bin\n");
         for line in out.split("\r\n") {
             assert!(!line.contains('\n'), "line {line:?} has a bare LF");
         }
@@ -322,8 +365,8 @@ mod tests {
 
     #[test]
     fn upsert_is_idempotent_on_a_crlf_file() {
-        let once = upsert("*.log\r\n", "big.bin\n");
-        assert_eq!(once, upsert(&once, "big.bin\n"));
+        let once = append("*.log\r\n", "big.bin\n");
+        assert_eq!(once, append(&once, "big.bin\n"));
     }
 
     #[test]

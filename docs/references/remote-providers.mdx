@@ -183,7 +183,7 @@ In cloud URLs, `/gat` is an optional <Tooltip tip="A shared beginning for object
     <Steps>
       <Step title="Check filesystem access">
         You need filesystem permissions for the operations you run. Hard-link support
-        is not required.
+        is not required. Create the directory yourself; Gat never does.
         Mount network storage locally rather than using `file://host/...`.
       </Step>
       <Step title="Add the remote">
@@ -235,8 +235,15 @@ In cloud URLs, `/gat` is an optional <Tooltip tip="A shared beginning for object
       On Windows, you can append `?dir_sync=disabled` to a drive-letter URL.
       An explicit `root` must be an absolute path on the machine running gat.
 
+      If the directory does not exist, commands that use the remote stop and say
+      so. This catches network storage that is not mounted. To keep the check
+      reliable, use a directory inside the mount, such as `/mnt/nas/gat`: an
+      unmounted `/mnt/nas` usually still exists as an empty directory.
+
       Gat stages writes beside the destination and publishes by atomic rename,
-      which may replace an existing object at the same key. Presence checks do not verify or repair existing content. Windows
+      which may replace an existing object at the same key. An interrupted push
+      can leave a partial `.gat-upload-*` file; [remote garbage collection](/commands/gc)
+      removes those older than 7 days. Presence checks do not verify or repair existing content. Windows
       directory-entry durability after power loss depends on the platform.
     </Accordion>
   </Tab>
@@ -325,6 +332,11 @@ connectivity or account permissions. `list` and `show` only inspect configuratio
 
     Review URLs and endpoints from untrusted repositories before using your
     credentials with them.
+  </Accordion>
+  <Accordion title="Very large objects">
+    S3 and OSS accept at most 10,000 parts per upload. Gat uses larger parts for
+    objects above 78 GiB and uploads objects of up to about 410 GiB. A larger
+    object fails before its upload starts.
   </Accordion>
   <Accordion title="Private certificates and unsupported options">
     Private certificate authorities must be trusted by the build's TLS transport.

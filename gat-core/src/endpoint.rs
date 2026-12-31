@@ -76,7 +76,8 @@ pub enum TemplateScheme {
 /// containing any unexpanded `${VAR}` references, and potentially
 /// embedding credentials. See the module documentation for why this is
 /// not a plain `String`.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct RemoteUrlTemplate(String);
 
 impl RemoteUrlTemplate {
@@ -135,27 +136,6 @@ impl fmt::Debug for RemoteUrlTemplate {
         f.debug_tuple("RemoteUrlTemplate")
             .field(&"<redacted>")
             .finish()
-    }
-}
-
-/// Persists the original template text without expansion or redaction.
-impl serde::Serialize for RemoteUrlTemplate {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-/// Deserializes via [`RemoteUrlTemplate::from_string`], retaining the
-/// deserialized `String`'s own allocation.
-impl<'de> serde::Deserialize<'de> for RemoteUrlTemplate {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        String::deserialize(deserializer).map(Self::from_string)
     }
 }
 

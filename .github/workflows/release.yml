@@ -151,11 +151,11 @@ jobs:
           case "$TARGET" in
             *-gnu) build_target="$TARGET.$GLIBC_VERSION" ;;
           esac
-          cargo zigbuild --release --locked --target "$build_target" --bin gat
+          cargo zigbuild --release --locked --target "$build_target" -p gat --bin gat
 
       - name: Build macOS and Windows
         if: runner.os != 'Linux'
-        run: cargo build --release --locked --target ${{ matrix.target }} --bin gat
+        run: cargo build --release --locked --target ${{ matrix.target }} -p gat --bin gat
 
       - name: Package (Unix)
         if: runner.os != 'Windows'

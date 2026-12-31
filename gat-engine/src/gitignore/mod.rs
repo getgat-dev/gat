@@ -15,6 +15,7 @@ use crate::repository::Repository as Repo;
 use gat_core::config::Config;
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule};
 use gat_core::lexical_path::GatPathRef;
+use gat_core::lock::CanonicalDesiredIdentity;
 use gat_core::managed_block::{self, BEGIN, END, Edit};
 use gat_core::newline::strip_terminator;
 use gat_io::{
@@ -115,11 +116,11 @@ impl<'cfg> BlockConfig<'cfg> {
 
     /// Everything besides the block itself that decides what reconciliation
     /// writes: this configuration and the desired set's content identity
-    /// (see [`gat_io::StateStore::desired_fingerprint`]).
-    fn fingerprint(&self, desired_fingerprint: &[u8; 32]) -> [u8; 32] {
+    /// (see [`gat_io::StateStore::desired_identity`]).
+    fn fingerprint(&self, desired: &CanonicalDesiredIdentity) -> [u8; 32] {
         let mut hasher = blake3::Hasher::new();
         hasher.update(b"gat-gitignore-v2\0");
-        hasher.update(desired_fingerprint);
+        hasher.update(desired.as_bytes());
         // Frame each entry and distinguish the pinned list from mounts.
         hasher.update(&(self.pinned.len() as u64).to_le_bytes());
         let texts = self
@@ -452,7 +453,7 @@ pub(crate) fn reconcile_proven(
     let Some(block) = BlockConfig::of(cfg) else {
         return Ok(None);
     };
-    let expected = block.fingerprint(&state.desired_fingerprint()?);
+    let expected = block.fingerprint(&state.desired_identity()?);
     let observed = if proposed.is_empty() {
         match state.prove::<GitIgnoreError>(repo.layout(), expected)? {
             GitIgnoreProof::Current { count } => {
@@ -591,7 +592,7 @@ pub(crate) fn clean(repo: &Repo) -> Result<GitIgnoreClean> {
 mod tests {
     use super::*;
     use crate::test_harness::{git_repo, repository};
-    use crate::workspace::sync::refresh_desired_index;
+    use crate::test_support::refresh_desired_index;
     use gat_core::lexical_path::GatPath;
     use gat_core::lock::Lock;
     use gat_io::StateStore;
@@ -620,7 +621,7 @@ mod tests {
     fn configure(repo: &Repo, change: impl FnOnce(&mut gat_core::config::GitConfig)) {
         let mut cfg = repo.load_config().unwrap();
         change(&mut cfg.git);
-        repo.save_config(&cfg).unwrap();
+        repo.write_config_fixture(&cfg).unwrap();
     }
 
     fn set_ignore_patterns(repo: &Repo, patterns: &[&str]) {
@@ -691,7 +692,6 @@ mod tests {
             (["a*", "a-"], "/a-\n/a\\*\n"),
             // Git can only represent the line feed with a wildcard.
             (["a\nb", "axb"], "/a?b\n"),
-            (["a\0b", "axb"], "/a?b\n"),
             (["dir/a\r ", "dir/é[1]"], "/dir/a[\r]\\ \n/dir/é\\[1\\]\n"),
         ] {
             let tmp = git_repo();

@@ -13,38 +13,18 @@ impl From<MoveError> for Failure {
             MoveError::Acquisition(source) => (*source).into(),
             MoveError::PathPolicy(source) => source.into(),
             MoveError::RepositoryMutation(source) => (*source).into(),
-            MoveError::SourceNotTracked { ref path } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "This path is not tracked by Gat")
+            MoveError::SourceNotTracked { ref path } => Self::new(Diagnostic::new(ErrorCode::Conflict, "This path is not tracked by Gat")
                     .with_subject(UserLine::gat_path(path))
                     .with_hint(UserLine::run_hint(
                         "gat ls-files --path . -o",
                         " at the repository root to check all tracked paths.",
-                    )),
-            ),
-            MoveError::DestinationTracked { ref dst, .. } => Self::expected(
-                Diagnostic::new(
+                    ))),
+            MoveError::DestinationTracked { ref dst, .. } => Self::new(Diagnostic::new(
                     ErrorCode::Conflict,
                     "The destination is already tracked by Gat",
                 )
                 .with_subject(UserLine::gat_path(dst))
-                .with_hint("Choose a different destination, or back up any local changes before using `--force` to replace it."),
-            ),
-            MoveError::DestinationIsDirectory { ref path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::Conflict,
-                    "The destination is an existing directory",
-                )
-                .with_subject(UserLine::gat_path(path))
-                .with_hint(
-                    "Name the destination path explicitly; moving into a directory is unsupported.",
-                ),
-            ),
-            MoveError::DestinationExists { ref dst, .. } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "The destination already exists")
-                    .with_subject(UserLine::gat_path(dst))
-                    .with_hint("Choose a different destination, or back up the existing file before using `--force` to replace it."),
-            ),
-            MoveError::CheckDestination { source, .. } => source.into(),
+                .with_hint("Choose a different destination, or back up any local changes before using `--force` to replace it.")),
             MoveError::Worktree(source) => worktree_move_failure(*source),
             MoveError::RolledBack { src, source, .. } => {
                 Self::from(*source).map_diagnostic(|diagnostic| {
@@ -63,17 +43,15 @@ impl From<MoveError> for Failure {
                 ref src,
                 ref dst,
                 ref rollback_source,
+                ref backup,
                 ..
             } => {
                 let code = match &**rollback_source {
                     WorktreeRollbackError::RestoreDestination(source) => {
-                        return Self::with_source(
-                            restore_destination_diagnostic(source).with_detail(
+                        return Self::new(restore_destination_diagnostic(source).with_detail(
                                 "The source was restored, but the original destination remains \
                                  in its recovery backup.",
-                            ),
-                            err,
-                        );
+                            ));
                     }
                     WorktreeRollbackError::Rename { source, .. } => super::super::io_code(source),
                     WorktreeRollbackError::Path(source) => {
@@ -103,7 +81,15 @@ impl From<MoveError> for Failure {
                     UserLine::command("gat add"),
                     UserLine::authored(" for the destination to reconcile tracking."),
                 ]));
-                Self::with_source(diagnostic, err)
+                // Nothing else points the user to the replaced file.
+                let diagnostic = match backup {
+                    Some(backup) => diagnostic.with_detail(UserLine::compose([
+                        UserLine::authored("Backup of the replaced destination: "),
+                        UserLine::path(backup),
+                    ])),
+                    None => diagnostic,
+                };
+                Self::new(diagnostic)
             }
             MoveError::Published { src, dst, source } => {
                 Self::from(*source).map_diagnostic(|diagnostic| {
@@ -135,6 +121,25 @@ impl From<MoveError> for Failure {
 
 fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
     let (path, source, summary) = match error {
+        WorktreeMoveError::DestinationIsDirectory { ref dst } => {
+            return Failure::new(
+                Diagnostic::new(
+                    ErrorCode::Conflict,
+                    "The destination is an existing directory",
+                )
+                .with_subject(UserLine::gat_path(dst))
+                .with_hint(
+                    "Name the destination path explicitly; moving into a directory is unsupported.",
+                ),
+            );
+        }
+        WorktreeMoveError::DestinationExists { ref dst } => {
+            return Failure::new(
+                Diagnostic::new(ErrorCode::Conflict, "The destination already exists")
+                    .with_subject(UserLine::gat_path(dst))
+                    .with_hint("Choose a different destination, or back up the existing file before using `--force` to replace it."),
+            );
+        }
         WorktreeMoveError::Path(source) => return source.into(),
         WorktreeMoveError::RestoreDestination(source) => return source.into(),
         WorktreeMoveError::CreateParent {
@@ -153,7 +158,7 @@ fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
     };
     let diagnostic = Diagnostic::new(super::super::io_code(source), summary)
         .with_subject(UserLine::path_text(path));
-    Failure::with_source(diagnostic, error)
+    Failure::new(diagnostic)
 }
 
 fn restore_destination_diagnostic(error: &gat_engine::RestoreMoveDestinationError) -> Diagnostic {
@@ -169,7 +174,7 @@ fn restore_destination_diagnostic(error: &gat_engine::RestoreMoveDestinationErro
 
 impl From<gat_engine::RestoreMoveDestinationError> for Failure {
     fn from(error: gat_engine::RestoreMoveDestinationError) -> Self {
-        Self::with_source(restore_destination_diagnostic(&error), error)
+        Self::new(restore_destination_diagnostic(&error))
     }
 }
 
@@ -200,7 +205,30 @@ mod tests {
 
     fn assert_safe(failure: &Failure) {
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-        assert!(failure.technical_source().is_some());
+    }
+
+    #[test]
+    fn a_refused_destination_is_an_expected_conflict_that_says_what_to_do() {
+        for (error, hint) in [
+            (
+                WorktreeMoveError::DestinationExists {
+                    dst: path("unsafe\n\u{1b}[31m"),
+                },
+                "--force",
+            ),
+            (
+                WorktreeMoveError::DestinationIsDirectory {
+                    dst: path("unsafe\n\u{1b}[31m"),
+                },
+                "explicitly",
+            ),
+        ] {
+            let failure: Failure = MoveError::Worktree(Box::new(error)).into();
+            let diagnostic = failure.diagnostic();
+            assert_eq!(diagnostic.code(), ErrorCode::Conflict);
+            assert!(diagnostic.hints().join(" ").contains(hint));
+            assert!(!diagnostic.subject().unwrap().contains(['\n', '\u{1b}']));
+        }
     }
 
     #[test]
@@ -219,6 +247,7 @@ mod tests {
                     dst: path("destination"),
                     save_source: Box::new(publication_failure()),
                     rollback_source: Box::new(WorktreeRollbackError::RestoreDestination(restore)),
+                    backup: None,
                 }
             } else {
                 MoveError::Worktree(Box::new(WorktreeMoveError::RestoreDestination(restore)))
@@ -266,6 +295,7 @@ mod tests {
                 dst: "destination".into(),
                 source: std::io::Error::new(std::io::ErrorKind::StorageFull, "SENTINEL_ROLLBACK"),
             }),
+            backup: Some("recovery\n\u{1b}[31m/destination".into()),
         }
         .into();
         assert_eq!(failure.diagnostic().code(), ErrorCode::StorageExhausted);
@@ -277,6 +307,9 @@ mod tests {
                 .unwrap()
                 .contains("not restored")
         );
+        let detail = failure.diagnostic().detail().unwrap();
+        assert!(detail.contains("Backup of the replaced destination"));
+        assert!(detail.contains("recovery") && !detail.contains('\u{1b}'));
         assert!(
             failure
                 .diagnostic()
@@ -285,14 +318,6 @@ mod tests {
                 .contains("rm --cached")
         );
         assert_safe(&failure);
-        assert!(
-            failure
-                .technical_source()
-                .unwrap()
-                .downcast_ref::<MoveError>()
-                .is_some()
-        );
-
         let failure: Failure = MoveError::RollbackFailed {
             src: path("original"),
             dst: path("destination"),
@@ -300,13 +325,14 @@ mod tests {
             rollback_source: Box::new(WorktreeRollbackError::Path(
                 gat_engine::WorktreePathError::Io {
                     operation: "SENTINEL_OPERATION",
-                    path: "SENTINEL_PHYSICAL_PATH".into(),
+                    path: path("destination"),
                     source: std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         "SENTINEL_ROLLBACK_PATH",
                     ),
                 },
             )),
+            backup: None,
         }
         .into();
         assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);

@@ -34,21 +34,25 @@ impl<'op, 'a> TransferRoutes<'op, 'a> {
     where
         E: From<UnknownRemoteOverrideError> + From<MissingRemoteConfigError>,
     {
+        let Some(name) = self.remote_override else {
+            return self
+                .routing
+                .policy
+                .resolved_remote_for_path(path)
+                .ok_or_else(|| {
+                    MissingRemoteConfigError {
+                        path: path.to_owned(),
+                    }
+                    .into()
+                });
+        };
+        // Resolve an override on first use to retain the calling command's
+        // validation order for empty selections and per-path failures.
         if let Some(remote) = self.resolved_override {
             return Ok(remote);
         }
-        // Resolve an override on first use to retain the calling command's
-        // validation order for empty selections and per-path failures.
-        let remote = self
-            .routing
-            .policy
-            .resolved_remote_for_path(self.routing.remotes_catalog, self.remote_override, path)?
-            .ok_or_else(|| MissingRemoteConfigError {
-                path: path.to_owned(),
-            })?;
-        if self.remote_override.is_some() {
-            self.resolved_override = Some(remote);
-        }
+        let remote = ResolvedRemote::for_override(self.routing.remotes_catalog, name)?;
+        self.resolved_override = Some(remote);
         Ok(remote)
     }
 }
@@ -61,7 +65,7 @@ mod tests {
     use gat_engine::{EffectivePathPolicy, RemoteCatalog};
 
     #[test]
-    fn an_explicit_override_is_resolved_once_and_configured_routes_still_follow_each_path() {
+    fn an_explicit_override_bypasses_the_routes_that_otherwise_follow_each_path() {
         let origin = RemoteName::from("origin");
         let alternate = RemoteName::from("alternate");
         let mut config = Config::default();
@@ -91,16 +95,12 @@ mod tests {
 
         let before = gat_engine::test_support::remote_route_resolutions();
         let mut routes = TransferRoutes::new(routing, Some(&origin));
-        assert_eq!(gat_engine::test_support::remote_route_resolutions(), before);
         for path in paths {
             let resolved = routes.resolve::<RepairError>(path).unwrap();
             assert_eq!(catalog.remote_name(resolved.id()).unwrap(), origin);
             assert_eq!(policy.route_name(&resolved).unwrap(), None);
         }
-        assert_eq!(
-            gat_engine::test_support::remote_route_resolutions() - before,
-            1
-        );
+        assert_eq!(gat_engine::test_support::remote_route_resolutions(), before);
 
         let mut routes = TransferRoutes::new(routing, None);
         for (path, expected) in paths.into_iter().zip([alternate, origin]) {

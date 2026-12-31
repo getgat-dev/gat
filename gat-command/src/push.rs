@@ -1,7 +1,7 @@
 //! Streaming current- and history-aware push orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer::TransferRequest;
+use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::LockEntry;
@@ -11,9 +11,8 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
-    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository,
-    UnknownRemoteOverrideError, UploadError, visit_transfer_entries,
+    DesiredOperation, ObjectDemand, PublishError, PublishStatus, RemoteCopy, RemoteId,
+    RemotePresenceError, Repository, UploadError, visit_transfer_entries,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -77,23 +76,7 @@ impl PushOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
     #[error(transparent)]
-    Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
-    #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
-    #[error(transparent)]
-    History(#[from] HistoryError),
-    #[error(transparent)]
-    Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    RemoteCatalog(#[from] RemoteCatalogError),
-    #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
-    #[error(transparent)]
-    UnknownOverride(#[from] UnknownRemoteOverrideError),
-    #[error(transparent)]
-    MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
+    Setup(TransferSetupError),
     #[error(transparent)]
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
@@ -110,6 +93,15 @@ pub enum PushError {
     },
 }
 
+impl<E> From<E> for PushError
+where
+    TransferSetupError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Setup(error.into())
+    }
+}
+
 impl PushError {
     fn after_uploads(self, count: usize) -> Self {
         match NonZeroUsize::new(count) {
@@ -119,12 +111,6 @@ impl PushError {
             },
             None => self,
         }
-    }
-}
-
-impl From<gat_engine::RepoSnapshotError> for PushError {
-    fn from(error: gat_engine::RepoSnapshotError) -> Self {
-        Self::Acquisition(Box::new(error))
     }
 }
 
@@ -174,7 +160,7 @@ pub fn push_with_desired_operation(
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (walked, publisher, total, excluded_mounts, mut retired) = {
-        let mut publisher = transfers.publisher(task);
+        let mut publisher = transfers.publisher(task)?;
         let routing = publisher.routing();
         if request.history.is_none() {
             let mut scope = selection::PushScope::new(&selection, routing.policy);
@@ -236,14 +222,13 @@ pub fn push_with_desired_operation(
     if total == 0
         && let Some(name) = remote
     {
-        let id = operation.remotes_catalog().resolve(Some(name))?;
-        operation.validate_remote(id)?;
+        validate_remote_override(&operation, name)?;
     }
 
     let catalog = operation.remotes_catalog();
     let mut destinations = BTreeMap::new();
     for (id, counts) in retired.destinations {
-        let name = catalog.remote_name(id).map_err(RemoteCatalogError::from)?;
+        let name = catalog.remote_name(id)?;
         destinations.insert(name, counts);
     }
     Ok(PushOutcome {
@@ -342,11 +327,5 @@ impl Retired {
                 reason,
             });
         }
-    }
-}
-
-impl From<gat_engine::RepositoryError> for PushError {
-    fn from(error: gat_engine::RepositoryError) -> Self {
-        Self::Repository(Box::new(error))
     }
 }

@@ -1,4 +1,5 @@
 use super::*;
+use opendal::layers::ConcurrentLimitSemaphore as _;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone)]
@@ -27,6 +28,7 @@ impl opendal::HttpTransport for Responses {
             assert!(request.uri().query().unwrap().contains("max-keys=1"));
         }
         if matches!(self.mode, Mode::SlowAfterReady) && call > 0 {
+            // sleep-ok: a listing slower than the readiness deadline, on the paused clock
             tokio::time::sleep(Duration::from_secs(11)).await;
         }
         match self.mode {
@@ -68,20 +70,15 @@ fn client(mode: Mode) -> (RemoteClient, Arc<AtomicUsize>, RemoteRequestBudget) {
             calls: calls.clone(),
             mode,
         }),
-    ))
-    .layer(opendal::layers::RetryLayer::new().with_max_times(3))
-    .layer(budget.layer.clone());
-    (
-        RemoteClient {
-            io_timeout: gat_core::settings::NetworkOptions::default()
-                .io_timeout
-                .duration(),
-            backend: Arc::new(RemoteBackend::new(operator, DirectorySync::Required)),
-            runtime: tokio::runtime::Handle::current(),
-        },
-        calls,
-        budget,
+    ));
+    let network = NetworkRemote::new(
+        operator,
+        RemoteScheme::S3,
+        &budget,
+        gat_core::settings::NetworkOptions::default(),
     )
+    .unwrap();
+    (RemoteClient::from_network(network), calls, budget)
 }
 
 #[tokio::test(start_paused = true)]
@@ -165,18 +162,48 @@ async fn cancelling_internal_lister_releases_http_body_permit() {
 #[tokio::test(start_paused = true)]
 async fn readiness_budget_does_not_apply_to_subsequent_io() {
     let (client, calls, _) = client(Mode::SlowAfterReady);
-    let client = client.with_test_layer(|op| {
-        with_gat_defaults(
-            op,
-            RemoteScheme::S3,
-            None,
-            gat_core::settings::NetworkOptions::default(),
-        )
-    });
     client.check(Duration::from_secs(10)).await.unwrap();
     let started = tokio::time::Instant::now();
     let mut objects = client.enumerate_objects().await.unwrap();
     assert!(objects.next().await.is_none());
     assert_eq!(started.elapsed(), Duration::from_secs(11));
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// Waiting for shared request capacity is not I/O: only a request that has
+/// started may exceed its deadline.
+#[tokio::test(start_paused = true)]
+async fn queued_requests_do_not_spend_their_io_deadline() {
+    let (client, calls, budget) = client(Mode::Empty);
+    let options = gat_core::settings::NetworkOptions::default();
+    let permit = budget.http_semaphore.acquire().await;
+    let queued = client.check(100 * options.io_timeout.duration());
+    tokio::pin!(queued);
+    assert!(
+        tokio::time::timeout(10 * options.io_timeout.duration(), &mut queued)
+            .await
+            .is_err()
+    );
+    drop(permit);
+    queued.await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+/// A request that hangs before or during its response is abandoned at its own
+/// deadline and repeated a bounded number of times.
+#[tokio::test(start_paused = true)]
+async fn started_requests_time_out_and_retry_with_a_fresh_deadline() {
+    let io_timeout = gat_core::settings::NetworkOptions::default()
+        .io_timeout
+        .duration();
+    let attempts = 1 + REMOTE_RETRY_MAX_TIMES;
+    for mode in [Mode::Pending, Mode::PendingBody] {
+        let (client, calls, budget) = client(mode);
+        let started = tokio::time::Instant::now();
+        let error = client.check(100 * io_timeout).await.unwrap_err();
+        assert!(!matches!(error, RemoteError::ReadinessTimedOut { .. }));
+        assert_eq!(calls.load(Ordering::SeqCst), attempts);
+        assert!(started.elapsed() >= io_timeout * u32::try_from(attempts).unwrap());
+        assert_eq!(budget.http_semaphore.semaphore.available_permits(), 1);
+    }
 }

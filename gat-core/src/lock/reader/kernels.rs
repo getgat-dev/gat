@@ -29,15 +29,15 @@ pub(super) struct RowScan {
 
 /// Feature-checked capability.
 ///
-/// Invariant: a SIMD kernel exists only after runtime detection confirmed
-/// its target feature on the running CPU. `Backend` is private, so only this
-/// module and its children can construct a kernel, and each does so only
-/// after the matching detection macro succeeds.
+/// Invariant: a SIMD kernel exists only where its target feature is part of
+/// the architecture's baseline or was detected on the running CPU. `Backend`
+/// is private, so only this module and its children can construct a kernel.
 #[derive(Clone, Copy)]
 pub(super) struct Kernel(Backend);
 
 #[derive(Clone, Copy)]
 enum Backend {
+    #[cfg(any(test, not(target_arch = "x86_64")))]
     Scalar,
     #[cfg(target_arch = "x86_64")]
     Sse2,
@@ -51,18 +51,20 @@ impl Kernel {
     pub(super) fn selected() -> Self {
         #[cfg(target_arch = "x86_64")]
         {
-            if std::is_x86_feature_detected!("avx2") {
-                return Self(Backend::Avx2);
-            }
-            if std::is_x86_feature_detected!("sse2") {
-                return Self(Backend::Sse2);
-            }
+            Self(if std::is_x86_feature_detected!("avx2") {
+                Backend::Avx2
+            } else {
+                Backend::Sse2
+            })
         }
-        #[cfg(target_arch = "aarch64")]
-        if std::arch::is_aarch64_feature_detected!("neon") {
-            return Self(Backend::Neon);
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            #[cfg(target_arch = "aarch64")]
+            if std::arch::is_aarch64_feature_detected!("neon") {
+                return Self(Backend::Neon);
+            }
+            Self(Backend::Scalar)
         }
-        Self(Backend::Scalar)
     }
 
     /// Decode a whole document with this backend. Dispatch happens once per
@@ -70,9 +72,10 @@ impl Kernel {
     #[allow(unsafe_code)]
     pub(super) fn decode(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
         match self.0 {
+            #[cfg(any(test, not(target_arch = "x86_64")))]
             Backend::Scalar => ValidatedLockFile::decode_with(source, scalar),
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the `Kernel` invariant guarantees SSE2 was detected.
+            // SAFETY: SSE2 is part of the x86_64 baseline.
             Backend::Sse2 => unsafe { x86::decode_sse2(source) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the `Kernel` invariant guarantees AVX2 was detected.
@@ -94,7 +97,7 @@ impl Kernel {
         match self.0 {
             Backend::Scalar => scalar(hash, path),
             #[cfg(target_arch = "x86_64")]
-            // SAFETY: the `Kernel` invariant guarantees SSE2 was detected.
+            // SAFETY: SSE2 is part of the x86_64 baseline.
             Backend::Sse2 => unsafe { x86::row_sse2(hash, path) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the `Kernel` invariant guarantees AVX2 was detected.
@@ -106,6 +109,7 @@ impl Kernel {
     }
 }
 
+#[cfg(any(test, not(target_arch = "x86_64")))]
 fn scalar(hash: &[u8; 64], path: &[u8]) -> Option<RowScan> {
     let oid = crate::hex::decode::<32>(hash)?;
     // LF is a control. On plain rows the first scan reaches the LF or

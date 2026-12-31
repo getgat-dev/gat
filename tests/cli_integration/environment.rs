@@ -114,16 +114,17 @@ fn config_global_writes_under_the_real_home_environment_variable() {
     assert!(yaml.contains("hardlink"));
 }
 
-/// Commands that neither edit configuration nor cross the repository
-/// snapshot barrier take no configuration lock when no mount transaction is
-/// pending, so they never create the global configuration directory.
+/// Only publishing configuration takes the user-wide lock, so every other
+/// command leaves the global configuration directory alone.
 #[test]
-fn lock_free_commands_leave_the_global_configuration_directory_absent() {
+fn commands_that_publish_no_configuration_leave_the_global_configuration_directory_absent() {
     let tmp = init_repo();
     let dir = tmp.path();
     for side in ["ancestor", "ours", "theirs"] {
         std::fs::write(dir.join(side), "version https://getgat.dev/spec/lock-v1\n").unwrap();
     }
+    commit_all(dir, "fixtures");
+    std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     let fake_home = tempfile::tempdir().unwrap();
     let home = [(
         common::HOME_ENV_VAR,
@@ -134,6 +135,13 @@ fn lock_free_commands_leave_the_global_configuration_directory_absent() {
         &["config", "lock.shard_levels"][..],
         &["ls-files"],
         &["merge-driver", "ancestor", "ours", "theirs"],
+        &["status"],
+        &["diff"],
+        &["add", "big.bin"],
+        &["mv", "big.bin", "moved.bin"],
+        &["sync"],
+        &["rm", "moved.bin"],
+        &["system", "repair", "state"],
     ] {
         assert_ok(
             &common::gat_with_env(dir, args, &home),

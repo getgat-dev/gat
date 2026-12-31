@@ -23,21 +23,13 @@ pub enum OidFormatError {
 pub struct Oid([u8; 32]);
 
 impl Oid {
-    /// Parses a lowercase hex oid (as stored in `gat.lock`/found in a
-    /// fan-out key) into its raw bytes. Rejects
-    /// anything that isn't exactly 64 lowercase hex characters -- no
-    /// leading/trailing whitespace is trimmed -- since every real blake3
-    /// oid is exactly that canonical form; uppercase (or mixed-case) hex
-    /// is rejected rather than silently accepted, so there's exactly one
-    /// valid textual representation per oid. This is the strict,
-    /// canonical parse for persisted/internal text (a `gat.lock` row, a
-    /// fan-out key, a serialized [`Oid`]); a caller reading a genuinely
-    /// lenient external boundary must trim its own input first.
+    /// Parses exactly 64 lowercase hexadecimal characters, the only textual
+    /// form of an oid. Nothing is trimmed or case-folded; a caller reading
+    /// lenient input must normalize it first.
     ///
-    /// Works entirely on the raw bytes (never on `str` byte-range
-    /// slices), so arbitrary Unicode input - including multibyte
-    /// characters landing on or around the 64-byte boundary - is rejected
-    /// with an error instead of panicking.
+    /// # Errors
+    ///
+    /// Returns [`OidFormatError`] for any other text.
     pub fn from_hex(hex: &str) -> Result<Self, OidFormatError> {
         let bytes = hex.as_bytes();
         if bytes.len() != 64 {
@@ -53,20 +45,13 @@ impl Oid {
             })
     }
 
-    /// Wraps an already-validated raw 32-byte digest (e.g. a `BLOB` column
-    /// read back from the materialized-state `SQLite` store) without paying
-    /// for a hex round-trip. Callers reading untrusted bytes (a database
-    /// row, a file) must still validate the length themselves before
-    /// calling this -- unlike [`Self::from_hex`], this never fails, since
-    /// `[u8; 32]` already proves the length is right.
+    /// Wraps a raw 32-byte digest.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// The raw 32-byte digest, for storage representations (e.g. a
-    /// `BLOB` column) that are cheaper and more compact than the 64-byte
-    /// hex form `gat.lock` uses.
+    /// The raw 32-byte digest.
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
@@ -78,18 +63,8 @@ impl Oid {
         std::str::from_utf8(buf).expect("hex digits are always valid UTF-8")
     }
 
-    /// Renders back to the same lowercase hex string `gat.lock`/fan-out
-    /// keys use. Encodes into one preallocated 64-byte buffer
-    /// via a fixed nibble lookup table rather than one `format!` call per
-    /// byte. Callers that only need formatting can use [`std::fmt::Display`]
-    /// to avoid allocating an owned string.
-    ///
-    /// Only genuinely needed when an *owned* hex `String` is required
-    /// (e.g. constructing a diagnostic/error payload); a caller that only
-    /// needs to format/serialize the oid as text should go through
-    /// [`Display for Oid`](std::fmt::Display) or `Serialize for Oid`
-    /// instead, both of which encode straight into a stack buffer with no
-    /// heap allocation at all.
+    /// The canonical hexadecimal text as an owned string. Formatting with
+    /// [`std::fmt::Display`] or serializing encodes without allocating.
     #[must_use]
     pub fn to_hex(self) -> String {
         #[cfg(any(test, feature = "test-support"))]
@@ -98,18 +73,9 @@ impl Oid {
     }
 }
 
-/// Test-only instrumentation for asserting how many times [`Oid::to_hex`]
-/// allocates an owned hexadecimal string, so a
-/// structural test can prove a stat-proven sync match or a `gat diff`
-/// comparison never hex-encodes a native oid it doesn't need to.
-///
-/// Gated on the `test-support` feature (in addition to `cfg(test)`) so the
-/// root `gat` crate's own tests -- which cannot see another crate's
-/// `#[cfg(test)]`-only items directly -- can still exercise this
-/// instrumentation by depending on `gat-core` with `features =
-/// ["test-support"]` in `[dev-dependencies]`; Cargo's feature unification
-/// then activates it for those test builds. Production builds omit it
-/// unless `test-support` is explicitly enabled.
+/// Counts [`Oid::to_hex`] calls, so a structural test can prove that a path
+/// compares native oids without hex-encoding them. Behind the `test-support`
+/// feature because other crates cannot see this crate's `cfg(test)` items.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::cell::Cell;

@@ -47,14 +47,11 @@ fn walk(root: &Path, directory: &Path, rules: Rules, findings: &mut Vec<Finding>
             let text = std::fs::read_to_string(&path)?;
             let syntax = syn::parse_file(&text)
                 .map_err(|error| format!("{name}: cannot parse Rust: {error}"))?;
-            let test = name.starts_with("tests/")
-                || name.contains("/tests/")
-                || name.starts_with("test-support-");
             let mut checker = Checker {
                 name: &name,
                 lines: text.lines().collect(),
                 aliases: BTreeMap::new(),
-                test,
+                test: test_source(&name),
                 architecture: rules.architecture(),
                 hygiene: rules.hygiene(),
                 findings,
@@ -64,6 +61,17 @@ fn walk(root: &Path, directory: &Path, rules: Rules, findings: &mut Vec<Finding>
         }
     }
     Ok(())
+}
+
+/// Whether a whole file is test code. Files are inspected in isolation, so an
+/// out-of-line `#[cfg(test)] mod` is recognized by its file name.
+fn test_source(name: &str) -> bool {
+    let file = name.rsplit('/').next().unwrap_or(name);
+    name.starts_with("tests/")
+        || name.contains("/tests/")
+        || name.starts_with("test-support-")
+        || matches!(file, "tests.rs" | "test_fixtures.rs" | "test_support.rs")
+        || file.ends_with("_tests.rs")
 }
 
 struct Checker<'a> {
@@ -547,7 +555,7 @@ mod tests {
             name,
             lines: text.lines().collect(),
             aliases: BTreeMap::new(),
-            test: name.starts_with("tests/"),
+            test: test_source(name),
             architecture: true,
             hygiene: true,
             findings: &mut findings,
@@ -575,6 +583,22 @@ mod tests {
                     ["tests/isolation"]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn out_of_line_test_modules_are_recognized_by_file_name() {
+        let sleep = "fn f(){ std::thread::sleep(todo!()); }";
+        for name in [
+            "gat-io/src/lock/persistence/tests.rs",
+            "gat-io/src/remote/readiness_tests.rs",
+            "gat-engine/src/workspace/sync/test_fixtures.rs",
+            "gat-core/src/progress/test_support.rs",
+        ] {
+            assert_eq!(rules(name, sleep), ["tests/sleep"], "{name}");
+        }
+        for name in ["gat-io/src/contests.rs", "gat-io/src/tests_runner.rs"] {
+            assert!(rules(name, sleep).is_empty(), "{name}");
         }
     }
 

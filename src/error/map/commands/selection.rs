@@ -24,7 +24,7 @@ impl From<ResourceScopeError> for Failure {
                 " with `update` or `remove` to change the effective definition. To add a separate definition, choose a different name.",
             )
         };
-        Self::expected(
+        Self::new(
             Diagnostic::new(
                 ErrorCode::InvalidConfig,
                 match error.kind {
@@ -43,7 +43,7 @@ impl From<ResourceScopeError> for Failure {
 impl From<SavedSelectionError> for Failure {
     fn from(error: SavedSelectionError) -> Self {
         match error {
-            SavedSelectionError::DefaultWouldDangle { name, chosen_in } => Self::expected(
+            SavedSelectionError::DefaultWouldDangle { name, chosen_in } => Self::new(
                 Diagnostic::new(
                     ErrorCode::InvalidConfig,
                     "Removal would leave the default selection undefined",
@@ -54,12 +54,12 @@ impl From<SavedSelectionError> for Failure {
                     chosen_in,
                 )),
             ),
-            SavedSelectionError::ReservedName => Self::expected(
+            SavedSelectionError::ReservedName => Self::new(
                 Diagnostic::new(ErrorCode::InvalidConfig, "Reserved selection name")
                     .with_subject("default")
                     .with_hint("Choose a different name."),
             ),
-            SavedSelectionError::AlreadyExists { name } => Self::expected(
+            SavedSelectionError::AlreadyExists { name } => Self::new(
                 Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate selection name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint(
@@ -68,7 +68,7 @@ impl From<SavedSelectionError> for Failure {
                     )),
             ),
             SavedSelectionError::NotFound { name } => {
-                Self::expected(super::super::config::unknown_selection(name.as_str()))
+                Self::new(super::super::config::unknown_selection(name.as_str()))
             }
             SavedSelectionError::Scope(source) => source.into(),
             SavedSelectionError::Repository(source) => source.into(),

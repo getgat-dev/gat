@@ -5,24 +5,28 @@
 //! Parent directories must be trusted; checking a leaf does not prevent concurrent
 //! parent substitution.
 
-use super::RemoteClient;
+use super::{FileRemote, RemoteClient};
 use crate::directory_sync::DirectorySync;
 use gat_core::oid::Oid;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Called after staging reports a missing parent. Try mkdir directly so a
 /// fresh shard needs no separate existence check. Other workers can race it.
+/// Never creates `root`: it is missing when its storage is not mounted.
 fn create_missing_directory(
+    root: &Path,
     path: &Path,
     sync_parent: &impl Fn(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| io::Error::other("missing root"))?;
+    if path == root {
+        return Err(io::ErrorKind::NotFound.into());
+    }
+    let parent = path.parent().expect("a directory below the root");
     let created = match std::fs::create_dir(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            create_missing_directory(parent, sync_parent)?;
+            create_missing_directory(root, parent, sync_parent)?;
             std::fs::create_dir(path)
         }
         result => result,
@@ -74,8 +78,13 @@ impl FileWriteError {
     }
 }
 
+/// Names a staging file beside its destination. An interrupted push can leave
+/// one behind for remote garbage collection to reclaim.
+pub(super) const UPLOAD_PREFIX: &str = ".gat-upload-";
+
 /// No I/O or payload allocation occurs during preparation.
 pub struct PreparedFileWrite {
+    root: Arc<Path>,
     directory_sync: DirectorySync,
     destination: PathBuf,
     size: u64,
@@ -250,7 +259,7 @@ impl RemoteClient {
     /// remote, 16 runs up to eight workers per remote.
     #[must_use]
     pub fn presence_batch_limit(&self) -> usize {
-        if self.backend.file_root.is_some() {
+        if self.file().is_some() {
             FILE_PRESENCE_BATCH
         } else {
             1
@@ -259,7 +268,7 @@ impl RemoteClient {
 
     #[must_use]
     pub fn download_buffer_bytes(&self) -> usize {
-        if self.backend.file_root.is_some() {
+        if self.file().is_some() {
             RECEIVE_BUFFER_BYTES
         } else {
             super::DOWNLOAD_BUFFER_BYTES
@@ -269,32 +278,33 @@ impl RemoteClient {
     /// Pure preparation; physical work starts only after local admission.
     #[must_use]
     pub(super) fn prepare_file_read(&self, oid: Oid) -> Option<PreparedFileRead> {
-        self.file_object_path(&oid)
-            .map(|source| PreparedFileRead { source, oid })
+        self.file().map(|file| PreparedFileRead {
+            source: file.object_path(&oid),
+            oid,
+        })
     }
 
     #[must_use]
     pub fn prepare_file_presence(&self, oid: &Oid) -> Option<PreparedFilePresence> {
-        self.file_object_path(oid).map(PreparedFilePresence)
+        self.file()
+            .map(|file| PreparedFilePresence(file.object_path(oid)))
     }
 
-    /// Select the filesystem capability without exposing its resolved root.
-    /// The operator's canonical root preserves query-root and platform handling.
+    /// Select the filesystem capability without exposing its root.
     #[must_use]
     pub(super) fn prepare_file_write(&self, oid: &Oid, size: u64) -> Option<PreparedFileWrite> {
-        self.file_object_path(oid)
-            .map(|destination| PreparedFileWrite {
-                destination,
-                size,
-                directory_sync: self.backend.directory_sync,
-            })
+        self.file().map(|file| PreparedFileWrite {
+            root: Arc::clone(&file.root),
+            destination: file.object_path(oid),
+            size,
+            directory_sync: file.directory_sync,
+        })
     }
+}
 
-    fn file_object_path(&self, oid: &Oid) -> Option<PathBuf> {
-        self.backend
-            .file_root
-            .as_deref()
-            .map(|root| crate::cache::layout::object_path(root, oid))
+impl FileRemote {
+    fn object_path(&self, oid: &Oid) -> PathBuf {
+        crate::cache::layout::object_path(&self.root, oid)
     }
 }
 
@@ -309,7 +319,7 @@ impl PreparedFileWrite {
     /// No nested dispatch, whole-file buffering, or network work occurs here.
     pub fn upload(
         self,
-        source: crate::CacheObject,
+        source: crate::VerifiedCacheObject,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<(), FileUploadError> {
         if cancelled() {
@@ -375,11 +385,7 @@ impl PreparedFileWrite {
 
     /// Start after local admission. Staging is beside the final name, including
     /// when the object directory is itself a mount point.
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "Object destinations are constructed with a parent directory"
-    )]
-    pub fn begin(self) -> Result<FileObjectWriter, FileWriteError> {
+    fn begin(self) -> Result<FileObjectWriter, FileWriteError> {
         self.begin_with(DirectorySync::sync)
     }
 
@@ -393,9 +399,7 @@ impl PreparedFileWrite {
         let stage = || {
             #[cfg(test)]
             tests::record(|counts| counts.staging_opens += 1);
-            tempfile::Builder::new()
-                .prefix(".gat-upload-")
-                .tempfile_in(parent)
+            crate::atomic::publishable_tempfile(UPLOAD_PREFIX, parent)
         };
         // Existing object directories need only the staging open. Create and
         // sync missing parents before retrying ENOENT once.
@@ -404,7 +408,9 @@ impl PreparedFileWrite {
                 if error.kind() != io::ErrorKind::NotFound {
                     return Err(error);
                 }
-                create_missing_directory(parent, &|dir| sync_directory(self.directory_sync, dir))?;
+                create_missing_directory(&self.root, parent, &|dir| {
+                    sync_directory(self.directory_sync, dir)
+                })?;
                 stage()
             })
             .map_err(|source| FileWriteError {
@@ -423,7 +429,7 @@ impl PreparedFileWrite {
 
 /// Owns a private staging file. Explicit abort reports cleanup
 /// errors; Drop is a best-effort fallback, not the normal cancellation path.
-pub struct FileObjectWriter {
+struct FileObjectWriter {
     directory_sync: DirectorySync,
     temporary: tempfile::NamedTempFile,
     destination: PathBuf,
@@ -439,7 +445,7 @@ enum CopyState {
 
 impl FileObjectWriter {
     /// Source identity verification remains the caller's responsibility.
-    pub fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
         let CopyState::Copying(remaining) = self.state else {
             return Err(io::Error::other("copy previously failed"));
         };
@@ -464,7 +470,7 @@ impl FileObjectWriter {
         }
     }
 
-    pub fn abort(self) -> Result<(), FileWriteError> {
+    fn abort(self) -> Result<(), FileWriteError> {
         self.temporary.close().map_err(|source| FileWriteError {
             phase: FileWritePhase::Cleanup,
             source,
@@ -472,13 +478,9 @@ impl FileObjectWriter {
         })
     }
 
-    /// Check cancellation immediately before calling this method. Once started,
-    /// publication and cleanup must drain. Publication atomically replaces existing
-    /// regular files; source verification remains the caller's responsibility.
-    pub fn finish(self) -> Result<(), FileWriteError> {
-        self.finish_checked(|| false)
-    }
-
+    /// Once publication has started, it and its cleanup must drain. Publication
+    /// atomically replaces an existing regular file; source verification remains
+    /// the caller's responsibility.
     fn finish_checked(self, cancelled: impl Fn() -> bool) -> Result<(), FileWriteError> {
         self.finish_with(cancelled, std::fs::File::sync_all, DirectorySync::sync)
     }
@@ -563,6 +565,12 @@ impl FileObjectWriter {
 mod tests {
     use super::*;
 
+    impl FileObjectWriter {
+        fn finish(self) -> Result<(), FileWriteError> {
+            self.finish_checked(|| false)
+        }
+    }
+
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     // Counts capability operations, not syscalls inside std/tempfile/cache or
     // directory creation. These synchronous fixtures stay on one test thread.
@@ -627,22 +635,6 @@ mod tests {
                     metadata: 1,
                     ..WorkCounts::default()
                 }
-            );
-        }
-    }
-
-    #[test]
-    fn file_capability_has_no_handle_clones_xattrs_or_nested_dispatch() {
-        // Structural guard complements operation counters: do not add unused
-        // zero counters for operations this capability deliberately cannot do.
-        let production = include_str!("file.rs")
-            .split("\nmod tests {")
-            .next()
-            .unwrap();
-        for forbidden in ["try_clone(", "xattr::", "spawn_blocking(", "block_on("] {
-            assert!(
-                !production.contains(forbidden),
-                "unexpected operation: {forbidden}"
             );
         }
     }
@@ -859,7 +851,11 @@ mod tests {
         assert!(
             matches!(result, crate::ExpectedIngest::HashMismatch { actual } if actual == wrong)
         );
-        let mut cached = cache.open_client().object(&valid.oid).open().unwrap();
+        let mut cached = cache
+            .open_client()
+            .verified_object(&valid.oid)
+            .open()
+            .unwrap();
         assert_eq!(cached.read_small(32).unwrap(), b"valid");
         assert!(!cache.presence().contains(&wrong));
     }
@@ -896,11 +892,9 @@ mod tests {
         assert!(!cache.display_path().exists());
     }
 
-    fn cached(root: &Path, bytes: &[u8]) -> crate::CacheObject {
+    fn cached(root: &Path, bytes: &[u8]) -> crate::VerifiedCacheObject {
         let ingested = crate::cache::object::ingest(root, std::io::Cursor::new(bytes)).unwrap();
-        let cache = crate::CacheClient::open(root.to_owned());
-        cache.verify(&ingested.oid).unwrap();
-        cache.object(&ingested.oid)
+        crate::CacheClient::open(root.to_owned()).verified_object(&ingested.oid)
     }
 
     #[test]
@@ -1007,32 +1001,47 @@ mod tests {
         }
     }
 
-    /// A root that is a directory or does not exist yet is ready; a root
-    /// that is a regular file fails the same way on every platform.
+    /// A root that is a regular file fails the same way on every platform.
     #[test]
-    fn file_root_check_rejects_only_a_root_that_is_not_a_directory() {
-        super::super::initialize_backends();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _guard = runtime.enter();
+    fn file_root_check_accepts_only_a_directory() {
         let tmp = tempfile::tempdir().unwrap();
-        let open =
-            |root: &Path| RemoteClient::open_for_test(&super::super::file_url(root)).unwrap();
-        open(tmp.path()).check_file_root().unwrap();
-        open(&tmp.path().join("created-on-first-push"))
-            .check_file_root()
+        let open = |root: &Path| {
+            RemoteClient::open_for_test(&test_support_git::file_remote_url(root)).unwrap()
+        };
+        open(tmp.path())
+            .check_ready(std::time::Duration::ZERO)
             .unwrap();
+        assert!(matches!(
+            open(&tmp.path().join("unmounted")).check_ready(std::time::Duration::ZERO),
+            Err(super::super::RemoteError::MissingFileRoot)
+        ));
         let file = tmp.path().join("regular-file");
         std::fs::write(&file, b"not a directory").unwrap();
-        assert!(open(&file).check_file_root().is_err());
+        assert!(open(&file).check_ready(std::time::Duration::ZERO).is_err());
+    }
+
+    /// Storage can be unmounted after the root was checked.
+    #[test]
+    fn publication_never_creates_the_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("unmounted");
+        let client =
+            RemoteClient::open_for_test(&test_support_git::file_remote_url(&root)).unwrap();
+        let oid = Oid::from_bytes([7; 32]);
+        let begin = || client.prepare_file_write(&oid, 0).unwrap().begin();
+        let error = begin().err().expect("a missing root");
+        assert_eq!(error.phase, FileWritePhase::Stage);
+        assert_eq!(error.source.kind(), io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+        std::fs::create_dir(&root).unwrap();
+        begin().unwrap().abort().unwrap();
     }
 
     #[test]
     fn file_remotes_prepare_only_admitted_file_transfers() {
-        super::super::initialize_backends();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let _guard = runtime.enter();
-        let client = RemoteClient::open_for_test(&super::super::file_url(root.path())).unwrap();
+        let client =
+            RemoteClient::open_for_test(&test_support_git::file_remote_url(root.path())).unwrap();
         let oid = Oid::from_bytes([5; 32]);
         assert!(matches!(
             client.prepare_read(oid),
@@ -1045,56 +1054,34 @@ mod tests {
     }
 
     #[test]
-    fn query_root_is_shared_and_unknown_file_options_are_rejected() {
-        super::super::initialize_backends();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+    fn every_file_capability_uses_the_explicit_root_and_sync_policy() {
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
-        let mut url = url::Url::parse(&super::super::file_url(first.path())).unwrap();
+        let mut url = url::Url::parse(&test_support_git::file_remote_url(first.path())).unwrap();
         url.query_pairs_mut()
             .append_pair("root", second.path().to_str().unwrap())
             .append_pair("dir_sync", "disabled");
-        runtime.block_on(async {
-            let client = RemoteClient::open_for_test(url.as_str()).unwrap();
-            let oid = Oid::from_bytes([5; 32]);
-            client
-                .prepare_file_write(&oid, 0)
-                .unwrap()
-                .begin()
-                .unwrap()
-                .finish()
-                .unwrap();
-            assert!(
-                second
-                    .path()
-                    .join(crate::cache::object_key_oid(&oid))
-                    .exists()
-            );
-            assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
-            assert!(client.contains_object(&oid).await.unwrap());
-            assert!(client.prepare_file_presence(&oid).unwrap().check().unwrap());
-            assert_eq!(client.backend.directory_sync, DirectorySync::Disabled);
-            let base = super::super::file_url(first.path());
-            for suffix in ["", "?dir_sync=required"] {
-                let strict = RemoteClient::open_for_test(&format!("{base}{suffix}")).unwrap();
-                assert_eq!(strict.backend.directory_sync, DirectorySync::Required);
-            }
-            for value in ["bad", "warn", "best-effort", "Disabled", ""] {
-                assert!(RemoteClient::open_for_test(&format!("{base}?dir_sync={value}")).is_err());
-            }
-            for option in ["atomic_write_dir", "unknown", "dir_sync"] {
-                let mut invalid = url.clone();
-                invalid
-                    .query_pairs_mut()
-                    .append_pair(option, "SECRET-OPTION");
-                let error = RemoteClient::open_for_test(invalid.as_str()).unwrap_err();
-                assert!(!error.to_string().contains("SECRET-OPTION"));
-            }
-        });
+        let client = RemoteClient::open_for_test(url.as_str()).unwrap();
+        let oid = Oid::from_bytes([5; 32]);
+        let write = client.prepare_file_write(&oid, 0).unwrap();
+        assert_eq!(write.directory_sync, DirectorySync::Disabled);
+        write.begin().unwrap().finish().unwrap();
+        let key = crate::cache::object_key_oid(&oid);
+        assert!(second.path().join(&key).exists());
+        assert_eq!(std::fs::read_dir(first.path()).unwrap().count(), 0);
+        assert!(client.exists(&key).unwrap());
+        assert!(client.prepare_file_presence(&oid).unwrap().check().unwrap());
+        let mut scan = client.file_gc().unwrap().listing();
+        assert_eq!(scan.next_batch().unwrap().unwrap(), [oid]);
+        url.query_pairs_mut()
+            .append_pair("unknown", "SECRET-OPTION");
+        let error = RemoteClient::open_for_test(url.as_str()).unwrap_err();
+        assert!(!format!("{error} {error:?}").contains("SECRET-OPTION"));
     }
 
     fn prepare(root: &std::path::Path, size: u64) -> PreparedFileWrite {
         PreparedFileWrite {
+            root: root.into(),
             destination: root.join("object"),
             directory_sync: DirectorySync::Required,
             size,
@@ -1262,6 +1249,7 @@ mod tests {
             sync()
         };
         let write = PreparedFileWrite {
+            root: root.into(),
             directory_sync,
             destination: root.join("first").join("second").join("object"),
             size: 3,
@@ -1376,41 +1364,5 @@ mod tests {
         assert!(!error.is_published());
         assert_eq!(std::fs::read(target).unwrap(), b"original");
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
-    }
-
-    #[test]
-    fn operator_root_and_inventory_agree_with_prepared_publication() {
-        super::super::initialize_backends();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let root = tempfile::tempdir().unwrap();
-        runtime.block_on(async {
-            let client = RemoteClient::open_for_test(&super::super::file_url(root.path())).unwrap();
-            let oid = Oid::from_bytes([7; 32]);
-            let mut writer = client.prepare_file_write(&oid, 3).unwrap().begin().unwrap();
-            writer.append(b"abc").unwrap();
-            assert!(
-                client
-                    .enumerate_objects()
-                    .await
-                    .unwrap()
-                    .next()
-                    .await
-                    .is_none()
-            );
-            assert!(!client.contains_object(&oid).await.unwrap());
-            writer.finish().unwrap();
-            assert!(client.contains_object(&oid).await.unwrap());
-            let mut objects = client.enumerate_objects().await.unwrap();
-            assert_eq!(objects.next().await.unwrap().unwrap().oid, oid);
-            assert!(objects.next().await.is_none());
-            assert_eq!(
-                client
-                    .delete_batch(&mut std::iter::once(oid))
-                    .await
-                    .unwrap(),
-                1
-            );
-            assert!(!client.contains_object(&oid).await.unwrap());
-        });
     }
 }

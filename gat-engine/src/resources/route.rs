@@ -1,8 +1,16 @@
 //! `gat route` orchestration over repository-scoped configuration services.
 
+use std::collections::BTreeMap;
+
+use super::resource::{
+    EditableResource, NamedResource, ResourceEdit, ResourceKind, ResourceScopeError,
+    defining_scope, definition, definitions,
+};
 use crate::Repository;
 use crate::RepositoryError;
-use gat_core::config::{ConfigScope, RESERVED_DEFAULT_ROUTE_NAME, RouteConfig};
+use gat_core::config::{
+    Config, ConfigScope, RESERVED_DEFAULT_ROUTE_NAME, RemoteConfig, RouteConfig,
+};
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 
@@ -57,7 +65,7 @@ impl RouteRecord {
     }
 
     pub(super) fn find(layers: &crate::ConfigLayers, name: &RouteName) -> Option<Self> {
-        let (route, scope) = super::resource::definition(layers, |c| c.routes.by_name.get(name))?;
+        let (route, scope) = definition::<RouteConfig>(layers, name)?;
         Some(Self::new(layers, name, route, scope))
     }
 }
@@ -95,7 +103,7 @@ pub enum RouteOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum RouteError {
     #[error(transparent)]
-    Scope(#[from] super::resource::ResourceScopeError),
+    Scope(#[from] ResourceScopeError),
     #[error("no remote named `{remote}`")]
     UnknownRemote { remote: RemoteName },
 
@@ -118,13 +126,43 @@ impl From<RepositoryError> for RouteError {
     }
 }
 
+impl NamedResource for RouteConfig {
+    type Name = RouteName;
+
+    fn entries(config: &Config) -> &BTreeMap<Self::Name, Self> {
+        &config.routes.by_name
+    }
+}
+
+impl EditableResource for RouteConfig {
+    const KIND: ResourceKind = ResourceKind::Route;
+    const RESERVED_NAME: &'static str = RESERVED_DEFAULT_ROUTE_NAME;
+    type Error = RouteError;
+
+    fn entries_mut(config: &mut Config) -> &mut BTreeMap<Self::Name, Self> {
+        &mut config.routes.by_name
+    }
+
+    fn reserved(_name: Self::Name) -> Self::Error {
+        RouteError::ReservedName
+    }
+
+    fn already_exists(name: Self::Name) -> Self::Error {
+        RouteError::AlreadyExists { name }
+    }
+
+    fn not_found(name: Self::Name) -> Self::Error {
+        RouteError::NotFound { name }
+    }
+}
+
 type Result<T> = std::result::Result<T, RouteError>;
 
 pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
     match request {
         RouteRequest::List => {
             let layers = repo.load_config_layers()?;
-            let routes = super::resource::definitions(&layers, |c| &c.routes.by_name)
+            let routes = definitions::<RouteConfig>(&layers)
                 .into_iter()
                 .map(|(name, (route, scope))| RouteRecord::new(&layers, name, route, scope))
                 .collect();
@@ -139,31 +177,13 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             path,
             scope,
         } => {
-            let edit = repo.begin_configuration_edit()?;
-            let layers = repo.load_config_layers()?;
-            super::resource::check_add_scope(
-                &layers,
-                super::resource::ResourceKind::Route,
-                name.as_str(),
-                scope,
-                |c| c.routes.by_name.contains_key(&name),
-            )?;
-            if name.as_str() == RESERVED_DEFAULT_ROUTE_NAME {
-                return Err(RouteError::ReservedName);
-            }
-            validate_remote_exists(&layers, &remote)?;
-            let mut cfg = layers.scoped(scope).clone();
-            if cfg.routes.by_name.contains_key(&name) {
-                return Err(RouteError::AlreadyExists { name });
-            }
-            cfg.routes.by_name.insert(
-                name.clone(),
-                RouteConfig {
-                    path: path.clone(),
-                    remote: remote.clone(),
-                },
-            );
-            edit.commit(&layers, &cfg, scope)?;
+            let definition = RouteConfig {
+                path: path.clone(),
+                remote: remote.clone(),
+            };
+            ResourceEdit::begin(repo, scope)?.add(&name, definition, |layers| {
+                validate_remote_exists(layers, &remote)
+            })?;
             Ok(RouteOutcome::Added {
                 scope,
                 name,
@@ -177,32 +197,24 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             path,
             scope,
         } => {
-            let edit = repo.begin_configuration_edit()?;
-            let layers = repo.load_config_layers()?;
-            super::resource::check_scope(
-                &layers,
-                super::resource::ResourceKind::Route,
-                name.as_str(),
-                scope,
-                |c| c.routes.by_name.contains_key(&name),
-            )?;
-            if let Some(remote) = &remote {
-                validate_remote_exists(&layers, remote)?;
-            }
-            let mut cfg = layers.scoped(scope).clone();
-            let route = cfg
-                .routes
-                .by_name
-                .get_mut(&name)
-                .ok_or_else(|| RouteError::NotFound { name: name.clone() })?;
-            if let Some(path) = path {
-                route.path = path;
-            }
-            if let Some(remote) = remote {
-                route.remote = remote;
-            }
-            let RouteConfig { path, remote } = route.clone();
-            let changed = edit.commit(&layers, &cfg, scope)?;
+            let new_remote = remote.clone();
+            let (RouteConfig { path, remote }, changed) = ResourceEdit::begin(repo, scope)?
+                .update(
+                    &name,
+                    |layers| {
+                        remote
+                            .as_ref()
+                            .map_or(Ok(()), |remote| validate_remote_exists(layers, remote))
+                    },
+                    |route: &mut RouteConfig| {
+                        if let Some(path) = path {
+                            route.path = path;
+                        }
+                        if let Some(remote) = new_remote {
+                            route.remote = remote;
+                        }
+                    },
+                )?;
             Ok(RouteOutcome::Updated {
                 scope,
                 name,
@@ -212,26 +224,11 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
             })
         }
         RouteRequest::Remove { name, scope } => {
-            let edit = repo.begin_configuration_edit()?;
-            let layers = repo.load_config_layers()?;
-            super::resource::check_scope(
-                &layers,
-                super::resource::ResourceKind::Route,
-                name.as_str(),
-                scope,
-                |c| c.routes.by_name.contains_key(&name),
-            )?;
-            let mut cfg = layers.scoped(scope).clone();
-            if cfg.routes.by_name.remove(&name).is_none() {
-                return Err(RouteError::NotFound { name });
-            }
-            edit.commit(&layers, &cfg, scope)?;
+            let revealed = ResourceEdit::begin(repo, scope)?.remove::<RouteConfig>(&name)?;
             Ok(RouteOutcome::Removed {
                 scope,
-                revealed: super::resource::revealed_scope(&layers, scope, |c| {
-                    c.routes.by_name.contains_key(&name)
-                }),
                 name,
+                revealed,
             })
         }
         RouteRequest::Show { name } => {
@@ -244,7 +241,7 @@ pub fn route(repo: &Repository, request: RouteRequest) -> Result<RouteOutcome> {
 }
 
 fn remote_defined(layers: &crate::ConfigLayers, remote: &RemoteName) -> bool {
-    super::resource::definition(layers, |c| c.remotes.by_name.get(remote)).is_some()
+    defining_scope::<RemoteConfig>(layers, remote).is_some()
 }
 
 fn validate_remote_exists(layers: &crate::ConfigLayers, remote: &RemoteName) -> Result<()> {

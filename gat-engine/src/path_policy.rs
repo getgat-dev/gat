@@ -22,7 +22,7 @@ pub mod test_support {
     }
 
     /// One [`super::EffectivePathPolicy::from_config`] compilation. A
-    /// well-behaved operation observes exactly one per `Operation`/`Snapshot`.
+    /// well-behaved operation observes exactly one per `Operation`.
     pub fn record_policy_compilation() {
         POLICY_COMPILATIONS.with(|c| c.set(c.get() + 1));
     }
@@ -73,14 +73,6 @@ pub enum PathPolicyError {
         route_path: String,
         remote: String,
     },
-
-    /// `remotes.default` names a remote absent from the catalog. This
-    /// mirrors [`super::remote_catalog::RemoteCatalogError::UnknownDefault`],
-    /// which already rejects this at catalog-compilation time -- kept
-    /// here too since [`EffectivePathPolicy::from_config`] independently
-    /// re-resolves the default id against the catalog.
-    #[error("remotes.default `{name}` is not a configured remote")]
-    UnknownDefault { name: String },
 }
 
 /// An explicit CLI `--remote` override (or `--remote` on a route-derived
@@ -302,16 +294,9 @@ struct CompiledRoute {
 /// `route` is `None` for an explicit `--remote` override or a
 /// fall-through to the repository default remote.
 ///
-/// `id` is mandatory: a configured route/default
-/// match is always backed by a valid catalog id -- `RemoteCatalog::from_config`
-/// rejects an invalid `remotes.default` and
-/// `EffectivePathPolicy::from_config` rejects a route naming a remote
-/// absent from the catalog (below), so every route/default path has an id.
-/// An explicit CLI `--remote` override is the one case still resolved at
-/// call time (it isn't known at policy-compilation time); an unconfigured
-/// override name is propagated as an error by
-/// [`EffectivePathPolicy::resolved_remote_for_path`] rather than producing
-/// a `ResolvedRemote` with no id.
+/// `id` is always backed by the catalog: `RemoteCatalog::from_config` rejects
+/// an unknown `remotes.default`, `EffectivePathPolicy::from_config` a route
+/// naming an unknown remote, and [`Self::for_override`] an unknown `--remote`.
 ///
 /// Only routing policy can pair a remote with its selecting route:
 ///
@@ -354,22 +339,17 @@ impl ResolvedRemote {
         Self::from_compiled(id, None)
     }
 
-    /// Resolves an explicit CLI `--remote` override `name` against
-    /// `catalog`, deriving `id` from the same lookup that validates
-    /// `name`. Errors if `name` is not a configured remote; an invalid
-    /// override is a caller mistake that
-    /// must surface immediately, not a `ResolvedRemote` whose `id`
-    /// silently has no backing catalog entry.
-    fn from_explicit_name(
+    /// The remote an explicit `--remote` names, which applies to every path
+    /// ahead of routes and the default.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `name` is not a configured remote.
+    pub fn for_override(
         catalog: &RemoteCatalog,
         name: &gat_core::name::RemoteName,
     ) -> std::result::Result<Self, UnknownRemoteOverrideError> {
-        let id = catalog
-            .id_of(name)
-            .ok_or_else(|| UnknownRemoteOverrideError {
-                name: name.to_string(),
-            })?;
-        Ok(Self { id, route: None })
+        Ok(Self::from_compiled(catalog.override_id(name)?, None))
     }
 
     /// Builds a `ResolvedRemote` from an already-compiled route/default
@@ -388,7 +368,7 @@ impl ResolvedRemote {
 impl EffectivePathPolicy {
     /// Compile the ownership + routing policies from one effective-config
     /// snapshot. `catalog` is the same operation-scoped [`RemoteCatalog`]
-    /// `Snapshot::new` compiles first: every configured route's and the
+    /// `OperationConfig` compiles first: every configured route's and the
     /// repository default's
     /// remote name is resolved to a [`RemoteId`] right here, once, rather
     /// than deferring that lookup to every selected row's
@@ -421,24 +401,12 @@ impl EffectivePathPolicy {
             });
             routes.insert(route.path.clone(), CompiledRoute { id, remote_id });
         }
-        let default_remote_id = config
-            .remotes
-            .default
-            .as_ref()
-            .map(|name| {
-                catalog
-                    .id_of(name)
-                    .ok_or_else(|| PathPolicyError::UnknownDefault {
-                        name: name.to_string(),
-                    })
-            })
-            .transpose()?;
         Ok(Self {
             route_identities,
             mounts,
             routes: PathPrefixMap::from_entries(routes),
             route_descriptors,
-            default_remote_id,
+            default_remote_id: catalog.default_id(),
         })
     }
 
@@ -506,46 +474,32 @@ impl EffectivePathPolicy {
     /// The mount that owns `path` (equal to, or nested beneath, its target),
     /// if any. `None` means `path` is root-owned. Mount targets never overlap
     /// (enforced by `MountsConfig::check_target`), so the most-specific match
-    /// is the only match -- identical semantics to `MountsConfig::owner_of`,
-    /// but indexed rather than a linear scan.
+    /// is the only match.
     #[must_use]
     pub fn owner_for_path<'p>(&self, path: impl Into<GatPathRef<'p>>) -> Option<MountOwner<'_>> {
         self.mounts.owner_for_path(path)
     }
 
-    /// The effective remote for `path`, reporting which route selected it (for
-    /// diagnostics): an explicit `--remote` override wins, then the
-    /// most-specific configured route, then the repository default remote. An
-    /// explicit override or default fall-through carries no route. `Ok(None)`
-    /// means no remote is configured for `path` at all (no route matched and
-    /// no default is configured). `catalog` is the same operation-scoped
-    /// [`RemoteCatalog`] the resulting [`ResolvedRemote::id`] is derived
-    /// from. Only the explicit override path performs
-    /// a catalog lookup here -- a route/default match was already compiled
-    /// (and validated) by [`Self::from_config`] --
-    /// and only the explicit override path can fail: an invalid `--remote`
-    /// name is propagated as `Err` instead of
-    /// silently producing a `ResolvedRemote` with no id.
+    /// The configured remote for `path`: the most specific route's, else the
+    /// repository default, which carries no route. `None` means neither
+    /// applies. An explicit `--remote` bypasses this; see
+    /// [`ResolvedRemote::for_override`].
+    #[must_use]
     pub fn resolved_remote_for_path<'p>(
         &self,
-        catalog: &RemoteCatalog,
-        explicit: Option<&gat_core::name::RemoteName>,
         path: impl Into<GatPathRef<'p>>,
-    ) -> std::result::Result<Option<ResolvedRemote>, UnknownRemoteOverrideError> {
+    ) -> Option<ResolvedRemote> {
         #[cfg(any(test, feature = "test-support"))]
         test_support::record_remote_route_resolution();
-        if let Some(name) = explicit {
-            return Ok(Some(ResolvedRemote::from_explicit_name(catalog, name)?));
-        }
-        if let Some((_, compiled)) = self.routes.longest_prefix(path.into()) {
-            return Ok(Some(ResolvedRemote::from_compiled(
+        match self.routes.longest_prefix(path.into()) {
+            Some((_, compiled)) => Some(ResolvedRemote::from_compiled(
                 compiled.remote_id,
                 Some(compiled.id),
-            )));
+            )),
+            None => self
+                .default_remote_id
+                .map(|id| ResolvedRemote::from_compiled(id, None)),
         }
-        Ok(self
-            .default_remote_id
-            .map(|id| ResolvedRemote::from_compiled(id, None)))
     }
 }
 
@@ -629,10 +583,7 @@ mod tests {
     #[test]
     fn route_names_reject_another_policy_even_with_the_same_catalog() {
         let (first, catalog) = policy_with_routes(&[("data", "bulk")], None);
-        let remote = first
-            .resolved_remote_for_path(&catalog, None, &gp("data/file"))
-            .unwrap()
-            .unwrap();
+        let remote = first.resolved_remote_for_path(&gp("data/file")).unwrap();
         let mut config = Config::default();
         config.routes.by_name.insert(
             RouteName::from("another-route"),
@@ -670,7 +621,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_for_path_prefers_explicit_then_most_specific_route_then_default() {
+    fn remote_for_path_prefers_the_most_specific_route_then_the_default() {
         let (policy, catalog) = policy_with_routes(
             &[
                 ("vendor", "bulk"),
@@ -679,34 +630,26 @@ mod tests {
             ],
             Some("origin"),
         );
-        let remote = |explicit: Option<&str>, path| {
-            let explicit = explicit.map(rn);
+        let remote = |path| {
             policy
-                .resolved_remote_for_path(&catalog, explicit.as_ref(), &gp(path))
-                .unwrap()
+                .resolved_remote_for_path(&gp(path))
                 .map(|r| catalog.name(r.id).to_string())
         };
 
         assert_eq!(
-            remote(Some("bulk"), "vendor/models/private/a.bin"),
-            Some("bulk".to_string())
-        );
-        assert_eq!(
-            remote(None, "vendor/models/private/a.bin"),
+            remote("vendor/models/private/a.bin"),
             Some("secure".to_string())
         );
         assert_eq!(
-            remote(None, "vendor/models/public/a.bin"),
+            remote("vendor/models/public/a.bin"),
             Some("models".to_string())
         );
-        assert_eq!(remote(None, "vendor/other/a.bin"), Some("bulk".to_string()));
-        assert_eq!(remote(None, "other/a.bin"), Some("origin".to_string()));
+        assert_eq!(remote("vendor/other/a.bin"), Some("bulk".to_string()));
+        assert_eq!(remote("other/a.bin"), Some("origin".to_string()));
 
-        let (no_default, no_default_catalog) = policy_with_routes(&[("vendor", "bulk")], None);
+        let (no_default, _) = policy_with_routes(&[("vendor", "bulk")], None);
         assert_eq!(
-            no_default
-                .resolved_remote_for_path(&no_default_catalog, None, &gp("other/a.bin"))
-                .unwrap(),
+            no_default.resolved_remote_for_path(&gp("other/a.bin")),
             None
         );
     }
@@ -716,17 +659,13 @@ mod tests {
     /// always matches `catalog.id_of(name)` for a genuinely configured
     /// name. A configured route/default cannot name a remote absent
     /// from the catalog at all (`RemoteCatalog::from_config` rejects that
-    /// at construction); a stale/misconfigured
-    /// *explicit* override name that isn't in the catalog is rejected as
-    /// an error at the policy boundary instead;
-    /// see `resolved_remote_for_path_rejects_an_unconfigured_explicit_override`.
+    /// at construction).
     #[test]
     fn resolved_remote_id_matches_the_catalog_lookup_for_the_same_name() {
         let (policy, catalog) = policy_with_routes(&[("vendor", "bulk")], Some("origin"));
 
         let routed = policy
-            .resolved_remote_for_path(&catalog, None, &gp("vendor/a.bin"))
-            .unwrap()
+            .resolved_remote_for_path(&gp("vendor/a.bin"))
             .unwrap();
         assert_eq!(routed.id, catalog.id_of(&rn("bulk")).unwrap());
         assert_eq!(&*catalog.name(routed.id), "bulk");
@@ -737,17 +676,12 @@ mod tests {
             &raw const policy.route_descriptors[0].name
         ));
 
-        let defaulted = policy
-            .resolved_remote_for_path(&catalog, None, &gp("other/a.bin"))
-            .unwrap()
-            .unwrap();
+        let defaulted = policy.resolved_remote_for_path(&gp("other/a.bin")).unwrap();
         assert_eq!(defaulted.id, catalog.id_of(&rn("origin")).unwrap());
         assert_eq!(policy.route_name(&defaulted).unwrap(), None);
 
-        let overridden = policy
-            .resolved_remote_for_path(&catalog, Some(&rn("origin")), &gp("vendor/a.bin"))
-            .unwrap()
-            .unwrap();
+        let overridden = ResolvedRemote::for_override(&catalog, &rn("origin")).unwrap();
+        assert_eq!(overridden.id, defaulted.id);
         assert_eq!(policy.route_name(&overridden).unwrap(), None);
     }
 
@@ -756,12 +690,10 @@ mod tests {
     /// policy boundary -- not manufacture a `ResolvedRemote` whose `id` has
     /// no backing catalog entry and defer failure to operator opening.
     #[test]
-    fn resolved_remote_for_path_rejects_an_unconfigured_explicit_override() {
-        let (policy, catalog) = policy_with_routes(&[("vendor", "bulk")], Some("origin"));
+    fn an_unconfigured_explicit_override_is_rejected() {
+        let (_, catalog) = policy_with_routes(&[("vendor", "bulk")], Some("origin"));
 
-        let err = policy
-            .resolved_remote_for_path(&catalog, Some(&rn("removed")), &gp("other/a.bin"))
-            .unwrap_err();
+        let err = ResolvedRemote::for_override(&catalog, &rn("removed")).unwrap_err();
         assert!(err.to_string().contains("removed"));
     }
 
@@ -902,7 +834,7 @@ mod tests {
     /// ownership filtering) must resolve in a number of comparisons bounded
     /// by the query path's depth, not the number of configured mounts --
     /// the whole point of compiling mounts into the indexed policy instead
-    /// of a per-row `MountsConfig::owner_of` linear scan.
+    /// of a per-row linear scan.
     #[test]
     fn owner_for_path_lookup_is_bounded_by_path_depth_not_mount_count() {
         let mounts: BTreeMap<MountName, MountConfig> = (0..200)
@@ -927,8 +859,18 @@ mod tests {
         ] {
             let path = gp(raw);
             let before = test_support::policy_comparisons();
-            assert_eq!(ownership.owner_for_path(&path), cfg.mounts.owner_of(&path));
+            let owner = ownership.owner_for_path(&path);
             assert!(test_support::policy_comparisons() - before <= raw.split('/').count());
+            let scanned = cfg
+                .mounts
+                .by_name
+                .iter()
+                .find(|(_, mount)| path.is_or_under(&mount.target))
+                .map(|(name, mount)| MountOwner {
+                    name,
+                    target: &mount.target,
+                });
+            assert_eq!(owner, scanned);
         }
         let catalog = RemoteCatalog::from_config(&cfg.remotes).unwrap();
         let policy = EffectivePathPolicy::from_config(&cfg, &catalog).unwrap();
@@ -1010,8 +952,7 @@ mod tests {
         // A depth-3 hit resolves in at most 3 comparisons, not 200.
         let before = test_support::policy_comparisons();
         let remote = policy
-            .resolved_remote_for_path(&catalog, None, &gp("route/42/file.bin"))
-            .unwrap()
+            .resolved_remote_for_path(&gp("route/42/file.bin"))
             .map(|r| catalog.name(r.id).to_string());
         let after = test_support::policy_comparisons();
         assert_eq!(remote, Some("remote42".to_string()));
@@ -1023,7 +964,7 @@ mod tests {
 
         // A miss walks only the query path's depth too, never the route count.
         let before = test_support::policy_comparisons();
-        let _ = policy.resolved_remote_for_path(&catalog, None, &gp("unrouted/a/b/c.bin"));
+        let _ = policy.resolved_remote_for_path(&gp("unrouted/a/b/c.bin"));
         let after = test_support::policy_comparisons();
         let comparisons = after - before;
         assert!(

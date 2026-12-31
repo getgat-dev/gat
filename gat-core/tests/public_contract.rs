@@ -1,5 +1,4 @@
 use gat_core::globs::{GatGlobPattern, GlobBound};
-use gat_core::lock::{LockShardId, LockShardLevels};
 use gat_core::oid::Oid;
 use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
 use std::sync::Arc;
@@ -13,17 +12,6 @@ fn glob_contract_exposes_borrowed_query_bounds_and_compiled_matching() {
     assert_eq!(pattern.bound(), GlobBound::Prefix("data/model-"));
     assert!(pattern.matches("data/model-a.bin"));
     assert!(!pattern.matches("data/nested/model-a.bin"));
-}
-
-#[test]
-fn validated_lock_rows_hash_directly_to_the_typed_shard_identity() {
-    let levels = LockShardLevels::new(2).unwrap();
-    let path = gat_core::lexical_path::GatPath::parse_canonical("data/model.bin").unwrap();
-
-    assert_eq!(
-        gat_core::lock::validated::shard_id_for_path(path.as_str(), levels),
-        LockShardId::for_path(&path, levels)
-    );
 }
 
 #[test]

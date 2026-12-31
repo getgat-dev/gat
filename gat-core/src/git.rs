@@ -42,7 +42,10 @@ impl ManagedHook {
 /// sole authoritative parser/resolver through `gat-io`. This type exists
 /// only to keep an *unresolved* revision expression from being confused,
 /// at the type level, with an *exact, resolved* commit ([`GitCommitId`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(transparent)]
 pub struct GitRevisionSpec(String);
 
 impl GitRevisionSpec {
@@ -87,60 +90,15 @@ impl fmt::Display for GitRevisionSpec {
     }
 }
 
-/// Serializes as the unchanged revision-expression text -- Gat never
-/// canonicalizes a revision spec, so round-tripping this value through
-/// persisted state (e.g. `MountConfig.rev`) must reproduce exactly what
-/// the user/config wrote.
-impl serde::Serialize for GitRevisionSpec {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-/// Deserializes via [`GitRevisionSpec::from_string`], retaining the
-/// deserialized `String`'s own allocation -- no Git grammar validation is
-/// performed here (see the type's own doc comment).
-impl<'de> serde::Deserialize<'de> for GitRevisionSpec {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        String::deserialize(deserializer).map(Self::from_string)
-    }
-}
-
-/// Committer-time-comparable seconds since the Unix epoch, kept
-/// Gix-independent at the type level even though its value is produced by
-/// parsing through `gix`'s own date parser and compared against `gix`'s
-/// own commit-time seconds at the Git I/O boundary (see
-/// `gat_io::parse_cli_date` and [`crate::history::TimeWindow`]). Exists
-/// so a history selection's time-window filter (`--since`/`--until`)
-/// never exposes `gix::date::SecondsSinceUnixEpoch` in a domain/
-/// engine-facing request type.
+/// Committer time in seconds since the Unix epoch. Gix-independent, so a
+/// history selection's time window (see [`crate::history::TimeWindow`]) never
+/// exposes `gix` date types; `gat_io::parse_cli_date` parses user input.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GitTimestamp(i64);
 
-impl GitTimestamp {
-    /// Wraps a raw Unix-epoch second count, e.g. `gix::date::Time::seconds`.
-    #[must_use]
-    pub const fn from_unix_seconds(seconds: i64) -> Self {
-        Self(seconds)
-    }
-
-    /// The raw Unix-epoch second count, for handing back to `gix`
-    /// comparisons at the Git I/O boundary.
-    #[must_use]
-    pub const fn unix_seconds(&self) -> i64 {
-        self.0
-    }
-}
-
 impl From<i64> for GitTimestamp {
     fn from(seconds: i64) -> Self {
-        Self::from_unix_seconds(seconds)
+        Self(seconds)
     }
 }
 

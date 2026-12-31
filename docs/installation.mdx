@@ -123,8 +123,8 @@ Choose an option for a pinned version, custom location, or source build.
        `gat rm --cached` with that path. This keeps the file.
     2. Run `gat system repair git` in each worktree to write the new rules, then
        commit `.gitignore`.
-    3. Run `gat system clean git` once per clone to remove the old rules. Your
-       own rules in that file are kept.
+    3. In each clone, delete the lines from `# >>> gat >>>` through
+       `# <<< gat <<<` in `.git/info/exclude`. Keep your own rules.
 
     If the upgrade is interrupted, retry the command after other Gat processes
     finish and enough disk space is available. If Gat reports corrupt state,

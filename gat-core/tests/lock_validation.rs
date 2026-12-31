@@ -1,7 +1,7 @@
 use gat_core::{
     lexical_path::GatPath,
     lock::{
-        Entry, Lock, LockDomainError, LockError, MalformedRowReason, VERSION,
+        Entry, Lock, LockDomainError, MalformedRowReason, VERSION,
         encoding::append_row,
         validated::{ValidatedLockFile, validate_sorted_paths},
     },
@@ -30,7 +30,7 @@ fn resident_and_file_validation_match_pairwise_tree_invariants() {
         "ë",
         "日本語",
         "C:foo",
-        "a\0",
+        "a\u{1}",
         "a\n",
         "a\n/b",
         "a\t",
@@ -40,7 +40,7 @@ fn resident_and_file_validation_match_pairwise_tree_invariants() {
         " space ",
     ]
     .map(|p| GatPath::parse_canonical(p).unwrap());
-    assert!(Lock::default().validate().is_ok());
+    assert!(Lock::default().validated_entries().is_ok());
     for a in &paths {
         for b in &paths {
             for c in &paths {
@@ -60,7 +60,7 @@ fn resident_and_file_validation_match_pairwise_tree_invariants() {
                         })
                         .collect(),
                 };
-                assert_eq!(lock.validate().is_ok(), valid, "{selected:?}");
+                assert_eq!(lock.validated_entries().is_ok(), valid, "{selected:?}");
                 let text = lock.to_string();
                 assert_eq!(
                     ValidatedLockFile::parse(&text).is_ok(),
@@ -82,7 +82,7 @@ fn order_errors_report_decoded_paths_and_file_locations() {
                 path: GatPath::parse_canonical(path).unwrap(),
                 oid: Oid::from_bytes([1; 32]),
             };
-            append_row(&mut text, &entry);
+            append_row(&mut text, entry.as_borrowed());
         }
         [
             ValidatedLockFile::parse(&text).unwrap_err(),
@@ -93,23 +93,23 @@ fn order_errors_report_decoded_paths_and_file_locations() {
     for error in errors(&["é\t", "é\t"]) {
         assert!(matches!(
             error,
-            LockError::Domain(LockDomainError::DuplicatePath { path, line: Some(3) })
+            LockDomainError::DuplicatePath { path, line: Some(3) }
                 if path == "é\t"
         ));
     }
     assert!(matches!(
         validate_sorted_paths(["é\t", "é\t"].into_iter()),
-        Err(LockError::Domain(LockDomainError::DuplicatePath { path, line: None }))
+        Err(LockDomainError::DuplicatePath { path, line: None })
             if path == "é\t"
     ));
 
-    for error in errors(&["é\t", "é\0"]) {
+    for error in errors(&["é\t", "é\u{1}"]) {
         assert!(matches!(
             error,
-            LockError::Domain(LockDomainError::MalformedRow {
+            LockDomainError::MalformedRow {
                 line: 3,
                 reason: MalformedRowReason::UnorderedPath { path },
-            }) if path == "é\0"
+            } if path == "é\u{1}"
         ));
     }
 
@@ -117,7 +117,7 @@ fn order_errors_report_decoded_paths_and_file_locations() {
     for error in errors(&["é\t", "é\t-", "é\t--", "é\t---", "é\t/file"]) {
         assert!(matches!(
             error,
-            LockError::Domain(LockDomainError::DirectoryPrefixConflict { ancestor, descendant })
+            LockDomainError::DirectoryPrefixConflict { ancestor, descendant }
                 if ancestor == "é\t" && descendant == "é\t/file"
         ));
     }
@@ -154,10 +154,10 @@ fn ordered_directory_validation_matches_pairwise_conflicts() {
         match (validate_sorted_paths(paths.iter().copied()), expected) {
             (Ok(()), None) => {}
             (
-                Err(LockError::Domain(LockDomainError::DirectoryPrefixConflict {
+                Err(LockDomainError::DirectoryPrefixConflict {
                     ancestor,
                     descendant,
-                })),
+                }),
                 Some(_),
             ) => {
                 assert!(paths.contains(ancestor.as_str()));

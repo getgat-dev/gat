@@ -70,7 +70,7 @@ pub(super) fn remote_open_diagnostic(
     kind: &RemoteOpenFailureKind,
     template: &RemoteUrlTemplate,
 ) -> Diagnostic {
-    let subject = UserLine::redacted_url(&crate::redaction::render_remote_template(template));
+    let subject = UserLine::remote_template(template);
     let remote =
         |code: ErrorCode, summary: UserLine| Diagnostic::new(code, summary).with_subject(subject);
     match kind {
@@ -82,6 +82,9 @@ pub(super) fn remote_open_diagnostic(
         }
         RemoteOpenFailureKind::MissingVariable { name } => {
             super::interpolate::missing_variable_diagnostic(name.as_str())
+        }
+        RemoteOpenFailureKind::AmbiguousVariable { name } => {
+            super::interpolate::ambiguous_variable_diagnostic(name)
         }
         RemoteOpenFailureKind::MalformedUrl => remote(
             ErrorCode::RemoteInvalid,
@@ -102,6 +105,11 @@ pub(super) fn remote_open_diagnostic(
             let (summary, hint) = invalid_file_remote_wording(*reason);
             remote(ErrorCode::RemoteInvalid, summary.into()).with_hint(hint)
         }
+        RemoteOpenFailureKind::MissingFileRoot => remote(
+            ErrorCode::RemoteUnavailable,
+            "The file remote's directory does not exist".into(),
+        )
+        .with_hint("Mount its storage, or create the directory if this remote is new."),
         RemoteOpenFailureKind::FileOnlyOption => {
             remote(ErrorCode::RemoteInvalid, "Unsupported remote option".into())
                 .with_hint("`dir_sync` applies only to `file://` remotes.")
@@ -225,44 +233,6 @@ fn seconds(budget: std::time::Duration) -> UserLine {
     ])
 }
 
-/// The lowercase clause for the same failure inside a non-fatal finding
-/// (a repair row), where a full diagnostic has no place. Kinds that are
-/// configuration mistakes rather than remote conditions share one clause.
-pub(super) const fn remote_open_clause(kind: Option<&RemoteOpenFailureKind>) -> &'static str {
-    match kind {
-        Some(RemoteOpenFailureKind::ReadinessTimedOut { .. }) => {
-            "the remote readiness check timed out; check the credential provider and network \
-             access"
-        }
-        Some(RemoteOpenFailureKind::PermissionDenied) => {
-            "the remote denied access with the resolved credentials"
-        }
-        Some(RemoteOpenFailureKind::CredentialsUnavailable) => {
-            "no usable credentials were found for the remote"
-        }
-        Some(RemoteOpenFailureKind::NotFound) => {
-            "the remote bucket, container, or path was not found"
-        }
-        Some(RemoteOpenFailureKind::RateLimited) => "the remote is rate-limiting requests",
-        Some(RemoteOpenFailureKind::Unavailable) => {
-            "the remote could not be reached or did not respond in time"
-        }
-        Some(
-            RemoteOpenFailureKind::NonUnicodeVariable { .. }
-            | RemoteOpenFailureKind::InvalidInterpolation
-            | RemoteOpenFailureKind::MissingVariable { .. }
-            | RemoteOpenFailureKind::MalformedUrl
-            | RemoteOpenFailureKind::UnsupportedBackend
-            | RemoteOpenFailureKind::InvalidFileRemote { .. }
-            | RemoteOpenFailureKind::FileOnlyOption
-            | RemoteOpenFailureKind::DisallowedScheme
-            | RemoteOpenFailureKind::UnsupportedCapability
-            | RemoteOpenFailureKind::OperationFailed,
-        )
-        | None => "the remote could not be opened",
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,27 +253,6 @@ mod tests {
                 .contains("Credential discovery")
         );
         assert!(!diagnostic.hints().join(" ").contains("missing credentials"));
-    }
-
-    /// A remote condition reads the same as a diagnostic summary and as a
-    /// repair-row clause, apart from the leading capital.
-    #[test]
-    fn remote_conditions_share_wording_between_diagnostic_and_clause() {
-        let template = RemoteUrlTemplate::from("s3://bucket/prefix");
-        for kind in [
-            RemoteOpenFailureKind::PermissionDenied,
-            RemoteOpenFailureKind::CredentialsUnavailable,
-            RemoteOpenFailureKind::NotFound,
-            RemoteOpenFailureKind::RateLimited,
-            RemoteOpenFailureKind::Unavailable,
-        ] {
-            let summary = remote_open_diagnostic(&kind, &template)
-                .summary()
-                .to_string();
-            let clause = remote_open_clause(Some(&kind));
-            assert_eq!(summary[1..], clause[1..], "{kind:?}");
-            assert!(summary[..1].eq_ignore_ascii_case(&clause[..1]), "{kind:?}");
-        }
     }
 
     #[test]
@@ -389,6 +338,11 @@ mod tests {
                 RemoteOpenFailureKind::NotFound,
                 ErrorCode::ObjectMissing,
                 "The remote bucket, container, or path was not found",
+            ),
+            (
+                RemoteOpenFailureKind::MissingFileRoot,
+                ErrorCode::RemoteUnavailable,
+                "The file remote's directory does not exist",
             ),
             (
                 RemoteOpenFailureKind::Unavailable,

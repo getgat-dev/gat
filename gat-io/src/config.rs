@@ -15,12 +15,14 @@
 
 mod decode;
 
+use crate::file_state::{StatProof, stat_proof_from_metadata};
 use gat_core::config::{
     CacheConfig, Config, ConfigDocumentLocation, ConfigDocumentProblem, ConfigKeyPath, ConfigScope,
     GitConfig, LockConfig, MountConfig, MountsConfig, RESERVED_DEFAULT_ROUTE_NAME, RemotesConfig,
     RouteConfig, RoutesConfig, SelectionsConfig, SyncConfig,
 };
-use gat_core::config_keys::{ConfigResource, ResourceField, SettingKey};
+use gat_core::config_keys::{ConfigResource, ResourceField};
+use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -74,6 +76,8 @@ pub enum ConfigDecodeError {
     Utf8(#[from] std::str::Utf8Error),
     #[error(transparent)]
     Yaml(#[from] yaml_serde::Error),
+    #[error(transparent)]
+    Path(#[from] LexicalPathError),
     #[error(transparent)]
     Value(#[from] Box<gat_core::config::ConfigError>),
 }
@@ -147,7 +151,7 @@ struct ConfigInput {
     #[serde(default)]
     selections: SelectionsConfig,
     #[serde(default)]
-    lock: LockConfigInput,
+    lock: LockConfig,
     #[serde(default)]
     mounts: MountsConfigInput,
     #[serde(default)]
@@ -165,31 +169,6 @@ struct ConfigDocument<'a> {
     config: &'a Config,
 }
 
-/// Human-authored deserialization input for `lock:` in `gat.yaml`,
-/// mirroring [`LockConfig`] except that `shard_levels` is held as a raw,
-/// not-yet-validated `u8` -- so a hand-typed value like `3` (over
-/// [`gat_core::config::MAX_SHARD_LEVELS`]) is rejected with
-/// [`gat_core::config::ConfigError::ShardLevelsExceedsMaximum`] right
-/// here, the same diagnostic `gat config lock.shard_levels 3` already
-/// gives, instead of deserializing successfully and only failing later.
-#[derive(Debug, Deserialize, Default)]
-#[serde(deny_unknown_fields)]
-struct LockConfigInput {
-    #[serde(default)]
-    shard_levels: Option<u8>,
-}
-
-impl LockConfigInput {
-    fn into_lock_config(self) -> std::result::Result<LockConfig, gat_core::config::ConfigError> {
-        Ok(LockConfig {
-            shard_levels: self
-                .shard_levels
-                .map(gat_core::config::validate_shard_levels)
-                .transpose()?,
-        })
-    }
-}
-
 #[derive(Debug, Deserialize, Default)]
 #[serde(transparent)]
 struct RoutesConfigInput {
@@ -205,23 +184,10 @@ struct RouteConfigInput {
 
 impl RouteConfigInput {
     /// Converts a raw, hand-authored route path into a canonical
-    /// [`RouteConfig`], preserving the route's `name` in the resulting
-    /// diagnostic so an invalid path fails closed with
-    /// [`gat_core::config::ConfigError::InvalidRoutePath`] rather than a
-    /// generic YAML syntax error.
-    fn into_route_config(
-        self,
-        name: &str,
-    ) -> std::result::Result<RouteConfig, gat_core::config::ConfigError> {
-        let path = gat_core::lexical_path::GatPath::normalize(&self.path).map_err(|source| {
-            gat_core::config::ConfigError::InvalidRoutePath {
-                name: name.to_string(),
-                path: self.path,
-                source: Box::new(source),
-            }
-        })?;
+    /// [`RouteConfig`].
+    fn into_route_config(self) -> Result<RouteConfig, LexicalPathError> {
         Ok(RouteConfig {
-            path,
+            path: GatPath::normalize(&self.path)?,
             remote: self.remote.into(),
         })
     }
@@ -255,40 +221,16 @@ fn default_source_subpath_str() -> String {
 }
 
 impl MountConfigInput {
-    /// Converts a raw, hand-authored mount target into a canonical
-    /// [`MountConfig`], preserving the mount's `name` in the resulting
-    /// diagnostic. The unrepresentable root case (`.`, `./`, or empty --
-    /// [`gat_core::lexical_path::LexicalPathError::EmptyPath`]) is
-    /// handled here, before a [`gat_core::lexical_path::GatPath`] is ever
-    /// constructed, and mapped to the existing mount-root diagnostic
-    /// rather than a generic path error.
+    /// Converts raw, hand-authored mount values into a canonical
+    /// [`MountConfig`], naming the field of a rejected value.
     fn into_mount_config(
         self,
         name: &str,
-    ) -> std::result::Result<MountConfig, (ResourceField, gat_core::config::ConfigError)> {
-        let target = gat_core::lexical_path::GatPath::normalize(&self.target)
-            .map_err(|source| match source {
-                gat_core::lexical_path::LexicalPathError::EmptyPath { .. } => {
-                    gat_core::config::ConfigError::MountTargetIsRoot {
-                        name: Some(name.to_string()),
-                    }
-                }
-                source => gat_core::config::ConfigError::InvalidPath {
-                    input: self.target,
-                    source: Box::new(source),
-                },
-            })
-            .map_err(|error| (ResourceField::MountTarget, error))?;
-        let path = gat_core::lexical_path::GatSubpath::normalize(&self.path).map_err(|source| {
-            (
-                ResourceField::MountPath,
-                gat_core::config::ConfigError::InvalidMountSourcePath {
-                    name: name.to_string(),
-                    path: self.path.clone(),
-                    source: Box::new(source),
-                },
-            )
-        })?;
+    ) -> Result<MountConfig, (ResourceField, ConfigDecodeError)> {
+        let target = GatPath::normalize(&self.target)
+            .map_err(|error| (ResourceField::MountTarget, error.into()))?;
+        let path = GatSubpath::normalize(&self.path)
+            .map_err(|error| (ResourceField::MountPath, error.into()))?;
         let include = parse_mount_glob_patterns(name, ResourceField::MountInclude, self.include)?;
         let exclude = parse_mount_glob_patterns(name, ResourceField::MountExclude, self.exclude)?;
         Ok(MountConfig {
@@ -311,22 +253,20 @@ fn parse_mount_glob_patterns(
     name: &str,
     field: ResourceField,
     patterns: Vec<String>,
-) -> std::result::Result<
-    Vec<gat_core::globs::GatGlobPattern>,
-    (ResourceField, gat_core::config::ConfigError),
-> {
+) -> Result<Vec<gat_core::globs::GatGlobPattern>, (ResourceField, ConfigDecodeError)> {
     patterns
         .into_iter()
         .map(|pattern| {
             gat_core::globs::GatGlobPattern::parse(&pattern).map_err(|source| {
                 (
                     field,
-                    gat_core::config::ConfigError::InvalidMountGlobPattern {
+                    Box::new(gat_core::config::ConfigError::InvalidMountGlobPattern {
                         name: name.to_string(),
                         field: field.name(),
                         pattern,
                         source: Box::new(source),
-                    },
+                    })
+                    .into(),
                 )
             })
         })
@@ -335,8 +275,7 @@ fn parse_mount_glob_patterns(
 
 impl ConfigInput {
     /// Converts every hand-authored path-bearing field (route paths,
-    /// mount targets) into its canonical typed form, name-by-name so
-    /// invalid-path diagnostics keep the offending route/mount's name.
+    /// mount targets) into its canonical typed form.
     ///
     /// The reserved `*` route name (`gat route list`'s synthetic
     /// default-remote row) is rejected here as well as against the merged
@@ -344,9 +283,7 @@ impl ConfigInput {
     /// [`gat_core::config::RoutesConfig::validate_effective`].
     ///
     /// A rejected value is returned with the document key it came from.
-    fn into_config(
-        self,
-    ) -> std::result::Result<Config, (ConfigKeyPath, gat_core::config::ConfigError)> {
+    fn into_config(self) -> Result<Config, (ConfigKeyPath, ConfigDecodeError)> {
         if self
             .routes
             .by_name
@@ -354,15 +291,15 @@ impl ConfigInput {
         {
             return Err((
                 ConfigKeyPath::resource(ConfigResource::Route, RESERVED_DEFAULT_ROUTE_NAME),
-                gat_core::config::ConfigError::ReservedRouteName,
+                Box::new(gat_core::config::ConfigError::ReservedRouteName).into(),
             ));
         }
         let mut routes_by_name = BTreeMap::new();
         for (name, route) in self.routes.by_name {
-            let route = route.into_route_config(&name).map_err(|error| {
+            let route = route.into_route_config().map_err(|error| {
                 (
                     ConfigKeyPath::resource_field(ResourceField::RoutePath, &name),
-                    error,
+                    error.into(),
                 )
             })?;
             routes_by_name.insert(gat_core::name::RouteName::from_string(name), route);
@@ -374,17 +311,13 @@ impl ConfigInput {
                 .map_err(|(field, error)| (ConfigKeyPath::resource_field(field, &name), error))?;
             mounts_by_name.insert(gat_core::name::MountName::from_string(name), mount);
         }
-        let lock = self
-            .lock
-            .into_lock_config()
-            .map_err(|error| (ConfigKeyPath::setting(SettingKey::LockShardLevels), error))?;
         Ok(Config {
             network: self.network,
             remotes: self.remotes,
             cache: self.cache,
             sync: self.sync,
             selections: self.selections,
-            lock,
+            lock: self.lock,
             mounts: MountsConfig {
                 by_name: mounts_by_name,
             },
@@ -409,6 +342,10 @@ const fn default_version() -> u32 {
 /// remains the engine's responsibility.
 #[derive(Debug, Clone, Copy)]
 pub struct ConfigStore;
+
+/// See [`ConfigStore::files`].
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConfigFiles([Option<StatProof>; ConfigScope::ALL.len()]);
 
 /// Opaque revision bound to the exact scope document that was read.
 #[derive(Clone)]
@@ -457,6 +394,17 @@ fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, ConfigError> {
 }
 
 impl ConfigStore {
+    /// Which configuration files are in place now. Every publication replaces
+    /// a file, so it changes this even if the contents stay the same.
+    #[must_use]
+    pub fn files(layout: &RepositoryLayout, global: Option<&Path>) -> ConfigFiles {
+        ConfigFiles(ConfigScope::ALL.map(|scope| {
+            // A user without a home directory has no global configuration.
+            let path = layout.scoped_config_path(scope, global).ok()?;
+            stat_proof_from_metadata(&std::fs::metadata(path).ok()?)
+        }))
+    }
+
     /// Reads one repository-owned scope together with a revision that can
     /// later prove the document is unchanged.
     ///
@@ -486,6 +434,7 @@ impl ConfigStore {
     }
 
     /// Reads one repository-owned `gat.yaml` scope without exposing its path.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load_scope(
         layout: &RepositoryLayout,
         scope: ConfigScope,
@@ -504,14 +453,46 @@ impl ConfigStore {
     ) -> std::result::Result<(), ScopedConfigWriteError> {
         let path = layout.scoped_config_path(scope, global_config_dir)?;
         if scope == ConfigScope::Local {
-            layout.local_directory().ensure().map_err(|error| {
-                ConfigWriteError::Write(crate::AtomicError::DirectoryUnavailable {
-                    path: error.path,
-                    source: error.source,
+            layout
+                .local_directory()
+                .ensure()
+                .map_err(|error| ConfigWriteError::Write(error.into()))?;
+        }
+        let serialized = Self::serialize(&path, cfg)?;
+        // Personal scopes can hold credentials. Git shares the project scope.
+        let write = match scope {
+            ConfigScope::Project => crate::atomic::write_atomic,
+            ConfigScope::Local | ConfigScope::Global => crate::atomic::write_atomic_private,
+        };
+        write(&publication_path(scope, path), &serialized).map_err(ConfigWriteError::from)?;
+        Ok(())
+    }
+
+    /// Syncs the directory holding `scope`'s configuration, so that its last
+    /// publication survives a power loss.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ScopedConfigWriteError`] when the scope path cannot be
+    /// resolved or its directory cannot be synced.
+    pub fn sync_scope(
+        layout: &RepositoryLayout,
+        scope: ConfigScope,
+        global_config_dir: Option<&Path>,
+    ) -> std::result::Result<(), ScopedConfigWriteError> {
+        let path = publication_path(scope, layout.scoped_config_path(scope, global_config_dir)?);
+        let directory = path.parent().unwrap_or(&path);
+        crate::directory_sync::DirectorySync::Required
+            .sync(directory)
+            .map_err(|source| {
+                ConfigWriteError::Write(crate::AtomicError::SyncFailed {
+                    path: directory.to_path_buf(),
+                    source,
                 })
             })?;
-        }
-        Ok(Self::save_file(&path, cfg)?)
+        // The global directory may itself be new.
+        directory.parent().map(crate::atomic::sync_dir);
+        Ok(())
     }
 
     /// Atomically creates a commented-out project configuration example if
@@ -541,7 +522,7 @@ impl ConfigStore {
     /// Reads a `gat.yaml` from an arbitrary path (defaults if missing).
     /// Used for explicit standalone documents and source-repository
     /// inspection where no current-repository layout exists. Repository-owned
-    /// scoped access goes through [`Self::load_scope`].
+    /// scoped access goes through [`Self::capture_scope`].
     pub fn load_file(path: &Path) -> std::result::Result<Config, ConfigError> {
         read_optional(path)?
             .as_deref()
@@ -582,11 +563,7 @@ impl ConfigStore {
             ));
         }
         input.into_config().map_err(|(key, source)| {
-            invalid(
-                ConfigDocumentProblem::InvalidValue(key),
-                None,
-                Some(Box::new(source).into()),
-            )
+            invalid(ConfigDocumentProblem::InvalidValue(key), None, Some(source))
         })
     }
 
@@ -609,6 +586,32 @@ impl ConfigStore {
             source,
         })
     }
+}
+
+/// Where a write of `scope` at `path` publishes. The global configuration may
+/// be a link into a dotfiles repository, which is kept. Any other link is
+/// replaced, or a cloned repository could direct writes outside itself.
+fn publication_path(scope: ConfigScope, path: PathBuf) -> PathBuf {
+    match scope {
+        ConfigScope::Global => link_target(&path),
+        ConfigScope::Project | ConfigScope::Local => path,
+    }
+}
+
+/// Follows symbolic links from `path` to the file they name, which need not
+/// exist yet. A cycle is cut short: no read through it can have succeeded.
+fn link_target(path: &Path) -> PathBuf {
+    const MAX_LINKS: usize = 40;
+    let mut path = path.to_path_buf();
+    for _ in 0..MAX_LINKS {
+        let Ok(target) = std::fs::read_link(&path) else {
+            break;
+        };
+        // A relative target is relative to the directory holding the link.
+        path.pop();
+        path.push(target);
+    }
+    path
 }
 
 #[cfg(test)]
@@ -780,7 +783,7 @@ mod tests {
         let ConfigError::Invalid {
             path: error_path,
             problem,
-            source: Some(ConfigDecodeError::Value(source)),
+            source: Some(ConfigDecodeError::Path(source)),
             ..
         } = err
         else {
@@ -793,10 +796,7 @@ mod tests {
                 "mounts", "models", "target"
             ]))
         );
-        assert!(matches!(
-            *source,
-            gat_core::config::ConfigError::MountTargetIsRoot { .. }
-        ));
+        assert!(matches!(source, LexicalPathError::EmptyPath { .. }));
     }
 
     #[test]
@@ -1032,5 +1032,81 @@ git:
         let path = dir.path().join("nested").join("dir").join("gat.yaml");
         ConfigStore::save_file(&path, &Config::default()).unwrap();
         assert!(path.is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_the_global_scope_keeps_a_symlink_and_replaces_its_target() {
+        use std::os::unix::fs::symlink;
+        for target_exists in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let dotfiles = dir.path().join("dotfiles");
+            let home = dir.path().join("home");
+            std::fs::create_dir(&dotfiles).unwrap();
+            std::fs::create_dir(&home).unwrap();
+            let target = dotfiles.join("gat.yaml");
+            if target_exists {
+                std::fs::write(&target, "version: 1\n").unwrap();
+            }
+            symlink("gat.yaml", dotfiles.join("alias.yaml")).unwrap();
+            let link = home.join("gat.yaml");
+            symlink("../dotfiles/alias.yaml", &link).unwrap();
+            let mut config = ConfigStore::load_file(&link).unwrap();
+            config.sync.auto_fetch = Some(true);
+            let layout = RepositoryLayout::at(dir.path().join("repository"));
+            ConfigStore::save_scope(&layout, ConfigScope::Global, Some(&home), &config).unwrap();
+            assert!(link.is_symlink());
+            assert!(dotfiles.join("alias.yaml").is_symlink());
+            assert!(!target.is_symlink());
+            assert_eq!(ConfigStore::load_file(&target).unwrap(), config);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_a_repository_scope_never_writes_through_a_symlink() {
+        for scope in [ConfigScope::Project, ConfigScope::Local] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("outside");
+            std::fs::write(&outside, "version: 1\n").unwrap();
+            let layout = RepositoryLayout::at(dir.path().join("repository"));
+            let path = layout.scoped_config_path(scope, None).unwrap();
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(&outside, &path).unwrap();
+            let mut config = Config::default();
+            config.sync.auto_fetch = Some(true);
+
+            ConfigStore::save_scope(&layout, scope, None, &config).unwrap();
+
+            assert!(!path.is_symlink());
+            assert_eq!(ConfigStore::load_file(&path).unwrap(), config);
+            assert_eq!(std::fs::read(&outside).unwrap(), b"version: 1\n");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_committed_configuration_is_created_readable_by_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(dir.path().join("repository"));
+        let global = dir.path().join("home");
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        std::fs::File::create(dir.path().join("ordinary")).unwrap();
+        for (scope, expected) in [
+            (ConfigScope::Project, mode(&dir.path().join("ordinary"))),
+            (ConfigScope::Local, 0o600),
+            (ConfigScope::Global, 0o600),
+        ] {
+            let save = || {
+                ConfigStore::save_scope(&layout, scope, Some(&global), &Config::default()).unwrap();
+            };
+            save();
+            let path = layout.scoped_config_path(scope, Some(&global)).unwrap();
+            assert_eq!(mode(&path), expected);
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+            save();
+            assert_eq!(mode(&path), 0o640);
+        }
     }
 }

@@ -199,7 +199,7 @@ fn repair_then_rematerialize_reuses_one_snapshot_and_rematerializes_once() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
     push(&repo, &NoopProgress);
@@ -274,8 +274,6 @@ fn many_paths_resolve_snapshot_policy_once() {
     let config_loads_before = gat_engine::test_support::config_loads();
     let policy_compilations_before = gat_engine::test_support::policy_compilations();
     let cache_location_resolutions_before = gat_engine::test_support::cache_location_resolutions();
-    let materialization_strategy_resolutions_before =
-        gat_engine::test_support::materialization_strategy_resolutions();
     gat_command::sync(
         &repo,
         SyncRequest {
@@ -295,11 +293,6 @@ fn many_paths_resolve_snapshot_policy_once() {
     );
     assert_eq!(
         gat_engine::test_support::cache_location_resolutions() - cache_location_resolutions_before,
-        1
-    );
-    assert_eq!(
-        gat_engine::test_support::materialization_strategy_resolutions()
-            - materialization_strategy_resolutions_before,
         1
     );
 }
@@ -336,7 +329,7 @@ fn hook_fetch_sync_and_repair_share_one_operation() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
     push(&repo, &NoopProgress);
@@ -433,7 +426,7 @@ fn cold_sync_preview_reads_the_lock_once_without_creating_state() {
 }
 
 #[test]
-fn sync_preview_keeps_the_captured_lock_and_ledger_after_releasing_the_lease() {
+fn sync_preview_never_plans_against_a_rewritten_ledger() {
     struct PublishAtPlanning {
         root: PathBuf,
         lock: Lock,
@@ -447,7 +440,7 @@ fn sync_preview_keeps_the_captured_lock_and_ledger_after_releasing_the_lease() {
                     .unwrap();
                 lease
                     .try_lock()
-                    .expect("planning must release the repository lock");
+                    .expect("planning must not hold the repository lock");
                 gat_io::StateStore::open(&layout(&self.root))
                     .unwrap()
                     .remove_exact(std::slice::from_ref(&self.lock.entries[0].path))
@@ -467,8 +460,10 @@ fn sync_preview_keeps_the_captured_lock_and_ledger_after_releasing_the_lease() {
     let lock = gat_io::LockStore::load_repository(&layout(&root)).unwrap();
     repo.publish_lock_fixture(&Lock::default()).unwrap();
 
-    // Only the original pair (empty lock, materialized file) plans a removal.
-    // Replacing either side before the first worktree probe changes that answer.
+    // The observed pair (empty lock, materialized file) plans a removal, and
+    // the published one (tracked, but not materialized) needs no change. Rows
+    // read from the rewritten ledger count for neither, so the preview starts
+    // over and answers for the published pair.
     let preview = gat_command::sync(
         &repo,
         SyncRequest {
@@ -478,7 +473,8 @@ fn sync_preview_keeps_the_captured_lock_and_ledger_after_releasing_the_lease() {
         &PublishAtPlanning { root, lock },
     )
     .unwrap();
-    assert_eq!(preview.outcome.removed, 1);
+    assert_eq!(preview.outcome.removed, 0);
+    assert!(preview.outcome.is_clean());
     assert!(tmp.path().join("a.bin").exists());
     assert_eq!(
         gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -503,7 +499,12 @@ fn sync_progress_counts_each_visited_file_once() {
     gat_command::sync(&repo, request(), &NoopProgress).unwrap();
     std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
 
-    for (dry_run, trust_state, visited) in [(true, false, 3), (false, false, 3), (false, true, 0)] {
+    for (dry_run, trust_state, visited) in [
+        (true, false, 3),
+        (false, false, 3),
+        (true, true, 0),
+        (false, true, 0),
+    ] {
         let progress = RecordingProgress::new();
         gat_command::sync(
             &repo,
@@ -592,9 +593,8 @@ fn sync_and_hook_return_reports_with_the_same_unresolved_paths() {
 }
 
 /// `sync.trust_state` also governs Git hooks: they reconcile only paths whose
-/// desired content changed, so local edits of unchanged paths go unnoticed,
-/// while a changed or newly desired path is published without inspecting
-/// what occupies it. A rebuilt ledger still forces a validating hook.
+/// desired content changed, so local edits of unchanged paths go unnoticed.
+/// A local file at a changed or newly desired path stays a conflict. A rebuilt ledger still forces a validating hook.
 #[test]
 fn hook_honors_configured_trust_state_until_validation_is_required() {
     let tmp = test_repo();
@@ -632,7 +632,7 @@ fn hook_honors_configured_trust_state_until_validation_is_required() {
     assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
     assert!(!dir.join("b.bin").exists());
 
-    // Changed or newly desired paths are published over whatever is there.
+    // Local files at changed or newly desired paths are never overwritten.
     let next = cache_root(&repo).writer().ingest(&b"next"[..]).unwrap().0;
     let mut lock = gat_io::LockStore::load_repository(&layout(dir)).unwrap();
     for path in ["a.bin", "c.bin"] {
@@ -644,21 +644,21 @@ fn hook_honors_configured_trust_state_until_validation_is_required() {
     repo.publish_lock_fixture(&lock).unwrap();
     std::fs::write(dir.join("c.bin"), b"unmanaged").unwrap();
     let changed = hook();
-    assert!(changed.is_clean());
-    assert!(changed.outcome.conflicts.is_empty());
-    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"next");
-    assert_eq!(std::fs::read(dir.join("c.bin")).unwrap(), b"next");
+    assert_eq!(changed.outcome.conflicts, ["a.bin", "c.bin"]);
+    assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"local edit");
+    assert_eq!(std::fs::read(dir.join("c.bin")).unwrap(), b"unmanaged");
     assert!(!dir.join("b.bin").exists());
 
     // A ledger that requires validation makes the hook validate every path.
     std::fs::write(dir.join("a.bin"), b"second edit").unwrap();
+    std::fs::remove_file(dir.join("c.bin")).unwrap();
     gat_io::StateStore::open(&layout(dir))
         .unwrap()
         .set_validation_required(true)
         .unwrap();
     let validated = hook();
     assert_eq!(validated.outcome.conflicts, vec!["a.bin".to_string()]);
-    assert_eq!(validated.outcome.materialized, 1);
+    assert_eq!(validated.outcome.materialized, 2);
     assert_eq!(std::fs::read(dir.join("a.bin")).unwrap(), b"second edit");
     assert_eq!(std::fs::read(dir.join("b.bin")).unwrap(), b"original b");
 }
@@ -688,7 +688,7 @@ fn checkout_needing_one_uncached_object(
     remote_add_with_default(
         repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
     std::fs::write(dir.join("tracked.bin"), b"old").unwrap();
@@ -737,7 +737,7 @@ fn fetch_retries_the_uncached_path_after_a_partial_rebuild() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
+        test_support_git::file_remote_url(remote.path()),
     )
     .unwrap();
     let file = tmp.path().join("b");
@@ -990,7 +990,7 @@ fn sync_fetch_fetches_only_needed_objects_and_fails_when_fetching_fails() {
         panic!("expected a partial sync, got {result:?}");
     };
     assert_eq!(outcome.outcome.missing, [(remote_only, unavailable)]);
-    assert_eq!(outcome.confirmed_effects().recovered, 1);
+    assert_eq!(outcome.changes().recovered, 1);
     assert_eq!(outcome.outcome.materialized, 2);
     assert_eq!(
         std::fs::read(tmp.path().join("old-copy.bin")).unwrap(),
@@ -1112,7 +1112,7 @@ fn a_late_conflict_does_not_count_twice_when_forced_to_fetch() {
         remote_add_with_default(
             &repo,
             "origin",
-            gat_io::remote_file_url_for_test(remote.path()),
+            test_support_git::file_remote_url(remote.path()),
         )
         .unwrap();
         let edited = tmp.path().join("a");
@@ -1156,6 +1156,69 @@ fn a_late_conflict_does_not_count_twice_when_forced_to_fetch() {
             2,
         );
     }
+}
+
+#[test]
+fn rematerializing_hard_links_leaves_only_the_tracked_files() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    repo.write_config_fixture(&Config {
+        cache: gat_core::config::CacheConfig {
+            materialization_strategy: Some(MaterializationMode::Hardlink.into()),
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .unwrap();
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    for name in ["a.bin", "b.bin"] {
+        std::fs::write(tmp.path().join("data").join(name), b"hello").unwrap();
+    }
+    add(&repo, &[PathBuf::from("data")], &NoopProgress).unwrap();
+    for _ in 0..2 {
+        let outcome = gat_command::sync(
+            &repo,
+            SyncRequest {
+                rematerialize: true,
+                ..request()
+            },
+            &NoopProgress,
+        )
+        .unwrap();
+        assert_eq!(outcome.outcome.rematerialized, 2);
+        let mut names: Vec<_> = std::fs::read_dir(tmp.path().join("data"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["a.bin", "b.bin"]);
+    }
+}
+
+#[test]
+#[cfg(unix)]
+fn a_directory_sync_cannot_prune_does_not_fail_the_removal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let protected = tmp.path().join("protected");
+    std::fs::create_dir_all(protected.join("emptied")).unwrap();
+    let file = protected.join("emptied/a.bin");
+    std::fs::write(&file, b"hello").unwrap();
+    add(&repo, &[PathBuf::from("protected")], &NoopProgress).unwrap();
+    repo.publish_lock_fixture(&Lock::default()).unwrap();
+
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let outcome = gat_command::sync(&repo, request(), &NoopProgress);
+    std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(outcome.unwrap().outcome.removed, 1);
+    assert!(!file.exists());
+    assert!(protected.join("emptied").is_dir());
 }
 
 #[test]
@@ -1355,7 +1418,7 @@ fn sync_fetch_writes_objects_fetched_before_a_failure() {
     };
     assert_eq!(outcome.outcome.replaced, 1);
     assert_eq!(outcome.fetched, 1);
-    let effects = outcome.confirmed_effects();
+    let effects = outcome.changes();
     assert_eq!(effects.fetched, 1);
     assert_eq!(effects.replaced, 1);
     assert_eq!(outcome.outcome.missing.len(), 1);
@@ -1877,7 +1940,7 @@ fn checkout_needing_repair(dir: &Path, repo: &Repo) -> tempfile::TempDir {
     remote_add_with_default(
         repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
+        test_support_git::file_remote_url(remote_dir.path()),
     )
     .unwrap();
     std::fs::write(dir.join("a.bin"), b"original").unwrap();

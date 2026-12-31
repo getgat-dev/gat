@@ -1,7 +1,7 @@
 //! `Failure` mapping for [`gat_engine::DesiredRevisionError`].
 
 use super::super::{Diagnostic, ErrorCode, Failure};
-use super::repository::repository_access_failure;
+use super::repository::repository_access_diagnostic;
 use gat_engine::DesiredRevisionError;
 
 /// Next step after an optimistic-concurrency check observed a newer state.
@@ -19,11 +19,9 @@ impl From<DesiredRevisionError> for Failure {
     fn from(err: DesiredRevisionError) -> Self {
         match err {
             DesiredRevisionError::Access(source) => {
-                let kind = source.kind();
-                repository_access_failure(kind, DesiredRevisionError::Access(source))
+                Self::new(repository_access_diagnostic(source.kind()))
             }
-            DesiredRevisionError::Repository(source) => source.into(),
-            DesiredRevisionError::Stale(_) => Self::expected(desired_state_changed_diagnostic()),
+            DesiredRevisionError::Stale(_) => Self::new(desired_state_changed_diagnostic()),
         }
     }
 }
@@ -35,7 +33,7 @@ mod tests {
     use gat_engine::{RepositoryAccessError, RepositoryAccessFailureKind};
 
     #[test]
-    fn desired_revision_lock_failure_hides_physical_paths_and_retains_the_outer_error() {
+    fn desired_revision_lock_failure_hides_physical_paths() {
         const SENTINEL: &str = "sentinel-private-sync-lock";
         let err = DesiredRevisionError::Access(RepositoryAccessError::for_test(
             RepositoryAccessFailureKind::RepositoryLocked,
@@ -51,16 +49,6 @@ mod tests {
             failure.diagnostic().hints()
         );
         assert!(!rendered.contains(SENTINEL));
-
-        let technical = failure
-            .technical_source()
-            .expect("desired revision access retains its complete source");
-        assert!(technical.downcast_ref::<DesiredRevisionError>().is_some());
-        assert!(
-            std::iter::successors(Some(technical as &dyn std::error::Error), |error| error
-                .source())
-            .any(|error| error.to_string().contains(SENTINEL))
-        );
     }
 
     #[test]
@@ -76,6 +64,5 @@ mod tests {
             failure.diagnostic().hints(),
             ["Run the command again to observe the current state."]
         );
-        assert!(failure.technical_source().is_none());
     }
 }

@@ -5,132 +5,48 @@
 //! `gat-core` and the opaque physical capabilities exposed by `gat-io`;
 //! command orchestration and presentation remain above this crate.
 //!
-//! Implementation namespaces are private; callers use the deliberate
-//! crate-root operation and view capabilities.
+//! Implementation modules are private; callers use the deliberate crate-root
+//! operation and view capabilities.
 //!
-//! ```compile_fail
-//! use gat_engine::operation::Operation;
+//! The command-facing [`Repository`] exposes neither its physical layout nor
+//! a way to open `gat-io` stores on it.
+//!
+//! ```compile_fail,E0624
+//! fn inspect(repository: &gat_engine::Repository) {
+//!     let _ = repository.layout();
+//! }
 //! ```
 //!
-//! ```compile_fail
-//! use gat_engine::desired_view::DesiredView;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::cache_session::CacheSession;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::mutation::MutationGuard;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::repo_snapshot::recover_and_open_coherent_snapshot;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::repository::Repository;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::Repo;
-//! ```
-//!
-//! The managed `.gitignore` block is maintained through repository mutation and
-//! maintenance capabilities; physical helpers and their errors stay internal.
-//!
-//! ```compile_fail
-//! use gat_engine::reconcile_gitignore;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::GitIgnoreError;
+//! ```compile_fail,E0308
+//! fn inspect(repository: &gat_engine::Repository) {
+//!     let _: &gat_io::RepositoryLayout = repository;
+//! }
 //! ```
 //!
 //! Route identities stay inside the compiled policy; reports borrow the
-//! selecting route's name through `EffectivePathPolicy::route_name`.
+//! selecting route's name through [`EffectivePathPolicy::route_name`].
 //!
-//! ```compile_fail
-//! use gat_engine::RouteId;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::ResolvedRemote;
-//! fn route(remote: ResolvedRemote) {
+//! ```compile_fail,E0624
+//! fn inspect(remote: gat_engine::ResolvedRemote) {
 //!     let _ = remote.route();
 //! }
 //! ```
 //!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = gat_io::StateStore::open(&repository);
-//! ```
+//! Only engine reconciliation can turn an [`Operation`] into a mutation.
 //!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _: &gat_io::RepositoryLayout = &repository;
-//! ```
-//!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = repository.materialized_db_path();
-//! ```
-//!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = repository.sync_lock_path();
-//! ```
-//!
-//! The command-facing repository façade does not expose its physical root.
-//!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = repository.root();
-//! ```
-//!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = repository.config_path_for(gat_core::config::ConfigScope::Project);
-//! ```
-//!
-//! Raw remote URLs are not a repository-facade result. Commands use typed
-//! remote outcomes, while operations resolve typed catalogs and sessions.
-//!
-//! ```compile_fail
-//! let repository = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap().repository_at(std::path::PathBuf::from("."));
-//! let _ = repository.remote_url_named(None);
-//! ```
-//!
-//! Standalone configuration documents are exposed only through the deliberate
-//! engine boundary used by development tooling, not through an implementation
-//! module.
-//!
-//! ```compile_fail
-//! use gat_engine::config_file::load;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::session::Session;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_engine::snapshot::Snapshot;
-//! ```
-//!
-//! ```compile_fail
-//! fn bypass_mutation_service(operation: &mut gat_engine::Operation<'_>) {
-//!     let _ = operation.mutate();
+//! ```compile_fail,E0624
+//! fn bypass(operation: &mut gat_engine::Operation<'_>) {
+//!     let _ = operation.mutate(None);
 //! }
 //! ```
 
-mod cache_presence;
 mod cache_session;
 mod compare;
 mod config_file;
 mod desired_operation;
+mod desired_revision;
 mod desired_view;
 mod gc;
-mod git_location;
 mod gitignore;
 mod history;
 mod initialization;
@@ -139,8 +55,9 @@ mod limits;
 mod maintenance;
 mod merge_driver;
 mod mount;
-mod mutation;
+mod observation;
 mod operation;
+mod operation_config;
 mod path_policy;
 mod remote_catalog;
 mod remote_executor;
@@ -150,39 +67,34 @@ mod repo_snapshot;
 mod repository;
 mod repository_access;
 mod repository_mutation;
-mod repository_state;
 mod resources;
 mod session;
-mod snapshot;
 mod transfer;
 mod workspace;
 mod worktree;
 
-pub use gat_io::{AddExclusion, AddExclusionReason, InvalidFileRemoteReason, MergeAttributes};
+pub use gat_io::{
+    AddExclusion, AddExclusionReason, CachePresence, InvalidFileRemoteReason, MergeAttributes,
+};
 
-pub use cache_presence::CachePresenceSession;
 pub use compare::{
-    ChangedRow, CompareError, CompareErrorKind, ComparisonService, CurrentComparison, RowChange,
-    Unchanged,
+    ChangedRow, CompareError, CompareErrorKind, CurrentComparison, RowChange, Unchanged,
 };
 pub use config_file::{
     ConfigFileLoadError, ConfigFileSaveError, load as load_config_file, save as save_config_file,
 };
 pub use desired_operation::{DesiredOperation, SelectionOperation};
+pub use desired_revision::{DesiredRevisionError, StaleDesiredRevisionError};
 pub use desired_view::DesiredView;
 pub use gc::{
     GcDecision, GcError, GcFailure, GcFailureKind, GcOptions, GcReport, GcRepositoryFailureKind,
     GcRepositoryIssue,
 };
-pub use git_location::{GitLocationValidationError, validate_git_location};
 pub use gitignore::{GitIgnoreClean, GitIgnoreFailureKind, GitIgnoreInspect, GitIgnoreStatus};
-pub use history::{
-    HistoryError, HistoryErrorKind, HistoryVisitStats, ResolveCommitError, ResolveCommitErrorKind,
-    parse_cli_date,
-};
+pub use history::{HistoryCoverage, HistoryError, HistoryErrorKind, parse_cli_date};
 pub use initialization::{
-    HookChanges, InitializationError, InitializationErrorKind, InitializationService,
-    IntegrationStatus, ManagedHook, ResolvedCacheLocation,
+    GitIntegrationStatus, HookInstallation, InitializationError, InitializationErrorKind,
+    InitializationService, ManagedHook, ResolvedCacheLocation,
 };
 pub use invocation::{EnvironmentName, InputValueReason, Invocation, InvocationInputError};
 pub use limits::{
@@ -190,29 +102,27 @@ pub use limits::{
     TransferLimits,
 };
 pub use maintenance::{
-    CacheClean, CacheDbState, CacheInspect, CacheRepair, CandidateInvalidReason, CandidateOutcome,
-    DbIntegrityFailure, DbUnreadableReason, GitClean, GitInspect, GitRepair, LiveLockInvalidReason,
+    CacheClean, CacheDbState, CacheInspect, CachePurge, CacheRepair, CandidateInvalidReason,
+    CandidateOutcome, DbIntegrityFailure, DbUnreadableReason, GitRepair, LiveLockInvalidReason,
     LiveLockState, LockClean, LockMaintenanceState, LockRepair, LockRepairRequest,
     MaintenanceError, MaintenanceErrorKind, MaintenanceService, PreparedTxnStatus, RecoveryChoice,
     RecoverySelectionFailure, RepositoryInspection, StateClean, StateDbState, StateInspect,
-    StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionMalformedReason,
-    TransactionState,
+    StateRepair, TemporaryCleanOutcome, TransactionKind, TransactionState,
 };
 pub use merge_driver::{MergeDriverError, MergeStage, merge_driver};
 pub(crate) use mount::{
-    LockedMount, MountAdd, MountRemove, MountSourceLocation, MountUpdate, PreparedMountSource,
+    LockedMount, MountChange, MountSourceLocation, MountTransition, PreparedMountSource,
 };
 pub use mount::{
     MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind, MountWorkflowError,
 };
+pub use observation::ObservedOperation;
 pub use operation::Operation;
 pub use path_policy::{
     EffectivePathPolicy, MountFileOwnership, MountOwnership, PathPolicyError, ResolvedRemote,
     UnknownRemoteOverrideError,
 };
-pub use remote_catalog::{
-    RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError, RemoteUrlValidationError,
-};
+pub use remote_catalog::{RemoteCatalog, RemoteCatalogError, RemoteId, RemoteIdentityError};
 pub use remote_executor::TransferCancellation;
 pub use remote_open::{RemoteOpenError, RemoteOpenFailureKind};
 pub use remote_session::RemoteSessionError;
@@ -222,40 +132,37 @@ pub use repo_snapshot::{
     MountRecoveryFailureKind, RepoSnapshotError, RepoSnapshotErrorKind, SnapshotFailureKind,
 };
 pub use repository::{
-    CacheLocationOrigin, ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure,
-    RepoError, Repository, RepositoryError,
+    ConfigAccessFailureKind, ConfigLayers, ConfigLoadCause, ConfigLoadFailure, Confirmed,
+    PinnedConfig, Repository, RepositoryError,
 };
 pub use repository_access::{
     FilesystemFailureKind, LockFailureKind, RepositoryAccessError, RepositoryAccessFailureKind,
     StateFailureKind,
 };
 pub use repository_mutation::{
-    DesiredMutation, DesiredState, MaterializationSession, MaterializedEntry, PreparedMove,
+    AddPreparation, DesiredMutation, MaterializationSession, MaterializedEntry, PreparedMove,
     Publication, RepositoryMutationError, RepositoryStateError,
 };
-pub use repository_state::{DesiredRevision, DesiredRevisionError, StaleDesiredRevisionError};
 pub use resources::*;
 pub use transfer::{
     CopyRequest, DownloadFailure, DownloadOutcome, Downloader, FileUploadFailure, ObjectDemand,
     PresenceCheck, PublishError, PublishStatus, Publisher, ReceiveError, ReceiveObject,
     ReceiveRemoteFailureKind, RemoteCopy, RemotePresenceError, RepairResult, Routing,
     TransferCacheError, TransferCacheOperation, TransferFiles, TransferRoute,
-    UploadCacheFailureKind, UploadError, UploadRemoteFailureKind, UploadWriteFailureKind, repair,
-    visit_history_entries, visit_transfer_entries,
+    UploadCacheFailureKind, UploadError, UploadPhase, UploadRemoteFailureKind,
+    UploadWriteFailureKind, repair, visit_history_entries, visit_transfer_entries,
 };
 pub use workspace::sync::{
     CacheFailureKind as SyncCacheFailureKind, FileStateFailureKind as SyncFileStateFailureKind,
     MutationAuthorityFailureKind as SyncMutationAuthorityFailureKind,
     Obstruction as SyncObstruction, ReconciliationPolicy, SyncError, SyncErrorKind, SyncOptions,
-    SyncOutcome, SyncPass, SyncTransfers, Validation,
-    WorktreePathFailureKind as SyncWorktreePathFailureKind, sync_from_snapshot,
+    SyncOutcome, SyncPass, SyncTransfers, WorktreePathFailureKind as SyncWorktreePathFailureKind,
 };
 pub use worktree::{
-    DestinationKind, EntryKind, MoveError as WorktreeMoveError, PendingMove,
+    EntryKind, FileRemoval, MoveError as WorktreeMoveError, PendingMove,
     RemoveError as WorktreeRemoveError, RestoreMoveDestinationError,
-    RollbackError as WorktreeRollbackError, WorktreePathError, inspect_move_destination,
-    move_path as move_worktree_path, reject_infrastructure_path, remove_and_prune,
-    validate_mutation_path, validate_mutation_paths,
+    RollbackError as WorktreeRollbackError, WorktreePathError, move_path as move_worktree_path,
+    reject_infrastructure_path, validate_mutation_path, validate_mutation_paths,
 };
 
 /// Initializes the remote backends once during process bootstrap.
@@ -283,18 +190,7 @@ pub(crate) mod test_harness {
         TestRepo(test_support_git::empty_git_repo())
     }
 
-    pub use crate::test_support::repository;
-
-    /// Opens the repository at `root` with `home` as its only invocation
-    /// input, so global configuration resolves inside the fixture.
-    pub fn repository_with_home(root: &Path, home: &Path) -> crate::Repository {
-        crate::Invocation::from_pairs([(
-            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
-            home.as_os_str(),
-        )])
-        .expect("a home invocation input is valid")
-        .repository_at(root.to_path_buf())
-    }
+    pub use crate::test_support::{repository, repository_with_home};
 
     pub fn git(dir: &Path, args: &[&str]) {
         test_support_git::run_git(dir, args);
@@ -309,6 +205,25 @@ pub(crate) mod test_harness {
         let repo = git_repo();
         commit_all(repo.path(), "initial");
         repo
+    }
+
+    /// A lock entry whose object ID repeats `byte`.
+    pub fn entry(path: &str, byte: u8) -> gat_core::lock::Entry {
+        gat_core::lock::Entry {
+            path: gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([byte; 32]),
+        }
+    }
+
+    /// A repository whose lock tracks only `a.bin`.
+    pub fn tracked_repo() -> (TestRepo, crate::Repository) {
+        let tmp = test_repo();
+        let repo = repository(tmp.path());
+        repo.publish_lock_fixture(&gat_core::lock::Lock {
+            entries: vec![entry("a.bin", 1)],
+        })
+        .unwrap();
+        (tmp, repo)
     }
 
     /// Observes content access to one lock shard from creation until drop,
@@ -356,6 +271,24 @@ pub mod test_support {
             .repository_at(root.to_path_buf())
     }
 
+    /// Opens the repository at `root` with `home` as its only invocation
+    /// input, so global configuration resolves inside the fixture.
+    ///
+    /// # Panics
+    /// Never in practice: a home is always a valid invocation input.
+    #[must_use]
+    pub fn repository_with_home(
+        root: &std::path::Path,
+        home: &std::path::Path,
+    ) -> crate::Repository {
+        crate::Invocation::from_pairs([(
+            if cfg!(windows) { "USERPROFILE" } else { "HOME" },
+            home.as_os_str(),
+        )])
+        .expect("a home invocation input is valid")
+        .repository_at(root.to_path_buf())
+    }
+
     #[must_use]
     pub fn sync_flush_failure(
         primary: crate::SyncError,
@@ -377,9 +310,21 @@ pub mod test_support {
     pub use crate::transfer::test_support::{
         reset_transfer_in_flight_high_water, transfer_admissions, transfer_in_flight_high_water,
     };
+    pub use crate::workspace::sync::execute::test_support::do_rematerialize_calls;
     pub use crate::workspace::sync::plan::test_support::merge_buffer_high_water;
-    pub use crate::workspace::sync::refresh_desired_index;
-    pub use crate::workspace::sync::test_support::{dirty_rows_high_water, do_rematerialize_calls};
+    pub use crate::workspace::sync::sync_from_snapshot;
+
+    /// Bring the desired half of `store` up to date with the live lock.
+    ///
+    /// # Errors
+    ///
+    /// As [`gat_io::StateStore::refresh_desired_state`].
+    pub fn refresh_desired_index(
+        repo: &crate::Repository,
+        store: &mut gat_io::StateStore,
+    ) -> Result<gat_io::DesiredRefresh, gat_io::DesiredRefreshError> {
+        store.refresh_desired_state(repo.layout())
+    }
 
     pub const LARGE_FILE_INGEST_THRESHOLD: u64 =
         crate::repository_mutation::LARGE_FILE_INGEST_THRESHOLD;
@@ -388,8 +333,8 @@ pub mod test_support {
     pub fn remote_url_validation_error_for_test(
         template: &str,
         message: &'static str,
-    ) -> crate::RemoteUrlValidationError {
-        crate::remote_catalog::RemoteUrlValidationError::from_io(
+    ) -> crate::RemoteOpenError {
+        crate::RemoteOpenError::from_io(
             &template.into(),
             gat_io::remote_test_support::backend_open_error(message),
         )
@@ -403,8 +348,6 @@ pub mod test_support {
     thread_local! {
         static CACHE_LOCATION_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
         static CONFIG_LOADS: Cell<usize> = const { Cell::new(0) };
-        static SCOPED_CONFIG_LOADS: Cell<usize> = const { Cell::new(0) };
-        static MATERIALIZATION_STRATEGY_RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
         static CANONICAL_OBSERVATIONS: Cell<usize> = const { Cell::new(0) };
     }
 
@@ -431,7 +374,12 @@ pub mod test_support {
             .id_of(&name)
             .expect("the test remote is present in the catalog");
         crate::remote_session::RemoteSession::new()
-            .open(&catalog, id, &gat_core::progress::ProgressHandle::default())
+            .open(
+                &catalog,
+                id,
+                &gat_core::progress::ProgressHandle::default(),
+                &gat_core::progress::ProgressActivity::Working,
+            )
             .expect_err("the test remote must fail to open")
             .expect_failure()
     }
@@ -476,22 +424,6 @@ pub mod test_support {
 
     pub fn config_loads() -> usize {
         CONFIG_LOADS.with(Cell::get)
-    }
-
-    pub fn record_scoped_config_load() {
-        SCOPED_CONFIG_LOADS.with(|count| count.set(count.get() + 1));
-    }
-
-    pub fn scoped_config_loads() -> usize {
-        SCOPED_CONFIG_LOADS.with(Cell::get)
-    }
-
-    pub fn record_materialization_strategy_resolution() {
-        MATERIALIZATION_STRATEGY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-    }
-
-    pub fn materialization_strategy_resolutions() -> usize {
-        MATERIALIZATION_STRATEGY_RESOLUTIONS.with(Cell::get)
     }
 
     pub fn record_canonical_observation() {

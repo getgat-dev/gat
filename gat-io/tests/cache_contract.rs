@@ -227,9 +227,13 @@ fn empty_proof_batches_do_not_initialize_a_deferred_index() {
     let database = root.display_path().join("cache.sqlite3");
 
     client.record_publications(&[]);
-    client.remove_proofs(&[]).unwrap();
     let completed = client.prepare_verification(&[]).verify().unwrap();
-    assert!(client.commit_verification(completed).unwrap().is_empty());
+    assert!(
+        client
+            .commit_verified_objects(completed)
+            .unwrap()
+            .is_empty()
+    );
     assert!(!database.exists());
 
     client.record_publications(&[receipt]);

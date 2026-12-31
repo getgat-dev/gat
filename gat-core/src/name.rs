@@ -1,13 +1,11 @@
 //! Lexical identity types for resources and validated environment names.
 //!
-//! [`RemoteName`], [`RouteName`], and [`MountName`] wrap the map-key text
-//! Gat already accepts for `remotes:`, `routes:`, and `mounts:` config
-//! entries (and the corresponding `gat remote`/`route`/`mount` CLI
-//! arguments) without introducing any new identifier grammar: today's
-//! accepted character set is unchanged, and reserved-name policy (the
-//! remote name `"default"`, the synthetic route name `"*"`) stays in the
-//! command/config-validation layers that already enforce it rather than
-//! being encoded here.
+//! [`RemoteName`], [`RouteName`], [`MountName`], and [`SelectionName`] wrap
+//! the map-key text Gat accepts for `remotes:`, `routes:`, `mounts:`, and
+//! `selections:` config entries (and the corresponding CLI arguments). They
+//! impose no identifier grammar; reserved-name policy (the remote name
+//! `"default"`, the synthetic route name `"*"`) belongs to the command and
+//! config-validation layers that enforce it.
 //!
 //! These wrappers keep independently meaningful
 //! kinds of persisted name from being confused with each other, or with
@@ -21,7 +19,10 @@ use std::fmt;
 macro_rules! persistent_name {
     ($(#[$doc:meta])* $name:ident) => {
         $(#[$doc])*
-        #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        #[derive(
+            Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+        )]
+        #[serde(transparent)]
         pub struct $name(String);
 
         impl $name {
@@ -92,38 +93,13 @@ macro_rules! persistent_name {
                 *self == other.0
             }
         }
-
-        /// Serializes as the unchanged name text, so round-tripping this
-        /// value through persisted config reproduces exactly what the
-        /// user/config wrote.
-        impl serde::Serialize for $name {
-            fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-            where
-                S: serde::Serializer,
-            {
-                serializer.serialize_str(&self.0)
-            }
-        }
-
-        /// Deserializes via `from_string`, retaining the
-        /// deserialized `String`'s own allocation -- no additional
-        /// identifier-grammar validation is performed here (see the
-        /// type's own doc comment).
-        impl<'de> serde::Deserialize<'de> for $name {
-            fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-            where
-                D: serde::Deserializer<'de>,
-            {
-                String::deserialize(deserializer).map(Self::from_string)
-            }
-        }
     };
 }
 
 persistent_name!(
     /// The persistent name of a configured remote -- a `remotes:` config
     /// map key, e.g. `"origin"` or the reserved `"default"` (reserved-ness
-    /// is enforced by `commands::remote`, not by this type).
+    /// is enforced where remotes are added, not by this type).
     RemoteName
 );
 
@@ -139,6 +115,12 @@ persistent_name!(
     /// The persistent name of a configured mount -- a `mounts:` config
     /// map key, e.g. `"models"`.
     MountName
+);
+
+persistent_name!(
+    /// The persistent name of a saved selection -- a `selections:` config
+    /// map key, e.g. `"models"`.
+    SelectionName
 );
 
 /// An environment name validated as `[A-Za-z_][A-Za-z0-9_]*`.
@@ -229,8 +211,3 @@ mod tests {
         assert_eq!(name.as_str(), "backup");
     }
 }
-
-persistent_name!(
-    /// A reusable path selection name.
-    SelectionName
-);

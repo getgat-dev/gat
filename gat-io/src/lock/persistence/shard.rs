@@ -3,23 +3,27 @@
 //! clean up shard files, all keyed by `blake3(path)` just as typed cache OIDs
 //! are placed into their content-addressed fan-out layout.
 
-use super::{LeafKind, LockError, Result, leaf_kind};
+use super::{LeafKind, LockError, LockShardId, Result, leaf_kind};
+use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+/// The path of `shard_id`'s file relative to the `gat.lock/` directory: one
+/// hex-encoded directory per leading hash byte, with the last byte naming the
+/// `.tsv` file. `None` for the flat sentinel, which is `gat.lock` itself.
+pub fn relative_path(shard_id: &LockShardId) -> Option<PathBuf> {
+    let canonical = shard_id.canonical();
+    canonical.as_str().strip_prefix("gat.lock/").map(Into::into)
+}
+
 /// Path, relative to the `gat.lock/` directory, of the shard file that
-/// `path`'s row belongs in at `levels` fan-out levels:
-/// the first `levels` bytes of `blake3(path)`, hex-encoded two
-/// characters per level, nested one directory per level except the
-/// last, which is the `.tsv` file itself. E.g. `levels=1` ->
-/// `xx.tsv`, `levels=2` -> `xx/yy.tsv`.
+/// `path`'s row belongs in at `levels` fan-out levels.
 #[cfg(test)]
 pub fn rel_path(
     path: &gat_core::lexical_path::GatPath,
     levels: gat_core::lock::LockShardLevels,
 ) -> PathBuf {
-    let shard_id = gat_core::lock::LockShardId::for_path(path, levels);
-    super::relative_shard_path(&shard_id).expect("non-flat shard has a relative path")
+    relative_path(&LockShardId::for_path(path, levels)).expect("non-flat shard has a relative path")
 }
 
 /// The entries of the shard (sub)directory `dir`, classified without
@@ -92,21 +96,41 @@ pub fn remove_stale(dir: &Path, keep: &HashSet<PathBuf>) -> Result<()> {
     walk(dir, dir, keep)
 }
 
+/// Remove the shard tree `dir`, which holds no file. A populated tree keeps
+/// its files and fails.
+pub fn remove_empty_tree(dir: &Path) -> Result<()> {
+    for entry in entries(dir)? {
+        if let (path, LeafKind::Directory) = entry? {
+            remove_empty_tree(&path)?;
+        }
+    }
+    std::fs::remove_dir(dir).map_err(|source| LockError::io("removing", dir, source))
+}
+
+/// Durably record the entries of `dir` and every directory below it. Their
+/// files must already be synced.
+pub fn sync_directories(dir: &Path) -> Result<()> {
+    fn collect(dir: PathBuf, out: &mut Vec<PathBuf>) -> Result<()> {
+        for entry in entries(&dir)? {
+            if let (path, LeafKind::Directory) = entry? {
+                collect(path, out)?;
+            }
+        }
+        out.push(dir);
+        Ok(())
+    }
+    let mut directories = Vec::new();
+    collect(dir.to_path_buf(), &mut directories)?;
+    directories
+        .par_iter()
+        .try_for_each(|directory| super::sync_directory(directory))
+}
+
 /// Remove `dir` if it is empty; `false` when it still has entries or is
 /// already gone (pruned along with an earlier sibling).
 fn remove_dir_if_empty(dir: &Path) -> Result<bool> {
-    match std::fs::remove_dir(dir) {
-        Ok(()) => Ok(true),
-        Err(error)
-            if matches!(
-                error.kind(),
-                std::io::ErrorKind::DirectoryNotEmpty | std::io::ErrorKind::NotFound
-            ) =>
-        {
-            Ok(false)
-        }
-        Err(source) => Err(LockError::io("removing", dir, source)),
-    }
+    crate::local_directory::remove_dir_if_empty(dir)
+        .map_err(|source| LockError::io("removing", dir, source))
 }
 
 /// The `gat.lock/` directory and the fan-out directories beneath it, each
@@ -127,7 +151,6 @@ pub struct FanOut {
 /// buffers and the directory checks for its own batch of shards.
 pub(crate) struct CheckoutPaths {
     tree: FanOut,
-    relative: String,
     path: PathBuf,
 }
 
@@ -138,16 +161,14 @@ impl CheckoutPaths {
                 base: root.to_owned(),
                 confirmed: HashSet::new(),
             },
-            relative: String::new(),
             path: PathBuf::new(),
         }
     }
 
     /// Missing or symlinked parents only disqualify the affected files.
     pub(crate) fn candidate(&mut self, id: super::LockShardId) -> Option<&Path> {
-        self.relative.clear();
-        id.write_canonical(&mut self.relative).ok()?;
-        let relative = Path::new(&self.relative);
+        let canonical = id.canonical();
+        let relative = Path::new(canonical.as_str());
         if !self.tree.confirm_parents(relative, false).ok()? {
             return None;
         }
@@ -226,11 +247,9 @@ impl FanOut {
 /// Delete the shard file at `file` (whose parents a [`FanOut`] confirmed)
 /// if it exists. A symlinked leaf is unlinked, never followed.
 pub fn remove_file(file: &Path) -> Result<()> {
-    match std::fs::remove_file(file) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(LockError::io("removing", file, e)),
-    }
+    crate::local_directory::remove_file_if_present(file)
+        .map(drop)
+        .map_err(|source| LockError::io("removing", file, source))
 }
 
 /// Confirm `dir` is a real directory without following links; `false` when

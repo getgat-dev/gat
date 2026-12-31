@@ -23,29 +23,24 @@ fn mount_scope_diagnostic(
 impl From<MountError> for Failure {
     fn from(err: MountError) -> Self {
         match err {
+            MountError::ReadLock(source) => source.into(),
             MountError::Repository(source) => (*source).into(),
             MountError::Workflow(source) => (*source).into(),
-            MountError::RootOwnedAssets { ref path } => Self::expected(
-                Diagnostic::new(
+            MountError::RootOwnedAssets { ref path } => Self::new(Diagnostic::new(
                     ErrorCode::MountOwnedPath,
                     "The mount target conflicts with a root-owned path",
                 )
                 .with_subject(UserLine::gat_path(path))
-                .with_hint("Choose a target with no root-owned file at, above, or below it in `gat.lock`."),
-            ),
-            MountError::NotFound { ref name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")
+                .with_hint("Choose a target with no root-owned file at, above, or below it in `gat.lock`.")),
+            MountError::NotFound { ref name } => Self::new(Diagnostic::new(ErrorCode::InvalidArgumentValue, "Unknown mount")
                     .with_subject(UserLine::identifier(name.as_str()))
-                    .with_hint(UserLine::run_hint("gat mount list -o", " to check names.")),
-            ),
-            MountError::AlreadyExists { ref name } => Self::expected(
-                Diagnostic::new(ErrorCode::Conflict, "Duplicate mount name")
+                    .with_hint(UserLine::run_hint("gat mount list -o", " to check names."))),
+            MountError::AlreadyExists { ref name } => Self::new(Diagnostic::new(ErrorCode::Conflict, "Duplicate mount name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint(
                         "gat mount update --help",
                         " to see how to change the mount in place.",
-                    )),
-            ),
+                    ))),
             MountError::ShadowedOnAdd {
                 ref name,
                 shadowing_scope: existing_scope,
@@ -53,8 +48,7 @@ impl From<MountError> for Failure {
             | MountError::WouldShadowExisting {
                 ref name,
                 existing_scope,
-            } => Self::expected(
-                Diagnostic::new(
+            } => Self::new(Diagnostic::new(
                     ErrorCode::Conflict,
                     "Another scope already defines this mount",
                 )
@@ -63,14 +57,12 @@ impl From<MountError> for Failure {
                 .with_hint(UserLine::run_hint(
                     "gat mount show <name>",
                     " to review the existing mount or choose a different name.",
-                )),
-            ),
+                ))),
             MountError::RemovalWouldRevealOwnershipChange {
                 ref name,
                 revealed_scope,
                 ref revealed_target,
-            } => Self::expected(
-                Diagnostic::new(
+            } => Self::new(Diagnostic::new(
                     ErrorCode::Conflict,
                     "Removing this mount would change ownership of tracked files",
                 )
@@ -82,12 +74,11 @@ impl From<MountError> for Failure {
                     UserLine::gat_path(revealed_target),
                     UserLine::authored("."),
                 ]))
-                .with_hint("Review the inherited mount target before removing the override."),
-            ),
+                .with_hint("Review the inherited mount target before removing the override.")),
             MountError::ShadowedOnMutate {
                 ref name,
                 shadowing_scope,
-            } => Self::expected(mount_scope_diagnostic(
+            } => Self::new(mount_scope_diagnostic(
                 ErrorCode::Conflict,
                 name,
                 shadowing_scope,
@@ -97,14 +88,13 @@ impl From<MountError> for Failure {
                 ref name,
                 actual_scope,
                 requested_scope,
-            } => Self::expected(mount_scope_diagnostic(
+            } => Self::new(mount_scope_diagnostic(
                 ErrorCode::InvalidArgumentValue,
                 name,
                 actual_scope,
                 Some(requested_scope),
             )),
-            MountError::ExplicitRemoteNotFound { ref name } => Self::expected(
-                Diagnostic::new(
+            MountError::ExplicitRemoteNotFound { ref name } => Self::new(Diagnostic::new(
                     ErrorCode::InvalidArgumentValue,
                     "Unknown remote for this mount",
                 )
@@ -112,59 +102,47 @@ impl From<MountError> for Failure {
                 .with_hint(UserLine::run_hint(
                     "gat remote list -o",
                     " in the destination repository. For a source remote, check `gat.yaml` at the selected revision.",
-                )),
-            ),
+                ))),
             MountError::RouteScopeConflict {
                 ref route,
                 defining_scope,
                 write_scope,
                 ..
-            } => Self::expected(
-                Diagnostic::new(
+            } => Self::new(Diagnostic::new(
                     ErrorCode::Conflict,
                     "Conflicting route from a higher-priority scope",
                 )
                 .with_subject(UserLine::identifier(route.as_str()))
                 .with_detail(super::definition_scope(defining_scope, Some(write_scope)))
-                .with_hint("To keep the existing route, replace `--remote` with `--no-setup` and retry."),
-            ),
+                .with_hint("To keep the existing route, replace `--remote` with `--no-setup` and retry.")),
             MountError::Source {
                 kind, ref location, ..
             } => match kind {
                 MountSourceErrorKind::Cancelled => {
-                    Self::expected(super::super::cancelled("Source clone cancelled"))
+                    Self::new(super::super::cancelled("Source clone cancelled"))
                 }
-                MountSourceErrorKind::InvalidLocation => Self::expected(
-                    Diagnostic::new(
+                MountSourceErrorKind::InvalidLocation => Self::new(Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Not a recognized Git repository location",
                     )
                     .with_hint(
                         "Provide a local path, an `https://`/`http://`/`ssh://`/`git://`/`file://` \
                              URL, or an scp-like `[user@]host:path`.",
-                    ),
-                ),
-                MountSourceErrorKind::MissingRepositoryName => Self::expected(
-                    Diagnostic::new(
+                    )),
+                MountSourceErrorKind::MissingRepositoryName => Self::new(Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Could not infer a mount target name from that location",
                     )
-                    .with_hint("Provide the target directory after the source URL."),
-                ),
-                MountSourceErrorKind::LocalSourceMissing => Self::expected(
-                    Diagnostic::new(
+                    .with_hint("Provide the target directory after the source URL.")),
+                MountSourceErrorKind::LocalSourceMissing => Self::new(Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Local mount source does not exist",
                     )
-                    .with_hint("Check the path to the source Git repository."),
-                ),
-                MountSourceErrorKind::ResolveRevision => Self::with_source(
-                    Diagnostic::new(
+                    .with_hint("Check the path to the source Git repository.")),
+                MountSourceErrorKind::ResolveRevision => Self::new(Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Could not resolve that revision in the source repository",
-                    ),
-                    err,
-                ),
+                    )),
                 MountSourceErrorKind::LoadLock(kind) => {
                     let mut diagnostic = super::super::repository::repository_access_diagnostic(
                         gat_engine::RepositoryAccessFailureKind::Lock(kind),
@@ -175,44 +153,31 @@ impl From<MountError> for Failure {
                             "Use `--rev` to select a valid source commit or commit a repaired gat.lock in the source repository.",
                         );
                     }
-                    Self::with_source(diagnostic, err)
+                    Self::new(diagnostic)
                 }
                 MountSourceErrorKind::ClonePrepare | MountSourceErrorKind::CloneFetch => {
-                    let url = crate::redaction::RedactedUrl::render(location.as_location_str());
-                    Self::with_source(
-                        Diagnostic::new(
+                    Self::new(Diagnostic::new(
                             ErrorCode::RemoteUnavailable,
                             "Could not clone the source repository",
                         )
-                        .with_subject(UserLine::redacted_url(&url)),
-                        err,
-                    )
+                        .with_subject(UserLine::git_location(location)))
                 }
-                MountSourceErrorKind::UnsupportedHashKind => Self::with_source(
-                    Diagnostic::new(
+                MountSourceErrorKind::UnsupportedHashKind => Self::new(Diagnostic::new(
                         ErrorCode::GitOperationFailed,
                         "The source repository uses an unsupported Git object hash format",
                     )
-                    .with_hint("Use a source repository with a supported Git object format."),
-                    err,
-                ),
-                MountSourceErrorKind::InferredTarget => Self::with_source(
-                    Diagnostic::new(
+                    .with_hint("Use a source repository with a supported Git object format.")),
+                MountSourceErrorKind::InferredTarget => Self::new(Diagnostic::new(
                         ErrorCode::InvalidArgumentValue,
                         "Could not infer a valid mount target from that location",
-                    ),
-                    err,
-                ),
+                    )),
                 MountSourceErrorKind::ResolvePath
                 | MountSourceErrorKind::CreateTemporary
                 | MountSourceErrorKind::OpenRepository
-                | MountSourceErrorKind::LoadConfig => Self::with_source(
-                    Diagnostic::new(
+                | MountSourceErrorKind::LoadConfig => Self::new(Diagnostic::new(
                         ErrorCode::FilesystemUnavailable,
                         "Could not prepare the mount source repository",
-                    ),
-                    err,
-                ),
+                    )),
             },
         }
     }
@@ -325,7 +290,6 @@ mod tests {
         );
         assert!(!failure.diagnostic().summary().contains(label));
         assert!(failure.diagnostic().subject().is_none());
-        assert!(failure.technical_source().is_some());
     }
 
     /// A failed mount clone must never render the raw gix failure text
@@ -441,7 +405,7 @@ mod tests {
                 source: Box::new(source),
             });
             assert_eq!(failure.diagnostic().code(), expected, "{kind:?}");
-            crate::error::map::assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            crate::error::map::assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 
@@ -458,7 +422,6 @@ mod tests {
             };
             assert_eq!(failure.diagnostic().code(), ErrorCode::RepairRequired);
             assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-            assert!(failure.technical_source().is_some());
         }
     }
 }

@@ -273,7 +273,8 @@ gat config --local sync.trust_state true
 
 <Warning>
   When desired and recorded materialized state agree, this mode skips file
-  inspection. It can miss external edits or deletions. Use it only when that
+  inspection. It can miss external edits or deletions. Files that Gat would
+  replace or remove are still checked. Use it only when that
   tradeoff is acceptable, such as <Tooltip tip="Directories treated as read-only after creation, with tools prevented from editing or deleting their files. This is an operating assumption, not a protection enabled by trust-state." cta="Understand validation" href="/concepts/automatic-sync#working-tree-validation">immutable artifact workspaces</Tooltip>.
 </Warning>
 

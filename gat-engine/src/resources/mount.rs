@@ -1,9 +1,12 @@
 //! `gat mount` orchestration over engine-owned source and mutation services.
 
+use std::collections::BTreeMap;
+
+use super::resource::NamedResource;
 use crate::mount::MountSourceOrigin;
 use crate::{
-    ConfigLayers, LockedMount, MountAdd, MountRemove, MountSourceError, MountSourceErrorKind,
-    MountSourceLocation, MountUpdate, MountWorkflowError, PreparedMountSource, Repository,
+    ConfigLayers, LockedMount, MountChange, MountSourceError, MountSourceErrorKind,
+    MountSourceLocation, MountTransition, MountWorkflowError, PreparedMountSource, Repository,
     RepositoryError,
 };
 use gat_core::config::{
@@ -186,6 +189,8 @@ pub enum MountError {
         source: Box<MountSourceError>,
     },
     #[error(transparent)]
+    ReadLock(crate::RepositoryAccessError),
+    #[error(transparent)]
     Repository(Box<RepositoryError>),
     #[error(transparent)]
     Workflow(Box<MountWorkflowError>),
@@ -203,6 +208,14 @@ impl From<MountWorkflowError> for MountError {
     }
 }
 
+impl NamedResource for MountConfig {
+    type Name = MountName;
+
+    fn entries(config: &Config) -> &BTreeMap<Self::Name, Self> {
+        &config.mounts.by_name
+    }
+}
+
 type Result<T> = std::result::Result<T, MountError>;
 
 pub fn mount(
@@ -212,7 +225,7 @@ pub fn mount(
 ) -> Result<MountOutcome> {
     match request {
         MountRequest::List => list_mounts(repo),
-        MountRequest::Show { name } => show_mount(repo, name, progress),
+        MountRequest::Show { name } => show_mount(repo, name),
         MountRequest::Add(request) => add_mount(repo, request, progress),
         MountRequest::Update(request) => update_mount(repo, request, progress),
         MountRequest::Remove {
@@ -244,41 +257,48 @@ fn list_mounts(repo: &Repository) -> Result<MountOutcome> {
     ))
 }
 
-fn show_mount(
-    repo: &Repository,
-    name: MountName,
-    progress: &dyn ProgressReporter,
-) -> Result<MountOutcome> {
-    repo.mounts()
-        .with_locked_config(progress, |mount, layers, mut effective| {
-            let source = effective
-                .mounts
-                .by_name
-                .remove(&name)
-                .ok_or_else(|| MountError::NotFound { name: name.clone() })?;
-            let tracked_rows = mount.desired_count(&source.target)?;
-            let route = effective
-                .routes
-                .route_for(&source.target)
-                .and_then(|route| super::RouteRecord::find(layers, route.name));
-            let scope = layers
-                .mount_defining_scope(&name)
-                .unwrap_or(ConfigScope::Project);
-            Ok(MountOutcome::Show(Box::new(MountDetails {
-                name,
-                location: source.url,
-                path: source.path,
-                target: source.target,
-                revision: source.rev,
-                revision_lock: source.rev_lock,
-                include: source.include,
-                exclude: source.exclude,
-                tracked_rows,
-                route,
-                default_remote: super::RemoteDefault::effective(layers),
-                scope,
-            })))
-        })
+/// Reads the configuration and `gat.lock` only, so it neither waits for a
+/// mutation nor writes state.
+fn show_mount(repo: &Repository, name: MountName) -> Result<MountOutcome> {
+    let layers = repo.load_config_layers()?;
+    let config = layers.resource_view();
+    config
+        .mounts
+        .validate_effective()
+        .map_err(RepositoryError::InvalidEffectiveMounts)?;
+    let Some((source, scope)) = super::resource::definition::<MountConfig>(&layers, &name) else {
+        return Err(MountError::NotFound { name });
+    };
+    let target = &source.target;
+    let mut tracked_rows = 0;
+    gat_io::LockStore::visit_repository(
+        repo.layout(),
+        Some(target),
+        |path| path.starts_with(target.as_str()),
+        |entry| {
+            tracked_rows += u64::from(entry.path.is_or_under(target));
+            Ok(())
+        },
+    )
+    .map_err(|error| MountError::ReadLock(crate::RepositoryAccessError::from_lock(error)))?;
+    let route = config
+        .routes
+        .route_for(target)
+        .and_then(|route| super::RouteRecord::find(&layers, route.name));
+    Ok(MountOutcome::Show(Box::new(MountDetails {
+        name,
+        location: source.url.clone(),
+        path: source.path.clone(),
+        target: target.clone(),
+        revision: source.rev.clone(),
+        revision_lock: source.rev_lock,
+        include: source.include.clone(),
+        exclude: source.exclude.clone(),
+        tracked_rows,
+        route,
+        default_remote: super::RemoteDefault::effective(&layers),
+        scope,
+    })))
 }
 
 fn remove_mount(
@@ -289,7 +309,7 @@ fn remove_mount(
     progress: &dyn ProgressReporter,
 ) -> Result<MountOutcome> {
     repo.mounts()
-        .with_locked_config(progress, |mount, layers, effective| {
+        .with_locked_config(scope, progress, |mount, layers, effective| {
             let scoped = layers.scoped(scope);
             let mut post_config = scoped.clone();
             let existing = post_config
@@ -324,14 +344,16 @@ fn remove_mount(
                 count
             } else {
                 mount
-                    .remove(MountRemove::new(
+                    .apply(MountTransition {
                         scope,
-                        name.clone(),
-                        existing.target.clone(),
-                        scoped.clone(),
+                        name: name.clone(),
+                        pre_config: scoped.clone(),
                         post_config,
-                        post_effective,
-                    ))?
+                        post_effective_config: post_effective,
+                        change: MountChange::Remove {
+                            target: existing.target.clone(),
+                        },
+                    })?
                     .removed as u64
             };
             Ok(MountOutcome::Removed {
@@ -388,7 +410,7 @@ fn add_mount(
         .map_err(|error| source_error(error, location.clone(), revision.clone()))?;
 
     repo.mounts()
-        .with_locked_config(progress, |mount, layers, _effective_config| {
+        .with_locked_config(scope, progress, |mount, layers, _effective_config| {
             let mut scoped = layers.scoped(scope).clone();
             if scoped.mounts.by_name.contains_key(&name) {
                 return Err(MountError::AlreadyExists { name });
@@ -425,15 +447,17 @@ fn add_mount(
                 )?
             };
             let selection = Selection::from_scope_patterns(path, include, exclude);
-            let applied = mount.add(MountAdd::new(
+            let applied = mount.apply(MountTransition {
                 scope,
-                name.clone(),
-                target.clone(),
+                name: name.clone(),
                 pre_config,
-                scoped,
-                post_effective,
-                prepared.into_rows(selection),
-            ))?;
+                post_config: scoped,
+                post_effective_config: post_effective,
+                change: MountChange::Add {
+                    target: target.clone(),
+                    source: prepared.into_rows(selection),
+                },
+            })?;
             Ok(MountOutcome::Added {
                 scope,
                 name,
@@ -485,6 +509,7 @@ fn update_mount(
         let (saved_location, prepared_source) =
             prepare_source(repo, location, revision, origin, progress)?;
         let outcome = repo.mounts().with_locked_config(
+            request.scope,
             progress,
             |mount, layers, effective| -> Result<Option<MountOutcome>> {
                 let pre_config = layers.scoped(request.scope);
@@ -543,16 +568,18 @@ fn update_mount(
                     )?
                 };
                 let selection = Selection::from_scope_patterns(path, include, exclude);
-                let applied = mount.update(MountUpdate::new(
-                    request.scope,
-                    request.name.clone(),
-                    existing.target.clone(),
-                    target.clone(),
-                    pre_config.clone(),
-                    scoped,
-                    post_effective,
-                    prepared_source.into_rows(selection),
-                ))?;
+                let applied = mount.apply(MountTransition {
+                    scope: request.scope,
+                    name: request.name.clone(),
+                    pre_config: pre_config.clone(),
+                    post_config: scoped,
+                    post_effective_config: post_effective,
+                    change: MountChange::Update {
+                        old_target: existing.target.clone(),
+                        new_target: target.clone(),
+                        source: prepared_source.into_rows(selection),
+                    },
+                })?;
                 Ok(Some(MountOutcome::Updated {
                     scope: request.scope,
                     name: request.name.clone(),
@@ -654,7 +681,7 @@ fn wrong_scope_or_not_found(
     name: &MountName,
     requested_scope: ConfigScope,
 ) -> MountError {
-    match layers.mount_defining_scope(name) {
+    match super::defining_scope::<MountConfig>(layers, name) {
         Some(actual_scope) if actual_scope != requested_scope => MountError::WrongScope {
             name: name.clone(),
             requested_scope,
@@ -791,7 +818,7 @@ fn find_effective_route_by_path(
     path: &GatPath,
 ) -> Option<(RouteName, RemoteName, ConfigScope)> {
     let (name, route) = find_route_by_path(&effective.routes, path)?;
-    let scope = super::resource::defining_scope(layers, |c| c.routes.by_name.contains_key(name))?;
+    let scope = super::defining_scope::<RouteConfig>(layers, name)?;
     Some((name.clone(), route.remote.clone(), scope))
 }
 

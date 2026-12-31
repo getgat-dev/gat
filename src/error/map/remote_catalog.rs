@@ -69,10 +69,10 @@ impl From<RemoteCatalogError> for Failure {
             RemoteCatalogError::Identity(source) => source.into(),
             RemoteCatalogError::UnknownOverride(source) => source.into(),
             RemoteCatalogError::UnknownDefault { name } => {
-                Self::expected(unknown_default_remote_diagnostic(&name))
+                Self::new(unknown_default_remote_diagnostic(&name))
             }
             RemoteCatalogError::NoRemoteConfigured => {
-                Self::expected(no_remote_configured_diagnostic(None))
+                Self::new(no_remote_configured_diagnostic(None))
             }
         }
     }
@@ -86,7 +86,7 @@ impl From<gat_engine::RemoteIdentityError> for Failure {
             }
             gat_engine::RemoteIdentityError::Exhausted => "Operation identity space exhausted",
         };
-        Self::with_source(Diagnostic::new(ErrorCode::Internal, summary), err)
+        Self::new(Diagnostic::new(ErrorCode::Internal, summary))
     }
 }
 

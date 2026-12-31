@@ -39,7 +39,7 @@ impl From<RepositoryStateError> for Failure {
                 stage_diagnostic(source, "Gat couldn't store the selected file content")
             }
         };
-        Self::with_source(diagnostic, err)
+        Self::new(diagnostic)
     }
 }
 
@@ -68,24 +68,26 @@ impl From<RepositoryMutationError> for Failure {
                 source,
                 "Gat couldn't read the repository state being updated",
             ),
+            RepositoryMutationError::CheckEdits { source } => {
+                stage_diagnostic(source, "Gat couldn't check the selected files for local edits")
+            }
             RepositoryMutationError::Publish { source } => {
                 stage_diagnostic(source, "Gat couldn't publish the updated tracked state")
             }
             RepositoryMutationError::ForgetMaterialized { source } => {
-                stage_diagnostic(source, "Gat couldn't relinquish the removed working files")
+                stage_diagnostic(source, "Gat couldn't relinquish the selected working files")
             }
             RepositoryMutationError::ReconcileGitIgnore { source } => {
                 stage_diagnostic(source, "Gat couldn't reconcile .gitignore")
             }
         };
-        Self::with_source(diagnostic, err)
+        Self::new(diagnostic)
     }
 }
 
 /// Names the workflow stage in the summary and demotes the classified cause to a detail.
 fn stage_diagnostic(source: &gat_engine::SyncError, summary: &'static str) -> Diagnostic {
-    let (diagnostic, cause) = super::sync::classify(source).replace_summary(summary);
-    diagnostic.with_detail(cause)
+    super::sync::classify(source).reframe(summary)
 }
 
 #[cfg(test)]
@@ -109,7 +111,7 @@ mod tests {
     }
 
     #[test]
-    fn engine_mutation_sources_are_retained_but_never_rendered() {
+    fn engine_mutation_sources_are_never_rendered() {
         let failure: Failure = RepositoryMutationError::Publish {
             source: Box::new(
                 gat_io::AtomicError::PublishFailed {
@@ -127,11 +129,10 @@ mod tests {
                 .summary()
                 .contains("SENTINEL_LOW_LEVEL_MUTATION_DETAIL")
         );
-        assert!(failure.technical_source().is_some());
     }
 
     #[test]
-    fn engine_preparation_sources_are_retained_but_never_rendered() {
+    fn engine_preparation_sources_are_never_rendered() {
         let failure: Failure = RepositoryStateError::Discover {
             source: Box::new(Sentinel),
         }
@@ -143,11 +144,10 @@ mod tests {
                 .summary()
                 .contains("SENTINEL_LOW_LEVEL_MUTATION_DETAIL")
         );
-        assert!(failure.technical_source().is_some());
     }
 
     #[test]
-    fn gatignore_physical_path_is_retained_only_as_a_technical_source() {
+    fn gatignore_physical_path_is_never_rendered() {
         const SENTINEL_PATH: &str = "/SENTINEL/physical/repository/.gatignore";
 
         let failure: Failure = RepositoryStateError::GatIgnore {
@@ -161,11 +161,29 @@ mod tests {
         );
         assert_eq!(failure.diagnostic().subject(), None);
         assert!(!failure.diagnostic().summary().contains(SENTINEL_PATH));
-        assert!(failure.technical_source().is_some_and(|source| {
-            source
-                .source()
-                .is_some_and(|source| source.to_string().contains(SENTINEL_PATH))
-        }));
+    }
+
+    #[test]
+    fn a_stage_failure_states_its_cause_before_the_details_about_it() {
+        let failure = Failure::from(RepositoryMutationError::Acquire {
+            source: Box::new(
+                gat_io::AtomicError::LockTimedOut {
+                    path: "SENTINEL".into(),
+                }
+                .into(),
+            ),
+        });
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Gat couldn't start the repository update"
+        );
+        assert_eq!(
+            failure.diagnostic().detail().as_deref(),
+            Some(
+                "Another Gat process is modifying this repository.\n\
+                 It will release the lock automatically when it finishes or exits."
+            )
+        );
     }
 
     #[test]
@@ -245,7 +263,6 @@ mod tests {
                     diagnostic.hints()
                 );
                 assert!(!rendered.contains("SENTINEL"));
-                assert!(failure.technical_source().is_some());
             }
         }
         assert_eq!(
@@ -274,7 +291,7 @@ mod tests {
             };
             let failure: Failure = error.into();
             assert_eq!(failure.diagnostic().code(), ErrorCode::StateCorrupt);
-            crate::error::map::assert_sentinel_hidden_but_retained(&failure, "SENTINEL");
+            crate::error::map::assert_sentinel_hidden(&failure, "SENTINEL");
         }
     }
 }

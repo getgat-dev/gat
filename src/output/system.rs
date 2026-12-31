@@ -3,9 +3,9 @@
 //! [`gat_command::DomainFact`] per resolved domain) into one status report
 //! of domain groups, rows, explanations and footer guidance. This module
 //! authors the labels, composes identifiers and numbers into prose, and
-//! invokes `crate::error::map::problem::*` to turn a raw reason enum into a
-//! `UserProblem`.
+//! invokes `crate::error::map::problem::*` to word a raw reason enum.
 
+use super::cleanup;
 use super::layout::DetailMode;
 use super::list::ListSummary;
 use super::rows::RowDetail;
@@ -15,9 +15,9 @@ use crate::error::map::problem;
 use crate::presentation::UserLine;
 use gat_command::{
     CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateOutcome, DomainFact,
-    GitClean, GitFact, GitIgnoreClean, GitIgnoreInspect, GitInspect, GitRepair, LiveLockState,
-    LockClean, LockFact, LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, StateClean,
-    StateDbState, StateFact, StateInspect, StateRepair, TransactionKind, TransactionState,
+    GitFact, GitIgnoreClean, GitIgnoreInspect, GitRepair, LiveLockState, LockClean, LockFact,
+    LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, StateClean, StateDbState, StateFact,
+    StateInspect, StateRepair, TransactionKind, TransactionState,
 };
 
 /// Render a system report to stdout: a status heading, one group per domain
@@ -437,9 +437,7 @@ fn unrecoverable_lock_guidance() -> UserLine {
 fn candidate_problem_line(outcome: CandidateOutcome) -> UserLine {
     match outcome {
         CandidateOutcome::Valid { .. } => UserLine::authored("valid"),
-        CandidateOutcome::Invalid(reason) => {
-            problem::candidate_invalid_problem(reason).into_summary_line()
-        }
+        CandidateOutcome::Invalid(reason) => problem::candidate_invalid_problem(&reason),
     }
 }
 
@@ -463,8 +461,7 @@ fn render_lock(fact: LockFact) -> SystemGroup {
 
 /// Authors the summary text for a *validated* reshape-recovery candidate
 /// -- a successful fact, not a nonfatal problem, so it is built directly
-/// as a [`UserLine`] here in `output` rather than routed through
-/// `UserProblem`, which is reserved for actual nonfatal problems.
+/// as a [`UserLine`] here in `output` rather than in `error::map::problem`.
 fn valid_candidate_line(shard_levels: gat_core::lock::LockShardLevels, entries: usize) -> UserLine {
     let shape_line = if shard_levels.is_flat() {
         UserLine::authored("flat")
@@ -496,12 +493,12 @@ fn live_lock_row(live: LiveLockState) -> Option<SystemRow> {
             valid_candidate_line(shard_levels, entries),
         )),
         LiveLockState::Invalid { reason } => {
-            let problem = problem::live_lock_invalid_problem(reason);
+            let problem = problem::live_lock_invalid_problem(&reason);
             Some(SystemRow::new(
                 SystemStatus::Error,
                 UserLine::authored("gat.lock"),
                 "unreadable",
-                RowDetail::from(problem),
+                RowDetail::message(problem),
             ))
         }
     }
@@ -516,12 +513,12 @@ fn transaction_row(txn: TransactionState, guidance: &mut LockGuidance) -> System
             "scratch",
             RowDetail::authored("incomplete transaction scratch remains"),
         ),
-        TransactionKind::Malformed { reason } => {
+        TransactionKind::Malformed { .. } => {
             guidance.malformed = true;
             (
                 SystemStatus::Error,
                 "malformed",
-                RowDetail::from(problem::transaction_malformed_problem(reason)),
+                RowDetail::message(problem::transaction_malformed_problem()),
             )
         }
         TransactionKind::Prepared(prepared) => match prepared.status {
@@ -636,11 +633,7 @@ fn render_lock_repair(repair: LockRepair) -> SystemGroup {
                     UserLine::authored("transactions"),
                     count_annotation(count, "disposable"),
                     RowDetail::message(UserLine::compose([
-                        UserLine::counted(
-                            count,
-                            "disposable transaction directory",
-                            "disposable transaction directories",
-                        ),
+                        cleanup::transaction_directories(count),
                         UserLine::authored(" ready to clean"),
                     ])),
                 )],
@@ -712,11 +705,7 @@ fn render_lock_clean(clean: &LockClean) -> SystemGroup {
             count_annotation(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
-                UserLine::counted(
-                    clean.removed,
-                    "disposable transaction directory",
-                    "disposable transaction directories",
-                ),
+                cleanup::transaction_directories(clean.removed),
             ])),
         ));
     } else {
@@ -821,7 +810,7 @@ fn state_db_row(db: StateDbState) -> (Vec<SystemRow>, Vec<UserLine>) {
             state_db_rows(
                 SystemStatus::Error,
                 "unreadable",
-                &RowDetail::composed("unreadable (", problem::db_unreadable_problem(reason), ")"),
+                &RowDetail::composed("unreadable (", problem::db_unreadable_problem(&reason), ")"),
             ),
             vec![repair_state_guidance()],
         ),
@@ -907,11 +896,7 @@ fn render_state_clean(clean: &StateClean) -> SystemGroup {
             count_annotation(clean.removed, "removed"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("removed "),
-                UserLine::counted(
-                    clean.removed,
-                    "obsolete state sidecar file",
-                    "obsolete state sidecar files",
-                ),
+                cleanup::state_sidecars(clean.removed),
             ])),
         )]
     };
@@ -976,7 +961,7 @@ fn cache_db_row(db: CacheDbState) -> (SystemRow, Vec<UserLine>) {
             vec![compatible_cache_version_guidance()],
         ),
         CacheDbState::Unreadable(reason) => {
-            let problem = problem::db_unreadable_problem(reason);
+            let problem = problem::db_unreadable_problem(&reason);
             (
                 SystemRow::new(
                     SystemStatus::Warning,
@@ -1097,7 +1082,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
                 UserLine::authored("temporary objects"),
                 count_annotation(*count, "preserved"),
                 RowDetail::message(UserLine::compose([
-                    UserLine::counted(*count, "temporary object", "temporary objects"),
+                    cleanup::temporary_objects(*count),
                     UserLine::authored(" preserved"),
                 ])),
             ));
@@ -1113,7 +1098,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
             count_annotation(*count, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
-                UserLine::counted(*count, "temporary object", "temporary objects"),
+                cleanup::temporary_objects(*count),
             ])),
         )),
     }
@@ -1124,7 +1109,7 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
             count_annotation(*purged, "purged"),
             RowDetail::message(UserLine::compose([
                 UserLine::authored("purged "),
-                UserLine::counted(*purged, "cached object", "cached objects"),
+                cleanup::cached_objects(*purged),
             ])),
         ));
     }
@@ -1133,9 +1118,9 @@ fn render_cache_clean(clean: &CacheClean) -> SystemGroup {
 
 fn render_git(fact: GitFact) -> SystemGroup {
     match fact {
-        GitFact::Inspect(inspect) => render_git_inspect(&inspect),
+        GitFact::Inspect(inspect) => render_git_inspect(inspect),
         GitFact::Repair(repair) => render_git_repair(&repair),
-        GitFact::Clean(clean) => render_git_clean(&clean),
+        GitFact::Clean(clean) => render_git_clean(clean),
     }
 }
 
@@ -1161,8 +1146,8 @@ fn git_validation_guidance() -> UserLine {
     UserLine::authored("Check gat.lock and the git.ignore_patterns setting before retrying.")
 }
 
-fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
-    let (row, mut footer) = match inspect.gitignore {
+fn render_git_inspect(gitignore: GitIgnoreInspect) -> SystemGroup {
+    let (row, footer) = match gitignore {
         GitIgnoreInspect::Unmanaged => (unmanaged_git_row(), Vec::new()),
         GitIgnoreInspect::Current => (
             SystemRow::routine(".gitignore", "current", "current"),
@@ -1196,20 +1181,7 @@ fn render_git_inspect(inspect: &GitInspect) -> SystemGroup {
             vec![git_validation_guidance()],
         ),
     };
-    let mut rows = vec![row];
-    if inspect.legacy_excludes {
-        rows.push(SystemRow::new(
-            SystemStatus::Warning,
-            UserLine::authored("info/exclude"),
-            "legacy block",
-            RowDetail::authored("rules from an older Gat version can still hide files from Git"),
-        ));
-        footer.push(UserLine::run_hint(
-            "gat system clean git",
-            " to remove the legacy block.",
-        ));
-    }
-    SystemGroup::new("Git", rows).with_footer(footer)
+    SystemGroup::new("Git", vec![row]).with_footer(footer)
 }
 
 fn render_git_repair(repair: &GitRepair) -> SystemGroup {
@@ -1225,8 +1197,8 @@ fn render_git_repair(repair: &GitRepair) -> SystemGroup {
     SystemGroup::new("Git", vec![row])
 }
 
-fn render_git_clean(clean: &GitClean) -> SystemGroup {
-    let row = match clean.gitignore {
+fn render_git_clean(gitignore: GitIgnoreClean) -> SystemGroup {
+    let row = match gitignore {
         GitIgnoreClean::Unmanaged => unmanaged_git_row(),
         GitIgnoreClean::Absent => {
             SystemRow::routine(".gitignore", "no managed block", "no managed block present")
@@ -1247,21 +1219,13 @@ fn render_git_clean(clean: &GitClean) -> SystemGroup {
     };
     let mut group = SystemGroup::new("Git", vec![row]);
     let mut footer = Vec::new();
-    match clean.gitignore {
+    match gitignore {
         GitIgnoreClean::PreservedUnvalidated => footer.push(git_validation_guidance()),
         GitIgnoreClean::RemovedStale => group.hints.push(UserLine::run_hint(
             "gat system inspect git",
             " to check whether Gat still needs a managed block.",
         )),
         _ => {}
-    }
-    if clean.removed_legacy_excludes {
-        group.rows.push(SystemRow::new(
-            SystemStatus::Success,
-            UserLine::authored("info/exclude"),
-            "legacy block removed",
-            RowDetail::authored("removed legacy managed block"),
-        ));
     }
     group.with_footer(footer)
 }
@@ -1273,31 +1237,6 @@ mod tests {
     fn styled_report(outcome: gat_command::SystemOutcome, full: bool) -> String {
         let layout = crate::output::OutputLayout::default().with_full_output(full);
         crate::output::rendered(Stream::Stdout, layout, |output| render(output, outcome))
-    }
-
-    const fn git_inspect(gitignore: GitIgnoreInspect) -> GitInspect {
-        GitInspect {
-            gitignore,
-            legacy_excludes: false,
-        }
-    }
-
-    #[test]
-    fn a_legacy_exclude_block_needs_attention_after_any_gitignore_repair() {
-        for (gitignore, hints) in [
-            (GitIgnoreInspect::Current, 1),
-            (GitIgnoreInspect::Unmanaged, 1),
-            (GitIgnoreInspect::Stale, 2),
-        ] {
-            let group = render_git_inspect(&GitInspect {
-                gitignore,
-                legacy_excludes: true,
-            });
-            assert_eq!(group.status(), SystemStatus::Warning);
-            assert_eq!(group.footer.len(), hints);
-            let last = group.footer.last().unwrap().as_str();
-            assert!(last.contains("`gat system clean git`"), "{last}");
-        }
     }
 
     #[test]
@@ -1400,17 +1339,10 @@ mod tests {
             (GitIgnoreClean::RemovedStale, "stale block removed"),
             (GitIgnoreClean::PreservedUnvalidated, "block preserved"),
         ] {
-            let group = render_git_clean(&GitClean {
-                gitignore,
-                removed_legacy_excludes: true,
-            });
+            let group = render_git_clean(gitignore);
             assert_eq!(
                 group.rows[0].metadata(DetailMode::Compact).as_str(),
                 expected
-            );
-            assert_eq!(
-                group.rows[1].metadata(DetailMode::Compact).as_str(),
-                "legacy block removed"
             );
             assert_eq!(
                 !group.footer.is_empty(),
@@ -1440,8 +1372,8 @@ mod tests {
                 ),
             ] {
                 let mut facts = vec![
-                    DomainFact::Git(GitFact::Inspect(git_inspect(fact))),
-                    DomainFact::Git(GitFact::Inspect(git_inspect(GitIgnoreInspect::Current))),
+                    DomainFact::Git(GitFact::Inspect(fact)),
+                    DomainFact::Git(GitFact::Inspect(GitIgnoreInspect::Current)),
                 ];
                 if reverse {
                     facts.reverse();
@@ -1827,7 +1759,7 @@ mod tests {
                     transactions: vec![TransactionState {
                         id: "unrelated".into(),
                         kind: TransactionKind::Malformed {
-                            reason: gat_command::TransactionMalformedReason::UnrecognizedPhase,
+                            source: serde_json::from_str::<()>("").unwrap_err(),
                         },
                     }],
                 },
@@ -2058,9 +1990,9 @@ mod tests {
                                     })
                                     .collect(),
                             })),
-                            DomainFact::Git(GitFact::Inspect(git_inspect(
+                            DomainFact::Git(GitFact::Inspect(
                                 GitIgnoreInspect::PresentButUnvalidated,
-                            ))),
+                            )),
                         ],
                     },
                 )
