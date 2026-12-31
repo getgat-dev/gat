@@ -155,8 +155,8 @@ pub use journal::mount::{
     MountTxnRecord,
 };
 pub use lock::{
-    CandidateInvalidReason, CompletedLockReshape, LiveLockInvalidReason, LiveLockState,
-    LockDomainError, LockError, LockMaintenanceState, LockStore, LockWriteGuard,
+    CandidateInvalidReason, CompletedLockReshape, LiveLockInvalidReason, LiveLockOids,
+    LiveLockState, LockDomainError, LockError, LockMaintenanceState, LockStore, LockWriteGuard,
     MalformedRowReason, OnDiskKind, PendingLockReshape, PersistenceError, PreparedReshapeState,
     PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState, ReshapeRecoveryChoice,
     ReshapeTransactionKind, ReshapeTransactionState, ValidatedLock,

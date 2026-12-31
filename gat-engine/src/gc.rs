@@ -4,7 +4,7 @@
 //! physical Git, cache, and remote operations stay in
 //! `gat-io`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 use std::path::PathBuf;
 
@@ -19,7 +19,7 @@ use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressUnit, with_progress,
 };
-use gat_io::{CacheSweepDecision, RemoteErrorClass};
+use gat_io::{CacheSweepDecision, LiveLockOids, RemoteErrorClass};
 use rayon::prelude::*;
 
 use crate::FilesystemFailureKind;
@@ -330,15 +330,19 @@ fn mark_file(keep: &mut HashSet<Oid>, file: &ValidatedLockFile<'_>) {
 }
 
 /// Keep what the working locks of `worktrees` track. A worktree without a
-/// lock contributes nothing.
+/// lock contributes nothing. `locks` carries what earlier calls have read.
 fn mark_worktrees(
     repo: &Repository,
     worktrees: Vec<PathBuf>,
+    locks: &mut HashMap<PathBuf, LiveLockOids>,
     keep: &mut HashSet<Oid>,
 ) -> std::result::Result<(), WorktreeLockError> {
     for root in worktrees {
         let worktree = repo.at_worktree(root.clone());
-        crate::observation::visit_tracked_oids(&worktree, |oid| {
+        let lock = locks
+            .entry(root.clone())
+            .or_insert_with(|| LiveLockOids::new(worktree.layout()));
+        crate::observation::visit_tracked_oids(&worktree, lock, |oid| {
             keep.insert(oid);
         })
         .map_err(|source| WorktreeLockError {
@@ -372,13 +376,15 @@ fn mark_repository(
 ) -> Result<(HashSet<Oid>, bool)> {
     let mut keep = HashSet::new();
     let git = repo.git_reader()?;
+    let mut live = LiveLockOids::new(repo.layout());
+    let mut worktree_locks = HashMap::new();
     let mut index_files = git.index_lock_files();
     // `git add` copies the working lock to the index, so read the index last.
     let mut mark_locks = |keep: &mut HashSet<Oid>| -> Result<()> {
-        crate::observation::visit_tracked_oids(repo, |oid| {
+        crate::observation::visit_tracked_oids(repo, &mut live, |oid| {
             keep.insert(oid);
         })?;
-        mark_worktrees(repo, repo.other_worktrees()?, keep)?;
+        mark_worktrees(repo, repo.other_worktrees()?, &mut worktree_locks, keep)?;
         index_files
             .visit(|file| mark_file(keep, file))
             .map_err(WorktreeLockError::from)?;
@@ -485,11 +491,12 @@ fn mark_prepared_repository(
     selection: &HistorySelection,
 ) -> std::result::Result<(HashSet<Oid>, bool), PeerMarkError> {
     let mut keep = HashSet::new();
+    let mut worktree_locks = HashMap::new();
     let mut index_files = prepared.index_lock_files();
     let coverage = mark_around_history(
         &mut keep,
         |keep| -> std::result::Result<(), PeerMarkError> {
-            mark_worktrees(repo, prepared.worktrees()?, keep)?;
+            mark_worktrees(repo, prepared.worktrees()?, &mut worktree_locks, keep)?;
             index_files
                 .visit(|file| mark_file(keep, file))
                 .map_err(WorktreeLockError::from)?;
@@ -1042,10 +1049,11 @@ mod tests {
                 git(&stash);
             }
             let mut keep = HashSet::new();
+            let mut live = LiveLockOids::new(repo.layout());
             mark_around_history(
                 &mut keep,
                 |keep| -> Result<()> {
-                    crate::observation::visit_tracked_oids(&repo, |oid| {
+                    crate::observation::visit_tracked_oids(&repo, &mut live, |oid| {
                         keep.insert(oid);
                     })?;
                     Ok(())

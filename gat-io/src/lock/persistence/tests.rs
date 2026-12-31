@@ -536,7 +536,11 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             .unwrap()
             .write_all(b"\n")
             .unwrap();
-        assert!(visit_oids(tmp.path(), |_| panic!("OID emitted before validation")).is_err());
+        assert!(
+            LiveLockOids::at(tmp.path())
+                .visit(|_| panic!("OID emitted before validation"))
+                .is_err()
+        );
         assert!(
             visit_lock_rows_validated(
                 tmp.path(),
@@ -578,7 +582,11 @@ fn single_file_visits_validate_before_callbacks() {
             .unwrap()
             .write_all(b"invalid row\n")
             .unwrap();
-        assert!(visit_oids(tmp.path(), |_| panic!("OID before validation")).is_err());
+        assert!(
+            LiveLockOids::at(tmp.path())
+                .visit(|_| panic!("OID before validation"))
+                .is_err()
+        );
         assert!(
             visit_lock_rows_validated(
                 tmp.path(),
@@ -608,7 +616,9 @@ fn oid_visit_rejects_a_shard_that_vanishes_after_discovery() {
             std::fs::remove_file(path).unwrap();
         });
 
-        let error = visit_oids(tmp.path(), |_| panic!("incomplete keep set")).unwrap_err();
+        let error = LiveLockOids::at(tmp.path())
+            .visit(|_| panic!("incomplete keep set"))
+            .unwrap_err();
         assert!(
             matches!(error, LockError::FileState(FileStateError::Observed { path })
             if path == tmp.path().join("gat.lock"))
@@ -910,14 +920,35 @@ fn a_row_moved_between_shards_during_a_read_is_never_lost() {
 
     // Garbage collection fails instead of trying again.
     let (tmp, _hook) = interrupted();
-    let result = one_worker
-        .install(|| visit_oids(tmp.path(), |_| panic!("visited an object of a torn read")));
+    let result = one_worker.install(|| {
+        LiveLockOids::at(tmp.path()).visit(|_| panic!("visited an object of a torn read"))
+    });
     assert!(matches!(
         result,
         Err(LockError::FileState(
             crate::file_state::FileStateError::Observed { .. }
         ))
     ));
+}
+
+#[test]
+fn an_unchanged_lock_lends_its_objects_once() {
+    for levels in [0, 1] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lock = Lock::default();
+        let mut live = LiveLockOids::at(tmp.path());
+        let mut visited = || {
+            let mut count = 0;
+            live.visit(|_| count += 1).unwrap();
+            count
+        };
+        assert_eq!(visited(), 0);
+        for (path, rows) in [("a.bin", 1), ("b.bin", 2)] {
+            insert(&mut lock, path, "a".repeat(64));
+            save(&lock, tmp.path(), LockShardLevels::new(levels).unwrap()).unwrap();
+            assert_eq!((visited(), visited()), (rows, 0));
+        }
+    }
 }
 
 #[test]
@@ -2636,7 +2667,9 @@ fn separated_path_lengths_skip_the_merge() {
 
     let before = merge_head_comparisons();
     let mut ids = Vec::new();
-    visit_oids(tmp.path(), |oid| ids.push(oid)).unwrap();
+    LiveLockOids::at(tmp.path())
+        .visit(|oid| ids.push(oid))
+        .unwrap();
     ids.sort_unstable();
     assert_eq!(ids, [lock.entries[0].oid, lock.entries[1].oid]);
     assert_eq!(merge_head_comparisons(), before);

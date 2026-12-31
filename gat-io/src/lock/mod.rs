@@ -50,7 +50,7 @@ pub(crate) use persistence::{
     CheckoutPaths, EvidenceRows, FullShardEvidence, ObservedShards, PathSummary, ResidentShard,
     merged_paths, merged_rows, retain_shard,
 };
-pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
+pub use persistence::{CompletedLockReshape, LiveLockOids, LockWriteGuard, PendingLockReshape};
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
 pub(crate) use persistence::{ShardEvidence, SparsePublication, SparseShardPublish};
 pub use validated::ValidatedLock;
@@ -150,19 +150,6 @@ impl LockStore {
             keep,
             visit,
         )
-    }
-
-    /// Visit every tracked object ID after whole-lock validation. Order is
-    /// unspecified and paths sharing content yield the same ID repeatedly.
-    ///
-    /// # Errors
-    /// Fails before the first visit if the lock is invalid or changes while it
-    /// is read.
-    pub fn visit_repository_oids(
-        layout: &crate::RepositoryLayout,
-        visit: impl FnMut(gat_core::oid::Oid),
-    ) -> Result<()> {
-        persistence::visit_oids(layout.root_path(), visit)
     }
 
     /// Make the last publication survive a power loss. Publishing syncs only

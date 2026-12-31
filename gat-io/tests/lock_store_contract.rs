@@ -1,7 +1,7 @@
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::{Entry, Lock, LockShardLevels};
 use gat_core::oid::Oid;
-use gat_io::{LiveLockState, LockStore, RepositoryLayout};
+use gat_io::{LiveLockOids, LiveLockState, LockStore, RepositoryLayout};
 
 mod common;
 use common::publish;
@@ -76,7 +76,9 @@ fn oid_visit_preserves_shared_content_across_lock_shapes() {
         publish(&layout, &lock, levels).unwrap();
 
         let mut actual = Vec::new();
-        LockStore::visit_repository_oids(&layout, |oid| actual.push(oid)).unwrap();
+        LiveLockOids::new(&layout)
+            .visit(|oid| actual.push(oid))
+            .unwrap();
         actual.sort_unstable();
         assert_eq!(actual, [1, 1, 2, 3].map(|byte| Oid::from_bytes([byte; 32])));
     }
@@ -261,7 +263,11 @@ fn reads_and_refreshes_identify_the_same_invalid_utf8_file() {
             assert!(source.is::<std::str::Utf8Error>());
         };
         assert_corrupt(LockStore::read_repository(&layout).unwrap_err());
-        assert_corrupt(LockStore::visit_repository_oids(&layout, |_| unreachable!()).unwrap_err());
+        assert_corrupt(
+            LiveLockOids::new(&layout)
+                .visit(|_| unreachable!())
+                .unwrap_err(),
+        );
         let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {
             panic!("refresh accepted invalid UTF-8 or lost the file error");
         };
@@ -385,7 +391,8 @@ fn directory_conflicts_across_shards_fail_before_visiting_or_refreshing() {
             assert_conflict(LockStore::load_repository(&layout).unwrap_err());
             assert_conflict(LockStore::read_repository(&layout).unwrap_err());
             assert_conflict(
-                LockStore::visit_repository_oids(&layout, |_| panic!("OID before validation"))
+                LiveLockOids::new(&layout)
+                    .visit(|_| panic!("OID before validation"))
                     .unwrap_err(),
             );
             let Err(DesiredRefreshError::Lock(error)) = store.refresh_desired_state(&layout) else {

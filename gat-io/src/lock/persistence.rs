@@ -796,13 +796,46 @@ impl<T> Ord for MergeHead<'_, T> {
     }
 }
 
-/// No path lookup or ordered traversal is needed after certification.
-pub(super) fn visit_oids(root: &Path, visit: impl FnMut(Oid)) -> Result<()> {
-    // GC must fail if a file changes. Retrying could settle on a transient
-    // absence and so on a smaller keep set.
-    let lock = read_if_unchanged(root, || read_live_files(root))?.ok_or_else(|| changed(root))?;
-    lock.into_oids().for_each(visit);
-    Ok(())
+/// Reads the object IDs that one live lock tracks. A lock that did not change
+/// since the last visit is not read again.
+pub struct LiveLockOids {
+    root: PathBuf,
+    visited: Option<ShardStats>,
+}
+
+impl LiveLockOids {
+    #[must_use]
+    pub fn new(layout: &crate::RepositoryLayout) -> Self {
+        Self::at(layout.root_path())
+    }
+
+    pub(super) fn at(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            visited: None,
+        }
+    }
+
+    /// Visit every tracked object ID after whole-lock validation, or none if
+    /// the last visit read the same files. Order is unspecified and paths
+    /// sharing content yield the same ID repeatedly.
+    ///
+    /// # Errors
+    /// Fails before the first visit if the lock is invalid or changes while it
+    /// is read.
+    pub fn visit(&mut self, visit: impl FnMut(Oid)) -> Result<()> {
+        let stats = shard_stats(&self.root)?;
+        if self.visited.as_ref() == Some(&stats) {
+            return Ok(());
+        }
+        // GC must fail if a file changes. Retrying could settle on a transient
+        // absence and so on a smaller keep set.
+        let lock = read_generation(&self.root, &stats, || read_live_files(&self.root))?
+            .ok_or_else(|| changed(&self.root))?;
+        lock.into_oids().for_each(visit);
+        self.visited = Some(stats);
+        Ok(())
+    }
 }
 
 pub(crate) fn visit_lock_rows_validated(
@@ -937,9 +970,9 @@ fn read_live_files(root: &Path) -> Result<ValidatedLock> {
 }
 
 /// The stat of every live shard file, in shard order.
-pub(super) fn shard_stats(
-    root: &Path,
-) -> Result<Vec<(LockShardId, Option<crate::file_state::StatProof>)>> {
+pub(super) type ShardStats = Vec<(LockShardId, Option<crate::file_state::StatProof>)>;
+
+pub(super) fn shard_stats(root: &Path) -> Result<ShardStats> {
     #[cfg(any(test, feature = "test-support"))]
     super::test_support::record_shard_stat_pass();
     let files = list_shard_files(root)?;
@@ -957,9 +990,17 @@ pub(super) fn shard_stats(
 /// its own, but a writer or a checkout can replace others meanwhile, so compare
 /// the complete set of files around the read. `None` if it changed.
 fn read_if_unchanged<T>(root: &Path, read: impl FnOnce() -> Result<T>) -> Result<Option<T>> {
-    let before = shard_stats(root)?;
+    read_generation(root, &shard_stats(root)?, read)
+}
+
+/// As [`read_if_unchanged`], for files whose stats the caller just took.
+fn read_generation<T>(
+    root: &Path,
+    before: &ShardStats,
+    read: impl FnOnce() -> Result<T>,
+) -> Result<Option<T>> {
     let result = read();
-    if shard_stats(root)? == before {
+    if shard_stats(root)? == *before {
         result.map(Some)
     } else {
         Ok(None)

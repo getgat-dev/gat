@@ -22,7 +22,7 @@ use gat_core::lock::{Entry, LockEntry};
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
 use gat_core::selection::Selection;
-use gat_io::{LockStore, ObservedDesired, ValidatedLock};
+use gat_io::{LiveLockOids, LockStore, ObservedDesired, ValidatedLock};
 
 const ATTEMPTS: usize = 3;
 
@@ -72,16 +72,19 @@ fn read_between_mounts<T>(
     Ok((before == repo.config_files()).then_some(value))
 }
 
-/// Visit every object that `gat.lock` tracks, at least once. Never misses the
-/// rows that a concurrent mount update is about to put back.
+/// Visit every object that `gat.lock` tracks and that `lock` has not lent yet,
+/// at least once. Never misses the rows that a concurrent mount update is about
+/// to put back.
 ///
 /// # Errors
 /// Fails with a pending mount change, or if the configuration keeps changing.
-pub(crate) fn visit_tracked_oids(repo: &Repository, mut visit: impl FnMut(Oid)) -> Result<()> {
+pub(crate) fn visit_tracked_oids(
+    repo: &Repository,
+    lock: &mut LiveLockOids,
+    mut visit: impl FnMut(Oid),
+) -> Result<()> {
     until_settled(repo, || {
-        read_between_mounts(repo, || {
-            LockStore::visit_repository_oids(repo.layout(), &mut visit).map_err(lock_error)
-        })
+        read_between_mounts(repo, || lock.visit(&mut visit).map_err(lock_error))
     })
     .map(drop)
 }
@@ -309,7 +312,7 @@ mod tests {
         assert_eq!((reads.get(), seen), (2, 2));
 
         let mut kept = std::collections::HashSet::new();
-        visit_tracked_oids(&repo, |oid| {
+        visit_tracked_oids(&repo, &mut LiveLockOids::new(repo.layout()), |oid| {
             if kept.is_empty() {
                 finish_update(&['a', 'b', 'c']);
             }
