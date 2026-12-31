@@ -145,11 +145,13 @@ fn redact(raw: &str, references: &[String], azblob: bool) -> String {
 
 /// Renders a parsed URL without its userinfo, unsafe query values or fragment.
 ///
-/// Returns `None` for an `@` in the path. An extra slash before the authority
-/// or an unescaped `/` in a secret moves credentials there, and they cannot be
-/// told apart from a harmless path. `file` URLs carry no credentials.
+/// Returns `None` for an `@` in the host or path, literal or percent-encoded.
+/// An encoded separator, an extra slash before the authority or an unescaped
+/// `/` in a secret moves credentials there, and they cannot be told apart from
+/// a harmless name. `file` URLs carry no credentials.
 fn redacted_parsed(mut parsed: url::Url, references: &[String], azblob: bool) -> Option<String> {
-    if parsed.scheme() != "file" && parsed.path().contains('@') {
+    let location = &parsed[url::Position::BeforeHost..url::Position::AfterPath];
+    if parsed.scheme() != "file" && (location.contains('@') || location.contains("%40")) {
         return None;
     }
     let _ = parsed.set_username("");
@@ -364,6 +366,14 @@ mod tests {
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
             (
+                "azblob://bucket/path?endpoint=https://user/SENTINEL%2540host",
+                "azblob://bucket/path?endpoint=REDACTED",
+            ),
+            (
+                "s3://${KEY}%3ASENTINEL%40bucket",
+                UNPARSEABLE_URL_PLACEHOLDER,
+            ),
+            (
                 "s3://bucket/p?access_key_id=SENTINEL-A&region=eu-west-1&secret_access_key=SENTINEL-B",
                 "s3://bucket/p?access_key_id=REDACTED&region=eu-west-1&secret_access_key=REDACTED",
             ),
@@ -574,10 +584,28 @@ mod tests {
                 must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
             },
             Case {
+                name: "percent-encoded userinfo is read as the host",
+                input: "s3://KEY%3ASENTINEL%40bucket/p",
+                must_not_contain: &["KEY", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an encoded at sign after a slash in a secret",
+                input: "s3://KEY/SENTINEL%40bucket",
+                must_not_contain: &["KEY", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an encoded at sign in a special-scheme path",
+                input: "https://user/SENTINEL%40host/repo",
+                must_not_contain: &["user", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
                 name: "an at sign in a local path is harmless",
-                input: "file:///srv/models@v2",
+                input: "file:///srv/models@v2/a%40b",
                 must_not_contain: &[],
-                must_contain: &["file:///srv/models@v2"],
+                must_contain: &["file:///srv/models@v2/a%40b"],
             },
             Case {
                 name: "a bare query token is not a key",
