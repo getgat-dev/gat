@@ -1083,8 +1083,19 @@ mod tests {
         evict(&repo, &wanted);
 
         let lock = gat_io::LockStore::read_repository(repo.layout()).unwrap();
-        let store = StateStore::open(repo.layout()).unwrap();
-        let recover = || {
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        store.refresh_desired_state(repo.layout()).unwrap();
+        let selection = Selection::root();
+        let checkout = Checkout::new(&store, &selection, None);
+        let sources = [
+            DesiredSource::Store(&checkout),
+            DesiredSource::Lock {
+                lock: &lock,
+                selection: &selection,
+                checkout: Some(&checkout),
+            },
+        ];
+        let recover = |source: DesiredSource<'_>| {
             let row = BufferedRow::Pending {
                 kind: PendingCache {
                     entry: wanted.clone(),
@@ -1094,35 +1105,32 @@ mod tests {
                 slot: 0,
             };
             let mut statuses = [ObjectVerification::Missing];
-            let resolved = PreviewRecovery {
-                sources: gat_io::RecoverySources::from_lock(
-                    repo.recovery_source(),
-                    &lock,
-                    &Selection::default(),
-                    Some(&store),
-                ),
-                trusted: Some(&store),
-            }
-            .resolve(
-                &repo.resolved_cache_root().unwrap().preview_client(),
-                &[row],
-                &[wanted.oid],
-                &mut statuses,
-                &mut CollectPlanSink::default(),
-            );
+            let resolved = source
+                .preview_recovery(&repo, ReconciliationPolicy::TrustState)
+                .resolve(
+                    &repo.resolved_cache_root().unwrap().preview_client(),
+                    &[row],
+                    &[wanted.oid],
+                    &mut statuses,
+                    &mut CollectPlanSink::default(),
+                );
             resolved.map(|()| statuses[0])
         };
-        assert_eq!(recover().unwrap(), ObjectVerification::Valid);
+        for source in sources {
+            assert_eq!(recover(source).unwrap(), ObjectVerification::Valid);
+        }
 
         gat_io::state_test_support::replace_raw_materialized_oid(
             &tmp.path().join(".gat/state/state.sqlite3"),
             "z",
             &[0u8; 31],
         );
-        assert_eq!(
-            recover().unwrap_err().kind(),
-            &crate::SyncErrorKind::State(crate::StateFailureKind::Corrupt)
-        );
+        for source in sources {
+            assert_eq!(
+                recover(source).unwrap_err().kind(),
+                &crate::SyncErrorKind::State(crate::StateFailureKind::Corrupt)
+            );
+        }
     }
 
     #[test]

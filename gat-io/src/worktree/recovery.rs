@@ -184,8 +184,6 @@ pub struct RecoverySources<'a> {
     retired_proofs: bool,
     replacements: ReplacementCheckpoint,
     eligible: Box<dyn FnMut(&GatPath) -> bool + 'a>,
-    // A trusted preview only visits rows whose recorded and desired IDs differ.
-    dirty_only: bool,
     // Only keep observations when a later validation will consume them.
     // Preview observations never leave this selection.
     observations: Option<WorktreeProofs>,
@@ -497,7 +495,17 @@ impl RecoveryBatch {
                 return Ok(false);
             }
             if search.candidates.is_empty() {
-                sources.fill_page(search, limit, &mut accept);
+                // Other callers can fall back to a transfer or a later retry.
+                // A preview makes its final decision from this lookup.
+                if let Err(error) = sources.fill_page(search, limit, &mut accept)
+                    && self.reader.scope == RecoveryScope::Preview
+                {
+                    return Err(RecoveryFailure {
+                        slot: search.slot,
+                        oid: search.oid,
+                        source: crate::CacheError::WorktreeState(Box::new(error)),
+                    });
+                }
                 // Remember only lookaheads that found another candidate.
                 // A successful search supersedes the miss before the next
                 // checkout window. Unique misses cost no extra storage.
@@ -628,7 +636,8 @@ impl RecoveryBatch {
                     self.pending.push(search);
                     return;
                 }
-                sources.fill_page(&mut search, limit, &mut |_, _| true);
+                // A transfer can proceed without an optional alternate.
+                let _ = sources.fill_page(&mut search, limit, &mut |_, _| true);
                 if !search.candidates.is_empty() {
                     self.pending.push(search);
                     return;
@@ -693,7 +702,6 @@ impl<'a> RecoverySources<'a> {
             source,
             index,
             eligible: Box::new(eligible),
-            dirty_only: false,
             observations: None,
             disproved: DisprovedStats::default(),
             retired_proofs: false,
@@ -725,10 +733,8 @@ impl<'a> RecoverySources<'a> {
         selection: &'a Selection,
         dirty_only: bool,
     ) -> Self {
-        Self {
-            dirty_only,
-            ..Self::from_store(source, store, selection, |_| true)
-        }
+        let query = crate::state::CopyQuery::new(store, selection).dirty_only(dirty_only);
+        Self::new(source, Index::Store(query), |_| true)
     }
 
     #[must_use]
@@ -971,15 +977,12 @@ impl<'a> RecoverySources<'a> {
         search: &mut Search,
         limit: usize,
         accept: &mut impl FnMut(&Oid, &GatPath) -> bool,
-    ) {
+    ) -> Result<(), StateStoreError> {
         let oid = search.oid;
         let after = search.after.as_ref();
         let page = &mut search.candidates;
-        let mut visit = |path: GatPath, prior: Option<FileIdentity>| {
-            if (!self.dirty_only || prior.is_none_or(|file| file.oid != oid))
-                && (self.eligible)(&path)
-                && accept(&oid, &path)
-            {
+        let mut visit = |path: GatPath, prior| {
+            if (self.eligible)(&path) && accept(&oid, &path) {
                 page.push(Candidate {
                     path,
                     prior,
@@ -1002,13 +1005,11 @@ impl<'a> RecoverySources<'a> {
         };
         match &mut self.index {
             Index::Store(query) => {
-                // The main cursor owns selection errors. An unavailable
-                // optional lookup cannot authorize publication or adoption.
-                if query
-                    .visit(oid, search.preferred.as_ref(), after, visit)
-                    .is_err()
-                {
+                if let Err(error) = query.visit(oid, search.preferred.as_ref(), after, visit) {
+                    // A partial page cannot authorize publication or adoption.
                     page.clear();
+                    search.continuation = Continuation::Done;
+                    return Err(error);
                 }
             }
             Index::Repair { groups, .. } => visit_copies(groups[search.slot]),
@@ -1024,6 +1025,7 @@ impl<'a> RecoverySources<'a> {
         } else {
             Continuation::Done
         };
+        Ok(())
     }
 }
 
@@ -1222,6 +1224,61 @@ mod tests {
     use crate::lock::test_support::validated_lock;
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
     use gat_core::lock::{Entry, Lock};
+
+    #[test]
+    fn trusted_preview_skips_an_unreadable_clean_proof_before_a_dirty_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let entries = ["a", "b", "z"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
+        let mut store = StateStore::open(&repo).unwrap();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        store.upsert_many(&entries[1..2]).unwrap();
+        rusqlite::Connection::open(repo.materialized_db_path())
+            .unwrap()
+            .execute(
+                "UPDATE state SET materialized_proof = 'invalid' WHERE path = 'b'",
+                [],
+            )
+            .unwrap();
+        std::fs::write(tmp.path().join("z"), b"payload").unwrap();
+
+        let selection = Selection::root();
+        let root = repo.resolve_cache_root(None);
+        let cache = root.preview_client();
+        let mut sources = RecoverySources::preview_from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            true,
+        );
+        let results =
+            cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, path| {
+                path != &entries[0].path
+            });
+        assert!(matches!(results.as_slice(), [Ok(true)]));
+        assert!(!root.presence().contains(&oid));
+
+        // A checkout's optional recovery lookup still discards a partial page.
+        let mut sources = RecoverySources::from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            |_| true,
+        );
+        let results = root.open_client().recover_files(
+            &mut sources,
+            &[oid],
+            RecoveryMode::Publish,
+            |_, _| true,
+        );
+        assert!(matches!(results.as_slice(), [Ok(false)]));
+    }
 
     #[test]
     fn an_empty_preview_leaves_copy_lookup_lazy_until_a_later_window() {

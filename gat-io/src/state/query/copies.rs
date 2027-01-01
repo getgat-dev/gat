@@ -34,13 +34,15 @@ pub(crate) struct PreferredCopy {
 
 const CANDIDATES: &str = "SELECT path, desired_oid, materialized_oid, materialized_proof
     FROM state WHERE substr(desired_oid,1,6) = substr(?1,1,6)
-    AND path >= ?2 AND path <> ?3 AND desired_oid = ?1 ORDER BY path";
+    AND path >= ?2 AND path <> ?3 AND desired_oid = ?1
+    AND (?4 = 0 OR dirty = 1) ORDER BY path";
 
 pub(crate) struct CopyQuery<'a> {
     store: &'a StateStore,
     selection: &'a Selection,
     ranges: Vec<LexicalRange>,
     unique: OnceCell<bool>,
+    dirty_only: bool,
 }
 
 impl<'a> CopyQuery<'a> {
@@ -49,9 +51,17 @@ impl<'a> CopyQuery<'a> {
             store,
             selection,
             unique: OnceCell::new(),
+            dirty_only: false,
             ranges: ExcludedRanges::new(selection)
                 .included(DesiredQuery::for_selection(selection).span.into_ranges()),
         }
+    }
+
+    /// Match the trusted checkout cursor before decoding any stat proofs.
+    #[must_use]
+    pub(crate) const fn dirty_only(mut self, enabled: bool) -> Self {
+        self.dirty_only = enabled;
+        self
     }
 
     pub(crate) fn has_dirty(&self) -> Result<bool> {
@@ -191,6 +201,7 @@ impl<'a> CopyQuery<'a> {
                 oid.as_bytes(),
                 lower.as_str().max(&range.lower),
                 preferred.map_or("", GatPath::as_str),
+                self.dirty_only,
             ))?;
             loop {
                 let Some(row) = rows.next()? else {
@@ -358,7 +369,7 @@ mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap();
             let count = explain.parameter_count();
-            let params: &[&dyn rusqlite::ToSql] = &[&[0u8; 32], &"", &""];
+            let params: &[&dyn rusqlite::ToSql] = &[&[0u8; 32], &"", &"", &true];
             let plan = explain
                 .query_map(&params[..count], |row| row.get::<_, String>(3))
                 .unwrap()

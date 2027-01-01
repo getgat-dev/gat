@@ -183,6 +183,7 @@ pub struct FlushFailureComposite {
 
 fn classify_cache_operation(source: &CacheError) -> SyncErrorKind {
     match source {
+        CacheError::WorktreeState(source) => SyncErrorKind::State(classify_state(source)),
         CacheError::FileState(source) => classify_file_state(source, None),
         CacheError::PathUnreadable { source, .. } => SyncErrorKind::WorktreeMutation {
             kind: classify_io(source),

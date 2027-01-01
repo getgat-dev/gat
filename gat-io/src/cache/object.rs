@@ -113,7 +113,7 @@ pub enum CacheError {
     /// it was hashed.
     #[error(transparent)]
     FileState(#[from] crate::file_state::FileStateError),
-    #[error("could not retire a disproved worktree stat before cache recovery")]
+    #[error("could not access worktree state during cache recovery")]
     WorktreeState(#[source] Box<crate::StateStoreError>),
     /// A `gat.lock`-adjacent atomic filesystem write (via
     /// `crate::atomic`) failed while this module updated on-disk state.
