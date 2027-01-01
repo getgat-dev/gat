@@ -67,7 +67,7 @@ impl LockStore {
     /// Whether the live lock is a directory of shard files. This picks a way to
     /// read it and proves nothing about its contents.
     #[must_use]
-    pub fn is_directory(layout: &crate::RepositoryLayout) -> bool {
+    pub(crate) fn is_directory(layout: &crate::RepositoryLayout) -> bool {
         std::fs::symlink_metadata(layout.root_path().join("gat.lock"))
             .is_ok_and(|metadata| metadata.is_dir())
     }

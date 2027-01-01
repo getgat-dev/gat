@@ -1,8 +1,8 @@
 //! An ordered listing is published only after the whole read succeeds. Keep
-//! only the requested prefix and borrow the lock itself when it already holds
-//! the whole answer.
+//! only the requested prefix and borrow plain ranges directly from a lock
+//! when it is already in memory.
 
-use super::{DesiredQuery, ObservedDesired, StateStoreError, ValidatedLock};
+use super::{DesiredQuery, DesiredRefresh, ObservedDesired, StateStoreError, ValidatedLock};
 use crate::{LockStore, RepositoryLayout};
 use gat_core::lock::{EntryBuffer, EntryRef};
 use gat_core::selection::Selection;
@@ -17,8 +17,11 @@ pub struct TrackedEntries {
 
 #[derive(Debug)]
 enum Rows {
-    All(ValidatedLock),
-    Selected(Vec<EntryBuffer>),
+    Lock {
+        lock: ValidatedLock,
+        selection: Option<Selection>,
+    },
+    Buffered(Vec<EntryBuffer>),
 }
 
 impl Default for TrackedEntries {
@@ -37,15 +40,17 @@ impl TrackedEntries {
     /// The retained matches, borrowed in repository order.
     pub fn entries(&self) -> impl Iterator<Item = EntryRef<'_>> {
         match &self.rows {
-            Rows::All(lock) => Either::Left(lock.ordered_entries(None)),
-            Rows::Selected(batches) => Either::Right(batches.iter().flat_map(EntryBuffer::entries)),
+            Rows::Lock { lock, selection } => {
+                Either::Left(lock.ordered_entries(selection.as_ref()))
+            }
+            Rows::Buffered(batches) => Either::Right(batches.iter().flat_map(EntryBuffer::entries)),
         }
     }
 
     /// Read a listing from the live lock's mirror. `None` asks the caller to
     /// read the lock itself, either because the mirror cannot vouch for the
-    /// rows or because reading a whole flat file is cheaper than scanning it
-    /// through SQLite.
+    /// rows or because reading the complete lock is cheaper than scanning
+    /// it through SQLite.
     ///
     /// # Errors
     /// Propagates mirror read errors and interruptions from `advance`.
@@ -64,9 +69,11 @@ impl TrackedEntries {
         let scope = selection.scope_path();
         if limit.is_none()
             && !selection.has_globs()
-            && catalog.shard_levels().is_flat()
-            && let Some(scope) = scope
-            && store.all_desired_below(scope)?
+            && catalog.prefers_full_read()
+            && match scope {
+                None => true,
+                Some(path) => store.all_desired_below(path)?,
+            }
         {
             // This is only a cost decision. The direct read must still
             // apply the selection to its own independently validated rows.
@@ -117,12 +124,14 @@ impl TrackedEntries {
         mut advance: impl FnMut(usize) -> Result<(), E>,
     ) -> Result<Self, E> {
         let count = lock.selected_len(selection);
-        if limit.is_none() && count == Some(lock.len()) {
-            let total = lock.len();
+        if limit.is_none()
+            && let Some(total) = count
+        {
             advance(total)?;
+            let selection = (total != lock.len()).then(|| selection.clone());
             return Ok(Self {
                 total,
-                rows: Rows::All(lock),
+                rows: Rows::Lock { lock, selection },
             });
         }
 
@@ -140,6 +149,23 @@ impl TrackedEntries {
             advance(total)?;
         }
         Ok(prefix.finish())
+    }
+}
+
+impl DesiredRefresh {
+    /// A complete scan can borrow the decoded paths instead of copying each
+    /// one out of SQLite. Reading shards also costs file opens and a merge.
+    /// Do that only for a single level (at most 256 files) with enough data
+    /// per file to benefit from parallel decoding.
+    fn prefers_full_read(&self) -> bool {
+        const MIN_SHARD_BYTES: u64 = 16 * 1024;
+        self.shard_levels().is_flat()
+            || (self.shard_levels().get() == 1
+                && self
+                    .catalog
+                    .values()
+                    .all(|shard| shard.proof.is_some_and(|stat| stat.size >= MIN_SHARD_BYTES))
+                && rayon::current_num_threads() > 1)
     }
 }
 
@@ -169,7 +195,7 @@ impl Prefix {
     fn finish(self) -> TrackedEntries {
         TrackedEntries {
             total: self.total,
-            rows: Rows::Selected(self.batches),
+            rows: Rows::Buffered(self.batches),
         }
     }
 }

@@ -65,7 +65,7 @@ impl Repository {
 mod tests {
     use super::*;
     use gat_core::lexical_path::{GatPath, GatSubpath};
-    use gat_core::lock::{Entry, Lock, test_probes};
+    use gat_core::lock::{Entry, Lock, LockShardId, LockShardLevels, test_probes};
     use gat_core::oid::Oid;
     use gat_io::ObservedDesired;
 
@@ -155,6 +155,77 @@ mod tests {
         check();
         crate::test_support::reset_state_database(&repo);
         check();
+    }
+
+    #[test]
+    fn a_full_sharded_listing_uses_the_same_order_on_one_or_many_threads() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let levels = LockShardLevels::new(1).unwrap();
+        // Fill just two shards so both are substantial without a huge fixture.
+        let ids = ["dir/first", "dir/last"]
+            .map(|name| LockShardId::for_path(&GatPath::parse_canonical(name).unwrap(), levels));
+        assert_ne!(ids[0], ids[1]);
+        let lock = Lock {
+            entries: (0..)
+                .map(|n| GatPath::parse_canonical(&format!("dir/{n:08}")).unwrap())
+                .filter(|path| ids.contains(&LockShardId::for_path(path, levels)))
+                .take(640)
+                .map(|path| Entry {
+                    path,
+                    oid: Oid::from_bytes([7; 32]),
+                })
+                .collect(),
+        };
+        gat_io::StateStore::publish_repository_for_test(repo.layout(), &lock, levels).unwrap();
+        for threads in [1, 2] {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .build()
+                .unwrap()
+                .install(|| {
+                    let reads = || gat_io::state_test_support::snapshot().candidate_rows;
+                    let before = reads();
+                    let found = repo
+                        .current_entries(&directory(), None, None, &ProgressHandle::default())
+                        .unwrap();
+                    assert_eq!(found.total(), lock.entries.len());
+                    assert!(
+                        found
+                            .entries()
+                            .eq(lock.entries.iter().map(Entry::as_borrowed))
+                    );
+                    assert_eq!(
+                        reads() - before,
+                        if threads == 1 { found.total() } else { 0 }
+                    );
+                });
+        }
+    }
+
+    #[test]
+    fn a_direct_listing_lends_only_the_requested_range_on_each_iteration() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let mut lock = listing(64);
+        lock.entries.push(Entry {
+            path: GatPath::parse_canonical("dir.txt").unwrap(),
+            oid: Oid::from_bytes([8; 32]),
+        });
+        let levels = LockShardLevels::new(1).unwrap();
+        gat_io::StateStore::publish_repository_for_test(repo.layout(), &lock, levels).unwrap();
+        crate::test_support::reset_state_database(&repo);
+        let found = repo
+            .current_entries(&directory(), None, None, &ProgressHandle::default())
+            .unwrap();
+        assert_eq!(found.total(), 64);
+        for _ in 0..2 {
+            assert!(
+                found
+                    .entries()
+                    .eq(lock.entries[..64].iter().map(Entry::as_borrowed))
+            );
+        }
     }
 
     #[test]
