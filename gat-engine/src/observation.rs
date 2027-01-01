@@ -228,6 +228,9 @@ impl<'repo> ObservedOperation<'repo> {
                 let (identity, rows) = ObservedRows::read(repo, selection)?;
                 (identity, PresenceEntries::Current(rows))
             };
+            // A history walk with no matches might not yield a single row
+            // at which the presence check could notice cancellation.
+            repo.check_cancelled()?;
             Ok((resolved, identity, rows))
         })?;
         let config = OperationConfig::compile(repo, config).map_err(RepoSnapshotError::from)?;
@@ -333,6 +336,31 @@ mod tests {
 
         repo.publish_lock_fixture(&Lock::default()).unwrap();
         assert!(rows.entries().eq([lock.entries[1].as_borrowed()]));
+    }
+
+    #[test]
+    fn cancellation_during_selection_stops_before_history_or_remote_work() {
+        let history = HistorySelection::conservative_default();
+        for source in [None, Some(&history)] {
+            let directory = crate::test_harness::test_repo();
+            let repo = crate::test_harness::repository(directory.path());
+            repo.publish_lock_fixture(&Lock {
+                entries: vec![entry("file.bin", 1)],
+            })
+            .unwrap();
+            let result = ObservedOperation::observe(&repo, source, |_| {
+                repo.cancellation.cancel();
+                let path = GatSubpath::normalize("absent").unwrap();
+                Ok::<_, RepoSnapshotError>((
+                    Selection::from_scope_patterns(path, vec![], vec![]),
+                    (),
+                ))
+            });
+            assert!(matches!(
+                result,
+                Err(error) if error.kind() == &RepoSnapshotErrorKind::Cancelled
+            ));
+        }
     }
 
     #[test]

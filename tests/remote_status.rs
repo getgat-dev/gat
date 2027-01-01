@@ -167,6 +167,10 @@ fn remote_status_reports_a_corrupt_lock_before_selection_errors_or_remote_work()
     for request in [
         request(&known, None, None),
         request(&known, None, Some(&history)),
+        gat_command::TransferRequest {
+            history: Some(history),
+            ..unknown.clone()
+        },
         unknown,
     ] {
         assert!(matches!(
