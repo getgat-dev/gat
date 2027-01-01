@@ -14,11 +14,9 @@
 //!
 //! Two rules keep that split honest:
 //!
-//! - **Narrow first, filter second.** [`Selection::scope_path`] is only a
-//!   storage-narrowing hint; storage may return a superset of what the
-//!   selection ultimately matches, never a subset. Every row a cursor
-//!   yields has already passed the residual `Selection::matches` check, so
-//!   a caller cannot forget to apply it.
+//! - **Narrow first, filter second.** A plain scope maps exactly to a
+//!   point and descendant range. Glob bounds can include extra candidates,
+//!   so the cursor applies `Selection::matches` before yielding those rows.
 //! - **One implementation, two consumption modes.**
 //!   [`StateStore::with_desired_rows`] is the cursor-oriented core;
 //!   [`StateStore::desired_rows`] and
@@ -213,11 +211,10 @@ impl<'a> DesiredQuery<'a> {
     /// require residual matching against candidates from the query.
     #[must_use]
     pub fn for_selection(selection: &'a Selection) -> Self {
-        let query = query_for_selection(selection);
         if selection.has_globs() {
-            query.with_residual(selection)
+            query_for_selection(selection).with_residual(selection)
         } else {
-            query
+            Self::in_scope(selection.scope_path())
         }
     }
 

@@ -90,9 +90,16 @@ impl TrackedEntries {
                 Some(path) => store.desired_count(path)?,
                 None => store.desired_total()?,
             };
-            prefix.total = usize::try_from(count).map_err(|_| StateStoreError::InvalidRow {
+            let total = usize::try_from(count).map_err(|_| StateStoreError::InvalidRow {
                 detail: "desired row count exceeds address space".into(),
             })?;
+            if total < prefix.total {
+                return Err(StateStoreError::InvalidRow {
+                    detail: "desired row count is smaller than the listing prefix".into(),
+                }
+                .into());
+            }
+            prefix.total = total;
             advance(prefix.total)
         })?;
         Ok(store.is_unchanged().then(|| prefix.finish()))
