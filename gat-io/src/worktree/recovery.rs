@@ -184,6 +184,8 @@ pub struct RecoverySources<'a> {
     retired_proofs: bool,
     replacements: ReplacementCheckpoint,
     eligible: Box<dyn FnMut(&GatPath) -> bool + 'a>,
+    // A trusted preview only visits rows whose recorded and desired IDs differ.
+    dirty_only: bool,
     // Only keep observations when a later validation will consume them.
     // Preview observations never leave this selection.
     observations: Option<WorktreeProofs>,
@@ -691,6 +693,7 @@ impl<'a> RecoverySources<'a> {
             source,
             index,
             eligible: Box::new(eligible),
+            dirty_only: false,
             observations: None,
             disproved: DisprovedStats::default(),
             retired_proofs: false,
@@ -711,6 +714,21 @@ impl<'a> RecoverySources<'a> {
             Index::Store(crate::state::CopyQuery::new(store, selection)),
             eligible,
         )
+    }
+
+    /// Preview the same working files as the checkout cursor. The mirror
+    /// already supplies each copy's prior ID in the reverse lookup.
+    #[must_use]
+    pub fn preview_from_store(
+        source: WorktreeSource,
+        store: &'a StateStore,
+        selection: &'a Selection,
+        dirty_only: bool,
+    ) -> Self {
+        Self {
+            dirty_only,
+            ..Self::from_store(source, store, selection, |_| true)
+        }
     }
 
     #[must_use]
@@ -957,8 +975,11 @@ impl<'a> RecoverySources<'a> {
         let oid = search.oid;
         let after = search.after.as_ref();
         let page = &mut search.candidates;
-        let mut visit = |path: GatPath, prior| {
-            if (self.eligible)(&path) && accept(&oid, &path) {
+        let mut visit = |path: GatPath, prior: Option<FileIdentity>| {
+            if (!self.dirty_only || prior.is_none_or(|file| file.oid != oid))
+                && (self.eligible)(&path)
+                && accept(&oid, &path)
+            {
                 page.push(Candidate {
                     path,
                     prior,

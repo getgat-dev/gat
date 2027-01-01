@@ -22,6 +22,55 @@ fn existing_file(path: &std::path::Path, bytes: &[u8]) -> std::time::SystemTime 
 }
 
 #[test]
+fn trusted_preview_reuses_copy_identities_from_the_mirror() {
+    use crate::workspace::sync::test_fixtures::{checkout_lock, ingest, one_row_windows};
+    use gat_core::lock::{Entry, Lock};
+    use gat_io::state_test_support::snapshot;
+
+    let tmp = git_repo();
+    let repo = repository(tmp.path());
+    let oid = ingest(&repo, &b"shared"[..]).oid;
+    let lock = Lock {
+        entries: (0..4096)
+            .map(|i| Entry {
+                path: GatPath::parse_canonical(&format!("copy-{i:04}")).unwrap(),
+                oid,
+            })
+            .collect(),
+    };
+    checkout_lock(&repo, &lock);
+    let mut store = gat_io::StateStore::open(repo.layout()).unwrap();
+    store.refresh_desired_state(repo.layout()).unwrap();
+    store.upsert_many(&lock.entries[1..]).unwrap();
+    let object = evict(&repo, &lock.entries[0]);
+    let last = &lock.entries.last().unwrap().path;
+    std::fs::write(tmp.path().join(last.as_str()), b"shared").unwrap();
+
+    let check = || {
+        let before = snapshot();
+        let result =
+            preview_with_limits(&repo, &super::trust_state_opts(), one_row_windows()).unwrap();
+        assert!(
+            snapshot().statements - before.statements <= 4,
+            "no lookup per copy"
+        );
+        assert!(!object.exists());
+        result
+    };
+    // The only available bytes belong to a clean row, even without a stat proof.
+    let missing = check();
+    assert_eq!(missing.missing, [(lock.entries[0].path.clone(), oid)]);
+    assert_eq!(missing.recovered, 0);
+
+    // Once that last row is dirty, the first window can use its bytes.
+    store.remove_exact(std::slice::from_ref(last)).unwrap();
+    let recovered = check();
+    assert!(recovered.missing.is_empty());
+    assert_eq!(recovered.recovered, 1);
+    assert_eq!(recovered.materialized, 1);
+}
+
+#[test]
 fn trusted_clean_sync_leaves_scoped_recovery_evidence_untouched() {
     use crate::workspace::sync::test_fixtures::{ingest, scoped_to};
 

@@ -122,8 +122,8 @@ impl BufferedRow {
 /// reconcile actual misses after the streaming pass.
 struct PreviewRecovery<'a> {
     sources: gat_io::RecoverySources<'a>,
-    /// Under trusted state, the ledger whose clean rows the search must
-    /// leave unread, as execution does.
+    /// Only a live-lock search needs to look up clean rows separately.
+    /// A current mirror supplies their identities directly.
     trusted: Option<&'a StateStore>,
 }
 
@@ -716,19 +716,28 @@ impl<'a> DesiredSource<'a> {
     }
 
     fn preview_recovery(self, repo: &Repo, policy: ReconciliationPolicy) -> PreviewRecovery<'a> {
-        let store = self.checkout().map(|view| view.store);
         let source = repo.recovery_source();
-        let sources = match self {
-            Self::Store(view) => {
-                gat_io::RecoverySources::from_store(source, view.store, view.selection, |_| true)
-            }
+        match self {
+            Self::Store(view) => PreviewRecovery {
+                sources: gat_io::RecoverySources::preview_from_store(
+                    source,
+                    view.store,
+                    view.selection,
+                    policy.trusts_state(),
+                ),
+                trusted: None,
+            },
             Self::Lock {
-                lock, selection, ..
-            } => gat_io::RecoverySources::from_lock(source, lock, selection, store),
-        };
-        PreviewRecovery {
-            sources,
-            trusted: store.filter(|_| policy.trusts_state()),
+                lock,
+                selection,
+                checkout,
+            } => {
+                let store = checkout.map(|view| view.store);
+                PreviewRecovery {
+                    sources: gat_io::RecoverySources::from_lock(source, lock, selection, store),
+                    trusted: store.filter(|_| policy.trusts_state()),
+                }
+            }
         }
     }
 }
