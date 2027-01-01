@@ -180,7 +180,7 @@ mod tests {
         let ids = ["dir/first", "dir/last"]
             .map(|name| LockShardId::for_path(&GatPath::parse_canonical(name).unwrap(), levels));
         assert_ne!(ids[0], ids[1]);
-        let lock = Lock {
+        let mut lock = Lock {
             entries: (0..)
                 .map(|n| GatPath::parse_canonical(&format!("dir/{n:08}")).unwrap())
                 .filter(|path| ids.contains(&LockShardId::for_path(path, levels)))
@@ -192,7 +192,7 @@ mod tests {
                 .collect(),
         };
         gat_io::StateStore::publish_repository_for_test(repo.layout(), &lock, levels).unwrap();
-        for threads in [1, 2] {
+        let check = |lock: &Lock, threads, passes| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -200,6 +200,8 @@ mod tests {
                 .install(|| {
                     let reads = || gat_io::state_test_support::snapshot().candidate_rows;
                     let before = reads();
+                    let scans = gat_io::lock_test_support::shard_stat_passes;
+                    let prior_scans = scans();
                     let found = repo
                         .current_entries(&directory(), None, None, &ProgressHandle::default())
                         .unwrap();
@@ -213,8 +215,37 @@ mod tests {
                         reads() - before,
                         if threads == 1 { found.total() } else { 0 }
                     );
+                    assert_eq!(scans() - prior_scans, passes);
                 });
-        }
+        };
+        check(&lock, 1, 1);
+        check(&lock, 2, 1);
+
+        // Matching metadata alone cannot certify checkout bytes. Change
+        // one shard without changing its size or timestamp. The direct read
+        // must independently validate both files before publishing any row.
+        let first = &mut lock.entries[0];
+        let path = tmp
+            .path()
+            .join(LockShardId::for_path(&first.path, levels).to_string());
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let contents = std::fs::read_to_string(&path).unwrap();
+        let old = first.oid;
+        first.oid = Oid::from_bytes([8; 32]);
+        std::fs::write(
+            &path,
+            contents.replacen(&old.to_hex(), &first.oid.to_hex(), 1),
+        )
+        .unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(ObservedDesired::from_mirror(repo.layout()).is_some());
+        // A catalog probe, followed by the before and after generation checks.
+        check(&lock, 2, 3);
     }
 
     #[test]

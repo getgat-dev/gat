@@ -11,6 +11,11 @@
 
 mod error;
 
+use crate::file_state::StatProof;
+use gat_core::lock::CanonicalDesiredIdentity;
+use gat_core::lock::validated::ValidatedLockFile;
+use std::path::Path;
+
 pub use error::{
     LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError, Result,
 };
@@ -81,9 +86,7 @@ impl LockStore {
     }
 
     /// As [`Self::read_repository`], with the evidence of every file.
-    pub(crate) fn observe_unlocked(
-        root: &std::path::Path,
-    ) -> Result<(Vec<ShardEvidence>, ValidatedLock)> {
+    pub(crate) fn observe_unlocked(root: &Path) -> Result<(Vec<ShardEvidence>, ValidatedLock)> {
         persistence::settled(root, || {
             persistence::observe_shards(root, |_| None).map(ObservedShards::into_lock)
         })
@@ -92,9 +95,9 @@ impl LockStore {
     /// Whether the live lock consists of exactly `count` files whose stats
     /// all match their recorded proofs. Reads no file.
     pub(crate) fn matches_proofs(
-        root: &std::path::Path,
+        root: &Path,
         count: usize,
-        recorded: impl Fn(LockShardId) -> Option<crate::file_state::StatProof>,
+        recorded: impl Fn(LockShardId) -> Option<StatProof>,
     ) -> Result<bool> {
         let files = persistence::shard_stats(root)?;
         Ok(files.len() == count
@@ -108,27 +111,65 @@ impl LockStore {
     /// bytes still match the exact generation the caller observed. This is
     /// a possible source of those rows, never a new observation of the lock.
     pub(crate) fn verified_shard(
-        root: &std::path::Path,
+        root: &Path,
         id: LockShardId,
-        proof: crate::file_state::StatProof,
+        proof: StatProof,
         expected: ShardContentIdentity,
-    ) -> Option<gat_core::lock::validated::ValidatedLockFile<'static>> {
+    ) -> Option<ValidatedLockFile<'static>> {
+        let mut bytes = Vec::new();
+        Self::read_verified(root, id, proof, expected, &mut bytes)?;
+        ValidatedLockFile::from_owned(String::from_utf8(bytes).ok()?).ok()
+    }
+
+    /// Recover a complete, already certified generation. Only an exact
+    /// match for every member of the pinned catalog can reuse the original
+    /// placement and cross-file checks. Discard a partial match in full.
+    pub(crate) fn verified_lock(
+        root: &Path,
+        mut shards: Vec<(LockShardId, StatProof, ShardContentIdentity)>,
+        expected: CanonicalDesiredIdentity,
+    ) -> Option<ValidatedLock> {
+        use rayon::prelude::*;
+
+        let identity = shards
+            .iter()
+            .fold(CanonicalDesiredIdentity::empty(), |sum, &(id, _, hash)| {
+                sum.toggle_shard(id, &hash)
+            });
+        if identity != expected {
+            return None;
+        }
+        shards.sort_unstable_by_key(|&(id, ..)| id);
+        let files = shards
+            .into_par_iter()
+            .map_init(Vec::new, |bytes, (id, proof, hash)| {
+                Self::read_verified(root, id, proof, hash, bytes)?;
+                let view =
+                    ValidatedLockFile::parse_compact(std::str::from_utf8(bytes).ok()?).ok()?;
+                Some((id, view))
+            })
+            .collect::<Option<_>>()?;
+        Some(ValidatedLock { files })
+    }
+
+    fn read_verified(
+        root: &Path,
+        id: LockShardId,
+        proof: StatProof,
+        expected: ShardContentIdentity,
+        bytes: &mut Vec<u8>,
+    ) -> Option<()> {
         use crate::file_state::{observe_regular_file_no_follow, read_bounded};
-        use gat_core::lock::validated::ValidatedLockFile;
 
         let mut paths = CheckoutPaths::new(root);
         let path = paths.candidate(id)?;
         if !observe_regular_file_no_follow(path)?.matches(&proof) {
             return None;
         }
-        let mut bytes = Vec::new();
         let file = std::fs::File::open(path).ok()?;
-        if read_bounded(file, proof.size, &mut bytes)? != proof.size
-            || identity::hash_shard_bytes(&bytes) != expected
-        {
-            return None;
-        }
-        ValidatedLockFile::from_owned(String::from_utf8(bytes).ok()?).ok()
+        (read_bounded(file, proof.size, bytes)? == proof.size
+            && identity::hash_shard_bytes(bytes) == expected)
+            .then_some(())
     }
 
     /// Load and fully validate the logical lock, independent of its
@@ -144,20 +185,20 @@ impl LockStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn load_all(root: &std::path::Path) -> Result<Lock> {
+    pub(crate) fn load_all(root: &Path) -> Result<Lock> {
         persistence::load(root)
     }
 
     /// Read one arbitrary lock document without parsing it. A missing file is
     /// an error.
-    pub fn read_document(path: &std::path::Path) -> Result<String> {
+    pub fn read_document(path: &Path) -> Result<String> {
         persistence::read_document(path)
     }
 
     /// Atomically publish one self-contained lock document at an arbitrary
     /// path, such as the `%A` file supplied by Git's merge-driver protocol.
     /// Reject duplicate paths and file/directory conflicts before any write.
-    pub fn publish_file_atomic(lock: &Lock, path: &std::path::Path) -> Result<()> {
+    pub fn publish_file_atomic(lock: &Lock, path: &Path) -> Result<()> {
         persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
@@ -249,12 +290,8 @@ impl LockStore {
     /// Observe all live lock shards using the caller's prior identity and proof,
     /// retaining physical shard discovery and paths inside `gat-io`.
     pub(crate) fn observe_shards(
-        root: &std::path::Path,
-        prior_for: impl Fn(
-            LockShardId,
-        )
-            -> Option<(ShardContentIdentity, Option<crate::file_state::StatProof>)>
-        + Sync,
+        root: &Path,
+        prior_for: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
     ) -> Result<ObservedShards> {
         persistence::observe_shards(root, prior_for)
     }
@@ -262,7 +299,7 @@ impl LockStore {
     /// Observe and validate the complete live lock once, retaining the
     /// resulting physical evidence inside the I/O crate.
     pub(crate) fn observe_full_with_evidence(
-        root: &std::path::Path,
+        root: &Path,
     ) -> Result<Vec<FullShardEvidence<'static>>> {
         persistence::observe_full_lock_with_evidence(root)
     }

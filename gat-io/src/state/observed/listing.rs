@@ -78,8 +78,14 @@ impl TrackedEntries {
                 Some(path) => store.prefers_lock_for_subtree(path)?,
             }
         {
-            // This is only a cost decision. The direct read must still
-            // apply the selection to its own independently validated rows.
+            // A complete match can skip a second round of cross-file
+            // validation. Fall back to an independent read on any miss.
+            if !catalog.shard_levels().is_flat()
+                && let Some(lock) = catalog.verified_lock(layout)
+                && store.is_unchanged()
+            {
+                return Self::from_lock(lock, selection, limit, advance).map(Some);
+            }
             return Ok(None);
         }
 
@@ -193,6 +199,18 @@ impl ObservedDesired {
 }
 
 impl DesiredRefresh {
+    fn verified_lock(&self, layout: &RepositoryLayout) -> Option<ValidatedLock> {
+        let shards = self
+            .catalog
+            .keys()
+            .map(|&id| {
+                let (proof, hash) = self.checkout_candidate(id)?;
+                Some((id, proof, hash))
+            })
+            .collect::<Option<_>>()?;
+        LockStore::verified_lock(layout.root_path(), shards, self.identity())
+    }
+
     /// A complete scan can borrow the decoded paths instead of copying each
     /// one out of SQLite. Reading shards also costs file opens and a merge.
     /// Do that only for a single level (at most 256 files) with enough data
