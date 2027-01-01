@@ -3,6 +3,7 @@
 use super::selection::{self, ResolvedSelection};
 use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
 use super::transfer_routes::TransferRoutes;
+use gat_core::config::Config;
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::LockEntry;
 use gat_core::name::{RemoteName, RouteName};
@@ -11,6 +12,7 @@ use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
     with_progress,
 };
+use gat_core::selection::Selection;
 use gat_engine::{
     CopyRequest, ObjectDemand, ObservedOperation, RemoteCopy, RemoteId, RemotePresenceError,
     Repository, visit_history_entries,
@@ -79,28 +81,44 @@ pub fn remote_status(
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
-    let mut observed = with_progress(
+    let (observed, scope) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-        |_| ObservedOperation::observe(repo),
+        |_| ObservedOperation::observe(repo, resolve(&request)),
     )?;
-    remote_status_with_operation(&mut observed, request, progress)
+    check(observed, &request, scope, progress)
 }
 
-/// [`remote_status`] through an operation the caller observed. The module
-/// is private: only the test-support re-export makes this reachable outside
-/// the crate.
-///
-/// # Panics
-/// Only if a failed check admits another object.
-pub fn remote_status_with_operation(
-    observed: &mut ObservedOperation<'_>,
+/// Run the same observation and presence check under explicit execution limits.
+#[cfg(feature = "test-support")]
+pub fn remote_status_with_limits(
+    repo: &Repository,
+    limits: gat_engine::ExecutionLimits,
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
+    let (observed, scope) =
+        ObservedOperation::observe_with_limits(repo, limits, resolve(&request))?;
+    check(observed, &request, scope, progress)
+}
+
+fn resolve(
+    request: &TransferRequest,
+) -> impl Fn(&Config) -> Result<(Selection, super::SelectionScope), RemoteStatusError> {
+    move |config| {
+        let ResolvedSelection { selection, scope } =
+            selection::resolve(&request.selection, config)?;
+        Ok((selection.into_owned(), scope))
+    }
+}
+
+fn check(
+    mut observed: ObservedOperation<'_>,
+    request: &TransferRequest,
+    scope: super::SelectionScope,
+    progress: &dyn ProgressReporter,
+) -> Result<RemoteStatusOutcome, RemoteStatusError> {
     let operation = observed.operation();
-    let ResolvedSelection { selection, scope } =
-        selection::resolve(&request.selection, operation.config())?;
     let repo = operation.repo();
     let unit = request.progress_unit(ProgressUnit::Entries);
     let checking = progress.begin(ProgressSpec::items(
@@ -117,7 +135,7 @@ pub fn remote_status_with_operation(
         request.history.is_some(),
     ));
 
-    let (check, lock) = observed.presence_check(task);
+    let (check, selection, mut entries) = observed.presence_check(task);
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
@@ -126,9 +144,9 @@ pub fn remote_status_with_operation(
     // Release the per-object routing table before building the missing-copy report.
     let walked = {
         let mut routes = TransferRoutes::new(routing, request.remote.as_ref());
-        let mut push_scope = selection::PushScope::new(&selection, routing.policy);
+        let mut push_scope = selection::PushScope::new(selection, routing.policy);
         let mut demand = match request.history {
-            Some(_) => ObjectDemand::new(None, &selection),
+            Some(_) => ObjectDemand::new(None, selection),
             None => ObjectDemand::unindexed(),
         };
         let mut visit = |object: LockEntry<'_>| -> Result<(), RemoteStatusError> {
@@ -156,10 +174,9 @@ pub fn remote_status_with_operation(
             Ok(())
         };
         if let Some(history) = &request.history {
-            visit_history_entries(repo, history, &selection, |entry| visit(entry.into()))
+            visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
         } else {
-            let selected = (!selection.is_unrestricted()).then_some(&*selection);
-            lock.ordered_entries(selected)
+            entries
                 .try_for_each(|entry| visit(entry.into()))
                 .map(|()| false)
         }

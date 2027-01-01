@@ -97,8 +97,7 @@ fn retry_changed<T, E>(
 }
 
 /// Test seams for other crates' tests: entry points that take an
-/// already-acquired operation (or, for `add`, an explicit ingest window size),
-/// and instrumentation counters.
+/// already-acquired operation or explicit limits, and instrumentation counters.
 /// Not part of the product API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -106,7 +105,7 @@ pub mod test_support {
     pub use crate::add::add_with_window;
     pub use crate::fetch::fetch_with_desired_operation;
     pub use crate::push::push_with_desired_operation;
-    pub use crate::remote_status::remote_status_with_operation;
+    pub use crate::remote_status::remote_status_with_limits;
     pub use crate::repair::{RepairOutcome, RepairRequest, repair_with_operation};
     pub use crate::sync::{pull_with_desired_operation, sync_with_operation};
 }

@@ -4,7 +4,7 @@
 
 use super::{DesiredQuery, DesiredRefresh, ObservedDesired, StateStoreError, ValidatedLock};
 use crate::{LockStore, RepositoryLayout};
-use gat_core::lock::{EntryBuffer, EntryRef};
+use gat_core::lock::{CanonicalDesiredIdentity, EntryBuffer, EntryRef};
 use gat_core::selection::Selection;
 use rayon::iter::Either;
 
@@ -149,6 +149,43 @@ impl TrackedEntries {
             advance(total)?;
         }
         Ok(prefix.finish())
+    }
+}
+
+impl ObservedDesired {
+    /// Copy a small scope before a long-running operation releases the mirror.
+    /// Bound the candidates examined, even if a glob rejects every path.
+    /// A larger scope or an unreadable mirror calls for a direct lock read.
+    #[must_use]
+    pub fn scoped_snapshot(
+        layout: &RepositoryLayout,
+        selection: &Selection,
+    ) -> Option<(CanonicalDesiredIdentity, EntryBuffer)> {
+        // A union can buffer an entire page of literal include keys before
+        // yielding the first one. Keep that plan within a batch too.
+        if selection.include_globs().len() > Prefix::BATCH_SIZE {
+            return None;
+        }
+        let query = DesiredQuery::narrow_candidates(selection)?;
+        let (store, catalog) = Self::open_mirror(layout)?;
+        let mut batch = EntryBuffer::new();
+        let complete = store
+            .with_desired_rows(query, |mut rows| {
+                for _ in 0..Prefix::BATCH_SIZE {
+                    let next = rows.map_next(|row| {
+                        let entry = row.as_borrowed();
+                        if !selection.has_globs() || selection.matches_str(entry.path.as_str()) {
+                            batch.push(entry);
+                        }
+                    })?;
+                    if next.is_none() {
+                        return Ok::<_, StateStoreError>(true);
+                    }
+                }
+                Ok(rows.map_next(|_| ())?.is_none())
+            })
+            .ok()?;
+        (complete && store.is_unchanged()).then(|| (catalog.identity(), batch))
     }
 }
 

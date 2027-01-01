@@ -20,9 +20,12 @@ use crate::operation_config::OperationConfig;
 use crate::repo_snapshot::RepoSnapshotError;
 use crate::repository::{PinnedConfig, Repository, RepositoryError};
 use gat_core::config::Config;
+use gat_core::lock::{CanonicalDesiredIdentity, EntryBuffer, EntryRef};
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
+use gat_core::selection::Selection;
 use gat_io::{LiveLockOids, ObservedDesired, ValidatedLock};
+use rayon::iter::Either;
 
 const ATTEMPTS: usize = 3;
 
@@ -119,45 +122,95 @@ fn lock_error(error: gat_io::LockError) -> RepoSnapshotError {
 /// such as `gat status --remote`. It can never be asked to reconcile.
 pub struct ObservedOperation<'repo> {
     operation: Operation<'repo>,
-    lock: ValidatedLock,
+    selection: Selection,
+    rows: ObservedRows,
+}
+
+enum ObservedRows {
+    Lock(ValidatedLock),
+    Selected(EntryBuffer),
+}
+
+impl ObservedRows {
+    fn read(
+        repo: &Repository,
+        selection: Option<&Selection>,
+    ) -> Result<(CanonicalDesiredIdentity, Self)> {
+        // Never hold a live mirror across remote calls. Larger scopes can
+        // stream straight from the validated lock.
+        if let Some(selection) = selection
+            && let Some((identity, entries)) =
+                ObservedDesired::scoped_snapshot(repo.layout(), selection)
+        {
+            return Ok((identity, Self::Selected(entries)));
+        }
+        repo.check_cancelled()?;
+        let (identity, lock) = ObservedDesired::read_lock(repo.layout()).map_err(lock_error)?;
+        Ok((identity, Self::Lock(lock)))
+    }
+
+    fn entries(&self, selection: &Selection) -> impl Iterator<Item = EntryRef<'_>> {
+        match self {
+            Self::Lock(lock) => {
+                let selected = (!selection.is_unrestricted()).then_some(selection);
+                Either::Left(lock.ordered_entries(selected))
+            }
+            Self::Selected(entries) => Either::Right(entries.entries()),
+        }
+    }
 }
 
 impl<'repo> ObservedOperation<'repo> {
+    /// Resolve a current selection and its command-specific metadata against
+    /// the same configuration that supplies routes and mount ownership.
+    ///
     /// # Errors
-    /// Fails if the repository cannot be observed or its configuration does
-    /// not compile.
-    pub fn observe(repo: &'repo Repository) -> Result<Self> {
-        Self::observe_with(repo, |config| crate::session::Session::new(repo, config))
+    /// Fails if the selection, configuration or lock cannot be observed.
+    pub fn observe<T, E: From<RepoSnapshotError>>(
+        repo: &'repo Repository,
+        resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
+    ) -> std::result::Result<(Self, T), E> {
+        Self::observe_with(repo, resolve, |config| {
+            crate::session::Session::new(repo, config)
+        })
     }
 
     /// As [`Self::observe`], with small limits so that tests can exceed them
     /// without large fixtures.
     #[cfg(any(test, feature = "test-support"))]
     #[doc(hidden)]
-    pub fn observe_with_limits(
+    pub fn observe_with_limits<T, E: From<RepoSnapshotError>>(
         repo: &'repo Repository,
         limits: crate::limits::ExecutionLimits,
-    ) -> Result<Self> {
-        Self::observe_with(repo, |config| {
+        resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
+    ) -> std::result::Result<(Self, T), E> {
+        Self::observe_with(repo, resolve, |config| {
             crate::session::Session::for_repository(repo, config, limits)
         })
     }
 
-    fn observe_with(
+    fn observe_with<T, E: From<RepoSnapshotError>>(
         repo: &'repo Repository,
+        resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
         session: impl FnOnce(&Config) -> crate::session::Session,
-    ) -> Result<Self> {
-        // The rows are read throughout network I/O, when the mirror may well
-        // be rewritten, so they come from the lock.
-        let (config, (identity, lock)) = observe(repo, |_| {
-            ObservedDesired::read_lock(repo.layout()).map_err(lock_error)
+    ) -> std::result::Result<(Self, T), E> {
+        let (config, (resolved, identity, rows)) = observe(repo, |config| {
+            let resolved = resolve(config);
+            let selection = resolved.as_ref().ok().map(|(selection, _)| selection);
+            let (identity, rows) = ObservedRows::read(repo, selection)?;
+            Ok((resolved, identity, rows))
         })?;
         let config = OperationConfig::compile(repo, config).map_err(RepoSnapshotError::from)?;
+        // A lock or configuration error takes precedence over an invalid
+        // selection, as it does when observing the complete repository.
+        let (selection, metadata) = resolved?;
         let session = session(config.config());
-        Ok(Self {
+        let observed = Self {
             operation: Operation::new(repo, config, identity, session),
-            lock,
-        })
+            selection,
+            rows,
+        };
+        Ok((observed, metadata))
     }
 
     #[must_use]
@@ -169,9 +222,18 @@ impl<'repo> ObservedOperation<'repo> {
     pub fn presence_check(
         &mut self,
         progress: ProgressHandle,
-    ) -> (crate::PresenceCheck<'_>, &ValidatedLock) {
+    ) -> (
+        crate::PresenceCheck<'_>,
+        &Selection,
+        impl Iterator<Item = EntryRef<'_>>,
+    ) {
         let check = crate::PresenceCheck::new(self.operation.transfer_services(), progress);
-        (check, &self.lock)
+        // A history-only check never asks for a current row. Starting a
+        // sharded merge would find the first matching row in every file.
+        let rows = &self.rows;
+        let selection = &self.selection;
+        let entries = std::iter::once_with(move || rows.entries(selection)).flatten();
+        (check, selection, entries)
     }
 }
 
@@ -189,6 +251,10 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::RepoSnapshotErrorKind;
+    use crate::test_harness::entry;
+    use gat_core::globs::GatGlobPattern;
+    use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::Lock;
     use gat_io::LockStore;
     use std::cell::Cell;
 
@@ -196,6 +262,106 @@ mod tests {
         let mut config = Config::default();
         config.sync.auto_fetch = Some(auto_fetch);
         repo.write_config_fixture(&config).unwrap();
+    }
+
+    #[test]
+    fn remote_selection_retries_with_the_configuration_and_keeps_its_own_rows() {
+        let directory = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(directory.path());
+        save(&repo, false);
+        let lock = Lock {
+            entries: vec![
+                entry("a.txt", 1),
+                entry("a/keep.bin", 2),
+                entry("a/skip.bin", 3),
+                entry("b/keep.bin", 4),
+            ],
+        };
+        repo.publish_lock_fixture(&lock).unwrap();
+        let identity = ObservedDesired::read_lock(repo.layout()).unwrap().0;
+        let (observed, scope) = ObservedOperation::observe(&repo, |config| {
+            let scope = if config.sync.auto_fetch == Some(true) {
+                "a"
+            } else {
+                save(&repo, true);
+                "b"
+            };
+            let selection = Selection::from_scope_patterns(
+                GatSubpath::normalize(scope).unwrap(),
+                vec![GatGlobPattern::parse("*.bin").unwrap()],
+                vec![GatGlobPattern::parse("skip.*").unwrap()],
+            );
+            Ok::<_, RepoSnapshotError>((selection, scope))
+        })
+        .unwrap();
+        assert_eq!(scope, "a");
+        assert_eq!(observed.operation().desired_identity(), Some(identity));
+        assert!(matches!(observed.rows, ObservedRows::Selected(_)));
+
+        repo.publish_lock_fixture(&Lock::default()).unwrap();
+        assert!(
+            observed
+                .rows
+                .entries(&observed.selection)
+                .eq([lock.entries[1].as_borrowed()])
+        );
+    }
+
+    #[test]
+    fn remote_selection_bounds_candidate_reads_even_when_a_glob_rejects_the_prefix() {
+        let directory = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(directory.path());
+        let lock = Lock {
+            entries: (0..1500)
+                .map(|i| entry(&format!("dir/{i:04}"), 1))
+                .collect(),
+        };
+        repo.publish_lock_fixture(&lock).unwrap();
+        let reads = || gat_io::state_test_support::snapshot().candidate_rows;
+        let before = reads();
+        let (_, all) = ObservedRows::read(&repo, Some(&Selection::root())).unwrap();
+        assert_eq!(reads(), before);
+        assert_eq!(all.entries(&Selection::root()).count(), lock.entries.len());
+
+        let narrow = Selection::from_scope_patterns(
+            GatSubpath::Root,
+            vec![
+                GatGlobPattern::parse("dir/0001").unwrap(),
+                GatGlobPattern::parse("dir/149*").unwrap(),
+            ],
+            vec![GatGlobPattern::parse("dir/1499").unwrap()],
+        );
+        let (_, included) = ObservedRows::read(&repo, Some(&narrow)).unwrap();
+        assert!(matches!(included, ObservedRows::Selected(_)));
+        assert_eq!(reads() - before, 11);
+        assert!(
+            included.entries(&narrow).eq(lock
+                .entries
+                .iter()
+                .filter(|entry| narrow.matches(&entry.path))
+                .map(gat_core::lock::Entry::as_borrowed))
+        );
+
+        let before = reads();
+        let selection = Selection::from_scope_patterns(
+            GatSubpath::normalize("dir").unwrap(),
+            vec![GatGlobPattern::parse("*499").unwrap()],
+            vec![GatGlobPattern::parse("0*").unwrap()],
+        );
+        let (_, filtered) = ObservedRows::read(&repo, Some(&selection)).unwrap();
+        assert!((1..lock.entries.len()).contains(&(reads() - before)));
+        assert!(matches!(filtered, ObservedRows::Lock(_)));
+        assert!(
+            filtered
+                .entries(&selection)
+                .eq([lock.entries[1499].as_borrowed()])
+        );
+
+        repo.cancellation.cancel();
+        assert!(matches!(
+            ObservedRows::read(&repo, Some(&selection)),
+            Err(error) if error.kind() == &RepoSnapshotErrorKind::Cancelled
+        ));
     }
 
     #[test]

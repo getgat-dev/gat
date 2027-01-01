@@ -218,6 +218,14 @@ impl<'a> DesiredQuery<'a> {
         }
     }
 
+    /// Only a narrower scan can save work over reading the whole lock.
+    /// Leave matching to the caller so it can bound the number of candidates
+    /// examined, including any that the selection will reject.
+    pub(super) fn narrow_candidates(selection: &'a Selection) -> Option<Self> {
+        let query = query_for_selection(selection);
+        (!matches!(query.span, DesiredSpan::All)).then_some(query)
+    }
+
     /// Apply `selection` as the semantic authority over every candidate
     /// row this query retrieves.
     #[must_use]
@@ -249,6 +257,9 @@ pub(super) fn include_bounds(selection: &Selection) -> Vec<CandidateBound<'_>> {
 }
 
 fn query_for_selection(selection: &Selection) -> DesiredQuery<'_> {
+    if selection.include_globs().is_empty() {
+        return DesiredQuery::in_scope(selection.scope_path());
+    }
     let bounds = include_bounds(selection);
     // One statement reads a whole scope. Only patterns need a union.
     if let [CandidateBound::Any | CandidateBound::Scope(_)] = bounds.as_slice() {

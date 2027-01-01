@@ -4143,9 +4143,9 @@ fn status_remote_streams_bounded_presence_checks_instead_of_materializing_the_wh
 
     gat_engine::test_support::reset_transfer_in_flight_high_water();
     let before = gat_engine::test_support::transfer_admissions();
-    let mut desired_op = gat_engine::ObservedOperation::observe_with_limits(&repo, limits).unwrap();
-    let outcome = gat_command::test_support::remote_status_with_operation(
-        &mut desired_op,
+    let outcome = gat_command::test_support::remote_status_with_limits(
+        &repo,
+        limits,
         gat_command::TransferRequest {
             selection: Selection::root().into(),
             ..gat_command::TransferRequest::default()

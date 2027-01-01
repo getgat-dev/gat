@@ -3,7 +3,6 @@
 use gat_core::history::HistorySelection;
 use gat_core::name::RemoteName;
 use gat_core::selection::Selection;
-use gat_engine::ObservedOperation;
 
 mod common;
 
@@ -77,11 +76,56 @@ fn current_state_remote_status_path_scope_restricts_the_selection() {
     .unwrap();
 
     let selection = scoped_selection(Path::new("data"));
+    let rows = gat_io::state_test_support::snapshot().candidate_rows;
+    let parses = gat_io::lock_test_support::file_validation_parses();
     let outcome =
         gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
+    assert_eq!(
+        gat_io::state_test_support::snapshot().candidate_rows - rows,
+        1
+    );
+    assert_eq!(gat_io::lock_test_support::file_validation_parses(), parses);
     assert_eq!(outcome.checked, 1);
     assert_eq!(outcome.missing.len(), 1);
     assert_eq!(outcome.missing[0].representative_path, "data/a.bin");
+}
+
+#[test]
+fn remote_status_reports_a_corrupt_lock_before_selection_errors_or_remote_work() {
+    use gat_command::{RemoteStatusError::Setup, RequestedSelection, TransferSetupError};
+
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let _remote_dir = file_remote(&repo, "origin");
+    std::fs::write(tmp.path().join("a.bin"), b"a-content").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let unknown = gat_command::TransferRequest {
+        selection: RequestedSelection::Named("unknown".into()),
+        ..Default::default()
+    };
+    let before = engine_test_support::remote_open_count_for("origin");
+    assert!(matches!(
+        gat_command::remote_status(&repo, unknown.clone(), &NoopProgress),
+        Err(Setup(TransferSetupError::Repository(error)))
+            if matches!(*error, gat_engine::RepositoryError::UnknownSelection { .. })
+    ));
+
+    // The known selection is still valid. An unrelated, malformed row in
+    // the live lock must invalidate the old mirror and fail the whole read.
+    let lock = tmp.path().join("gat.lock");
+    let mut bytes = std::fs::read(&lock).unwrap();
+    bytes.extend_from_slice(b"z.bin\tinvalid\n");
+    std::fs::write(&lock, bytes).unwrap();
+    let known = scoped_selection(Path::new("a.bin"));
+    for request in [request(&known, None, None), unknown] {
+        assert!(matches!(
+            gat_command::remote_status(&repo, request, &NoopProgress),
+            Err(Setup(TransferSetupError::Acquisition(error)))
+                if matches!(error.kind(), gat_engine::RepoSnapshotErrorKind::Lock(_))
+        ));
+    }
+    assert_eq!(engine_test_support::remote_open_count_for("origin"), before);
 }
 
 /// Route-consistent remote resolution: an empty selection performs no
@@ -246,10 +290,10 @@ fn remote_status_position_equals_checked_count_and_is_never_doubled() {
         let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let config_loads_before = gat_engine::test_support::config_loads();
-        let mut observed = ObservedOperation::observe_with_limits(&repo, limits).unwrap();
         let selection = Selection::root();
-        let outcome = gat_command::test_support::remote_status_with_operation(
-            &mut observed,
+        let outcome = gat_command::test_support::remote_status_with_limits(
+            &repo,
+            limits,
             request(&selection, None, None),
             &progress,
         )
@@ -319,10 +363,10 @@ fn remote_status_with_tiny_limits_reports_the_correct_missing_set_across_many_re
         let _ = std::fs::remove_file(remote_dir.path().join(key));
     }
 
-    let mut observed = ObservedOperation::observe_with_limits(&repo, limits).unwrap();
     let selection = Selection::root();
-    let outcome = gat_command::test_support::remote_status_with_operation(
-        &mut observed,
+    let outcome = gat_command::test_support::remote_status_with_limits(
+        &repo,
+        limits,
         request(&selection, None, None),
         &NoopProgress,
     )
@@ -644,10 +688,9 @@ fn remote_status_reports_the_earlier_of_a_walk_and_a_presence_failure() {
         let status = |files: &[&str]| {
             let fixture = common::precedence_repo(files);
             let limits = gat_engine::ExecutionLimits::for_test(in_flight, 4096, 8, 4);
-            let mut desired =
-                ObservedOperation::observe_with_limits(&fixture.repo, limits).unwrap();
-            gat_command::test_support::remote_status_with_operation(
-                &mut desired,
+            gat_command::test_support::remote_status_with_limits(
+                &fixture.repo,
+                limits,
                 request(&selection, None, None),
                 &NoopProgress,
             )
