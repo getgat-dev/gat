@@ -1,15 +1,14 @@
+mod tracked;
+
 use std::ffi::{OsStr, OsString};
-use std::hash::{DefaultHasher, Hasher};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::{GatPath, LexicalPathError};
 
-use gix::hashtable::hash_table::HashTable;
-
 use gix::bstr::{BStr, ByteSlice as _};
 
+use self::tracked::TrackedIndex;
 use super::BoxedSource;
 use crate::worktree::{EntryKind, WorktreeClient, WorktreePathError};
 use crate::{GatIgnore, RepositoryLayout};
@@ -117,51 +116,7 @@ impl AddExclusion {
 /// `.gitignore` block is among them.
 pub struct GitDiscovery {
     root: PathBuf,
-    index: gix::index::File,
-    // Only ignoreCase repositories need a second lookup. Build it on the
-    // first exact miss and share it across all selectors.
-    folded: Option<OnceLock<HashTable<usize>>>,
-}
-
-// Git folds ASCII bytes only. Keep positions in the immutable index so
-// neither building the table nor querying it allocates path strings. Hashing
-// folded chunks is several times faster than hashing single bytes.
-fn folded_hash(path: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    let mut buffer = [0; 64];
-    for chunk in path.chunks(buffer.len()) {
-        let folded = &mut buffer[..chunk.len()];
-        folded.copy_from_slice(chunk);
-        folded.make_ascii_lowercase();
-        hasher.write(folded);
-    }
-    hasher.finish()
-}
-
-/// Replace each directory that a sparse index collapses into one entry with
-/// the files of its tree. Git tracks them even when they are not checked out.
-fn expand_sparse_directories(
-    repo: &gix::Repository,
-    mut index: gix::index::File,
-) -> gix::Result<gix::index::File> {
-    let directories: Vec<_> = index
-        .entries()
-        .iter()
-        .filter(|entry| entry.mode.is_sparse())
-        .map(|entry| (entry.path(&index).to_owned(), entry.id))
-        .collect();
-    index.remove_entries(|_, _, entry| entry.mode.is_sparse());
-    for (mut path, tree) in directories {
-        let base = path.len();
-        let files = repo.index_from_tree(&tree)?;
-        for file in files.entries() {
-            path.truncate(base);
-            path.extend_from_slice(file.path(&files));
-            index.dangerously_push_entry(file.stat, file.id, file.flags, file.mode, path.as_ref());
-        }
-    }
-    index.sort_entries();
-    Ok(index)
+    tracked: TrackedIndex,
 }
 
 impl std::fmt::Debug for GitDiscovery {
@@ -180,79 +135,19 @@ impl GitDiscovery {
     /// Returns an error if the repository, index or case policy cannot be read.
     pub fn open(layout: &RepositoryLayout) -> Result<Self, GitDiscoveryError> {
         let root = layout.root_path();
-        let repo = gix::open(root).map_err(|source| {
-            GitDiscoveryError::new(
-                GitDiscoveryErrorKind::OpenRepository,
-                "opening git repository",
-                source,
-            )
-        })?;
-        let index = repo.index_or_empty().map_err(|source| {
-            GitDiscoveryError::new(
-                GitDiscoveryErrorKind::ReadIndex,
-                "opening git index",
-                source,
-            )
-        })?;
-        let ignore_case = repo
-            .config_snapshot()
-            .try_boolean("core.ignoreCase")
-            .map_err(|source| {
-                GitDiscoveryError::new(
-                    GitDiscoveryErrorKind::OpenRepository,
-                    "reading core.ignoreCase",
-                    source,
-                )
-            })?
-            .unwrap_or(false);
-        let index = if index.is_sparse() {
-            expand_sparse_directories(&repo, index.into_owned_or_cloned()).map_err(|source| {
-                GitDiscoveryError::new(
-                    GitDiscoveryErrorKind::ReadIndex,
-                    "expanding sparse index directories",
-                    source,
-                )
-            })?
-        } else {
-            // Without the repository's own handle, no copy is needed.
-            drop(repo);
-            index.into_owned_or_cloned()
-        };
         Ok(Self {
             root: root.to_path_buf(),
-            index,
-            folded: ignore_case.then(OnceLock::new),
+            tracked: TrackedIndex::open(root)?,
         })
     }
 
     /// Whether Git tracks `path` at any stage, including unresolved merges.
-    #[must_use]
-    pub fn is_tracked(&self, path: &GatPath) -> bool {
-        self.tracks(BStr::new(path.as_str()))
-    }
-
-    fn tracks(&self, path: &BStr) -> bool {
-        let exact = || self.index.entry_index_by_path(path).is_ok();
-        let Some(folded) = &self.folded else {
-            return exact();
-        };
-        if folded.get().is_none() && exact() {
-            return true;
-        }
-
-        let entries = self.index.entries();
-        let name = |i: usize| entries[i].path(&self.index);
-        let table = folded.get_or_init(|| {
-            let mut table = HashTable::with_capacity(entries.len());
-            let hash = |i: &usize| folded_hash(name(*i));
-            for i in 0..entries.len() {
-                table.insert_unique(hash(&i), i, hash);
-            }
-            table
-        });
-        table
-            .find(folded_hash(path), |&i| name(i).eq_ignore_ascii_case(path))
-            .is_some()
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a sparse index tree needed for `path` cannot be read.
+    pub fn is_tracked(&self, path: &GatPath) -> Result<bool, GitDiscoveryError> {
+        self.tracked.contains(BStr::new(path.as_str()))
     }
 
     // Checks the ancestors that a walk starting at `dir` would never see.
@@ -408,12 +303,18 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
         };
         let mut entries = Vec::new();
         let mut excluded = Vec::new();
+        let mut tracking_error = None;
         for entry in listing {
             let entry = entry.map_err(failed)?;
             let name = entry.file_name();
             // A directory with its own `.git` is another repository's worktree.
             if parent_len != 0 && name.eq_ignore_ascii_case(".git") {
                 return Ok(Vec::new());
+            }
+            // An unreadable sparse tree only matters if this directory
+            // belongs to the outer repository. Still look for a late .git.
+            if tracking_error.is_some() {
+                continue;
             }
             let kind = entry.file_type().map_err(failed)?;
             let directory = kind.is_dir();
@@ -448,13 +349,22 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
             let reason = if backup {
                 Some(AddExclusionReason::MoveBackup)
             } else {
-                self.exclusion(path, &text, directory)
+                match self.exclusion(path, &text, directory) {
+                    Ok(reason) => reason,
+                    Err(error) => {
+                        tracking_error = Some(error);
+                        continue;
+                    }
+                }
             };
             if let Some(reason) = reason {
                 AddExclusion::record(&mut excluded, reason, directory);
             } else {
                 entries.push((name, directory));
             }
+        }
+        if let Some(error) = tracking_error {
+            return Err(error);
         }
         for item in excluded {
             item.merge_into(self.exclusions);
@@ -474,13 +384,18 @@ impl<E: From<GitDiscoveryError>, F: FnMut(GatPath) -> Result<(), E>> Walk<'_, F>
     }
 
     /// `text` is `path` for display and patterns.
-    fn exclusion(&self, path: &BStr, text: &str, directory: bool) -> Option<AddExclusionReason> {
-        if !directory && self.discovery.tracks(path) {
-            Some(AddExclusionReason::GitTracked)
-        } else if self.gatignore.matches(text, directory) {
-            Some(AddExclusionReason::GatIgnore)
+    fn exclusion(
+        &self,
+        path: &BStr,
+        text: &str,
+        directory: bool,
+    ) -> Result<Option<AddExclusionReason>, GitDiscoveryError> {
+        if self.gatignore.matches(text, directory) {
+            Ok(Some(AddExclusionReason::GatIgnore))
+        } else if !directory && self.discovery.tracked.contains(path)? {
+            Ok(Some(AddExclusionReason::GitTracked))
         } else {
-            None
+            Ok(None)
         }
     }
 }
@@ -572,14 +487,126 @@ mod tests {
             git(&["config", "core.ignoreCase", ignore_case]);
             let (files, _) = discover(&layout, None, true);
             assert_eq!(files, ["dropped/new"]);
+            let discovery = GitDiscovery::open(&layout).unwrap();
+            let tracks = |name| discovery.is_tracked(&path(name)).unwrap();
+            assert!(tracks("root") && tracks("kept/a"));
+            assert!(tracks("dropped/b") && tracks("dropped/deep/c"));
+            for name in ["Dropped/deep/c", "dropped/Deep/c", "dropped/deep/C"] {
+                assert_eq!(tracks(name), ignore_case == "true", "{name}");
+            }
+            assert!(!tracks("dropped") && !tracks("dropped/deep"));
+            assert!(!tracks("dropped/deep/new") && !tracks("dropped/b/child"));
         }
-        let tracks = |path| {
-            GitDiscovery::open(&layout)
+    }
+
+    #[test]
+    fn folded_sparse_lookups_consider_all_matching_directories() {
+        let (temp, layout) = worktree(&["kept/a"]);
+        let git = |args: &[&str]| test_support_git::run_git(temp.path(), args);
+        git(&["config", "core.ignoreCase", "false"]);
+        git(&["add", "kept/a"]);
+        let blob = git(&["rev-parse", ":kept/a"]).stdout;
+        let id = std::str::from_utf8(&blob).unwrap().trim();
+        // Build the collisions in the index so case-insensitive filesystems
+        // never have to represent these directories in the worktree.
+        for name in ["Dropped/branch/a", "dropped/Branch/b", "dropped/branch/c"] {
+            git(&["update-index", "--add", "--cacheinfo", "100644", id, name]);
+        }
+        git(&["commit", "-qm", "case variants"]);
+        git(&["sparse-checkout", "set", "--cone", "--sparse-index", "kept"]);
+        git(&["config", "core.ignoreCase", "true"]);
+
+        let discovery = GitDiscovery::open(&layout).unwrap();
+        assert!(
+            gix::open(temp.path())
                 .unwrap()
-                .is_tracked(&GatPath::parse_canonical(path).unwrap())
-        };
-        assert!(tracks("Dropped/Deep/C") && tracks("root") && tracks("kept/a"));
-        assert!(!tracks("dropped") && !tracks("dropped/deep"));
+                .open_index()
+                .unwrap()
+                .is_sparse()
+        );
+        for name in ["DROPPED/BRANCH/A", "DROPPED/BRANCH/B", "DROPPED/BRANCH/C"] {
+            assert!(discovery.is_tracked(&path(name)).unwrap(), "{name}");
+        }
+        assert!(!discovery.is_tracked(&path("DROPPED/BRANCH/D")).unwrap());
+    }
+
+    #[test]
+    fn discovery_only_reads_sparse_trees_on_the_candidate_path() {
+        let (temp, layout) = worktree(&["kept/a", "dropped/b", "dropped/deep/c", "other/d"]);
+        let root = temp.path();
+        test_support_git::commit_all(root, "initial");
+        test_support_git::run_git(
+            root,
+            &["sparse-checkout", "set", "--cone", "--sparse-index", "kept"],
+        );
+        let repo = gix::open(root).unwrap();
+        let head = repo.head_tree().unwrap();
+        let objects = gix::odb::loose::Store::at(root.join(".git/objects"), repo.object_hash());
+        for dir in ["other", "dropped/deep"] {
+            let tree = head.lookup_entry_by_path(dir).unwrap().unwrap().object_id();
+            let file = objects.object_path(&tree);
+            std::fs::rename(&file, file.with_extension("hidden")).unwrap();
+        }
+        std::fs::write(root.join("kept/new"), "new").unwrap();
+        std::fs::create_dir(root.join("other")).unwrap();
+        std::fs::write(root.join("other/d"), "restored").unwrap();
+
+        for ignore_case in ["false", "true"] {
+            test_support_git::run_git(root, &["config", "core.ignoreCase", ignore_case]);
+            let discovery = GitDiscovery::open(&layout).unwrap();
+            assert!(!discovery.is_tracked(&path("kept/new")).unwrap());
+            assert!(!discovery.is_tracked(&path("other2/d")).unwrap());
+            assert!(discovery.is_tracked(&path("dropped/b")).unwrap());
+            assert!(!discovery.is_tracked(&path("dropped/deep")).unwrap());
+            assert_eq!(
+                discover_selecting(&layout, None, Some("kept/*"), false).0,
+                ["kept/new"]
+            );
+            for name in ["other/d", "dropped/deep/c"] {
+                let error = discovery.is_tracked(&path(name)).unwrap_err();
+                assert_eq!(error.kind(), &GitDiscoveryErrorKind::ReadIndex);
+            }
+            let error = discovery
+                .visit_files::<GitDiscoveryError>(
+                    Some(&path("other")),
+                    None,
+                    &GatIgnore::default(),
+                    &layout.resolve_cache_root(None),
+                    &mut Vec::new(),
+                    |_| panic!("cannot add a file whose Git tracking status is unknown"),
+                )
+                .unwrap_err();
+            assert_eq!(error.kind(), &GitDiscoveryErrorKind::ReadIndex);
+        }
+    }
+
+    #[test]
+    fn ignored_and_nested_files_need_no_sparse_tree() {
+        let (temp, layout) = worktree(&["kept/a", "dropped/b"]);
+        let root = temp.path();
+        test_support_git::commit_all(root, "initial");
+        test_support_git::run_git(
+            root,
+            &["sparse-checkout", "set", "--cone", "--sparse-index", "kept"],
+        );
+        let repo = gix::open(root).unwrap();
+        let head = repo.head_tree().unwrap();
+        let tree = head
+            .lookup_entry_by_path("dropped")
+            .unwrap()
+            .unwrap()
+            .object_id();
+        let objects = gix::odb::loose::Store::at(root.join(".git/objects"), repo.object_hash());
+        let file = objects.object_path(&tree);
+        std::fs::rename(&file, file.with_extension("hidden")).unwrap();
+
+        std::fs::create_dir(root.join("dropped")).unwrap();
+        std::fs::write(root.join("dropped/b"), "restored").unwrap();
+        std::fs::write(root.join(".gatignore"), "dropped/b\n").unwrap();
+        std::fs::write(root.join("kept/new"), "new").unwrap();
+        assert_eq!(discover(&layout, None, true).0, ["kept/new"]);
+        std::fs::create_dir(root.join("dropped/.git")).unwrap();
+        assert_eq!(discover(&layout, None, false).0, ["kept/new"]);
     }
 
     #[test]
@@ -665,6 +692,7 @@ mod tests {
     fn discovery_passes_over_what_an_interrupted_publication_or_move_left() {
         let (_temp, layout) = worktree(&[
             ".gat-materialize-Ab12Cd",
+            ".gat-materialize-Ef34Gh/.tmp-staged",
             "data/.gat-materialize-Ab12Cd",
             "data/.gat-move-Ab12Cd/destination",
             "data/.gatekeeper",
@@ -765,10 +793,10 @@ mod tests {
         assert_eq!(excluded[0].reason, AddExclusionReason::GitTracked);
         assert_eq!(excluded[0].files, 1);
         let git = GitDiscovery::open(&layout).unwrap();
-        assert!(git.is_tracked(&path("data/abc")));
-        assert!(git.is_tracked(&path("DATA/abc")));
-        assert!(!git.is_tracked(&path("data/another")));
-        assert!(git.is_tracked(&path("data/abc")));
+        assert!(git.is_tracked(&path("data/abc")).unwrap());
+        assert!(git.is_tracked(&path("DATA/abc")).unwrap());
+        assert!(!git.is_tracked(&path("data/another")).unwrap());
+        assert!(git.is_tracked(&path("data/abc")).unwrap());
 
         test_support_git::run_git(root, &["config", "core.ignoreCase", "false"]);
         let (files, excluded) = discover(&layout, None, true);

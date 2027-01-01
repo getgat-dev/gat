@@ -608,7 +608,12 @@ fn layout_binds_discovery_ignore_integration_and_gitignore_access() {
     git(temp.path(), &["add", "tracked.bin"]);
 
     let tracked = GatPath::parse_canonical("tracked.bin").unwrap();
-    assert!(GitDiscovery::open(&layout).unwrap().is_tracked(&tracked));
+    assert!(
+        GitDiscovery::open(&layout)
+            .unwrap()
+            .is_tracked(&tracked)
+            .unwrap()
+    );
     let ignore = GatIgnore::load(&layout).unwrap();
     assert!(ignore.is_ignored(&GatPath::parse_canonical("ignored.bin").unwrap()));
     assert!(!ignore.is_ignored(&tracked));

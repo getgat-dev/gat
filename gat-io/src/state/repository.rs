@@ -270,7 +270,7 @@ impl<'repo> DesiredStateSession<'repo> {
 
     /// Whether `path` is present in the plain-Git index.
     pub fn is_git_tracked(&self, path: &GatPath) -> Result<bool, GitDiscoveryError> {
-        Ok(self.git()?.is_tracked(path))
+        self.git()?.is_tracked(path)
     }
 
     /// Inspect explicit add inputs under the same storage policy as a walk.
