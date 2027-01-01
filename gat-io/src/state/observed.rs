@@ -8,10 +8,11 @@ mod listing;
 pub use listing::TrackedEntries;
 
 use super::{DesiredQuery, DesiredRefresh, StateStore, StateStoreError};
+use crate::file_state::StatProof;
 use crate::lock::{LockError, LockStore, ValidatedLock};
 use crate::repository_layout::RepositoryLayout;
 use gat_core::lock::validated::ValidatedLockFile;
-use gat_core::lock::{CanonicalDesiredIdentity, LockEntry, LockShardId};
+use gat_core::lock::{CanonicalDesiredIdentity, LockEntry, LockShardId, ShardContentIdentity};
 use gat_core::selection::Selection;
 use std::path::{Path, PathBuf};
 
@@ -107,6 +108,16 @@ impl ObservedDesired {
         }
     }
 
+    /// When a full scan would read the flat file, a caller already holding
+    /// those exact bytes can supply the rows without reopening the checkout.
+    pub(crate) fn flat_scan_identity(&self) -> Option<ShardContentIdentity> {
+        let Rows::Mirror { .. } = &self.rows else {
+            return None;
+        };
+        let (_, identity) = self.catalog.checkout_candidate(LockShardId::flat())?;
+        Some(identity)
+    }
+
     /// Lend the rows of one shard of the catalog in path order.
     pub(crate) fn visit_shard(
         &self,
@@ -182,10 +193,15 @@ impl StateStore {
 }
 
 impl DesiredRefresh {
+    fn checkout_shard(&self, root: &Path, id: LockShardId) -> Option<ValidatedLockFile<'static>> {
+        let (proof, identity) = self.checkout_candidate(id)?;
+        LockStore::verified_shard(root, id, proof, identity)
+    }
+
     /// Full scans can decode a validated file faster than walking the index.
     /// Skip tiny files and keep oversized inputs on the streaming cursor.
     /// A flat scan has no other shards competing for the read window.
-    fn checkout_shard(&self, root: &Path, id: LockShardId) -> Option<ValidatedLockFile<'static>> {
+    fn checkout_candidate(&self, id: LockShardId) -> Option<(StatProof, ShardContentIdentity)> {
         const MIN_BYTES: u64 = 8 * 1024;
         const MAX_SHARD_BYTES: u64 = 4 * 1024 * 1024;
         const MAX_FLAT_BYTES: u64 = 16 * 1024 * 1024;
@@ -196,9 +212,8 @@ impl DesiredRefresh {
         } else {
             MAX_SHARD_BYTES
         };
-        if !(MIN_BYTES..=max).contains(&proof.size) {
-            return None;
-        }
-        LockStore::verified_shard(root, id, proof, shard.identity)
+        (MIN_BYTES..=max)
+            .contains(&proof.size)
+            .then_some((proof, shard.identity))
     }
 }

@@ -226,6 +226,7 @@ fn status_once(
             }
         },
     )?;
+    debug_assert_eq!(changes.len(), presence.len());
     let rows = StatusRows {
         changes,
         presence,

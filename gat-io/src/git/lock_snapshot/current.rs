@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{
-    ChangedRow, EntryRef, LockDiff, LockShardId, ShardContentIdentity, Unchanged,
+    ChangedRow, EntryRef, LockDiff, LockShardId, RowChange, ShardContentIdentity, Unchanged,
 };
 use gat_core::selection::Selection;
 use rayon::prelude::*;
@@ -44,6 +44,14 @@ impl LockSnapshot {
         selection: &Selection,
         unchanged: Unchanged,
     ) -> Result<Vec<ChangedRow>> {
+        if unchanged == Unchanged::Keep
+            && selection.is_unrestricted()
+            && let [shard] = self.shards.as_slice()
+            && shard.id.is_flat()
+            && let Some(identity) = current.flat_scan_identity()
+        {
+            return self.compare_flat_scan(shard, current, identity);
+        }
         let cache = (!self.shard_levels.is_flat() && !self.has_replacements())
             .then(|| ValidationCache::open(self));
         let known = cache
@@ -66,6 +74,37 @@ impl LockSnapshot {
                 cache.remember(&[(self, paths)]);
             }
         }
+        Ok(diff.into_rows())
+    }
+
+    /// Full status needs every row even when Git and the mirror agree.
+    /// Decode the Git blob once and borrow it for both sides on a match.
+    fn compare_flat_scan(
+        &self,
+        shard: &SnapshotShard,
+        current: &ObservedDesired,
+        identity: ShardContentIdentity,
+    ) -> Result<Vec<ChangedRow>> {
+        let reader = self.reader();
+        let source = self.comparison_source(&self.shards);
+        let mut blobs = source.objects(&self.repo);
+        let blob = reader.read_blob(&mut blobs, shard, source.checkout().as_mut())?;
+        let file = reader.decode(&blob.data)?;
+        if ShardContentIdentity::hash(&blob.data) == identity {
+            return Ok(file
+                .entries()
+                .map(|row| ChangedRow {
+                    path: row.path.to_owned(),
+                    change: RowChange::Unchanged { oid: row.oid },
+                })
+                .collect());
+        }
+        let mut diff = LockDiff::new(Unchanged::Keep);
+        diff.try_merge(
+            file.entries(),
+            |visit| current.visit_shard(shard.id, visit),
+            |_| false,
+        )?;
         Ok(diff.into_rows())
     }
 

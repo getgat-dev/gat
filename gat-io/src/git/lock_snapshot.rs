@@ -1080,6 +1080,36 @@ mod ownership_tests {
     }
 
     #[test]
+    fn full_status_borrows_a_matching_flat_blob_for_both_sides() {
+        use gat_core::lock::{RowChange, Unchanged};
+
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::FLAT);
+        let current = crate::ObservedDesired::from_mirror(&layout(&root)).unwrap();
+        let mut snapshot = staged(&root).unwrap();
+        let stat =
+            crate::file_state::observe_regular_file_no_follow(&root.join("gat.lock")).unwrap();
+        snapshot.hint = Some(CheckoutHint::StagedFlat(stat));
+        let original = snapshot.read_lock().unwrap();
+        let reads = test_support::shard_blob_reads;
+        let hashes = crate::lock::identity_test_support::hash_shard_bytes_call_count;
+        let queries = || crate::state::test_support::snapshot().row_queries;
+        let before = (reads(), hashes(), queries());
+        let rows = snapshot
+            .compare_with_current(&current, &Selection::root(), Unchanged::Keep)
+            .unwrap();
+        assert!(
+            rows.into_iter()
+                .eq(original.entries().map(|row| ChangedRow {
+                    path: row.path.to_owned(),
+                    change: RowChange::Unchanged { oid: row.oid },
+                }))
+        );
+        // A checkout hit needs neither a Git fallback nor a second
+        // checkout hash or SQLite cursor for the current rows.
+        assert_eq!((reads(), hashes(), queries()), before);
+    }
+
+    #[test]
     fn a_staged_flat_lock_is_reused_only_when_the_bytes_match_git() {
         let (_tmp, root) = numbered_snapshot(LockShardLevels::FLAT);
         let path = root.join("gat.lock");
