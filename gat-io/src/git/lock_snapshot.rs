@@ -23,8 +23,7 @@ pub(super) use self::trees::TreeReader;
 use super::{BoxedSource, GitReader};
 use crate::ValidatedLock;
 
-/// A Git handle owns decompression buffers. Amortize those over a run
-/// of files and bound concurrent memory on a one-level lock.
+/// A Git handle owns decompression buffers. Amortize them over a run of files.
 const FILES_PER_WORKER: usize = 64;
 
 /// Use bounded reads when the sampled object leaves room for its header.
@@ -156,6 +155,15 @@ enum BatchSource<'a> {
 }
 
 impl BatchSource<'_> {
+    fn workers(&self, files: usize) -> usize {
+        if matches!(self, Self::SerialGit) {
+            return 1;
+        }
+        files
+            .div_ceil(FILES_PER_WORKER)
+            .min(rayon::current_num_threads())
+    }
+
     fn objects<'repo>(&self, repo: &'repo gix::Repository) -> ObjectBatch<'repo> {
         let store = match self {
             Self::Loose(store) => Some(store.clone()),
@@ -314,17 +322,16 @@ impl LockSnapshot {
         source: &BatchSource<'_>,
         read: impl Fn(&mut ObjectBatch<'_>, &[I]) -> Result<T, LockSnapshotError> + Sync,
     ) -> Result<Vec<T>, LockSnapshotError> {
-        let threads = rayon::current_num_threads();
-        let workers = items.len().div_ceil(FILES_PER_WORKER).min(threads);
+        let workers = source.workers(items.len());
         let read_batch =
             |repo: &gix::Repository, batch: &[I]| read(&mut source.objects(repo), batch);
-        if workers <= 1 || matches!(source, BatchSource::SerialGit) {
+        if workers <= 1 {
             return Ok(vec![read_batch(&self.repo, items)?]);
         }
         // Divide large one-level reads more finely when compressed blobs
         // and cheaper checkout reads may cluster. Small objects amortize
         // decoder setup over a full batch per worker.
-        let batches = if workers == threads
+        let batches = if workers == rayon::current_num_threads()
             && self.shard_levels.get() == 1
             && !matches!(source, BatchSource::Loose(_))
         {

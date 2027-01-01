@@ -2,6 +2,8 @@
 //! read plans borrow the same generation for the entire comparison.
 
 use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use gat_core::lexical_path::GatPathRef;
 use gat_core::lock::validated::ValidatedLockFile;
@@ -9,9 +11,12 @@ use gat_core::lock::{
     ChangedRow, EntryRef, LockDiff, LockShardId, ShardContentIdentity, Unchanged,
 };
 use gat_core::selection::Selection;
+use rayon::prelude::*;
 
 use super::validation::{Validation, ValidationCache};
-use super::{FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader};
+use super::{
+    BatchSource, FILES_PER_WORKER, LockSnapshot, LockSnapshotError, ShardReader, SnapshotShard,
+};
 use crate::lock::{DecodedShard, merged_entries, retain_shard};
 use crate::{DesiredRefresh, ObservedDesired, StateStoreError};
 
@@ -25,6 +30,10 @@ pub enum SnapshotComparisonError {
 }
 
 type Result<T, E = SnapshotComparisonError> = std::result::Result<T, E>;
+
+/// Uncompressed Git bytes per comparison window, plus at most one
+/// in-flight shard per worker. Row offsets and decoded names cost extra.
+const READ_AHEAD_BYTES: usize = 4 * 1024 * 1024;
 
 impl LockSnapshot {
     /// Compare a persisted snapshot with the exact generation supplying
@@ -58,6 +67,52 @@ impl LockSnapshot {
             }
         }
         Ok(diff.into_rows())
+    }
+
+    /// Read a prefix in parallel without opening every Git object twice to
+    /// measure it. Claim slots in order so the first error is deterministic.
+    fn read_window<T: Send>(
+        &self,
+        shards: &[SnapshotShard],
+        source: &BatchSource<'_>,
+        budget: usize,
+        decode: impl Fn(&ShardReader<'_>, LockShardId, gix::Blob<'_>) -> Result<T, LockSnapshotError>
+        + Sync,
+    ) -> Result<Vec<T>, LockSnapshotError> {
+        let reader = self.reader();
+        let mut results = Vec::new();
+        results.resize_with(shards.len(), || None);
+        let jobs = Mutex::new(shards.iter().zip(&mut results));
+        let bytes = AtomicUsize::new(0);
+        let read = |repo: &gix::Repository| {
+            let mut blobs = source.objects(repo);
+            let mut files = source.checkout();
+            while bytes.load(Ordering::Relaxed) < budget {
+                let Some((shard, slot)) = jobs.lock().expect("shard queue poisoned").next() else {
+                    break;
+                };
+                *slot = Some(
+                    reader
+                        .read_blob(&mut blobs, shard, files.as_mut())
+                        .and_then(|blob| {
+                            bytes.fetch_add(blob.data.len(), Ordering::Relaxed);
+                            decode(&reader, shard.id, blob)
+                        }),
+                );
+            }
+        };
+        // Plan parallelism for the full comparison, even when only a few
+        // large files fit in one window.
+        let workers = source.workers(self.shards.len()).min(shards.len());
+        if workers <= 1 {
+            read(&self.repo);
+        } else {
+            let repo = self.repo.as_ref().clone().into_sync();
+            (0..workers)
+                .into_par_iter()
+                .for_each(|_| read(&repo.to_thread_local()));
+        }
+        results.into_iter().flatten().collect()
     }
 }
 
@@ -124,13 +179,17 @@ impl<'a> CurrentShards<'a> {
     ) -> Result<()> {
         let catalog = self.current.catalog();
         let source = snapshot.comparison_source(&snapshot.shards);
-        let window = FILES_PER_WORKER * rayon::current_num_threads();
-        for shards in snapshot.shards.chunks(window) {
-            let batches: Vec<Vec<_>> =
-                snapshot.read_shard_batches(shards, &source, |reader, id, blob| {
+        let max_files = FILES_PER_WORKER * rayon::current_num_threads();
+        let mut remaining = snapshot.shards.as_slice();
+        while !remaining.is_empty() {
+            let window = &remaining[..remaining.len().min(max_files)];
+            let results =
+                snapshot.read_window(window, &source, READ_AHEAD_BYTES, |reader, id, blob| {
                     reader.changed_file(id, blob, catalog, known)
                 })?;
-            for (shard, (file, check)) in shards.iter().zip(batches.into_iter().flatten()) {
+            let (shards, tail) = remaining.split_at(results.len());
+            remaining = tail;
+            for (shard, (file, check)) in shards.iter().zip(results) {
                 self.validation.include(check);
                 let indexed = self.unmatched.remove(&shard.id);
                 if let Some((id, file)) = file {
@@ -222,5 +281,56 @@ impl<'a> CurrentShards<'a> {
         }
         let id = gat_core::lock::LockShardId::for_path(path, current.shard_levels());
         !self.unmatched.contains(&id)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_ahead_stops_at_the_byte_budget_and_returns_a_contiguous_prefix() {
+        let tmp = test_support_git::empty_git_repo();
+        for workers in [1, 4] {
+            let pool = rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .unwrap();
+            pool.install(|| {
+                let reader = crate::GitReader::open_at_path(tmp.path()).unwrap();
+                let text = format!("{}\n", gat_core::lock::VERSION);
+                let blob = reader.repo.write_blob(&text).unwrap().detach();
+                let shards = (0..=255)
+                    .map(|n| SnapshotShard {
+                        id: LockShardId::parse_canonical(&format!("gat.lock/{n:02x}.tsv")).unwrap(),
+                        blob,
+                    })
+                    .collect();
+                let snapshot = LockSnapshot::new(&reader, None, shards, "test".into()).unwrap();
+
+                for budget in [1, 17 * text.len(), 65 * text.len() + 1] {
+                    let ids = snapshot
+                        .read_window(
+                            &snapshot.shards,
+                            &BatchSource::Git,
+                            budget,
+                            |reader, id, blob| {
+                                reader.decode(&blob.data)?;
+                                Ok(id)
+                            },
+                        )
+                        .unwrap();
+                    let minimum = budget.div_ceil(text.len());
+                    assert!((minimum..minimum + workers).contains(&ids.len()));
+                    assert!(
+                        ids.iter().copied().eq(snapshot
+                            .shards
+                            .iter()
+                            .take(ids.len())
+                            .map(|shard| shard.id))
+                    );
+                }
+            });
+        }
     }
 }
