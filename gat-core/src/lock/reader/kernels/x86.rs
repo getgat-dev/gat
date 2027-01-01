@@ -1,9 +1,9 @@
 //! SSE2 and AVX2 row kernels. Loads and stores are unaligned and bounded by
 //! fixed-size digest arrays and path blocks.
 
-use super::RowScan;
 use super::simd::{Masks, scan};
-use crate::lock::{Result, reader::ValidatedLockFile};
+use super::{Input, LockFileDecoder, RowScan};
+use crate::lock::Result;
 use std::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_adds_epu8, _mm_and_si128, _mm_cmpeq_epi8, _mm_loadu_si128,
     _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_slli_epi16,
@@ -12,19 +12,18 @@ use std::arch::x86_64::{
     _mm256_movemask_epi8, _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64,
     _mm256_set1_epi8, _mm256_set1_epi16, _mm256_storeu_si256, _mm256_sub_epi8,
 };
-use std::borrow::Cow;
 
 // Every x86_64 target with a standard library has SSE2.
 const _: () = assert!(cfg!(target_feature = "sse2"));
 
 #[target_feature(enable = "avx2")]
-pub(super) fn decode_avx2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    ValidatedLockFile::decode_with(source, |hash, path| row_avx2(hash, path))
+pub(super) fn decode_avx2(decoder: &mut LockFileDecoder, input: Input<'_>) -> Result<()> {
+    decoder.append_with(input, |hash, path| row_avx2(hash, path))
 }
 
 #[target_feature(enable = "sse2")]
-pub(super) fn decode_sse2(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    ValidatedLockFile::decode_with(source, |hash, path| row_sse2(hash, path))
+pub(super) fn decode_sse2(decoder: &mut LockFileDecoder, input: Input<'_>) -> Result<()> {
+    decoder.append_with(input, |hash, path| row_sse2(hash, path))
 }
 
 // After wrapping subtraction, only 0..=9 and 0..=5 are valid in the

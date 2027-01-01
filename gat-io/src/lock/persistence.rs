@@ -584,16 +584,62 @@ pub(super) fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(|source| LockError::io("reading", path, source))
 }
 
-/// Read each batch into one reusable buffer. A flat file owns its
-/// source directly. Sharded inputs only retain decoded paths and IDs.
+const FLAT_BLOCK_BYTES: usize = 1024 * 1024;
+
+/// Keep only the decoded paths and IDs of a large flat lock. Extend each
+/// block through the next LF so even a split UTF-8 character, CRLF or
+/// escape sequence reaches the decoder as part of a complete line.
+fn read_large_flat(path: &Path) -> Result<ResidentShard> {
+    use gat_core::lock::validated::LockFileDecoder;
+    use std::io::{BufRead, BufReader, Read};
+
+    #[cfg(any(test, feature = "test-support"))]
+    super::identity::race_test_hooks::fire_before_read(path);
+    let failed = |source| LockError::io("reading", path, source);
+    let invalid = |source| LockError::InvalidShard {
+        shard: LockShardId::flat(),
+        source,
+    };
+    let mut input = BufReader::new(std::fs::File::open(path).map_err(failed)?);
+    let mut block = Vec::with_capacity(FLAT_BLOCK_BYTES + input.capacity());
+    let mut decoder = Ok(LockFileDecoder::default());
+    loop {
+        block.clear();
+        input
+            .by_ref()
+            .take(FLAT_BLOCK_BYTES as u64)
+            .read_to_end(&mut block)
+            .map_err(failed)?;
+        if block.is_empty() {
+            break;
+        }
+        if !block.ends_with(b"\n") {
+            input.read_until(b'\n', &mut block).map_err(failed)?;
+        }
+        let text = std::str::from_utf8(&block).map_err(|error| corrupt_shard(path, error))?;
+        // As with a resident file, a read or UTF-8 error anywhere takes
+        // precedence over the first lock syntax error.
+        decoder = decoder.and_then(|rows| rows.push(text));
+    }
+    let view = decoder.and_then(LockFileDecoder::finish).map_err(invalid)?;
+    ResidentShard::from_decoded((LockShardId::flat(), view), ())
+}
+
+/// Small flat files lend their ordinary paths directly. Sharded inputs
+/// share a scratch buffer across each batch.
 fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
     use std::io::Read;
 
     let path = &file.full_path;
     if file.shard_id.is_flat() {
-        let observation =
-            crate::file_state::coherent_observation(path, |_| read_shard_bytes(path))?;
-        return decode_resident_shard(file, observation.value, ());
+        // Check the final stat even when decoding failed partway through.
+        let observation = crate::file_state::coherent_observation(path, |stat| {
+            if stat.size > FLAT_BLOCK_BYTES as u64 {
+                return Ok::<_, LockError>(read_large_flat(path));
+            }
+            Ok(decode_resident_shard(file, read_shard_bytes(path)?, ()))
+        })?;
+        return observation.value;
     }
     crate::file_state::coherent_observation(path, |stat| {
         #[cfg(any(test, feature = "test-support"))]

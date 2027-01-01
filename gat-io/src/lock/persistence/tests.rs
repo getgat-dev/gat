@@ -640,6 +640,48 @@ fn oid_visit_rejects_a_shard_that_vanishes_after_discovery() {
 }
 
 #[test]
+fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    let prefix = format!("{}\n{}\t", super::super::VERSION, "a".repeat(64));
+    let long = format!("{}é", "a".repeat(FLAT_BLOCK_BYTES - prefix.len() - 1));
+    let text = format!("{prefix}{long}\r\n{}\tz\\x09last\n", "b".repeat(64));
+    std::fs::write(&path, &text).unwrap();
+    let before = crate::lock::test_support::file_validation_parses();
+    let view = read(tmp.path()).unwrap();
+    assert_eq!(
+        crate::lock::test_support::file_validation_parses() - before,
+        1
+    );
+    assert!(
+        view.ordered_entries(None)
+            .map(|row| (row.path.as_str(), row.oid))
+            .eq([
+                (long.as_str(), Oid::from_bytes([0xaa; 32])),
+                ("z\tlast", Oid::from_bytes([0xbb; 32]))
+            ])
+    );
+
+    std::fs::write(&path, text.trim_end()).unwrap();
+    assert!(matches!(
+        read(tmp.path()),
+        Err(LockError::InvalidShard {
+            source: LockDomainError::MalformedRow { line: 3, .. },
+            ..
+        })
+    ));
+    let mut invalid = text.into_bytes();
+    // A syntax error early in the file must not hide a later UTF-8 error.
+    invalid[0] = b'?';
+    invalid.push(0xff);
+    std::fs::write(&path, invalid).unwrap();
+    assert!(matches!(
+        read(tmp.path()),
+        Err(LockError::CorruptShard { .. })
+    ));
+}
+
+#[test]
 fn validated_visits_consume_the_certified_generation_once() {
     for levels in [LockShardLevels::FLAT, LockShardLevels::new(2).unwrap()] {
         let tmp = tempfile::tempdir().unwrap();

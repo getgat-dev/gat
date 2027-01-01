@@ -1,17 +1,16 @@
 //! NEON row kernel. Loads and stores are bounded by fixed-size byte arrays.
 
-use super::RowScan;
 use super::simd::{Masks, scan};
-use crate::lock::{Result, reader::ValidatedLockFile};
+use super::{Input, LockFileDecoder, RowScan};
+use crate::lock::Result;
 use std::arch::aarch64::{
     uint8x16_t, uint8x16x4_t, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vld1q_u8, vminvq_u8,
     vorrq_u8, vpaddq_u8, vqtbl4q_u8, vsliq_n_u8, vst1q_u8, vsubq_u8, vuzp1q_u8, vuzp2q_u8,
 };
-use std::borrow::Cow;
 
 #[target_feature(enable = "neon")]
-pub(super) fn decode_neon(source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
-    ValidatedLockFile::decode_with(source, |hash, path| row_neon(hash, path))
+pub(super) fn decode_neon(decoder: &mut LockFileDecoder, input: Input<'_>) -> Result<()> {
+    decoder.append_with(input, |hash, path| row_neon(hash, path))
 }
 
 #[allow(unsafe_code)]

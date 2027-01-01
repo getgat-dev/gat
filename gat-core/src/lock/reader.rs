@@ -19,10 +19,182 @@ struct Row {
 }
 
 impl Row {
+    fn path<'a>(&self, source: &'a str, arena: &'a str) -> &'a str {
+        if let Some(offset) = self.start.checked_sub(source.len()) {
+            &arena[offset..offset + self.len]
+        } else {
+            &source[self.start..self.start + self.len]
+        }
+    }
+
     fn append_to(&mut self, path: &str, paths: &mut String) {
         self.start = paths.len();
         paths.push_str(path);
     }
+}
+
+/// A single-file decoder that can release each block of complete lines
+/// after retaining its paths and object IDs. Ordering, directory-prefix
+/// checks and diagnostics span the entire file.
+#[derive(Default)]
+pub struct LockFileDecoder {
+    rows: Vec<Row>,
+    arena: String,
+    order: PathOrder,
+    header_seen: bool,
+}
+
+/// A retained document lends its ordinary paths directly. A transient
+/// block must copy those paths before the caller reuses the buffer.
+enum Input<'a> {
+    Retained(&'a str),
+    Block(&'a str),
+}
+
+impl LockFileDecoder {
+    /// Append complete lines, starting with the version line in the first
+    /// block. An error consumes the decoder so no partial view can escape.
+    pub fn push(mut self, lines: &str) -> Result<Self> {
+        if !lines.is_empty() {
+            kernels::Kernel::selected().append(&mut self, Input::Block(lines))?;
+        }
+        Ok(self)
+    }
+
+    /// Certify the accumulated file and release the ordering state.
+    pub fn finish(mut self) -> Result<ValidatedLockFile<'static>> {
+        let mut paths = std::mem::take(&mut self.arena);
+        paths.shrink_to_fit();
+        self.rows.shrink_to_fit();
+        self.into_file(Cow::Owned(paths))
+    }
+
+    fn into_file(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+        if !self.header_seen {
+            return Err(LockDomainError::Empty);
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        test_probes::record_file_validation_parse();
+        Ok(ValidatedLockFile {
+            source,
+            arena: self.arena,
+            rows: self.rows,
+        })
+    }
+
+    // Keep the row loop in the feature-enabled caller. Ordinary inline hints
+    // leave this large body out of line and force a per-row SIMD call boundary.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
+    fn append_with(
+        &mut self,
+        input: Input<'_>,
+        row: impl Fn(&[u8; 64], &[u8]) -> Option<kernels::RowScan>,
+    ) -> Result<()> {
+        let (source, retained) = match input {
+            Input::Retained(text) => (text, text),
+            Input::Block(lines) => (lines, ""),
+        };
+        let body = if self.header_seen {
+            source
+        } else {
+            self.header_seen = true;
+            strip_header(source)?
+        };
+        let mut bytes = body.as_bytes();
+        while !bytes.is_empty() {
+            let line = self.rows.len() + 2;
+            let malformed = |reason| LockDomainError::MalformedRow { line, reason };
+            let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
+                return Err(malformed(MalformedRowReason::InvalidSeparator));
+            };
+            let start = source.len() - rest.len();
+            let Some(scan) = row(hash, rest) else {
+                // Only the cold error path distinguishes digest errors from truncation.
+                if crate::hex::decode::<32>(hash).is_none() {
+                    return Err(LockDomainError::InvalidOid {
+                        line,
+                        // `lines` also drops a framing CR.
+                        path: source[start..]
+                            .lines()
+                            .next()
+                            .unwrap_or_default()
+                            .to_owned(),
+                    });
+                }
+                return Err(malformed(MalformedRowReason::MissingLineFeed));
+            };
+            let field = &source[start..start + scan.terminator.start];
+            let (path, offset) = if scan.specials.is_empty() && !retained.is_empty() {
+                (field, start)
+            } else {
+                let start = self.arena.len();
+                if scan.specials.is_empty() {
+                    self.arena.push_str(field);
+                } else {
+                    decode_escaped(field, scan.specials, &mut self.arena).ok_or_else(|| {
+                        LockDomainError::NonCanonicalPath {
+                            line,
+                            path: field.to_owned(),
+                        }
+                    })?;
+                }
+                (&self.arena[start..], retained.len() + start)
+            };
+            if scan.components_valid {
+                // All backslashes have been decoded or rejected. Keep the
+                // SIMD proof in sync with the canonical path grammar.
+                debug_assert!(GatPathRef::parse_canonical(path).is_ok());
+            } else {
+                super::codec::validate_path(path, line)?;
+            }
+            if let Some(previous) = self.rows.last() {
+                self.order
+                    .check_next(previous.path(retained, &self.arena), path, Some(line))?;
+            }
+            self.rows.push(Row {
+                start: offset,
+                len: path.len(),
+                oid: Oid::from_bytes(scan.oid),
+            });
+            bytes = &rest[scan.terminator.end..];
+        }
+        Ok(())
+    }
+}
+
+fn strip_header(source: &str) -> Result<&str> {
+    if source.is_empty() {
+        return Err(LockDomainError::Empty);
+    }
+    let unsupported = || {
+        let version = |header: &str| header.strip_prefix("version ").map(str::to_owned);
+        let header = source.lines().next().unwrap_or_default();
+        match version(VERSION).zip(version(header)) {
+            Some((expected, got)) => LockDomainError::UnsupportedVersion { expected, got },
+            None => LockDomainError::MalformedRow {
+                line: 1,
+                reason: MalformedRowReason::MissingVersion,
+            },
+        }
+    };
+    let rest = source.strip_prefix(VERSION).ok_or_else(unsupported)?;
+    Ok(
+        match rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix('\n'))
+        {
+            Some(body) => body,
+            // The version is right, so this is truncation, not another format.
+            None if matches!(rest, "" | "\r") => {
+                return Err(LockDomainError::MalformedRow {
+                    line: 1,
+                    reason: MalformedRowReason::MissingLineFeed,
+                });
+            }
+            None => return Err(unsupported()),
+        },
+    )
 }
 
 /// A completely validated, strictly path-ordered lock file.
@@ -50,7 +222,7 @@ impl<'a> ValidatedLockFile<'a> {
 
     /// Retain just the decoded paths and IDs when multiple files stay live.
     pub fn parse_compact(source: &str) -> Result<ValidatedLockFile<'static>> {
-        ValidatedLockFile::parse(source).map(|view| view.into_compact(None))
+        LockFileDecoder::default().push(source)?.finish()
     }
 
     /// Retain the selected rows independently of the source, with one shared
@@ -97,114 +269,8 @@ impl<'a> ValidatedLockFile<'a> {
         }
     }
 
-    // Keep the row loop in the feature-enabled caller. Ordinary inline hints
-    // leave this large body out of line and force a per-row SIMD call boundary.
-    #[allow(clippy::inline_always)]
-    #[inline(always)]
-    fn decode_with(
-        source: Cow<'a, str>,
-        row: impl Fn(&[u8; 64], &[u8]) -> Option<kernels::RowScan>,
-    ) -> Result<Self> {
-        let mut result = Self {
-            source,
-            arena: String::new(),
-            rows: Vec::new(),
-        };
-        let source = &result.source;
-        if source.is_empty() {
-            return Err(LockDomainError::Empty);
-        }
-        let unsupported = || {
-            let version = |header: &str| header.strip_prefix("version ").map(str::to_owned);
-            let header = source.lines().next().unwrap_or_default();
-            match version(VERSION).zip(version(header)) {
-                Some((expected, got)) => LockDomainError::UnsupportedVersion { expected, got },
-                None => LockDomainError::MalformedRow {
-                    line: 1,
-                    reason: MalformedRowReason::MissingVersion,
-                },
-            }
-        };
-        let rest = source.strip_prefix(VERSION).ok_or_else(unsupported)?;
-        let body = match rest
-            .strip_prefix("\r\n")
-            .or_else(|| rest.strip_prefix('\n'))
-        {
-            Some(body) => body,
-            // The version is right, so this is truncation, not another format.
-            None if matches!(rest, "" | "\r") => {
-                return Err(LockDomainError::MalformedRow {
-                    line: 1,
-                    reason: MalformedRowReason::MissingLineFeed,
-                });
-            }
-            None => return Err(unsupported()),
-        };
-        let mut bytes = body.as_bytes();
-        let mut order = PathOrder::default();
-        while !bytes.is_empty() {
-            let line = result.rows.len() + 2;
-            let malformed = |reason| LockDomainError::MalformedRow { line, reason };
-            let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
-                return Err(malformed(MalformedRowReason::InvalidSeparator));
-            };
-            let start = source.len() - rest.len();
-            let Some(scan) = row(hash, rest) else {
-                // Only the cold error path distinguishes digest errors from truncation.
-                if crate::hex::decode::<32>(hash).is_none() {
-                    return Err(LockDomainError::InvalidOid {
-                        line,
-                        // `lines` also drops a framing CR.
-                        path: source[start..]
-                            .lines()
-                            .next()
-                            .unwrap_or_default()
-                            .to_owned(),
-                    });
-                }
-                return Err(malformed(MalformedRowReason::MissingLineFeed));
-            };
-            let field = &source[start..start + scan.terminator.start];
-            let (path, offset) = if scan.specials.is_empty() {
-                (field, start)
-            } else {
-                let start = result.arena.len();
-                decode_escaped(field, scan.specials, &mut result.arena).ok_or_else(|| {
-                    LockDomainError::NonCanonicalPath {
-                        line,
-                        path: field.to_owned(),
-                    }
-                })?;
-                (&result.arena[start..], source.len() + start)
-            };
-            if scan.components_valid {
-                // All backslashes have been decoded or rejected. Keep the
-                // SIMD proof in sync with the canonical path grammar.
-                debug_assert!(GatPathRef::parse_canonical(path).is_ok());
-            } else {
-                super::codec::validate_path(path, line)?;
-            }
-            if let Some(previous) = result.rows.last() {
-                order.check_next(result.path(previous), path, Some(line))?;
-            }
-            result.rows.push(Row {
-                start: offset,
-                len: path.len(),
-                oid: Oid::from_bytes(scan.oid),
-            });
-            bytes = &rest[scan.terminator.end..];
-        }
-        #[cfg(any(test, feature = "test-support"))]
-        test_probes::record_file_validation_parse();
-        Ok(result)
-    }
-
     fn path(&self, row: &Row) -> &str {
-        if let Some(offset) = row.start.checked_sub(self.source.len()) {
-            &self.arena[offset..offset + row.len]
-        } else {
-            &self.source[row.start..row.start + row.len]
-        }
+        row.path(&self.source, &self.arena)
     }
 
     fn entry(&self, row: &Row) -> EntryRef<'_> {
@@ -370,6 +436,51 @@ mod tests {
             writeln!(text, "{}\t{path}", "a".repeat(64)).unwrap();
         }
         text
+    }
+
+    #[test]
+    fn block_decoding_preserves_paths_and_order_across_every_line_break() {
+        let text = document(&["a", "a.txt", "a0", r"dir/a\x09b", "dir/é", "終"])
+            .replace("a.txt\n", "a.txt\r\n");
+        let expected = ValidatedLockFile::parse(&text).unwrap();
+        for split in text.match_indices('\n').map(|(i, _)| i + 1) {
+            let (left, right) = text.split_at(split);
+            let view = LockFileDecoder::default()
+                .push(left)
+                .unwrap()
+                .push(right)
+                .unwrap()
+                .finish()
+                .unwrap();
+            assert!(view.entries().eq(expected.entries()));
+            assert_eq!(view.find("dir/a\tb"), expected.find("dir/a\tb"));
+            let dir = GatPath::parse_canonical("dir").unwrap();
+            assert!(
+                view.scoped_entries(Some(&dir))
+                    .eq(expected.scoped_entries(Some(&dir)))
+            );
+            assert!(view.arena.is_empty());
+        }
+    }
+
+    #[test]
+    fn block_errors_match_a_single_read_including_nonadjacent_conflicts() {
+        for text in [
+            String::new(),
+            document(&["a", "a.txt", "a/child"]),
+            document(&["z", "z"]),
+            document(&["z", "a"]),
+            document(&["a", r"b\x00"]),
+            document(&["a", "b"]).trim_end().to_owned(),
+            format!("{}invalid\n", document(&["a", "b"])),
+        ] {
+            let error = text
+                .split_inclusive('\n')
+                .try_fold(LockFileDecoder::default(), LockFileDecoder::push)
+                .and_then(LockFileDecoder::finish)
+                .unwrap_err();
+            assert_eq!(error, ValidatedLockFile::parse(&text).unwrap_err());
+        }
     }
 
     #[test]

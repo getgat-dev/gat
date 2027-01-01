@@ -9,7 +9,7 @@ mod tests;
 #[cfg(target_arch = "x86_64")]
 mod x86;
 
-use super::ValidatedLockFile;
+use super::{Input, LockFileDecoder, ValidatedLockFile};
 use crate::lock::Result;
 use std::borrow::Cow;
 use std::ops::Range;
@@ -67,22 +67,27 @@ impl Kernel {
         }
     }
 
-    /// Decode a whole document with this backend. Dispatch happens once per
-    /// document, outside the monomorphized row loop.
-    #[allow(unsafe_code)]
     pub(super) fn decode(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+        let mut decoder = LockFileDecoder::default();
+        self.append(&mut decoder, Input::Retained(&source))?;
+        decoder.into_file(source)
+    }
+
+    /// Dispatch once per input block, outside the monomorphized row loop.
+    #[allow(unsafe_code)]
+    pub(super) fn append(self, decoder: &mut LockFileDecoder, input: Input<'_>) -> Result<()> {
         match self.0 {
             #[cfg(any(test, not(target_arch = "x86_64")))]
-            Backend::Scalar => ValidatedLockFile::decode_with(source, scalar),
+            Backend::Scalar => decoder.append_with(input, scalar),
             #[cfg(target_arch = "x86_64")]
             // SAFETY: SSE2 is part of the x86_64 baseline.
-            Backend::Sse2 => unsafe { x86::decode_sse2(source) },
+            Backend::Sse2 => unsafe { x86::decode_sse2(decoder, input) },
             #[cfg(target_arch = "x86_64")]
             // SAFETY: the `Kernel` invariant guarantees AVX2 was detected.
-            Backend::Avx2 => unsafe { x86::decode_avx2(source) },
+            Backend::Avx2 => unsafe { x86::decode_avx2(decoder, input) },
             #[cfg(target_arch = "aarch64")]
             // SAFETY: the `Kernel` invariant guarantees NEON was detected.
-            Backend::Neon => unsafe { aarch64::decode_neon(source) },
+            Backend::Neon => unsafe { aarch64::decode_neon(decoder, input) },
         }
     }
 
