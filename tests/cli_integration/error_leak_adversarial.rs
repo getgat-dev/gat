@@ -533,6 +533,51 @@ fn adding_git_infrastructure_path_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[]);
 }
 
+/// A collector can hold the lock while a writer can write objects but
+/// cannot open the lock.
+#[cfg(unix)]
+#[test]
+fn add_cannot_bypass_an_unreadable_cache_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("input"), b"payload").unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cache = gat_io::CacheRoot::for_test(shared.path());
+    let claim = cache.claim().unwrap().unwrap();
+    let lock = shared.path().join("cache.lock");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = gat_with_cache(dir, &["add", "input"], shared.path());
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    common::assert_stderr_contains(dir, &["add", "input"], &out, "Permission denied.");
+    assert_no_low_level_error_leak(&out, &["cache.lock"]);
+    assert!(!dir.join("gat.lock").exists());
+    assert!(!shared.path().join(gat_io::OBJECT_HASH_NAMESPACE).exists());
+
+    // Shared locking needs only read access once a lock file exists.
+    drop(claim);
+    assert_ok(
+        &gat_with_cache(dir, &["add", "input"], shared.path()),
+        "gat add with a readable lock",
+    );
+
+    // Sync can also take a shared lease to reuse a read-only cache.
+    std::fs::remove_file(dir.join("input")).unwrap();
+    let writable = std::fs::metadata(shared.path()).unwrap().permissions();
+    std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = gat_with_cache(dir, &["sync"], shared.path());
+    std::fs::set_permissions(shared.path(), writable).unwrap();
+    assert_ok(&out, "gat sync with a read-only cache");
+    assert_eq!(std::fs::read(dir.join("input")).unwrap(), b"payload");
+}
+
 /// A local cache directory that denies write access must fail cleanly
 /// with only Gat product wording -- no raw filesystem/`os error`
 /// vocabulary -- and, like every application failure, exit `1`

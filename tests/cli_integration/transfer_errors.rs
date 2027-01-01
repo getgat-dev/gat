@@ -187,8 +187,10 @@ fn fetch_with_unwritable_local_cache_fails_cleanly() {
     // config before the clone, so it's inherited here -- re-adding it
     // would be rejected as a duplicate remote.
 
+    // Let fetch take a shared lease so it reaches the failed object write.
+    let cache = crate::common::layout(clone_dir).resolve_cache_root(None);
+    drop(cache.lease().unwrap());
     let objects_dir = clone_dir.join(".gat/objects");
-    std::fs::create_dir_all(&objects_dir).unwrap();
     std::fs::set_permissions(&objects_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let out = gat(clone_dir, &["fetch"]);

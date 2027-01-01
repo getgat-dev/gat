@@ -44,7 +44,7 @@ const LEASE_WAIT: Duration = Duration::from_secs(10);
 #[derive(Debug)]
 #[must_use = "objects are protected only while the lease is held"]
 pub struct CacheLease {
-    _file: Option<LockedFile>,
+    _file: LockedFile,
 }
 
 /// Exclusive use of a cache, required to delete its objects.
@@ -69,19 +69,16 @@ impl CacheRoot {
     /// Protect this cache's objects from collection, creating the cache if
     /// necessary.
     ///
-    /// A cache whose lock file cannot be used, such as a read-only one, yields
-    /// a lease that protects nothing. Reusing its objects must still work, and
-    /// a process able to delete them needs the same lock file.
+    /// An existing lock file needs only read access. If even that fails,
+    /// another user may still hold a claim on this cache. Read-only previews
+    /// can use [`Self::preview_client`] independently of a lease.
     ///
     /// # Errors
     /// Returns [`CacheError::InUse`] if another process keeps its claim for
-    /// longer than the bounded wait.
+    /// longer than the bounded wait, or the failure to prepare or lock the file.
     pub fn lease(&self) -> crate::CacheResult<CacheLease> {
-        match self.lock(LockMode::Shared) {
-            Ok(file) => Ok(CacheLease { _file: Some(file) }),
-            Err(error @ CacheError::InUse { .. }) => Err(error),
-            Err(_unusable) => Ok(CacheLease { _file: None }),
-        }
+        self.lock(LockMode::Shared)
+            .map(|file| CacheLease { _file: file })
     }
 
     /// Exclude every operation holding a lease or claim on this cache. A cache
@@ -114,7 +111,12 @@ impl CacheRoot {
         let mut options = File::options();
         options.read(true).write(mode == LockMode::Exclusive);
         let opened = match options.open(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => File::open(path),
+            Err(error)
+                if mode == LockMode::Exclusive
+                    && error.kind() == std::io::ErrorKind::PermissionDenied =>
+            {
+                File::open(path)
+            }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 super::object::ensure_cache_directory(self.writer().prepare_write()?)?;
                 options.write(true).create(true).open(path)
@@ -201,14 +203,29 @@ mod tests {
         assert!(cache.display_path().join(LEASE_FILENAME).is_file());
     }
 
-    /// Existing objects stay reusable, but nothing may delete them unlocked.
     #[test]
-    fn an_unusable_lock_file_permits_reuse_but_no_claim() {
+    fn an_unusable_cache_permits_neither_a_lease_nor_a_claim() {
         let temp = tempfile::tempdir().unwrap();
         let cache = cache(temp.path());
         std::fs::create_dir(temp.path().join(".gat")).unwrap();
         std::fs::write(cache.display_path(), b"obstruction").unwrap();
-        assert!(matches!(cache.lease().unwrap(), CacheLease { _file: None }));
+        assert!(cache.lease().is_err());
         assert!(cache.claim().is_err());
+    }
+
+    #[test]
+    fn previews_can_verify_cached_bytes_without_a_lease() {
+        let temp = tempfile::tempdir().unwrap();
+        let cache = cache(temp.path());
+        let (object, _) = cache.writer().ingest(&b"cached"[..]).unwrap();
+        let _claim = cache.claim().unwrap().unwrap();
+        without_waiting(|| {
+            assert!(matches!(cache.lease(), Err(CacheError::InUse { .. })));
+            assert_eq!(
+                cache.preview_client().verify(&object.oid).unwrap(),
+                crate::ObjectVerification::Valid
+            );
+        });
+        assert!(!cache.display_path().join("cache.sqlite3").exists());
     }
 }

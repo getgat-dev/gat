@@ -27,7 +27,7 @@ pub struct RepairResult {
 /// while started ones run to completion.
 ///
 /// # Errors
-/// Returns an error if garbage collection keeps the cache in use.
+/// Returns an error if the cache lease cannot be acquired.
 ///
 /// # Panics
 /// If an object is still queued once nothing runs, which would mean another

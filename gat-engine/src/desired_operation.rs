@@ -89,7 +89,7 @@ impl<'repo> SelectionOperation<'_, 'repo> {
     /// Starts the operation's streaming publication pipeline.
     ///
     /// # Errors
-    /// Returns an error if garbage collection keeps the cache in use.
+    /// Returns an error if the cache lease cannot be acquired.
     pub fn publisher(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
@@ -103,7 +103,7 @@ impl<'repo> SelectionOperation<'_, 'repo> {
     /// Starts the operation's streaming download pipeline.
     ///
     /// # Errors
-    /// Returns an error if garbage collection keeps the cache in use.
+    /// Returns an error if the cache lease cannot be acquired.
     pub fn downloader(
         &mut self,
         progress: gat_core::progress::ProgressHandle,

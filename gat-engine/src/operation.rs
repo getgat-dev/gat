@@ -180,7 +180,7 @@ impl<'repo> Operation<'repo> {
     /// cache, which opens a remote only for objects the cache lacks.
     ///
     /// # Errors
-    /// Returns an error if garbage collection keeps the cache in use.
+    /// Returns an error if the cache lease cannot be acquired.
     pub fn downloader(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
@@ -254,7 +254,7 @@ impl<'repo> Operation<'repo> {
     /// first cache access.
     ///
     /// # Errors
-    /// Returns an error if garbage collection keeps the cache in use.
+    /// Returns an error if the cache lease cannot be acquired.
     pub(crate) fn hold_cache(&mut self) -> Result<(), crate::SyncError> {
         self.session
             .cache
