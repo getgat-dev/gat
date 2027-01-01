@@ -192,6 +192,36 @@ fn ls_files_path_filter_matches_a_tracked_file_missing_on_disk() {
 }
 
 #[test]
+fn status_in_a_fresh_clone_reports_all_missing_objects_without_creating_a_cache() {
+    let (source, publisher) = repository();
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(source.path().join(path), path).unwrap();
+    }
+    add_paths(
+        &publisher,
+        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
+    );
+    let (temp, repo) = repository();
+    std::fs::copy(source.path().join("gat.lock"), temp.path().join("gat.lock")).unwrap();
+    let progress = RecordingProgress::new();
+
+    let outcome = run_status(&repo, Selection::root(), &progress).unwrap();
+    let StatusOutcome::WorkingTree { rows, .. } = outcome else {
+        panic!("expected working tree status");
+    };
+    assert_eq!(rows.len(), 2);
+    assert!(
+        rows.iter()
+            .all(|row| row.change.cache_presence() == Some(gat_command::CachePresence::Missing))
+    );
+    assert_eq!(
+        progress.only(ProgressOperation::InspectingCache).position,
+        2
+    );
+    assert!(!temp.path().join(".gat").exists());
+}
+
+#[test]
 fn status_preserves_lexical_order_after_parallel_cache_annotation() {
     let (temp, repo) = repository();
     let mut names = (0..64)

@@ -160,14 +160,18 @@ fn status_once(
         ),
         |inspect| -> Result<Vec<StatusRow>, ComparisonError> {
             let inspect = inspect.handle();
-            let probes = probe_cache(
-                &changes,
-                || cache.checker(),
-                |count| {
-                    inspect.inc(count);
-                    repo.check_cancelled()
-                },
-            )?;
+            let checked = |count| {
+                inspect.inc(count);
+                repo.check_cancelled()
+            };
+            // A fresh clone has no object namespace. Skip sorting and
+            // probing every distinct OID when one observation suffices.
+            let probes = if changes.len() > 1 && cache.object_namespace_missing() {
+                checked(changes.len() as u64)?;
+                vec![CachePresence::Missing; changes.len()]
+            } else {
+                probe_cache(&changes, || cache.checker(), checked)?
+            };
             Ok(changes
                 .into_par_iter()
                 .zip(probes)

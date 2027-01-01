@@ -815,10 +815,7 @@ impl CacheClient {
     /// cache without checking every object during a warm sync.
     #[must_use]
     pub fn object_namespace_missing(&self) -> bool {
-        matches!(
-            super::object::object_namespace_dir(self.objects_dir()).try_exists(),
-            Ok(false)
-        )
+        self.presence().object_namespace_missing()
     }
 
     /// The directory this cache's objects are fanned out under -- used by

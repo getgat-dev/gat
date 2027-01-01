@@ -233,6 +233,16 @@ impl CachePresenceChecker {
         has_object_oid(&self.root.objects_dir, oid)
     }
 
+    /// One observation can rule out every object in a batch. On a lookup
+    /// error, fall back to checking the individual objects as usual.
+    #[must_use]
+    pub fn object_namespace_missing(&self) -> bool {
+        matches!(
+            object_namespace_dir(&self.root.objects_dir).try_exists(),
+            Ok(false)
+        )
+    }
+
     /// Reuse path storage across independent checks on one worker.
     pub fn checker(&self) -> impl FnMut(&Oid) -> bool + '_ {
         object_checker(&self.root.objects_dir)
