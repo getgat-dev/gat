@@ -743,6 +743,18 @@ pub(super) fn plan_into_sink(
     merge_window: NonZeroUsize,
     target: &mut PlanTarget<'_>,
 ) -> Result<HashSet<Oid>> {
+    // A trusted pass visits only dirty rows. With none, leave pending
+    // checks for a later validated pass instead of writing and restoring
+    // a recovery checkpoint. A lost cache still needs to record its loss.
+    if policy.trusts_state()
+        && let DesiredSource::Store(view) = desired
+        && !view.store.has_dirty()?
+        && !cache.object_namespace_missing()
+    {
+        repo.check_cancelled()?;
+        return Ok(HashSet::new());
+    }
+
     // The sink decides whether recovery may publish. Both previews and
     // mutations can stream the same desired/materialized cursor.
     let pass = if target.sink.recovery_mode() == RecoveryMode::Preview {

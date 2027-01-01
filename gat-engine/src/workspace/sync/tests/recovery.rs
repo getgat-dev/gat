@@ -22,6 +22,34 @@ fn existing_file(path: &std::path::Path, bytes: &[u8]) -> std::time::SystemTime 
 }
 
 #[test]
+fn trusted_clean_sync_leaves_scoped_recovery_evidence_untouched() {
+    use crate::workspace::sync::test_fixtures::{ingest, scoped_to};
+
+    let tmp = git_repo();
+    let repo = repository(tmp.path());
+    set_strategy(&repo, "copy");
+    track(&repo, "a", b"before");
+    sync(&repo, &SyncOptions::default()).unwrap();
+
+    // The failed scoped replacement records a pending check. Completing
+    // the two paths separately cannot discharge a whole-checkout check.
+    let replacement = track(&repo, "a", b"after");
+    track(&repo, "b", b"second");
+    evict(&repo, &replacement);
+    let missing = sync(&repo, &scoped_to("a")).unwrap();
+    assert_eq!(missing.missing.len(), 1);
+    ingest(&repo, b"after".as_slice());
+    for path in ["a", "b"] {
+        assert!(sync(&repo, &scoped_to(path)).unwrap().is_clean());
+    }
+
+    let _blocker =
+        gat_io::state_test_support::block_writes(&tmp.path().join(".gat/state/state.sqlite3"));
+    let outcome = sync(&repo, &super::trust_state_opts()).unwrap();
+    assert!(outcome.is_clean() && outcome.did_nothing());
+}
+
+#[test]
 fn adopt_matching_working_file_with_no_proof_or_a_different_prior_version() {
     for prior in [
         None,
