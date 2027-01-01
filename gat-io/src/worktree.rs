@@ -443,14 +443,14 @@ pub enum Obstruction {
     Ancestor,
 }
 
-/// Name prefix of the staged files an interrupted publication can leave
-/// beside their destination. The cache still holds their contents.
+/// Name prefix of staged files and directories that an interrupted
+/// publication can leave beside its destination.
 pub(crate) const STAGED_PREFIX: &str = ".gat-materialize-";
 /// Name prefix of the directory in which a move backs up the file it
 /// replaces. After an interruption it may hold the only copy.
 const MOVE_BACKUP_PREFIX: &str = ".gat-move-";
 
-/// Whether `name` is a file staged for publication.
+/// Whether `name` is staged for publication.
 pub(crate) fn is_staged_name(name: &str) -> bool {
     name.starts_with(STAGED_PREFIX)
 }

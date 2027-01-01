@@ -14,8 +14,8 @@
 
 use super::reshape::cleanup_completed_reshape;
 use super::{
-    EvidenceRows, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish, clear_directory,
-    corrupt_shard, create_private, no_follow_leaf_kind, read_shard_bytes, shard, sync_directory,
+    EvidenceRows, FullShardEvidence, LeafKind, ShardEvidence, SparseShardPublish, corrupt_shard,
+    create_private, no_follow_leaf_kind, read_shard_bytes, shard, sync_directory,
 };
 use crate::atomic::{AtomicError, FinalizedFile, RepoLock};
 use crate::file_state::StatProof;
@@ -29,8 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The directory staging files for the live lock, outside `gat.lock/` but where
-/// publishing is a rename. It exists only during a publication, whose caller
-/// holds the repository lock, so anything found there was left by a crash.
+/// publishing is a rename. The caller holds the repository lock.
 struct Staging {
     dir: PathBuf,
 }
@@ -38,7 +37,8 @@ struct Staging {
 impl Staging {
     fn open(root: &Path) -> Result<Self> {
         let private = root.join(".gat").join("lock-staging");
-        clear_directory(&private)?;
+        clear_crashed_staging(&private)
+            .map_err(|source| LockError::io("clearing", &private, source))?;
         let dir = create_private(root, &private)?.unwrap_or(private);
         Ok(Self { dir })
     }
@@ -46,8 +46,26 @@ impl Staging {
 
 impl Drop for Staging {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // Staged files clean themselves up. Never remove other entries.
+        let _ = std::fs::remove_dir(&self.dir);
     }
+}
+
+/// Only the reserved directory under `.gat` can be swept after a crash.
+/// Leave unexpected entries intact and fail if they prevent its removal.
+fn clear_crashed_staging(private: &Path) -> std::io::Result<()> {
+    let Some(entries) = crate::local_directory::read_directory_if_present(private)? else {
+        return Ok(());
+    };
+    let prefix = crate::atomic::TEMP_PREFIX.as_bytes();
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_name().as_encoded_bytes().starts_with(prefix) && entry.file_type()?.is_file()
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    std::fs::remove_dir(private)
 }
 
 /// When [`stage_shard`] writes one shard file.
@@ -453,11 +471,12 @@ pub(in crate::lock) fn save_file_atomic(ordered: &OrderedEntries<'_>, path: &Pat
 /// row moving between groups therefore survives a failure to stage either.
 pub(crate) struct SparsePublication {
     root: PathBuf,
-    staging: Staging,
     fan_out: shard::FanOut,
     staged: Vec<(PathBuf, StagedShard)>,
     removed: Vec<LockShardId>,
     doomed: Vec<PathBuf>,
+    // Drop unpublished files before trying to remove their directory.
+    staging: Staging,
     // Dropped last: clearing the staging directory needs the lock.
     _guard: RepoLock,
 }

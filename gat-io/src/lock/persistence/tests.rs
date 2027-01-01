@@ -121,10 +121,14 @@ fn a_failed_group_leaves_the_whole_lock_unchanged() {
     publish_complete_with_evidence(&repo, lock.ordered_entries(), levels).unwrap();
     let source = LockShardId::for_path(&gp("source.bin"), levels);
     let moved = entry("moved.bin", &"a".repeat(64));
+    let destination = LockShardId::for_path(&moved.path, levels);
 
     let mut publication = SparsePublication::begin(&repo).unwrap();
     publication
-        .stage(&BTreeMap::from([(source, Vec::new())]), &BTreeMap::new())
+        .stage(
+            &BTreeMap::from([(source, Vec::new()), (destination, vec![moved.clone()])]),
+            &BTreeMap::new(),
+        )
         .unwrap();
     // No sharded publication accepts the flat shard.
     let rejected = BTreeMap::from([(LockShardId::flat(), vec![moved])]);
@@ -224,8 +228,12 @@ fn publication_stages_on_the_mount_of_the_lock() {
 fn assert_publishes_beside_a_separate_private_directory(root: &Path) {
     let mut lock = Lock::default();
     insert(&mut lock, "a.bin", "a".repeat(64));
+    let notes = root.join(".gat-lock-staging/notes.txt");
+    std::fs::create_dir(notes.parent().unwrap()).unwrap();
+    std::fs::write(&notes, b"worktree notes").unwrap();
 
     save(&lock, root, LockShardLevels::FLAT).unwrap();
+    assert_eq!(std::fs::read(&notes).unwrap(), b"worktree notes");
     let reshaped = reshape_transactional(
         root,
         &lock.ordered_entries(),
@@ -241,7 +249,8 @@ fn assert_publishes_beside_a_separate_private_directory(root: &Path) {
     ));
     assert_eq!(load(root).unwrap(), lock);
     assert!(root.join("gat.lock").is_file());
-    assert!(!root.join(".gat-lock-staging").exists());
+    assert_eq!(std::fs::read(&notes).unwrap(), b"worktree notes");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
 }
 
 fn save_sparse_shards_with_threads(
@@ -1481,6 +1490,25 @@ fn save_leaves_no_leftover_temp_files() {
         .collect();
     assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
     assert!(!tmp.path().join(".gat/lock-staging").exists());
+}
+
+#[test]
+fn publication_cleanup_preserves_unexpected_entries_in_private_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = layout(tmp.path());
+    let notes = tmp.path().join(".gat/lock-staging/notes.txt");
+    let row = entry("a", &"ab".repeat(32));
+    publish_flat_streaming(&repo, |emit| {
+        emit(row.as_borrowed())?;
+        std::fs::write(&notes, b"notes").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&notes).unwrap(), b"notes");
+
+    // A later publication must not mistake the notes for crash leftovers.
+    assert!(publish_flat(&repo, &[row]).is_err());
+    assert_eq!(std::fs::read(&notes).unwrap(), b"notes");
 }
 
 #[test]

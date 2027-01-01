@@ -21,6 +21,27 @@ fn lock(paths: &[&str]) -> Lock {
 }
 
 #[test]
+fn publication_and_reshape_preserve_unrelated_worktree_staging_files() {
+    let flat = LockShardLevels::FLAT;
+    let sharded = LockShardLevels::new(1).unwrap();
+    for shapes in [[flat, sharded], [sharded, flat]] {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_path_buf());
+        let notes = temp.path().join(".gat-lock-staging/notes.txt");
+        std::fs::create_dir(notes.parent().unwrap()).unwrap();
+        std::fs::write(&notes, b"worktree notes").unwrap();
+        let input = lock(&["other"]);
+
+        for levels in shapes {
+            publish(&layout, &input, levels).unwrap();
+            assert_eq!(std::fs::read(&notes).unwrap(), b"worktree notes");
+            assert_eq!(LockStore::load_repository(&layout).unwrap(), input);
+            assert_eq!(temp.path().join("gat.lock").is_file(), levels.is_flat());
+        }
+    }
+}
+
+#[test]
 fn invalid_publication_preserves_live_lock_across_shapes() {
     for before in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
         for after in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {

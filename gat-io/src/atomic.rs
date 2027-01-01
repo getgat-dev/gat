@@ -264,11 +264,15 @@ pub(crate) fn staging_beside(path: &Path) -> Result<&Path> {
     }
 }
 
+/// Lock publication also uses this prefix to identify abandoned files in
+/// its reserved staging directory.
+pub(crate) const TEMP_PREFIX: &str = ".tmp-";
+
 /// Create a temp file in `staging` for eventual publication at `path`. It
 /// takes over the mode of a regular file already there, so a replacement
 /// neither widens nor revokes access.
 pub(crate) fn create_atomic_tmp(staging: &Path, path: &Path) -> Result<tempfile::NamedTempFile> {
-    replacement(staging, path, publishable_tempfile(".tmp-", staging))
+    replacement(staging, path, publishable_tempfile(TEMP_PREFIX, staging))
 }
 
 /// Gives a newly `created` temp file the mode of the file it will replace.
@@ -346,7 +350,7 @@ pub(crate) fn write_atomic_private(path: &Path, contents: &str) -> Result<()> {
     let staging = staging_beside(path)?;
     // Temporary files are private unless a mode is requested.
     let private = tempfile::Builder::new()
-        .prefix(".tmp-")
+        .prefix(TEMP_PREFIX)
         .tempfile_in(staging);
     let tmp = replacement(staging, path, private)?;
     publish(fill(tmp, path, contents.as_bytes())?, path).map(drop)

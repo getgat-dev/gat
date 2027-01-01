@@ -120,15 +120,28 @@ pub(super) fn sync_live(root: &Path) -> Result<()> {
 /// created instead in that case. The caller holds the repository lock.
 ///
 /// Only a rename can tell. Two mounts of one filesystem report the same device
-/// but still refuse renames between them.
+/// but still refuse renames between them. The worktree probe must be ours to
+/// move or remove, even after an earlier publication crashed.
 pub(super) fn create_private(root: &Path, private: &Path) -> Result<Option<PathBuf>> {
-    let beside = root.join(".gat-lock-staging");
     if let Some(parent) = private.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|source| LockError::io("creating", parent, source))?;
     }
-    clear_directory(&beside)?;
-    std::fs::create_dir(&beside).map_err(|source| LockError::io("creating", &beside, source))?;
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    // Take over cleanup before renaming. A TempDir guard left at the old
+    // name could remove an unrelated directory created there afterwards.
+    // Cross-device staging can survive an interruption in the worktree.
+    // Use the same namespace discovery skips for other staged content.
+    let beside = builder
+        .prefix(crate::worktree::STAGED_PREFIX)
+        .tempdir_in(root)
+        .map_err(|source| LockError::io("creating", root, source))?
+        .keep();
     match crate::atomic::rename(&beside, private) {
         Ok(()) => Ok(None),
         Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => Ok(Some(beside)),
@@ -136,16 +149,6 @@ pub(super) fn create_private(root: &Path, private: &Path) -> Result<Option<PathB
             let _ = std::fs::remove_dir(&beside);
             Err(LockError::io("creating", private, source))
         }
-    }
-}
-
-/// Remove `dir` and everything in it, if it exists.
-fn clear_directory(dir: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(source) if source.kind() != std::io::ErrorKind::NotFound => {
-            Err(LockError::io("clearing", dir, source))
-        }
-        _ => Ok(()),
     }
 }
 
