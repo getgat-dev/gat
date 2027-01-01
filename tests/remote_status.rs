@@ -91,6 +91,51 @@ fn current_state_remote_status_path_scope_restricts_the_selection() {
 }
 
 #[test]
+fn remote_status_discards_buffered_rows_when_a_later_mirror_row_is_invalid() {
+    common::enter_remote_runtime!();
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let _remote_dir = file_remote(&repo, "origin");
+    let paths = ["data/a.bin", "data/b.bin", "other.bin"];
+    std::fs::create_dir(tmp.path().join("data")).unwrap();
+    for path in paths {
+        std::fs::write(tmp.path().join(path), path).unwrap();
+    }
+    add(&repo, &paths.map(PathBuf::from), &NoopProgress).unwrap();
+
+    // Make the first buffered path distinguishable from its lock row.
+    // The second path fails decoding while the lock itself is still valid.
+    rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "UPDATE state SET path = 'data/first.bin' WHERE path = 'data/a.bin';
+             UPDATE state SET path = 'data/last/../bad.bin' WHERE path = 'data/b.bin';",
+        )
+        .unwrap();
+    let selection = scoped_selection(Path::new("data"));
+    let reads = gat_io::state_test_support::snapshot().candidate_rows;
+    let opens = engine_test_support::remote_open_count_for("origin");
+    let outcome =
+        gat_command::remote_status(&repo, request(&selection, None, None), &NoopProgress).unwrap();
+    assert_eq!(
+        gat_io::state_test_support::snapshot().candidate_rows - reads,
+        2
+    );
+    assert_eq!(
+        engine_test_support::remote_open_count_for("origin") - opens,
+        1
+    );
+    assert_eq!(outcome.checked, 2);
+    assert!(
+        outcome
+            .missing
+            .iter()
+            .map(|copy| copy.representative_path.as_str())
+            .eq(["data/a.bin", "data/b.bin"])
+    );
+}
+
+#[test]
 fn remote_status_reports_a_corrupt_lock_before_selection_errors_or_remote_work() {
     use gat_command::{RemoteStatusError::Setup, RequestedSelection, TransferSetupError};
 

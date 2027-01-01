@@ -308,6 +308,34 @@ mod tests {
     }
 
     #[test]
+    fn remote_selection_keeps_the_last_row_on_both_sides_of_the_snapshot_limit() {
+        let directory = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(directory.path());
+        let lock = Lock {
+            entries: (0..1_024)
+                .map(|i| entry(&format!("dir/files/{i:04}"), 1))
+                .chain([entry("dir/last", 2), entry("outside", 3)])
+                .collect(),
+        };
+        repo.publish_lock_fixture(&lock).unwrap();
+
+        for (scope, count) in [("dir/files", 1_024), ("dir", 1_025)] {
+            let selection = Selection::from_scope_patterns(
+                GatSubpath::normalize(scope).unwrap(),
+                Vec::new(),
+                Vec::new(),
+            );
+            let (_, rows) = ObservedRows::read(&repo, Some(&selection)).unwrap();
+            assert_eq!(matches!(rows, ObservedRows::Selected(_)), count == 1_024);
+            assert!(
+                rows.entries(&selection).eq(lock.entries[..count]
+                    .iter()
+                    .map(gat_core::lock::Entry::as_borrowed))
+            );
+        }
+    }
+
+    #[test]
     fn remote_selection_bounds_candidate_reads_even_when_a_glob_rejects_the_prefix() {
         let directory = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(directory.path());
