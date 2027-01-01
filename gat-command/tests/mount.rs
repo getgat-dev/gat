@@ -1359,6 +1359,47 @@ fn automatic_setup_reuses_only_remotes_visible_wherever_the_mount_is() {
 }
 
 #[test]
+fn automatic_setup_requires_matching_project_and_effective_remote_urls() {
+    let source = source_repo(&[("asset.bin", '2')]);
+    let source_config = source_with_default_remote(source.path());
+    gat_engine::test_support::repository(source.path())
+        .write_scoped_config_fixture(&source_config, ConfigScope::Project)
+        .unwrap();
+    commit_all(source.path(), "source config");
+    let archive = &source_config.remotes.by_name["archive"];
+    let empty = tempfile::tempdir().unwrap();
+    let other = test_support_git::file_remote_url(empty.path()).into();
+
+    for (name, project, local, expected) in [
+        ("mirror", archive, &other, "archive"),
+        ("archive", archive, &other, "archive-2"),
+        ("mirror", &other, archive, "archive"),
+        ("mirror", archive, archive, "mirror"),
+    ] {
+        let destination = git_repo();
+        let repo = gat_engine::test_support::repository(destination.path());
+        for (scope, remote) in [(ConfigScope::Project, project), (ConfigScope::Local, local)] {
+            let mut config = Config::default();
+            config.remotes.by_name.insert(name.into(), remote.clone());
+            repo.write_scoped_config_fixture(&config, scope).unwrap();
+        }
+
+        let request = add_request(source.path(), Some("vendor"), ConfigScope::Project);
+        mount(&repo, request, &NoopProgress).unwrap();
+
+        let written = repo.load_config_scoped(ConfigScope::Project).unwrap();
+        let effective = repo.load_config().unwrap();
+        assert_eq!(written.remotes.by_name[name], *project);
+        assert_eq!(effective.remotes.by_name[name], *local);
+        for config in [written, effective] {
+            let route = &config.routes.by_name["vendor"];
+            assert_eq!(route.remote.as_str(), expected);
+            assert_eq!(config.remotes.by_name[&route.remote], *archive);
+        }
+    }
+}
+
+#[test]
 fn an_update_replaces_unedited_files_and_a_removal_leaves_them() {
     let source = git_repo();
     let source_repo = gat_engine::test_support::repository(source.path());

@@ -756,22 +756,27 @@ impl StorageSetup<'_> {
         Some(self.reuse_by_url_or_import(name, remote))
     }
 
-    /// Finds a remote with the URL of `remote`, or imports it under a new name.
-    /// The configuration of a higher scope can be missing wherever else the
-    /// written one is used, so a remote defined only there is not reused.
+    /// A saved route must reach the source URL both here and where the
+    /// configuration is used without this checkout's higher-scope overrides.
     fn reuse_by_url_or_import(
         &mut self,
         preferred: &RemoteName,
         remote: &RemoteConfig,
     ) -> RemoteName {
-        let visible: BTreeMap<_, _> = ConfigScope::ALL
-            .into_iter()
-            .filter(|scope| scope.precedence() <= self.scope.precedence())
-            .flat_map(|scope| &self.layers.scoped(scope).remotes.by_name)
-            .collect();
-        if let Some((name, _)) = visible
-            .into_iter()
-            .find(|(_, existing)| existing.url.as_template_str() == remote.url.as_template_str())
+        let matches_at_write_scope = |name: &RemoteName| {
+            ConfigScope::ALL
+                .into_iter()
+                .rev()
+                .filter(|scope| scope.precedence() <= self.scope.precedence())
+                .find_map(|scope| self.layers.scoped(scope).remotes.by_name.get(name))
+                .is_some_and(|saved| saved.url == remote.url)
+        };
+        if let Some((name, _)) = self
+            .effective
+            .remotes
+            .by_name
+            .iter()
+            .find(|(name, current)| current.url == remote.url && matches_at_write_scope(name))
         {
             return name.clone();
         }
