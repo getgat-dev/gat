@@ -68,7 +68,9 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
             panic!("expected rows")
         };
         assert_eq!(
-            rows.into_iter().map(|row| row.path).collect::<Vec<_>>(),
+            rows.entries()
+                .map(|row| row.path.clone())
+                .collect::<Vec<_>>(),
             listed
         );
         assert_eq!(status_scope, scope);

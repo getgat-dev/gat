@@ -170,13 +170,6 @@ mod tests {
         ] {
             for (outcome, stream) in [
                 (
-                    Outcome::Status(gat_command::StatusOutcome::WorkingTree {
-                        scope,
-                        rows: Vec::new(),
-                    }),
-                    Stream::Stdout,
-                ),
-                (
                     Outcome::Diff(DiffOutcome::NoChanges {
                         scope,
                         from: gat_core::git::GitRevisionSpec::from_string("HEAD".into()),

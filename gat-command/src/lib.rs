@@ -63,7 +63,8 @@ pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, RemovedFiles, remove
 pub use repair::{RepairError, RepairFailure};
 pub use selection::{RequestedSelection, SelectionScope};
 pub use status::{
-    CachePresence, LsFilesError, StatusChange, StatusOutcome, StatusRow, ls_files, status,
+    CachePresence, LsFilesError, StatusChange, StatusOutcome, StatusRow, StatusRows, ls_files,
+    status,
 };
 pub use sync::{SyncChanges, SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{

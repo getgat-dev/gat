@@ -82,6 +82,7 @@ pub struct UnknownRemoteOverrideError {
 /// `path.depth()` comparisons regardless of how many prefixes are configured.
 /// This is the key difference from a linear `find`/`filter` over every
 /// configured mount or route.
+#[derive(Clone, Debug)]
 struct PathPrefixMap<T> {
     entries: HashMap<GatPath, T>,
 }
@@ -110,6 +111,7 @@ impl<T> PathPrefixMap<T> {
 /// Indexed mount ownership derived once from an effective configuration.
 /// Lookups probe only the query path's ancestors, independent of mount count.
 /// This can be used by read-only reports without compiling remote routing.
+#[derive(Clone, Debug)]
 pub struct MountOwnership {
     mounts: PathPrefixMap<gat_core::name::MountName>,
 }

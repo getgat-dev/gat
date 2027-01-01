@@ -114,7 +114,7 @@ fn a_named_selection_is_read_from_the_configuration_the_command_uses() {
     else {
         panic!("expected rows")
     };
-    assert_eq!(rows.len(), 1);
+    assert_eq!(rows.entries().len(), 1);
     assert_eq!(loads() - before, 1);
 
     let before = loads();
@@ -157,7 +157,7 @@ fn status_with_path_filter_restricts_output() {
         panic!("expected working tree status");
     };
     assert_eq!(
-        rows.into_iter()
+        rows.entries()
             .map(|row| row.path.to_string())
             .collect::<Vec<_>>(),
         vec!["a.bin"]
@@ -209,9 +209,9 @@ fn status_in_a_fresh_clone_reports_all_missing_objects_without_creating_a_cache(
     let StatusOutcome::WorkingTree { rows, .. } = outcome else {
         panic!("expected working tree status");
     };
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.entries().len(), 2);
     assert!(
-        rows.iter()
+        rows.entries()
             .all(|row| row.change.cache_presence() == Some(gat_command::CachePresence::Missing))
     );
     assert_eq!(
@@ -219,6 +219,34 @@ fn status_in_a_fresh_clone_reports_all_missing_objects_without_creating_a_cache(
         2
     );
     assert!(!temp.path().join(".gat").exists());
+}
+
+#[test]
+fn status_borrows_mount_names_from_its_own_snapshot() {
+    let (temp, repo) = repository();
+    std::fs::create_dir(temp.path().join("assets")).unwrap();
+    std::fs::write(temp.path().join("assets/a.bin"), b"a").unwrap();
+    add_paths(&repo, &[PathBuf::from("assets/a.bin")]);
+    let read = || run_status(&repo, Selection::root(), &NoopProgress).unwrap();
+    let mount = |target| {
+        std::fs::write(
+            temp.path().join("gat.yaml"),
+            format!("mounts:\n  models:\n    url: ../source\n    target: {target}\n"),
+        )
+        .unwrap();
+    };
+    let original = read();
+    mount("other");
+    assert_eq!(original, read());
+    mount("assets");
+    let mounted = read();
+    mount("another");
+    assert_ne!(original, mounted);
+    let StatusOutcome::WorkingTree { rows, .. } = mounted else {
+        panic!("expected working tree status");
+    };
+    let path = rows.entries().next().unwrap().path;
+    assert_eq!(rows.mount_for_path(path).unwrap().as_str(), "models");
 }
 
 #[test]
@@ -238,7 +266,7 @@ fn status_preserves_lexical_order_after_parallel_cache_annotation() {
         panic!("expected working tree status");
     };
     let observed = rows
-        .into_iter()
+        .entries()
         .map(|row| row.path.to_string())
         .collect::<Vec<_>>();
     names.sort();

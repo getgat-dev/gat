@@ -90,11 +90,60 @@ impl StatusChange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusRow {
-    pub path: GatPath,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusRow<'a> {
+    pub path: &'a GatPath,
     pub change: StatusChange,
-    pub mount: Option<gat_core::name::MountName>,
+}
+
+/// A comparison in path order, with one byte of cache evidence per row.
+/// Lend paths and mount names from this snapshot instead of allocating a
+/// second inventory for the report.
+#[derive(Clone, Debug)]
+pub struct StatusRows {
+    changes: Vec<ChangedRow>,
+    presence: Vec<CachePresence>,
+    ownership: gat_engine::MountOwnership,
+}
+
+// Unrelated mount declarations are not part of a status report.
+impl PartialEq for StatusRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries().eq(other.entries())
+            && self
+                .changes
+                .iter()
+                .all(|row| self.mount_for_path(&row.path) == other.mount_for_path(&row.path))
+    }
+}
+
+impl Eq for StatusRows {}
+
+impl StatusRows {
+    /// Resolve ownership from the observed configuration only for paths
+    /// the caller will show. Counting changes needs no mount lookups.
+    #[must_use]
+    pub fn mount_for_path(&self, path: &GatPath) -> Option<&gat_core::name::MountName> {
+        self.ownership.owner_for_path(path).map(|owner| owner.name)
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = StatusRow<'_>> + Clone {
+        self.changes
+            .iter()
+            .zip(&self.presence)
+            .map(|(row, &cache)| {
+                let change = match row.change {
+                    RowChange::Added { oid } => StatusChange::Added { oid, cache },
+                    RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
+                    RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
+                    RowChange::Removed => StatusChange::Removed,
+                };
+                StatusRow {
+                    path: &row.path,
+                    change,
+                }
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,7 +154,7 @@ pub enum StatusOutcome {
     },
     WorkingTree {
         scope: super::SelectionScope,
-        rows: Vec<StatusRow>,
+        rows: StatusRows,
     },
 }
 
@@ -151,14 +200,17 @@ fn status_once(
 
     let ownership = gat_engine::MountOwnership::new(&config.mounts)?;
     let cache = current.cache_presence();
-    let rows = with_progress(
+    // The comparison owns its rows. Release the pinned ledger or decoded
+    // lock before building the cache probe list.
+    drop(current);
+    let presence = with_progress(
         progress,
         ProgressSpec::items(
             ProgressOperation::InspectingCache,
             ProgressUnit::Entries,
             Some(changes.len() as u64),
         ),
-        |inspect| -> Result<Vec<StatusRow>, ComparisonError> {
+        |inspect| {
             let inspect = inspect.handle();
             let checked = |count| {
                 inspect.inc(count);
@@ -166,34 +218,19 @@ fn status_once(
             };
             // A fresh clone has no object namespace. Skip sorting and
             // probing every distinct OID when one observation suffices.
-            let probes = if changes.len() > 1 && cache.object_namespace_missing() {
+            if changes.len() > 1 && cache.object_namespace_missing() {
                 checked(changes.len() as u64)?;
-                vec![CachePresence::Missing; changes.len()]
+                Ok(vec![CachePresence::Missing; changes.len()])
             } else {
-                probe_cache(&changes, || cache.checker(), checked)?
-            };
-            Ok(changes
-                .into_par_iter()
-                .zip(probes)
-                .map(|(ChangedRow { path, change }, cache)| {
-                    let change = match change {
-                        RowChange::Added { oid } => StatusChange::Added { oid, cache },
-                        RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
-                        RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
-                        RowChange::Removed => StatusChange::Removed,
-                    };
-                    StatusRow {
-                        mount: ownership
-                            .owner_for_path(&path)
-                            .map(|owner| owner.name.clone()),
-                        path,
-                        change,
-                    }
-                })
-                .collect())
+                probe_cache(&changes, || cache.checker(), checked)
+            }
         },
     )?;
-
+    let rows = StatusRows {
+        changes,
+        presence,
+        ownership,
+    };
     Ok(StatusOutcome::WorkingTree { scope, rows })
 }
 

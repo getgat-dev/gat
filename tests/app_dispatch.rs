@@ -319,13 +319,14 @@ fn add_then_status_round_trips_through_dispatch() {
     let status_outcome = status_result.unwrap();
     match status_outcome {
         app::Outcome::Status(StatusOutcome::WorkingTree { rows, .. }) => {
+            let mut rows = rows.entries();
             assert_eq!(rows.len(), 1);
             // Not yet `git add`ed/committed, so the staged `gat.lock`
             // doesn't have this entry yet -- it shows as one pending
             // change, same as `git status` would show an uncommitted
             // file.
             assert!(matches!(
-                rows[0].change,
+                rows.next().unwrap().change,
                 gat_command::StatusChange::Added { .. }
             ));
         }
