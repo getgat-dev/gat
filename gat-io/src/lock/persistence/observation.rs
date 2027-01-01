@@ -3,7 +3,7 @@
 
 use super::{
     EvidenceRows, FullShardEvidence, LockShardId, ResidentShard, Result, ShardEvidence, ShardFile,
-    certify_shards, decode_resident_shard, list_shard_files,
+    certify_shards, decode_file, list_shard_files, read_flat, retain_shard,
 };
 use crate::file_state::StatProof;
 use crate::lock::{
@@ -81,33 +81,52 @@ fn observe(
     file: &ShardFile,
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
 ) -> Result<Option<Change>> {
-    let resolution = identity::resolve_shard_identity(&file.full_path, prior)?;
-    let ShardIdentityResolution::Coherent {
-        identity,
-        proof,
-        bytes,
-    } = resolution
-    else {
-        return Ok(None);
+    // Without a prior identity we always need the rows. Hash and decode
+    // the same blocks instead of retaining the entire encoded flat lock.
+    let (view, identity, proof) = if file.shard_id.is_flat() && prior.is_none() {
+        let mut hasher = blake3::Hasher::new();
+        let (view, proof) = read_flat(file, |block| {
+            hasher.update(block);
+        })?;
+        let identity = ShardContentIdentity::from_bytes(*hasher.finalize().as_bytes());
+        (view, identity, proof)
+    } else {
+        // A stat-only change can still avoid decoding the file entirely.
+        let resolution = identity::resolve_shard_identity(&file.full_path, prior)?;
+        let ShardIdentityResolution::Coherent {
+            identity,
+            proof,
+            bytes,
+        } = resolution
+        else {
+            return Ok(None);
+        };
+        if prior.is_some_and(|(previous, _)| previous == identity) {
+            return Ok(Some(Change::StatOnly(file.shard_id, proof)));
+        }
+        (decode_file(file, bytes)?, identity, proof)
     };
-    if prior.is_some_and(|(previous, _)| previous == identity) {
-        return Ok(Some(Change::StatOnly(file.shard_id, proof)));
-    }
     let evidence = ShardEvidence {
         shard_id: file.shard_id,
         identity,
         proof,
     };
-    let shard = decode_resident_shard(file, bytes, evidence)?;
+    let shard = ResidentShard::from_decoded(retain_shard(file.shard_id, view), evidence)?;
     // Refuse the whole refresh, before an operation can act on the other rows.
-    if let Some((path, _)) = shard
-        .view
-        .rows()
-        .find(|(path, _)| crate::worktree::enters_git_directory(path.as_str()))
-    {
-        return Err(LockError::GitDirectoryPath {
-            path: path.as_str().to_owned(),
-        });
+    // Adjacent paths often share a whole parent. Only the name check is
+    // reusable, and only for exactly the same decoded directory text.
+    let mut checked_parent = "";
+    for (path, _) in shard.view.rows() {
+        let path = path.as_str();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if (parent != checked_parent && crate::worktree::enters_git_directory(parent))
+            || crate::worktree::is_git_directory_name(name)
+        {
+            return Err(LockError::GitDirectoryPath {
+                path: path.to_owned(),
+            });
+        }
+        checked_parent = parent;
     }
     Ok(Some(Change::Content(shard)))
 }

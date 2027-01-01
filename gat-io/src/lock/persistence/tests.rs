@@ -563,6 +563,27 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
 }
 
 #[test]
+fn observed_shards_check_siblings_and_new_parents_for_git_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("gat.lock");
+    let version = super::super::VERSION;
+    let oid = "a".repeat(64);
+    for forbidden in [
+        "data/.GiT",
+        "data/GIT~1",
+        "data/sub/.g\u{200c}it/config",
+        "git~1/config",
+    ] {
+        let text = format!("{version}\n{oid}\tdata/-a\n{oid}\tdata/-b\n{oid}\t{forbidden}\n");
+        std::fs::write(&file, text).unwrap();
+        assert!(matches!(
+            observe_shards(tmp.path(), |_| None),
+            Err(LockError::GitDirectoryPath { path }) if path == forbidden
+        ));
+    }
+}
+
+#[test]
 fn single_file_visits_validate_before_callbacks() {
     for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
         let tmp = tempfile::tempdir().unwrap();
@@ -662,22 +683,61 @@ fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
             ])
     );
 
+    // The mirror must hash the original framing and escapes, including
+    // the bytes read past each block boundary, in the same single read.
+    let (reads, guard) = count_reads(&path);
+    let (evidence, imported) = observe_shards(tmp.path(), |_| None).unwrap().into_lock();
+    drop(guard);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let identity = crate::lock::ShardContentIdentity::hash(text.as_bytes());
+    assert_eq!(evidence[0].identity(), identity);
+    assert_eq!(
+        Some(evidence[0].proof()),
+        crate::file_state::observe_regular_file_no_follow(&path)
+    );
+    assert!(imported.entries().eq(view.entries()));
+
+    // A prior identity still allows an unchanged file to skip decoding.
+    let before = crate::lock::test_support::file_validation_parses();
+    let refreshed = observe_shards(tmp.path(), |_| Some((identity, None))).unwrap();
+    assert_eq!(refreshed.stat_only.len(), 1);
+    assert_eq!(crate::lock::test_support::file_validation_parses(), before);
+
     std::fs::write(&path, text.trim_end()).unwrap();
-    assert!(matches!(
-        read(tmp.path()),
-        Err(LockError::InvalidShard {
-            source: LockDomainError::MalformedRow { line: 3, .. },
-            ..
-        })
-    ));
+    let observed = || observe_shards(tmp.path(), |_| None).map(|shards| shards.into_lock().1);
+    for result in [read(tmp.path()), observed()] {
+        assert!(matches!(
+            result,
+            Err(LockError::InvalidShard {
+                source: LockDomainError::MalformedRow { line: 3, .. },
+                ..
+            })
+        ));
+    }
     let mut invalid = text.into_bytes();
     // A syntax error early in the file must not hide a later UTF-8 error.
     invalid[0] = b'?';
+    let offset = invalid.len();
     invalid.push(0xff);
     std::fs::write(&path, invalid).unwrap();
+    for result in [read(tmp.path()), observed()] {
+        let Err(LockError::CorruptShard { source, .. }) = result else {
+            panic!("expected invalid UTF-8 to take precedence");
+        };
+        assert_eq!(
+            source.to_string(),
+            format!("invalid UTF-8 at byte {offset}")
+        );
+    }
+
+    let _guard = read_test_hooks::install(path, |path| {
+        std::fs::write(path, format!("{}\n", super::super::VERSION)).unwrap();
+    });
     assert!(matches!(
-        read(tmp.path()),
-        Err(LockError::CorruptShard { .. })
+        observed(),
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
     ));
 }
 

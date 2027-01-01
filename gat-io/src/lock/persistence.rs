@@ -586,10 +586,42 @@ pub(super) fn read_shard_bytes(path: &Path) -> Result<Vec<u8>> {
 
 const FLAT_BLOCK_BYTES: usize = 1024 * 1024;
 
+/// Lend each raw byte exactly once so a fresh import can hash the same
+/// input it decodes. Small files keep lending ordinary paths directly.
+fn read_flat(
+    file: &ShardFile,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<(ValidatedLockFile<'static>, crate::file_state::StatProof)> {
+    let path = &file.full_path;
+    // Check the final stat even when decoding failed partway through.
+    let observation = crate::file_state::coherent_observation(path, |stat| {
+        if stat.size > FLAT_BLOCK_BYTES as u64 {
+            return Ok::<_, LockError>(read_large_flat(path, observe));
+        }
+        let bytes = read_shard_bytes(path)?;
+        observe(&bytes);
+        Ok(decode_file(file, bytes))
+    })?;
+    Ok((observation.value?, observation.proof))
+}
+
+/// UTF-8 validation reports an index relative to the current block. The
+/// diagnostic must point into the file, including lines crossing blocks.
+#[derive(Debug, thiserror::Error)]
+#[error("invalid UTF-8 at byte {offset}")]
+struct InvalidLockEncoding {
+    offset: u64,
+    #[source]
+    source: std::str::Utf8Error,
+}
+
 /// Keep only the decoded paths and IDs of a large flat lock. Extend each
 /// block through the next LF so even a split UTF-8 character, CRLF or
 /// escape sequence reaches the decoder as part of a complete line.
-fn read_large_flat(path: &Path) -> Result<ResidentShard> {
+fn read_large_flat(
+    path: &Path,
+    mut observe: impl FnMut(&[u8]),
+) -> Result<ValidatedLockFile<'static>> {
     use gat_core::lock::validated::LockFileDecoder;
     use std::io::{BufRead, BufReader, Read};
 
@@ -603,6 +635,7 @@ fn read_large_flat(path: &Path) -> Result<ResidentShard> {
     let mut input = BufReader::new(std::fs::File::open(path).map_err(failed)?);
     let mut block = Vec::with_capacity(FLAT_BLOCK_BYTES + input.capacity());
     let mut decoder = Ok(LockFileDecoder::default());
+    let mut offset = 0;
     loop {
         block.clear();
         input
@@ -616,30 +649,32 @@ fn read_large_flat(path: &Path) -> Result<ResidentShard> {
         if !block.ends_with(b"\n") {
             input.read_until(b'\n', &mut block).map_err(failed)?;
         }
-        let text = std::str::from_utf8(&block).map_err(|error| corrupt_shard(path, error))?;
+        observe(&block);
+        let text = std::str::from_utf8(&block).map_err(|source| {
+            corrupt_shard(
+                path,
+                InvalidLockEncoding {
+                    offset: offset + source.valid_up_to() as u64,
+                    source,
+                },
+            )
+        })?;
+        offset += block.len() as u64;
         // As with a resident file, a read or UTF-8 error anywhere takes
         // precedence over the first lock syntax error.
         decoder = decoder.and_then(|rows| rows.push(text));
     }
-    let view = decoder.and_then(LockFileDecoder::finish).map_err(invalid)?;
-    ResidentShard::from_decoded((LockShardId::flat(), view), ())
+    decoder.and_then(LockFileDecoder::finish).map_err(invalid)
 }
 
-/// Small flat files lend their ordinary paths directly. Sharded inputs
-/// share a scratch buffer across each batch.
+/// Sharded inputs share a scratch buffer across each batch.
 fn read_file(file: &ShardFile, buffer: &mut Vec<u8>) -> Result<ResidentShard> {
     use std::io::Read;
 
     let path = &file.full_path;
     if file.shard_id.is_flat() {
-        // Check the final stat even when decoding failed partway through.
-        let observation = crate::file_state::coherent_observation(path, |stat| {
-            if stat.size > FLAT_BLOCK_BYTES as u64 {
-                return Ok::<_, LockError>(read_large_flat(path));
-            }
-            Ok(decode_resident_shard(file, read_shard_bytes(path)?, ()))
-        })?;
-        return observation.value;
+        let (view, _) = read_flat(file, |_| {})?;
+        return ResidentShard::from_decoded((file.shard_id, view), ());
     }
     crate::file_state::coherent_observation(path, |stat| {
         #[cfg(any(test, feature = "test-support"))]
@@ -738,18 +773,13 @@ fn certify_merged_paths<E>(shards: &[ResidentShard<E>]) -> Result<()> {
     super::validate_sorted_paths(paths).map_err(LockError::from)
 }
 
-fn decode_resident_shard<E>(
-    file: &ShardFile,
-    bytes: Vec<u8>,
-    evidence: E,
-) -> Result<ResidentShard<E>> {
+fn decode_file(file: &ShardFile, bytes: Vec<u8>) -> Result<ValidatedLockFile<'static>> {
     let path = &file.full_path;
     let text = String::from_utf8(bytes).map_err(|err| corrupt_shard(path, err.utf8_error()))?;
-    let view = ValidatedLockFile::from_owned(text).map_err(|source| LockError::InvalidShard {
+    ValidatedLockFile::from_owned(text).map_err(|source| LockError::InvalidShard {
         shard: file.shard_id,
         source,
-    })?;
-    ResidentShard::from_decoded(retain_shard(file.shard_id, view), evidence)
+    })
 }
 
 impl<E> ResidentShard<E> {

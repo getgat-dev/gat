@@ -14,9 +14,8 @@ use crate::file_state::{StatProof, coherent_observation, observe_regular_file_no
 use gat_core::lock::{CanonicalDesiredIdentity, ShardContentIdentity};
 use std::path::Path;
 
-/// The canonical content identity of one shard's exact bytes. Every
-/// publication and observation path hashes through this function, so
-/// identical bytes always produce the identical identity.
+/// Hash one contiguous shard. Streaming readers feed the same raw bytes
+/// to BLAKE3 as they decode each block.
 #[must_use]
 pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     #[cfg(any(test, feature = "test-support"))]
@@ -24,7 +23,7 @@ pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     ShardContentIdentity::hash(bytes)
 }
 
-/// Test-only call counter for identity hashing.
+/// Test-only call counter for whole-buffer identity hashing.
 /// Thread-local so concurrently running tests cannot share counts.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
