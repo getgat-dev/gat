@@ -7,8 +7,7 @@ use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
     Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result, StateResultExt,
     StateStore, StateStoreError, StoredShard, decode_shard_id, descendant_range,
-    execute_in_subtree, for_sql_chunks, params_from_iter, sql_chunk_size,
-    sql_chunk_size_with_shared_binds, sql_placeholders,
+    execute_in_subtree, for_sql_chunks, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 use crate::lock::{
     LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
@@ -25,6 +24,12 @@ pub(super) const BULK_ADD_ROWS: usize = 7_500;
 
 /// The largest refresh that never considers rebuilding the indexes.
 const INDEXED_CHANGES: usize = 10_000;
+
+/// Reuse a short statement across ordered writes. Preparing and retaining
+/// a large VALUES list costs more than a few extra executions in the same
+/// transaction. A mixed-shard row uses the most variables.
+const UPSERT_ROWS: usize = 256;
+const _: () = assert!(UPSERT_ROWS <= sql_chunk_size(3));
 
 impl DesiredStateWrite<'_> {
     /// Publish the rows staged in this transaction and record the resulting
@@ -339,7 +344,7 @@ fn upsert_rows<'a>(
     rows: impl Iterator<Item = ShardRow<'a>>,
 ) -> Result<()> {
     let rows = rows.map(|(shard, path, oid)| (shard.canonical(), path, oid));
-    for_sql_chunks(rows, sql_chunk_size(3), |chunk| {
+    for_sql_chunks(rows, UPSERT_ROWS, |chunk| {
         let params = chunk.iter().flat_map(|(shard, path, oid)| {
             [
                 ValueRef::from(shard.as_str()),
@@ -660,7 +665,7 @@ fn upsert_shard_rows<'a>(
     rows: impl Iterator<Item = (&'a str, super::Oid)>,
 ) -> Result<()> {
     let shard_buf = shard_id.canonical();
-    for_sql_chunks(rows, sql_chunk_size_with_shared_binds(2, 1), |chunk| {
+    for_sql_chunks(rows, UPSERT_ROWS, |chunk| {
         // Bind the shared value first. A high-numbered parameter in the first
         // tuple makes SQLite search its growing variable list for subsequent
         // lower-numbered parameters, causing quadratic statement preparation.
@@ -1105,7 +1110,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
-        let entries = (0..sql_chunk_size_with_shared_binds(2, 1) + 3)
+        let entries = (0..UPSERT_ROWS + 3)
             .map(|index| Entry {
                 path: GatPath::parse_canonical(&format!("file-{index:06}")).unwrap(),
                 oid: gat_core::oid::Oid::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes()),

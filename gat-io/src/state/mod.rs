@@ -81,9 +81,7 @@ use crate::lock::LockShardId;
 #[cfg(test)]
 use crate::lock::LockShardLevels;
 use crate::repository_layout::RepositoryLayout;
-use crate::sql::{
-    for_sql_chunks, sql_chunk_size, sql_chunk_size_with_shared_binds, sql_placeholders,
-};
+use crate::sql::{for_sql_chunks, sql_chunk_size, sql_placeholders};
 use crate::worktree::FileIdentity;
 use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::{CanonicalDesiredIdentity, CanonicalShardId, Entry, EntryRef, Lock};

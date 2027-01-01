@@ -118,15 +118,7 @@ pub(crate) fn scratch_database(schema: &str) -> rusqlite::Result<rusqlite::Conne
 const SQL_BIND_BUDGET: usize = 3_000;
 
 pub(crate) const fn sql_chunk_size(binds_per_row: usize) -> usize {
-    sql_chunk_size_with_shared_binds(binds_per_row, 0)
-}
-
-/// Numbered parameters shared by every row consume one slot per statement.
-pub(crate) const fn sql_chunk_size_with_shared_binds(
-    binds_per_row: usize,
-    shared_binds: usize,
-) -> usize {
-    (SQL_BIND_BUDGET - shared_binds) / binds_per_row
+    SQL_BIND_BUDGET / binds_per_row
 }
 
 /// Pack an iterator into full statements and at most one short tail.
@@ -247,6 +239,5 @@ mod tests {
                 assert_eq!(sql_placeholders(unit, n), vec![unit; n].join(", "));
             }
         }
-        assert_eq!(sql_chunk_size_with_shared_binds(2, 1), 1_499);
     }
 }
