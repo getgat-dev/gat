@@ -1,8 +1,6 @@
 //! Canonical lowercase hexadecimal, the only digest spelling Gat persists.
 //! Uppercase digits are rejected so every value has exactly one spelling.
 
-const DIGITS: &[u8; 16] = b"0123456789abcdef";
-
 /// The value of one lowercase hexadecimal digit.
 pub(crate) const fn digit_value(byte: u8) -> Option<u8> {
     match byte {
@@ -40,7 +38,11 @@ pub fn decode<const N: usize>(hex: &[u8]) -> Option<[u8; N]> {
 /// The two lowercase digits spelling `byte`.
 #[must_use]
 pub const fn encode_byte(byte: u8) -> [u8; 2] {
-    [DIGITS[(byte >> 4) as usize], DIGITS[(byte & 15) as usize]]
+    // Arithmetic on the two nibbles lets the compiler vectorize encode_into.
+    const fn digit(n: u8) -> u8 {
+        if n < 10 { b'0' + n } else { b'a' + (n - 10) }
+    }
+    [digit(byte >> 4), digit(byte & 15)]
 }
 
 /// Writes the ASCII spelling of `bytes` into the first `2 * bytes.len()`
