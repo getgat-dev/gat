@@ -122,6 +122,25 @@ pub fn upsert(existing: &[u8], body: &str, new_at: usize) -> Vec<u8> {
     with_body(before, body, after, Eol::detect(existing))
 }
 
+/// Place the block immediately after a fixed header, even if an older
+/// version was installed farther down the file. Preserve the remaining
+/// user content in its original order.
+///
+/// # Panics
+///
+/// Panics if `header_len` exceeds the length of `existing`.
+#[must_use]
+pub fn prepend(existing: &[u8], body: &str, header_len: usize) -> Vec<u8> {
+    let (header, contents) = existing.split_at(header_len);
+    let remaining = remove(contents);
+    with_body(
+        header,
+        body,
+        remaining.as_deref().unwrap_or(contents),
+        Eol::detect(existing),
+    )
+}
+
 /// Removes a marked block and its following line terminator, preserving
 /// all other bytes. `None` means no complete pair of marker lines was present;
 /// that case allocates nothing and requires no filesystem update.
@@ -228,6 +247,23 @@ mod tests {
         );
         let garbled = [user, BEGIN.as_bytes(), b"\n\xff\n", END.as_bytes(), b"\n"].concat();
         assert_eq!(super::converge(&garbled, "/a\n"), Edit::Replace(installed));
+    }
+
+    #[test]
+    fn prepend_moves_one_block_past_the_header_preserving_user_bytes() {
+        for header in ["", "#!/bin/sh\r\n"] {
+            let user = format!("{header}one\r\ntwo");
+            let previous = format!("{header}one\r\n{BEGIN}\r\nold\r\n{END}\r\ntwo");
+            let install = |source: &[u8]| prepend(source, "new\n", header.len());
+            let updated = install(previous.as_bytes());
+            assert_eq!(updated, install(user.as_bytes()));
+            assert_eq!(updated, install(&updated));
+            assert_eq!(
+                updated,
+                format!("{header}{BEGIN}\r\nnew\r\n{END}\r\none\r\ntwo").as_bytes()
+            );
+            assert_eq!(super::remove(&updated).unwrap(), user.as_bytes());
+        }
     }
 
     #[test]

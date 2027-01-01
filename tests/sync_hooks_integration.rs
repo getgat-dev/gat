@@ -33,10 +33,9 @@ fn init_installs_hooks_that_are_executable() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111,
-            0o111
-        );
+        let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0, "the owner can execute the hook");
+        assert_eq!(mode & 0o111, (mode & 0o444) >> 2);
     }
 }
 
@@ -440,7 +439,12 @@ fn init_cooperates_with_a_pre_existing_hook() {
 /// reaches Git without keeping the user's code from running.
 #[test]
 fn gat_runs_before_an_exiting_user_hook_and_never_skips_it() {
-    for shebang in ["#!/bin/sh", "#!/bin/sh -e"] {
+    let legacy = "# >>> gat >>>\ngat hook post-checkout \"$@\" || exit $?\n# <<< gat <<<\n";
+    for (shebang, previous) in [
+        ("#!/bin/sh", ""),
+        ("#!/bin/sh -e", ""),
+        ("#!/bin/sh", legacy),
+    ] {
         let tmp = setup();
         let dir = tmp.path();
         assert_ok(&git(dir, &["checkout", "-q", "-b", "other"]), "branch");
@@ -450,7 +454,7 @@ fn gat_runs_before_an_exiting_user_hook_and_never_skips_it() {
         let hook = dir.join(".git/hooks/post-checkout");
         std::fs::write(
             &hook,
-            format!("{shebang}\necho ran >> .git/hook.log\nexit 0\n"),
+            format!("{shebang}\necho ran >> .git/hook.log\nexit 0\n{previous}"),
         )
         .unwrap();
         assert_ok(&gat(dir, &["init"]), "gat init");

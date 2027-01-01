@@ -204,12 +204,12 @@ impl InitializationService<'_> {
             let runs = existing.as_ref().is_none_or(|hook| hook.executable);
             let existing = existing.map(|hook| hook.contents).unwrap_or_default();
             // A compiled hook, for example, is not text.
-            let Some(new_at) = str::from_utf8(&existing).ok().and_then(shell_body_start) else {
+            let Some(header_len) = str::from_utf8(&existing).ok().and_then(shell_body_start) else {
                 return Ok(HookInstallation::Foreign {
                     path: self.git.hook_path(hook),
                 });
             };
-            let mut updated = managed_block::upsert(&existing, &hook_body(hook), new_at);
+            let mut updated = managed_block::prepend(&existing, &hook_body(hook), header_len);
             if existing.is_empty() {
                 updated.splice(0..0, *b"#!/bin/sh\n");
             }

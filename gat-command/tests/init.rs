@@ -503,7 +503,7 @@ fn marker_examples_and_malformed_blocks_survive_idempotent_init() {
 }
 
 #[test]
-fn init_replaces_a_stale_managed_hook_block_in_place() {
+fn init_moves_a_stale_managed_hook_block_ahead_of_user_code() {
     let tmp = empty_git_repo();
     let repo = gat_engine::test_support::repository(tmp.path());
     let hooks = tmp.path().join(".git/hooks");
@@ -527,8 +527,8 @@ fn init_replaces_a_stale_managed_hook_block_in_place() {
     for hook in ManagedHook::ALL {
         let name = hook.as_str();
         let contents = std::fs::read_to_string(hooks.join(name)).unwrap();
-        assert!(contents.starts_with("#!/bin/sh\necho before\n# >>> gat >>>\n"));
-        assert!(contents.ends_with("# <<< gat <<<\necho after\n"));
+        assert!(contents.starts_with("#!/bin/sh\n# >>> gat >>>\n"));
+        assert!(contents.ends_with("# <<< gat <<<\necho before\necho after\n"));
         assert_eq!(contents.matches("# >>> gat >>>").count(), 1, "{contents}");
         assert!(contents.contains("if command -v gat >/dev/null 2>&1; then\n"));
         assert!(contents.contains(&format!("    gat hook {name} \"$@\" || trap")));
