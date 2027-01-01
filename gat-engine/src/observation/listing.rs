@@ -171,16 +171,13 @@ mod tests {
         check();
     }
 
-    #[test]
-    fn a_full_sharded_listing_uses_the_same_order_on_one_or_many_threads() {
-        let tmp = crate::test_harness::test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
+    fn publish_dense_shards(repo: &Repository) -> (Lock, LockShardId) {
         let levels = LockShardLevels::new(1).unwrap();
         // Fill just two shards so both are substantial without a huge fixture.
         let ids = ["dir/first", "dir/last"]
             .map(|name| LockShardId::for_path(&GatPath::parse_canonical(name).unwrap(), levels));
         assert_ne!(ids[0], ids[1]);
-        let mut lock = Lock {
+        let lock = Lock {
             entries: (0..)
                 .map(|n| GatPath::parse_canonical(&format!("dir/{n:08}")).unwrap())
                 .filter(|path| ids.contains(&LockShardId::for_path(path, levels)))
@@ -192,6 +189,28 @@ mod tests {
                 .collect(),
         };
         gat_io::StateStore::publish_repository_for_test(repo.layout(), &lock, levels).unwrap();
+        let first = LockShardId::for_path(&lock.entries[0].path, levels);
+        (lock, first)
+    }
+
+    fn replace_preserving_stat(path: &std::path::Path, old: &str, new: &str) {
+        assert_eq!(old.len(), new.len());
+        let mtime = std::fs::metadata(path).unwrap().modified().unwrap();
+        let contents = std::fs::read_to_string(path).unwrap();
+        std::fs::write(path, contents.replacen(old, new, 1)).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+    }
+
+    #[test]
+    fn a_full_sharded_listing_uses_the_same_order_on_one_or_many_threads() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let (mut lock, shard) = publish_dense_shards(&repo);
         let check = |lock: &Lock, threads, passes| {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
@@ -225,27 +244,52 @@ mod tests {
         // one shard without changing its size or timestamp. The direct read
         // must independently validate both files before publishing any row.
         let first = &mut lock.entries[0];
-        let path = tmp
-            .path()
-            .join(LockShardId::for_path(&first.path, levels).to_string());
-        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let contents = std::fs::read_to_string(&path).unwrap();
         let old = first.oid;
         first.oid = Oid::from_bytes([8; 32]);
-        std::fs::write(
-            &path,
-            contents.replacen(&old.to_hex(), &first.oid.to_hex(), 1),
-        )
-        .unwrap();
-        std::fs::File::options()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_modified(mtime)
-            .unwrap();
+        replace_preserving_stat(
+            &tmp.path().join(shard.to_string()),
+            &old.to_hex(),
+            &first.oid.to_hex(),
+        );
         assert!(ObservedDesired::from_mirror(repo.layout()).is_some());
         // A catalog probe, followed by the before and after generation checks.
         check(&lock, 2, 3);
+    }
+
+    #[test]
+    fn a_digest_miss_rechecks_shard_placement_outside_the_listing_scope() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        let (lock, shard) = publish_dense_shards(&repo);
+        // Keep the first row in order, but move it outside dir/ and into
+        // another shard's range without changing the catalog's stat proof.
+        let misplaced = (0..256)
+            .map(|n| GatPath::parse_canonical(&format!("aaa/{n:08}")).unwrap())
+            .find(|path| LockShardId::for_path(path, shard.levels()) != shard)
+            .unwrap();
+        replace_preserving_stat(
+            &tmp.path().join(shard.to_string()),
+            lock.entries[0].path.as_str(),
+            misplaced.as_str(),
+        );
+        assert!(ObservedDesired::from_mirror(repo.layout()).is_some());
+        let error = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .build()
+            .unwrap()
+            .install(|| {
+                repo.read_entries(&directory(), None, &mut |_| {
+                    panic!("invalid listing advanced")
+                })
+            })
+            .unwrap_err();
+        assert_eq!(
+            error.kind(),
+            &RepoSnapshotErrorKind::Lock(crate::LockFailureKind::Invalid {
+                shard: None,
+                reason: Box::new(shard.validate_path(misplaced.as_borrowed()).unwrap_err()),
+            })
+        );
     }
 
     #[test]
