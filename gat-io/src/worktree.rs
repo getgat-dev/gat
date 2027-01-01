@@ -46,7 +46,7 @@ pub use verification::{
     FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck, WorktreeFileStatus,
     WorktreeStatusKind, WorktreeValidation,
 };
-pub(crate) use verification::{FileReuse, check_regular_file};
+pub(crate) use verification::{FileReuse, SiblingChecks, check_regular_file};
 
 /// Repository-bound access to working-tree inspection and mutation.
 ///

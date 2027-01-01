@@ -730,8 +730,8 @@ type VerificationResult = Result<(WorktreeFileStatus, Option<CandidateRead>)>;
 /// Siblings can share evidence of absence or a stat-only match for this
 /// window. Opening a file or publishing one always checks ancestry afresh.
 #[derive(Default)]
-struct SiblingChecks<'a> {
-    parents: HashMap<&'a str, OnceLock<SharedParent>>,
+pub(crate) struct SiblingChecks<P> {
+    parents: HashMap<P, OnceLock<SharedParent>>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -742,11 +742,10 @@ enum SharedParent {
     CheckIndividually,
 }
 
-impl<'a> SiblingChecks<'a> {
+impl<'a> SiblingChecks<&'a str> {
     fn new(checks: &[WorktreeCheck<'a>], policy: &ProofPolicy) -> Self {
-        let mut siblings = Self::default();
         if checks.len() < 2 {
-            return siblings;
+            return Self::default();
         }
         // A rebuild or interrupted checkout can require a read of every
         // materialized file. Avoid an extra walk for those files.
@@ -754,24 +753,46 @@ impl<'a> SiblingChecks<'a> {
             policy.pending,
             PendingRecovery::Cache | PendingRecovery::Files
         );
+        Self::from_prefixes(checks.iter().filter_map(|check| {
+            if rechecking && !matches!(check, WorktreeCheck::Desired { prior: None, .. }) {
+                return None;
+            }
+            check.sibling().map(|(prefix, _)| prefix)
+        }))
+    }
+}
+
+fn parent_prefix(path: &GatPath) -> Option<&str> {
+    let path = path.as_str();
+    Some(&path[..=path.rfind('/')?])
+}
+
+impl SiblingChecks<String> {
+    /// Add moves each path into a worker, so retain just the shared prefixes.
+    pub(crate) fn for_add<'a>(paths: impl Iterator<Item = &'a GatPath>) -> Self {
+        Self::from_prefixes(paths.filter_map(parent_prefix))
+    }
+}
+
+impl<P: std::borrow::Borrow<str> + Eq + std::hash::Hash> SiblingChecks<P> {
+    fn from_prefixes<'a>(prefixes: impl Iterator<Item = &'a str>) -> Self
+    where
+        P: From<&'a str>,
+    {
+        let mut parents = HashMap::new();
         // In path order, another sibling is possible only if the next
         // candidate is still under this directory. A child subtree can
         // intervene. Disjoint directories need no allocation or lookup.
         let mut previous = None;
-        for check in checks {
-            if rechecking && !matches!(check, WorktreeCheck::Desired { prior: None, .. }) {
-                continue;
-            }
-            let Some((prefix, _)) = check.sibling() else {
-                continue;
-            };
+        for prefix in prefixes {
             if let Some(parent) = previous.replace(prefix)
                 && prefix.starts_with(parent)
+                && !parents.contains_key(parent)
             {
-                siblings.parents.entry(parent).or_default();
+                parents.insert(P::from(parent), OnceLock::new());
             }
         }
-        siblings
+        Self { parents }
     }
 
     fn inspect(
@@ -833,9 +854,7 @@ impl<'a> WorktreeCheck<'a> {
             Some(prior) if entry.oid == prior.oid => Some(prior.proof.as_ref()?),
             Some(_) => return None,
         };
-        let path = entry.path.as_str();
-        let prefix = &path[..=path.rfind('/')?];
-        Some((prefix, proof))
+        Some((parent_prefix(&entry.path)?, proof))
     }
 
     const fn path(self) -> &'a GatPath {
@@ -868,7 +887,7 @@ impl<'a> WorktreeCheck<'a> {
 
     fn verify(
         self,
-        siblings: &SiblingChecks<'_>,
+        siblings: &SiblingChecks<&str>,
         objects: &Path,
         recovery: &Recovery<'_>,
         policy: &ProofPolicy,
@@ -1212,14 +1231,20 @@ pub(crate) enum FileReuse {
 }
 
 pub(crate) fn check_regular_file(
+    siblings: &SiblingChecks<String>,
     root: &Path,
-    path: &GatPath,
-    expected: Oid,
+    entry: &Entry,
     prior: Option<FileIdentity>,
     objects: &ReuseChecks<'_>,
     cancelled: impl Fn() -> bool,
 ) -> Result<FileReuse> {
-    let File::Regular(file) = inspect(root, path)? else {
+    let path = &entry.path;
+    let expected = entry.oid;
+    let check = WorktreeCheck::Desired {
+        entry,
+        prior: prior.as_ref(),
+    };
+    let File::Regular(file) = siblings.inspect(root, path, check, || true)? else {
         return Ok(FileReuse::Ingest);
     };
     match file.compare(expected, prior) {
@@ -1227,8 +1252,13 @@ pub(crate) fn check_regular_file(
             Some(CacheReuse::Existing) => return Ok(FileReuse::Match(proof, CacheReuse::Existing)),
             None => return Ok(FileReuse::Ingest),
             // A sibling can restore the object, but only a read of this file
-            // can justify accepting it as a pending match.
-            Some(CacheReuse::Pending) => {}
+            // can prove a pending match. A shared parent check cannot
+            // authorize that read. Ingestion also checks ancestry afresh.
+            Some(CacheReuse::Pending) => {
+                if check_ancestors(root, path, Access::Read)? != Ancestry::Directories {
+                    return Ok(FileReuse::Ingest);
+                }
+            }
         },
         FileMatch::Previous | FileMatch::DifferentSize => return Ok(FileReuse::Ingest),
         FileMatch::Unknown => {
@@ -1900,10 +1930,7 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn materialized_siblings_share_a_directory_check_for_stat_matches_only() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+    fn materialized_siblings(root: &Path) -> ([Entry; 2], [FileIdentity; 2]) {
         std::fs::create_dir_all(root.join("a/b")).unwrap();
         let entries = ["a/b/first", "a/b/second"].map(|name| Entry {
             path: GatPath::parse_canonical(name).unwrap(),
@@ -1917,6 +1944,70 @@ mod tests {
                 proof: crate::file_state::observe_regular_file_no_follow(&full),
             }
         });
+        (entries, rows)
+    }
+
+    #[test]
+    fn add_shares_parent_evidence_for_unchanged_files_without_reading_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (entries, rows) = materialized_siblings(root);
+        let cache = CacheClient::open(root.join("objects"));
+        cache.writer().ingest(&b"data"[..]).unwrap();
+        let siblings = SiblingChecks::for_add(entries.iter().map(|entry| &entry.path));
+        let objects = cache.prepare_reuse(entries.iter().map(|entry| (entry.oid, Some(entry.oid))));
+        for (entry, prior) in entries.iter().zip(rows) {
+            let _guard =
+                crate::file_state::read_test_hooks::install(root.join(entry.path.as_str()), |_| {
+                    panic!("a stat hit must not read the file")
+                });
+            assert!(matches!(
+                check_regular_file(&siblings, root, entry, Some(prior), &objects, || false),
+                Ok(FileReuse::Match(proof, CacheReuse::Existing)) if Some(proof) == prior.proof
+            ));
+        }
+        assert_eq!(
+            siblings.parents["a/b/"].get(),
+            Some(&SharedParent::Directory)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_rechecks_a_replaced_parent_before_hashing_a_pending_sibling() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (entries, rows) = materialized_siblings(root);
+        let cache = CacheClient::open(root.join("objects"));
+        let siblings = SiblingChecks::for_add(entries.iter().map(|entry| &entry.path));
+        let objects = cache.prepare_reuse(entries.iter().map(|entry| (entry.oid, Some(entry.oid))));
+        let check = |i: usize, prior| {
+            check_regular_file(&siblings, root, &entries[i], prior, &objects, || false)
+        };
+        // The first worker is responsible for republishing the missing object.
+        assert!(matches!(check(0, Some(rows[0])), Ok(FileReuse::Ingest)));
+        // The very same leaf still matches its stat through the new link.
+        std::fs::rename(root.join("a/b"), root.join("saved")).unwrap();
+        std::os::unix::fs::symlink(root.join("saved"), root.join("a/b")).unwrap();
+        assert_eq!(
+            crate::file_state::observe_regular_file_no_follow(&root.join("a/b/second")),
+            rows[1].proof
+        );
+        for prior in [Some(rows[1]), None] {
+            assert!(matches!(
+                check(1, prior),
+                Err(WorktreeMutationError::Path(
+                    WorktreePathError::SymlinkAncestor { .. }
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn materialized_siblings_share_a_directory_check_for_stat_matches_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (entries, rows) = materialized_siblings(root);
         let checks = [0, 1].map(|i| WorktreeCheck::Desired {
             entry: &entries[i],
             prior: Some(&rows[i]),

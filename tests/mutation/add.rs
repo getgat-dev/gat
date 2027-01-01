@@ -2906,8 +2906,8 @@ fn add_dot_after_state_db_deletion_recovers_without_reingesting_unchanged_files(
     }
 }
 
-/// Each batch needs one exact lookup for both desired IDs and materialized
-/// proofs. Only changed lock entries require a read to publish the flat lock.
+/// A batch with a desired catalog needs one exact lookup for both desired
+/// IDs and materialized proofs. An initial import reads only for publication.
 #[test]
 fn add_dot_reads_reuse_state_once_per_batch() {
     let tmp = test_repo();
@@ -2928,11 +2928,7 @@ fn add_dot_reads_reuse_state_once_per_batch() {
     assert_eq!(re_adding, 1, "an unchanged re-add reads only the batch");
     let overlapping = ["f1.bin", "*.bin", "."].map(PathBuf::from);
     assert_eq!(desired_rows_calls(&overlapping), 1);
-    assert_eq!(
-        adding,
-        re_adding + 1,
-        "adding new files needs only the extra read to publish the flat lock"
-    );
+    assert_eq!(adding, 1, "an empty catalog needs no reuse lookup");
     let cache = cache_root(&repo);
     for entry in gat_io::LockStore::load_repository(&layout(tmp.path()))
         .unwrap()

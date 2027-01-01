@@ -16,13 +16,14 @@ use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct AddBatch<'a, S> {
     root: &'a Path,
-    candidates: HashMap<GatPath, ReuseCandidate>,
+    candidates: Vec<Option<ReuseCandidate>>,
+    siblings: worktree::SiblingChecks<String>,
     objects: ReuseChecks<'a>,
     writer: CacheWriter,
     strategy: S,
@@ -92,18 +93,33 @@ impl DesiredStateSession<'_> {
         progress: &ProgressHandle,
         limit: u64,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
-        let candidates = self.store.reuse_candidates(&files)?;
+        // A pinned empty catalog has no desired IDs to reuse. Retired
+        // materializations still require the replacement checkpoint below.
+        let candidates = if self.refresh.catalog.is_empty() {
+            vec![None; files.len()]
+        } else {
+            self.store.reuse_candidates(&files)?
+        };
         // Even a new path can supply an unselected replacement. Its
         // content ID becomes known only after the staging read.
         let checkpoint = self.replacements.required(|| self.store.has_dirty())?;
         let objects = cache.prepare_reuse(
             candidates
-                .values()
+                .iter()
+                .flatten()
                 .map(|candidate| (candidate.oid, candidate.prior.map(|prior| prior.oid))),
         );
+        let siblings = worktree::SiblingChecks::for_add(files.iter().zip(&candidates).filter_map(
+            |(path, candidate)| {
+                let candidate = candidate.as_ref()?;
+                let prior = candidate.prior?;
+                (prior.oid == candidate.oid && prior.proof.is_some()).then_some(path)
+            },
+        ));
         let batch = AddBatch {
             root: self.layout.root_path(),
             candidates,
+            siblings,
             objects,
             writer: cache.writer(),
             strategy,
@@ -137,8 +153,9 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         let window = StagingWindow::new(limit);
         loop {
             let results = if let Some(files) = first_pass.take() {
-                self.process(files.into_par_iter().enumerate(), |path| {
-                    self.prepare(path, history, &window)
+                let inputs = files.into_par_iter().zip_eq(&self.candidates);
+                self.process(inputs.enumerate(), |(path, candidate)| {
+                    self.prepare(path, *candidate, history, &window)
                 })
             } else {
                 let count = window.start_next(pending.iter().map(|(_, file)| file.size));
@@ -179,14 +196,17 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             .map(|entry| entry.expect("all inputs prepared"))
             .collect();
         self.complete_shared(session, &mut entries, output)?;
-        entries.retain(|entry| !self.recorded(entry));
-        Ok(entries)
+        Ok(entries
+            .into_iter()
+            .zip(&self.candidates)
+            .filter_map(|(entry, candidate)| (!Self::recorded(&entry, *candidate)).then_some(entry))
+            .collect())
     }
 
     /// Whether the row this window looked up holds exactly this result.
-    fn recorded(&self, file: &PreparedMaterialization) -> bool {
+    fn recorded(file: &PreparedMaterialization, candidate: Option<ReuseCandidate>) -> bool {
         file.unchanged_desired()
-            && self.candidates[&file.entry.path].prior
+            && candidate.and_then(|candidate| candidate.prior)
                 == Some(FileIdentity {
                     oid: file.entry.oid,
                     proof: file.proof,
@@ -248,10 +268,11 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
     fn prepare(
         &self,
         path: GatPath,
+        candidate: Option<ReuseCandidate>,
         history: &RecoveryHistory,
         window: &StagingWindow,
     ) -> Result<Step, Error> {
-        let Some(&ReuseCandidate { oid, mut prior }) = self.candidates.get(&path) else {
+        let Some(ReuseCandidate { oid, mut prior }) = candidate else {
             return self.ingest(
                 Ingest {
                     path,
@@ -266,22 +287,23 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         // A previous window may have supplied the very object whose
         // absence would have forced this file to prove its bytes.
         let trusted = prior.filter(|prior| prior.oid != oid || !history.may_contain(&oid));
+        let entry = Entry { path, oid };
         let staging = match worktree::check_regular_file(
+            &self.siblings,
             self.root,
-            &path,
-            oid,
+            &entry,
             trusted,
             &self.objects,
             self.is_cancelled,
         )? {
             FileReuse::Match(proof, reuse) => {
                 return Ok(Step::Prepared(
-                    PreparedMaterialization::matched(Entry { path, oid }, proof, reuse),
+                    PreparedMaterialization::matched(entry, proof, reuse),
                     None,
                 ));
             }
             FileReuse::Changed(actual, proof) => {
-                if self.disproved.record(prior, &path, actual, proof) {
+                if self.disproved.record(prior, &entry.path, actual, proof) {
                     prior = None;
                 }
                 Staging::Required
@@ -291,7 +313,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         };
         self.ingest(
             Ingest {
-                path,
+                path: entry.path,
                 expected: Some(oid),
                 prior,
                 staging,
@@ -400,7 +422,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             let job = Ingest {
                 path: path.clone(),
                 expected: Some(*oid),
-                prior: self.candidates[path].prior,
+                prior: self.candidates[index].and_then(|candidate| candidate.prior),
                 staging: Staging::Required,
             };
             match self.ingest(job, &StagingWindow::new(StagingWindow::DEFAULT_LIMIT)) {

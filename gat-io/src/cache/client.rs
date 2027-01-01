@@ -784,9 +784,11 @@ impl CacheClient {
     /// Reuse of a warm batch does not open the proof database.
     pub(crate) fn prepare_reuse(
         &self,
-        candidates: impl Iterator<Item = (Oid, Option<Oid>)>,
+        candidates: impl Iterator<Item = (Oid, Option<Oid>)> + Clone,
     ) -> ReuseChecks<'_> {
-        let mut checks = HashMap::<_, ReuseCheck>::with_capacity(candidates.size_hint().0);
+        // The aligned window can contain gaps. Count only known targets so
+        // a first import allocates nothing and a warm window grows no table.
+        let mut checks = HashMap::<_, ReuseCheck>::with_capacity(candidates.clone().count());
         let mut verify = Vec::new();
         for (oid, previous) in candidates {
             let check = checks

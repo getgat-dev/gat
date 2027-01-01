@@ -25,7 +25,7 @@ use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::lock::Lock;
 use gat_core::lock::{CanonicalDesiredIdentity, Entry, EntryRef, LockEntry};
 use gat_core::selection::DesiredScope;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 mod add;
 
@@ -559,11 +559,19 @@ impl<'repo> DesiredMutationSession<'repo> {
             WorktreeValidation::begin(cache, Some(&self.0.store), RecoveryMode::Preview, false)?;
         let mut checked = RemovalCheck::default();
         for window in paths.chunks(VERIFY_WINDOW) {
-            let mut candidates = self.0.store.reuse_candidates(window)?;
+            let candidates = self.0.store.reuse_candidates(window)?;
+            let mut seen = HashSet::new();
             let rows: Vec<_> = window
                 .iter()
-                .filter_map(|path| candidates.remove_entry(path))
-                .map(|(path, row)| (Entry { path, oid: row.oid }, row.prior))
+                .zip(candidates)
+                .filter_map(|(path, row)| {
+                    let row = row.filter(|_| seen.insert(path))?;
+                    let entry = Entry {
+                        path: path.clone(),
+                        oid: row.oid,
+                    };
+                    Some((entry, row.prior))
+                })
                 .collect();
             let checks: Vec<_> = rows
                 .iter()
