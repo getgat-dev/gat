@@ -692,6 +692,20 @@ impl<'a> Checkout<'a> {
             selection,
         }
     }
+
+    fn has_dirty(&self) -> Result<bool> {
+        let dirty = self.store.has_dirty()?;
+        if !dirty || self.selection.is_unrestricted() {
+            return Ok(dirty);
+        }
+        // A dirty path outside this scope cannot require a checkpoint.
+        // Release the probe's read transaction before opening a writer.
+        let mut found = false;
+        self.store
+            .dirty_checkout_rows(self.selection)?
+            .read(NonZeroUsize::MIN, |_| found = true)?;
+        Ok(found)
+    }
 }
 
 /// An authoritative desired source, with prior materialized state when available.
@@ -757,7 +771,7 @@ pub(super) fn plan_into_sink(
     // a recovery checkpoint. A lost cache still needs to record its loss.
     if policy.trusts_state()
         && let DesiredSource::Store(view) = desired
-        && !view.store.has_dirty()?
+        && !view.has_dirty()?
         && !cache.object_namespace_missing()
     {
         repo.check_cancelled()?;

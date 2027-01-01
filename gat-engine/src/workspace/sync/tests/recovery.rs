@@ -88,14 +88,20 @@ fn trusted_clean_sync_leaves_scoped_recovery_evidence_untouched() {
     let missing = sync(&repo, &scoped_to("a")).unwrap();
     assert_eq!(missing.missing.len(), 1);
     ingest(&repo, b"after".as_slice());
-    for path in ["a", "b"] {
-        assert!(sync(&repo, &scoped_to(path)).unwrap().is_clean());
-    }
-
-    let _blocker =
-        gat_io::state_test_support::block_writes(&tmp.path().join(".gat/state/state.sqlite3"));
-    let outcome = sync(&repo, &super::trust_state_opts()).unwrap();
-    assert!(outcome.is_clean() && outcome.did_nothing());
+    let assert_read_only = |options: &SyncOptions| {
+        let _blocker =
+            gat_io::state_test_support::block_writes(&tmp.path().join(".gat/state/state.sqlite3"));
+        let outcome = sync(&repo, options).unwrap();
+        assert!(outcome.is_clean() && outcome.did_nothing());
+    };
+    assert!(sync(&repo, &scoped_to("a")).unwrap().is_clean());
+    // The dirty row at b cannot require a checkpoint for a.
+    assert_read_only(&SyncOptions {
+        selection: scoped_to("a").selection,
+        ..super::trust_state_opts()
+    });
+    assert!(sync(&repo, &scoped_to("b")).unwrap().is_clean());
+    assert_read_only(&super::trust_state_opts());
 }
 
 #[test]
