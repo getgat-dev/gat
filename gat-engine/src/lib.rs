@@ -109,7 +109,7 @@ pub(crate) use mount::{
 pub use mount::{
     MountMutationOutcome, MountService, MountSourceError, MountSourceErrorKind, MountWorkflowError,
 };
-pub use observation::ObservedOperation;
+pub use observation::{ObservedOperation, PresenceEntries};
 pub use operation::Operation;
 pub use path_policy::{
     EffectivePathPolicy, MountFileOwnership, MountOwnership, PathPolicyError, ResolvedRemote,

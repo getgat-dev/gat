@@ -163,7 +163,12 @@ fn remote_status_reports_a_corrupt_lock_before_selection_errors_or_remote_work()
     bytes.extend_from_slice(b"z.bin\tinvalid\n");
     std::fs::write(&lock, bytes).unwrap();
     let known = scoped_selection(Path::new("a.bin"));
-    for request in [request(&known, None, None), unknown] {
+    let history = HistorySelection::conservative_default();
+    for request in [
+        request(&known, None, None),
+        request(&known, None, Some(&history)),
+        unknown,
+    ] {
         assert!(matches!(
             gat_command::remote_status(&repo, request, &NoopProgress),
             Err(Setup(TransferSetupError::Acquisition(error)))
@@ -233,12 +238,16 @@ fn history_selection_reports_an_older_revision_missing_while_current_is_clean() 
         gat_core::history::HistoryTraversal::Ancestors { per_root: None },
     );
     let path_selection = Selection::root();
+    let scans = gat_io::lock_test_support::shard_stat_passes;
+    let before = scans();
     let historical = gat_command::remote_status(
         &repo,
         request(&path_selection, None, Some(&selection)),
         &NoopProgress,
     )
     .unwrap();
+    // History checks need the generation, not all current rows.
+    assert_eq!(scans() - before, 1);
     assert_eq!(historical.checked, 1);
     assert_eq!(historical.missing.len(), 1);
     assert_eq!(historical.missing[0].representative_path, "a.bin");

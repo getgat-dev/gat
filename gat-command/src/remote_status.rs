@@ -14,8 +14,8 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    CopyRequest, ObjectDemand, ObservedOperation, RemoteCopy, RemoteId, RemotePresenceError,
-    Repository, visit_history_entries,
+    CopyRequest, ObjectDemand, ObservedOperation, PresenceEntries, RemoteCopy, RemoteId,
+    RemotePresenceError, Repository, visit_history_entries,
 };
 use std::collections::HashSet;
 
@@ -84,7 +84,7 @@ pub fn remote_status(
     let (observed, scope) = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::LoadingState),
-        |_| ObservedOperation::observe(repo, resolve(&request)),
+        |_| ObservedOperation::observe(repo, request.history.as_ref(), resolve(&request)),
     )?;
     check(observed, &request, scope, progress)
 }
@@ -97,8 +97,12 @@ pub fn remote_status_with_limits(
     request: TransferRequest,
     progress: &dyn ProgressReporter,
 ) -> Result<RemoteStatusOutcome, RemoteStatusError> {
-    let (observed, scope) =
-        ObservedOperation::observe_with_limits(repo, limits, resolve(&request))?;
+    let (observed, scope) = ObservedOperation::observe_with_limits(
+        repo,
+        limits,
+        request.history.as_ref(),
+        resolve(&request),
+    )?;
     check(observed, &request, scope, progress)
 }
 
@@ -135,7 +139,7 @@ fn check(
         request.history.is_some(),
     ));
 
-    let (check, selection, mut entries) = observed.presence_check(task);
+    let (check, selection, entries) = observed.presence_check(task);
     let routing = check.routing();
     // Taken while admitting; absent once a failed check ended the walk.
     let mut check = Some(check);
@@ -145,9 +149,9 @@ fn check(
     let walked = {
         let mut routes = TransferRoutes::new(routing, request.remote.as_ref());
         let mut push_scope = selection::PushScope::new(selection, routing.policy);
-        let mut demand = match request.history {
-            Some(_) => ObjectDemand::new(None, selection),
-            None => ObjectDemand::unindexed(),
+        let mut demand = match entries {
+            PresenceEntries::History(_) => ObjectDemand::new(None, selection),
+            PresenceEntries::Current(_) => ObjectDemand::unindexed(),
         };
         let mut visit = |object: LockEntry<'_>| -> Result<(), RemoteStatusError> {
             let entry = object.as_borrowed();
@@ -173,12 +177,13 @@ fn check(
             check = Some(admitting.check(request, &mut pending.record())?);
             Ok(())
         };
-        if let Some(history) = &request.history {
-            visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
-        } else {
-            entries
+        match entries {
+            PresenceEntries::History(history) => {
+                visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
+            }
+            PresenceEntries::Current(mut rows) => rows
                 .try_for_each(|entry| visit(entry.into()))
-                .map(|()| false)
+                .map(|()| false),
         }
     };
     // A failed check ended the walk with its failure. Otherwise drain

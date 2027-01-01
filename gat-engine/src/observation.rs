@@ -20,6 +20,7 @@ use crate::operation_config::OperationConfig;
 use crate::repo_snapshot::RepoSnapshotError;
 use crate::repository::{PinnedConfig, Repository, RepositoryError};
 use gat_core::config::Config;
+use gat_core::history::HistorySelection;
 use gat_core::lock::{CanonicalDesiredIdentity, EntryBuffer, EntryRef};
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
@@ -123,7 +124,14 @@ fn lock_error(error: gat_io::LockError) -> RepoSnapshotError {
 pub struct ObservedOperation<'repo> {
     operation: Operation<'repo>,
     selection: Selection,
-    rows: ObservedRows,
+    rows: PresenceEntries<'repo, ObservedRows>,
+}
+
+/// A remote status check visits either the current selection or committed
+/// history. The latter needs no working rows or open database cursor.
+pub enum PresenceEntries<'repo, T> {
+    Current(T),
+    History(&'repo HistorySelection),
 }
 
 enum ObservedRows {
@@ -132,6 +140,17 @@ enum ObservedRows {
 }
 
 impl ObservedRows {
+    /// An intact mirror already describes the live generation. If the
+    /// mirror cannot establish it, validate the lock before remote work.
+    fn identity(repo: &Repository) -> Result<CanonicalDesiredIdentity> {
+        if let Some(current) = ObservedDesired::from_mirror(repo.layout())
+            && current.is_intact()
+        {
+            return Ok(current.identity());
+        }
+        Self::read(repo, None).map(|(identity, _)| identity)
+    }
+
     fn read(
         repo: &Repository,
         selection: Option<&Selection>,
@@ -161,16 +180,17 @@ impl ObservedRows {
 }
 
 impl<'repo> ObservedOperation<'repo> {
-    /// Resolve a current selection and its command-specific metadata against
+    /// Resolve a selection and its command-specific metadata against
     /// the same configuration that supplies routes and mount ownership.
     ///
     /// # Errors
     /// Fails if the selection, configuration or lock cannot be observed.
     pub fn observe<T, E: From<RepoSnapshotError>>(
         repo: &'repo Repository,
+        history: Option<&'repo HistorySelection>,
         resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
     ) -> std::result::Result<(Self, T), E> {
-        Self::observe_with(repo, resolve, |config| {
+        Self::observe_with(repo, history, resolve, |config| {
             crate::session::Session::new(repo, config)
         })
     }
@@ -182,22 +202,32 @@ impl<'repo> ObservedOperation<'repo> {
     pub fn observe_with_limits<T, E: From<RepoSnapshotError>>(
         repo: &'repo Repository,
         limits: crate::limits::ExecutionLimits,
+        history: Option<&'repo HistorySelection>,
         resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
     ) -> std::result::Result<(Self, T), E> {
-        Self::observe_with(repo, resolve, |config| {
+        Self::observe_with(repo, history, resolve, |config| {
             crate::session::Session::for_repository(repo, config, limits)
         })
     }
 
     fn observe_with<T, E: From<RepoSnapshotError>>(
         repo: &'repo Repository,
+        history: Option<&'repo HistorySelection>,
         resolve: impl Fn(&Config) -> std::result::Result<(Selection, T), E>,
         session: impl FnOnce(&Config) -> crate::session::Session,
     ) -> std::result::Result<(Self, T), E> {
         let (config, (resolved, identity, rows)) = observe(repo, |config| {
             let resolved = resolve(config);
-            let selection = resolved.as_ref().ok().map(|(selection, _)| selection);
-            let (identity, rows) = ObservedRows::read(repo, selection)?;
+            let (identity, rows) = if let Some(history) = history.filter(|_| resolved.is_ok()) {
+                (
+                    ObservedRows::identity(repo)?,
+                    PresenceEntries::History(history),
+                )
+            } else {
+                let selection = resolved.as_ref().ok().map(|(selection, _)| selection);
+                let (identity, rows) = ObservedRows::read(repo, selection)?;
+                (identity, PresenceEntries::Current(rows))
+            };
             Ok((resolved, identity, rows))
         })?;
         let config = OperationConfig::compile(repo, config).map_err(RepoSnapshotError::from)?;
@@ -225,15 +255,16 @@ impl<'repo> ObservedOperation<'repo> {
     ) -> (
         crate::PresenceCheck<'_>,
         &Selection,
-        impl Iterator<Item = EntryRef<'_>>,
+        PresenceEntries<'_, impl Iterator<Item = EntryRef<'_>>>,
     ) {
         let check = crate::PresenceCheck::new(self.operation.transfer_services(), progress);
-        // A history-only check never asks for a current row. Starting a
-        // sharded merge would find the first matching row in every file.
-        let rows = &self.rows;
-        let selection = &self.selection;
-        let entries = std::iter::once_with(move || rows.entries(selection)).flatten();
-        (check, selection, entries)
+        let entries = match &self.rows {
+            PresenceEntries::Current(rows) => {
+                PresenceEntries::Current(rows.entries(&self.selection))
+            }
+            PresenceEntries::History(history) => PresenceEntries::History(history),
+        };
+        (check, &self.selection, entries)
     }
 }
 
@@ -279,7 +310,7 @@ mod tests {
         };
         repo.publish_lock_fixture(&lock).unwrap();
         let identity = ObservedDesired::read_lock(repo.layout()).unwrap().0;
-        let (observed, scope) = ObservedOperation::observe(&repo, |config| {
+        let (observed, scope) = ObservedOperation::observe(&repo, None, |config| {
             let scope = if config.sync.auto_fetch == Some(true) {
                 "a"
             } else {
@@ -296,15 +327,12 @@ mod tests {
         .unwrap();
         assert_eq!(scope, "a");
         assert_eq!(observed.operation().desired_identity(), Some(identity));
-        assert!(matches!(observed.rows, ObservedRows::Selected(_)));
+        let PresenceEntries::Current(ObservedRows::Selected(rows)) = observed.rows else {
+            panic!("a narrow scope should own the selected rows");
+        };
 
         repo.publish_lock_fixture(&Lock::default()).unwrap();
-        assert!(
-            observed
-                .rows
-                .entries(&observed.selection)
-                .eq([lock.entries[1].as_borrowed()])
-        );
+        assert!(rows.entries().eq([lock.entries[1].as_borrowed()]));
     }
 
     #[test]
