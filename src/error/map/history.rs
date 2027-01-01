@@ -62,15 +62,14 @@ impl From<HistoryError> for Failure {
                     )),
             ),
             HistoryErrorKind::UnavailableWorktree => {
-                let mut diagnostic =
-                    Diagnostic::new("The directory of a locked worktree is unavailable");
+                let mut diagnostic = Diagnostic::new("Gat could not verify a locked worktree");
                 if let Some(path) = err.root() {
                     diagnostic = diagnostic.with_subject(UserLine::path(path));
                 }
                 Self::new(diagnostic.with_hint(UserLine::compose([
-                    UserLine::authored(
-                        "Reconnect its drive and try again. If the worktree is gone for good, run ",
-                    ),
+                    UserLine::authored("Reconnect its drive or check the worktree link with "),
+                    UserLine::command("git worktree list"),
+                    UserLine::authored(". If the worktree is gone for good, run "),
                     UserLine::command("git worktree unlock"),
                     UserLine::authored(" on it."),
                 ])))
@@ -215,7 +214,7 @@ mod tests {
 
         assert_eq!(
             failure.diagnostic().summary(),
-            "The directory of a locked worktree is unavailable"
+            "Gat could not verify a locked worktree"
         );
         assert!(
             failure

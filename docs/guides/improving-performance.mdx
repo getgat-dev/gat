@@ -204,11 +204,18 @@ Choose a writable directory shared by the clones that reuse content:
 `GAT_CACHE_LOCATION` overrides the configured location. Identical bytes share one
 cached object, avoiding repeated storage and downloads.
 
+Gat uses `cache.lock` in the cache directory to coordinate with garbage
+collection. Before sharing a cache as read-only, let Gat populate it while
+the directory is writable. Keep the lock file readable by everyone who
+needs to reuse the objects. If Gat cannot open or create the lock file,
+commands such as `gat add` and `gat sync` can fail.
+
 <Warning>
   Garbage collection does not discover other cache users. Supply every sharing
   repository with `gat gc --repository LOCATION`, repeating the option as needed.
-  Only committed locks from additional repositories are protected; their
-  uncommitted changes are not. See [gat gc](/commands/gc).
+  Use a local path to protect working and staged locks as well as committed
+  history. Git URLs, including `file://` URLs, protect only committed locks.
+  See [gat gc](/commands/gc).
 </Warning>
 
 ## Choose a faster ingest strategy

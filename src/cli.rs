@@ -488,8 +488,8 @@ pub enum Command {
         history: HistoryArgs,
     },
 
-    /// Delete objects outside the union of selected Git histories and the working
-    /// locks of local worktrees. Additional repositories must be supplied explicitly with
+    /// Protect selected Git histories and the working and staged locks of
+    /// local worktrees. Supply additional repositories explicitly with
     /// `--repository`. Shared storage users are not discovered automatically.
     /// Start with `gat gc --dry-run`. Remote deletion and deletion with
     /// incomplete history require `--unsafe`.
@@ -498,10 +498,10 @@ pub enum Command {
         long_about
     )]
     Gc {
-        /// Keep only working locks and `--repository` HEAD locks
+        /// Keep local working and staged locks plus each additional HEAD lock
         ///
-        /// Keeps the working lock of every local worktree and the HEAD locks of
-        /// additional repositories. Conflicts with every history selection or traversal flag.
+        /// Protects the working and staged locks of every local worktree and the HEAD
+        /// lock of each additional repository. Conflicts with history selection and traversal flags.
         #[arg(long, help_heading = "History", conflicts_with_all = ["rev", "branches", "tags", "all_history", "ancestors", "depth", "since", "until", "first_parent", "exclude_rev"])]
         no_history: bool,
 
@@ -520,10 +520,11 @@ pub enum Command {
         #[arg(long)]
         remote: Option<String>,
 
-        /// Additional Git repository whose selected history is protected
+        /// Protect another Git repository
         ///
-        /// Repeat for multiple repositories. Local paths and Git URLs are cloned
-        /// into temporary repositories; uncommitted peer changes are not included.
+        /// Repeat for multiple repositories. Gat reads local paths in place,
+        /// including working and staged locks. For Git URLs, including `file://`,
+        /// Gat clones the repository and protects only committed locks.
         #[arg(long = "repository", value_name = "REPO")]
         repositories: Vec<String>,
 

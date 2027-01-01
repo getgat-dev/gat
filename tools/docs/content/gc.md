@@ -1,21 +1,22 @@
 <Tooltip tip="Deleting stored content that is not protected by the selected locks and histories. Protection depends on the repositories and history you supply, not on when an object was last downloaded.">Garbage collection</Tooltip> keeps objects referenced by the selected Git histories and
-the working lock of every local worktree. Local-cache and remote collection use
+the working and staged locks of every local worktree. Local-cache and remote collection use
 the same rules to decide what to keep. See [history selection](/concepts/history-selection)
 for snapshot traversal and [shared caches](/guides/improving-performance#reuse-a-cache-across-repositories)
 for storage used by multiple clones. To stop tracking a file, use {{command:rm}}.
 
 | History choice | Protected snapshots |
 | --- | --- |
-| No history flags | All available history, plus the working locks. |
-| Explicit history flags | Selected history from every repository, plus the working locks. |
-| `--no-history` | The working locks and each additional repository's HEAD lock. |
+| No history flags | All available history, plus working and staged locks. |
+| Explicit history flags | Selected history from every repository, plus working and staged locks. |
+| `--no-history` | Working and staged locks, plus each additional repository's HEAD lock. |
 
 Working locks are the `gat.lock` files in the main and linked worktrees of this
 repository and of each additional repository given by local path, committed or
 not. The versions recorded in the Git indexes of these worktrees are protected
-as well, including every side of an unresolved merge. If the directory of a
-worktree locked with `git worktree lock` is missing, for example because its
-drive is not mounted, Gat cannot inspect that repository.
+as well, including every side of an unresolved merge. Gat cannot finish
+inspecting a worktree locked with `git worktree lock` if its directory is
+missing or its `.git` file no longer points to its registered Git directory.
+This can happen when a removable drive is disconnected.
 
 Use repeatable `--repository <REPO>` to protect other Git repositories.
 
@@ -26,8 +27,8 @@ gat gc --remote origin --dry-run --repository ../other-project
 
 <Warning>
 Supply every repository that shares the storage, including shared local caches.
-Gat does not discover them automatically. Only committed locks are protected in
-repositories given by URL; uncommitted changes there are not included.
+Gat does not discover them automatically. URLs protect only committed locks.
+Use local paths to include working and staged changes.
 </Warning>
 
 <Accordion title="How additional repositories are inspected">

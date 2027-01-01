@@ -665,6 +665,40 @@ fn working_locks_of_every_local_worktree_are_kept_or_stop_the_collection() {
     assert_eq!(kept.map(|oid| present.contains(&oid)), [true, true, false]);
 }
 
+/// A removable drive can be unmounted while its empty mount point remains.
+#[test]
+fn an_unavailable_locked_worktree_protects_its_unstaged_objects() {
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    let shared = tempfile::tempdir().unwrap();
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "share cache");
+    let drive = tempfile::tempdir().unwrap();
+    let linked = drive.path().join("checkout");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--lock",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let oid = track(&repository(&linked), &linked, "new.bin", b"unstaged");
+    let history = HistorySelection::conservative_default();
+    let gc = || collect(&main, &history, false, false, None, &NoopProgress);
+    assert_eq!(gc().unwrap().deleted(), 0);
+
+    std::fs::rename(&linked, drive.path().join("offline")).unwrap();
+    std::fs::create_dir(&linked).unwrap();
+    assert!(matches!(gc(), Err(GcError::History(error)) if
+        error.kind() == gat_engine::HistoryErrorKind::UnavailableWorktree));
+    assert!(cache_root(&main).presence().contains(&oid));
+}
+
 /// A commit would record the staged version, not the working one.
 #[test]
 fn versions_recorded_only_in_an_index_are_kept_or_stop_the_collection() {

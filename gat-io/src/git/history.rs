@@ -22,7 +22,7 @@ pub enum GitHistoryErrorKind {
     RevisionResolution,
     /// A ref exists, but not what it names.
     UnreadableRef,
-    /// A locked worktree's directory is not there.
+    /// A locked worktree is missing or does not match its registration.
     UnavailableWorktree,
     /// The history needs an object that is not in the repository, as in a
     /// partial clone.
@@ -454,29 +454,40 @@ fn push_worktree_heads(
 
 /// The existing directories of all worktrees but `current`, main and linked.
 /// One that cannot be inspected is listed, so that reading from it fails.
-/// Git keeps a locked worktree for as long as its directory is away, on a
-/// drive that is not mounted for example, so a missing one is an error.
+/// A locked worktree may live on a removable drive. Its mount point can
+/// exist even when the checkout is unavailable.
 pub(super) fn other_worktrees(
     repo: &gix::Repository,
     current: &Path,
 ) -> Result<Vec<PathBuf>, GitHistoryError> {
     let failed = |source| traversal("listing worktrees", source);
     let mut directories = Vec::new();
-    for worktree in repo.worktrees_including_main().map_err(failed)? {
-        let worktree = worktree.map_err(failed)?;
-        let Some(checkout) = worktree.worktree() else {
-            continue;
-        };
-        let path = checkout.base();
-        if path == current {
+    let main = repo.main_repo().map_err(failed)?;
+    if let Some(path) = main.workdir()
+        && path != current
+        && !matches!(path.try_exists(), Ok(false))
+    {
+        directories.push(path.to_path_buf());
+    }
+    for worktree in repo.worktrees().map_err(failed)? {
+        // Read the registration directly. Opening a repository that permits
+        // an inaccessible checkout can silently discard an unreadable path.
+        let path = worktree.base().map_err(failed)?;
+        if worktree.is_locked() {
+            let link = path.join(".git");
+            if !link.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                || !gix::discover::path::from_gitdir_file(&link)
+                    .is_ok_and(|target| crate::worktree::same_object(&target, worktree.git_dir()))
+            {
+                return Err(GitHistoryError(HistoryFailure::UnavailableWorktree {
+                    path,
+                }));
+            }
+        } else if matches!(path.try_exists(), Ok(false)) {
             continue;
         }
-        if !matches!(path.try_exists(), Ok(false)) {
-            directories.push(path.to_path_buf());
-        } else if checkout.is_locked() {
-            return Err(GitHistoryError(HistoryFailure::UnavailableWorktree {
-                path: path.to_path_buf(),
-            }));
+        if path != current {
+            directories.push(path);
         }
     }
     Ok(directories)
@@ -1488,6 +1499,34 @@ mod ownership_tests {
 
         git(dir, &["worktree", "unlock", "linked"]);
         assert!(reader(dir).other_worktrees().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_locked_worktree_must_point_back_to_its_own_git_directory() {
+        let tmp = test_repo();
+        let root = tmp.path();
+        git(
+            root,
+            &["worktree", "add", "-q", "--lock", "--detach", "linked"],
+        );
+        let linked = root.join("linked");
+        let dot_git = linked.join(".git");
+        let unavailable = || {
+            let error = reader(root).other_worktrees().unwrap_err();
+            assert_eq!(error.kind(), GitHistoryErrorKind::UnavailableWorktree);
+            assert!(error.root().unwrap().ends_with("linked"));
+        };
+
+        std::fs::write(&dot_git, "gitdir: ../.git/worktrees/linked\n").unwrap();
+        assert_eq!(reader(root).other_worktrees().unwrap().len(), 1);
+
+        // An unmounted drive can leave its mount point in place.
+        std::fs::rename(&linked, root.join("offline")).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        unavailable();
+
+        std::fs::write(&dot_git, "gitdir: ../.git\n").unwrap();
+        unavailable();
     }
 
     /// A partial clone names commits, trees and blobs it does not hold.

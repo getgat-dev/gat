@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use gat_core::history::HistorySelection;
 use gat_core::lock::validated::ValidatedLockFile;
 use gix::bstr::{BStr, ByteSlice};
-use gix::index::entry::Flags;
+use gix::index::entry::{Flags, Stage};
 
 use super::{LockSnapshotError, STAGED_LABEL, ShardReader, TreeReader, require_file};
 use crate::git::GitReader;
@@ -14,8 +14,9 @@ use crate::git::history::{self, GitHistoryError, HistoryCoverage, SeenLockConten
 
 /// Every entry of `gat.lock` in one index, at any stage of a merge.
 ///
-/// Git omits intent-to-add placeholders from the staged tree, so they are
-/// left out here as well.
+/// In a file/directory conflict Git moves the flat lock to `gat.lock~<ref>`.
+/// Only conflict stages can be displaced locks. A staged backup is unrelated.
+/// Git also omits intent-to-add placeholders from the staged tree.
 pub(super) fn lock_entries(
     index: &gix::index::State,
 ) -> impl Iterator<Item = (&gix::index::Entry, &BStr)> {
@@ -25,7 +26,10 @@ pub(super) fn lock_entries(
         .iter()
         .map(|entry| (entry, entry.path(index)))
         .filter(|(entry, path)| {
-            (*path == "gat.lock" || path.starts_with(b"gat.lock/"))
+            let displaced = entry.stage() != Stage::Unconflicted
+                && path.starts_with(b"gat.lock~")
+                && !path.contains(&b'/');
+            (*path == "gat.lock" || path.starts_with(b"gat.lock/") || displaced)
                 && !entry.flags.contains(Flags::INTENT_TO_ADD)
         })
 }
@@ -244,12 +248,40 @@ mod tests {
         let tmp = test_support_git::empty_git_repo();
         let root = tmp.path();
         std::fs::write(root.join("gat.lock"), lock("a")).unwrap();
-        std::fs::write(root.join("gat.lock.bak"), "not a lock").unwrap();
-        git(root, &["add", "gat.lock.bak"]);
+        for backup in ["gat.lock.bak", "gat.lock~", "gat.lock~HEAD"] {
+            std::fs::write(root.join(backup), "not a lock").unwrap();
+            git(root, &["add", backup]);
+        }
         git(root, &["add", "--intent-to-add", "gat.lock"]);
 
         let reader = reader(root);
         assert!(visited(&mut reader.recorded_lock_files()).is_empty());
+    }
+
+    #[test]
+    fn a_flat_lock_displaced_by_a_sharded_lock_is_still_in_the_merge() {
+        let tmp = test_support_git::empty_git_repo();
+        let root = tmp.path();
+        git(root, &["commit", "-q", "--allow-empty", "-m", "base"]);
+        git(root, &["checkout", "-q", "--detach"]);
+        std::fs::write(root.join("gat.lock"), lock("a")).unwrap();
+        test_support_git::commit_all(root, "flat");
+        let incoming = test_support_git::run_git(root, &["rev-parse", "HEAD"]);
+        let incoming = std::str::from_utf8(&incoming.stdout).unwrap().trim();
+
+        git(root, &["checkout", "-q", "main"]);
+        std::fs::create_dir(root.join("gat.lock")).unwrap();
+        std::fs::write(root.join("gat.lock/b0.tsv"), lock("b")).unwrap();
+        test_support_git::commit_all(root, "sharded");
+        let merge = test_support_git::GitCommand::new(root, &["merge", incoming]).output();
+        assert_eq!(merge.status.code(), Some(1));
+
+        let reader = reader(root);
+        assert_eq!(visited(&mut reader.recorded_lock_files()), oids(["a", "b"]));
+        assert!(matches!(
+            reader.staged_lock_snapshot(),
+            Err(LockSnapshotError::UnmergedIndex { .. })
+        ));
     }
 
     #[test]
