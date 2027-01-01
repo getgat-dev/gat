@@ -74,14 +74,21 @@ impl<'a, K: Copy + Eq + std::hash::Hash> ObjectDemand<'a, K> {
         destination: K,
         mut resolve: impl FnMut(GatPathRef<'_>) -> Result<Option<K>, E>,
     ) -> Result<bool, E> {
+        let oid = object.oid;
         if self.first.len() + self.recent.len() >= Self::WINDOW
             && let Some(earlier) = &mut self.earlier
         {
+            // Only a new object or destination needs room. Evicting on a hit would
+            // turn the rest of a repeated window into ledger lookups.
+            if self.first.get(&oid) == Some(&destination)
+                || self.recent.contains(&(oid, destination))
+            {
+                return Ok(false);
+            }
             for (oid, _) in self.recent.drain() {
                 earlier.remember(&oid);
             }
         }
-        let oid = object.oid;
         let retain = self.earlier.is_none() || self.first.len() < Self::FIRST_LIMIT;
         let mut new_object = match self.first.entry(oid) {
             Entry::Vacant(slot) if retain => {
@@ -440,8 +447,10 @@ mod tests {
         let store = ledger(
             &tmp,
             [
-                ("a", oid(0)),      // Last retained first route.
-                ("b", oid(0)),      // Second route fills the remaining space.
+                ("a", oid(0)), // Last retained first route.
+                ("b", oid(0)), // Second route fills the remaining space.
+                ("b-first", oid(0)),
+                ("b-second", oid(0)),
                 ("c", oid(window)), // First overflow route after eviction.
                 ("d", oid(0)),      // Still retained.
                 ("e", oid(0)),      // Second route needs the index.
@@ -456,7 +465,7 @@ mod tests {
         demand.first.remove(&oid(1));
 
         let route = |p: GatPathRef<'_>| match p.as_str() {
-            "b" | "e" | "f" | "g" => 2,
+            "b" | "b-second" | "e" | "f" | "g" => 2,
             _ => 1,
         };
         let mut admitted = Vec::new();
@@ -466,7 +475,10 @@ mod tests {
                 object.as_borrowed(),
                 route(path),
                 |previous| {
-                    assert_ne!(path.as_str(), "d", "the first route should still be local");
+                    assert!(
+                        !matches!(path.as_str(), "b-first" | "b-second" | "d"),
+                        "route for {path:?} should still be in the window"
+                    );
                     Ok(Some(route(previous)))
                 },
             )? {
