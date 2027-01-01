@@ -2,7 +2,6 @@
 //! memory mapping for each tree or blob. Git handles all other objects.
 
 use std::fs::File;
-use std::io::Read;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
@@ -12,6 +11,7 @@ use gix::repository::freelist::Buffer;
 use gix::zlib::{Inflate, Status};
 
 use super::{LockSnapshot, SMALL_OBJECT_BYTES, SnapshotShard};
+use crate::file_state::read_bounded;
 
 /// Respect Git's replacement objects and any explicit allocation policy
 /// when choosing a source of bytes outside the normal object lookup.
@@ -186,16 +186,6 @@ impl SnapshotShard {
     ) -> gix::Result<gix::Blob<'repo>> {
         verified_object(buffer, self.blob, Kind::Blob)?.try_into_blob()
     }
-}
-
-/// Accept at most `max` bytes. A one-byte lookahead distinguishes a
-/// complete file at the limit from a truncated read of a larger one.
-pub(super) fn read_bounded(file: File, max: u64, buffer: &mut Vec<u8>) -> Option<u64> {
-    let limit = max.checked_add(1)?;
-    buffer.clear();
-    buffer.try_reserve(usize::try_from(limit).ok()?).ok()?;
-    let size = file.take(limit).read_to_end(buffer).ok()? as u64;
-    (size <= max).then_some(size)
 }
 
 #[cfg(test)]

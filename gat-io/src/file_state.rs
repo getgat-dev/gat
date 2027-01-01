@@ -137,6 +137,18 @@ fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatP
     })
 }
 
+/// Accept at most `max` bytes. A one-byte lookahead distinguishes a
+/// complete file at the limit from a truncated read of a larger one.
+pub(crate) fn read_bounded(file: std::fs::File, max: u64, buffer: &mut Vec<u8>) -> Option<u64> {
+    use std::io::Read as _;
+
+    let limit = max.checked_add(1)?;
+    buffer.clear();
+    buffer.try_reserve(usize::try_from(limit).ok()?).ok()?;
+    let size = file.take(limit).read_to_end(buffer).ok()? as u64;
+    (size <= max).then_some(size)
+}
+
 /// The result of a successful `coherent_observation`: `op`'s own
 /// result, paired with the post-operation [`StatProof`] that proves it
 /// is safe to persist and reuse for a later stat-only match.

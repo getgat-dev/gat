@@ -10,8 +10,10 @@ pub use listing::TrackedEntries;
 use super::{DesiredQuery, DesiredRefresh, StateStore, StateStoreError};
 use crate::lock::{LockError, LockStore, ValidatedLock};
 use crate::repository_layout::RepositoryLayout;
+use gat_core::lock::validated::ValidatedLockFile;
 use gat_core::lock::{CanonicalDesiredIdentity, LockEntry, LockShardId};
 use gat_core::selection::Selection;
+use std::path::{Path, PathBuf};
 
 /// One generation of the live lock with its shard catalog.
 #[derive(Debug)]
@@ -22,7 +24,7 @@ pub struct ObservedDesired {
 
 #[derive(Debug)]
 enum Rows {
-    Mirror(StateStore),
+    Mirror { store: StateStore, root: PathBuf },
     Lock(ValidatedLock),
 }
 
@@ -71,7 +73,10 @@ impl ObservedDesired {
         let (store, catalog) = Self::open_mirror(layout)?;
         Some(Self {
             catalog,
-            rows: Rows::Mirror(store),
+            rows: Rows::Mirror {
+                store,
+                root: layout.root_path().to_path_buf(),
+            },
         })
     }
 
@@ -101,7 +106,7 @@ impl ObservedDesired {
     #[must_use]
     pub fn is_intact(&self) -> bool {
         match &self.rows {
-            Rows::Mirror(store) => store.is_unchanged(),
+            Rows::Mirror { store, .. } => store.is_unchanged(),
             Rows::Lock(_) => true,
         }
     }
@@ -113,7 +118,13 @@ impl ObservedDesired {
         mut visit: impl FnMut(LockEntry<'_>),
     ) -> Result<(), StateStoreError> {
         match &self.rows {
-            Rows::Mirror(store) => store.visit_desired_shard(id, visit),
+            Rows::Mirror { store, root } => {
+                if let Some(file) = self.catalog.checkout_shard(root, id) {
+                    file.entries().for_each(|row| visit(row.into()));
+                    return Ok(());
+                }
+                store.visit_desired_shard(id, visit)
+            }
             Rows::Lock(lock) => {
                 lock.shard_entries(id).for_each(|row| visit(row.into()));
                 Ok(())
@@ -131,7 +142,7 @@ impl ObservedDesired {
         mut visit: impl FnMut(LockEntry<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         match &self.rows {
-            Rows::Mirror(store) => store
+            Rows::Mirror { store, .. } => store
                 .with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
                     rows.try_for_each(visit)
                 }),
@@ -141,5 +152,21 @@ impl ObservedDesired {
                     .try_for_each(|row| visit(row.into()))
             }
         }
+    }
+}
+
+impl DesiredRefresh {
+    /// Reading a substantial shard sequentially avoids scattered primary-key
+    /// lookups through the shard index. Tiny shards rarely save a file open's
+    /// worth of lookups. Keep oversized inputs on the streaming cursor too,
+    /// bounding the extra memory needed alongside the Git read window.
+    fn checkout_shard(&self, root: &Path, id: LockShardId) -> Option<ValidatedLockFile<'static>> {
+        const LOCAL_SHARD_BYTES: std::ops::RangeInclusive<u64> = 8 * 1024..=4 * 1024 * 1024;
+        let shard = self.catalog.get(&id)?;
+        let proof = shard.proof?;
+        if id.is_flat() || !LOCAL_SHARD_BYTES.contains(&proof.size) {
+            return None;
+        }
+        LockStore::verified_shard(root, id, proof, shard.identity)
     }
 }

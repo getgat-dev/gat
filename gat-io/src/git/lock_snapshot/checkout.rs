@@ -5,8 +5,9 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::path::Path;
 
-use super::objects::{can_read_local, read_bounded};
+use super::objects::can_read_local;
 use super::{FILES_PER_WORKER, LockSnapshot, SnapshotShard};
+use crate::file_state::read_bounded;
 use crate::lock::CheckoutPaths;
 
 /// A shared plan for trying local files before opening Git objects.

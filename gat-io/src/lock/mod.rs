@@ -104,6 +104,33 @@ impl LockStore {
             }))
     }
 
+    /// Use the contents of a known shard from the checkout only if its
+    /// bytes still match the exact generation the caller observed. This is
+    /// a possible source of those rows, never a new observation of the lock.
+    pub(crate) fn verified_shard(
+        root: &std::path::Path,
+        id: LockShardId,
+        proof: crate::file_state::StatProof,
+        expected: ShardContentIdentity,
+    ) -> Option<gat_core::lock::validated::ValidatedLockFile<'static>> {
+        use crate::file_state::{observe_regular_file_no_follow, read_bounded};
+        use gat_core::lock::validated::ValidatedLockFile;
+
+        let mut paths = CheckoutPaths::new(root);
+        let path = paths.candidate(id)?;
+        if !observe_regular_file_no_follow(path)?.matches(&proof) {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let file = std::fs::File::open(path).ok()?;
+        if read_bounded(file, proof.size, &mut bytes)? != proof.size
+            || identity::hash_shard_bytes(&bytes) != expected
+        {
+            return None;
+        }
+        ValidatedLockFile::from_owned(String::from_utf8(bytes).ok()?).ok()
+    }
+
     /// Load and fully validate the logical lock, independent of its
     /// physical flat or sharded representation.
     pub fn load_repository(layout: &crate::RepositoryLayout) -> Result<Lock> {

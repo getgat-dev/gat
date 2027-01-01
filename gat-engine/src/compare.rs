@@ -543,6 +543,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_large_changed_shard_can_supply_only_the_exact_observed_rows() {
+        let tmp = crate::test_harness::test_repo();
+        let root = tmp.path();
+        let layout = layout(root);
+        let levels = LockShardLevels::new(1).unwrap();
+        let id = LockShardId::for_path(&gp("file-0000344.bin"), levels);
+        let mut lock = Lock {
+            entries: (0..)
+                .map(|n| gp(&format!("file-{n:07}.bin")))
+                .filter(|path| LockShardId::for_path(path, levels) == id)
+                .take(128)
+                .map(|path| Entry {
+                    path,
+                    oid: oid("before"),
+                })
+                .collect(),
+        };
+        let staged = stage_lock(root, &lock, levels);
+        let path = root.join(id.to_string());
+        let old = std::fs::read(&path).unwrap();
+        lock.entries[0].oid = oid("after");
+        StateStore::publish_repository_for_test(&layout, &lock, levels).unwrap();
+        let pinned = mirrored(&layout);
+        let compare = || {
+            let queries = || gat_io::state_test_support::snapshot().shard_queries;
+            let before = queries();
+            let changes = compare_snapshot_with_current(
+                &staged,
+                &pinned,
+                &Selection::root(),
+                Unchanged::Drop,
+            )
+            .unwrap();
+            assert_eq!(
+                changes,
+                [ChangedRow {
+                    path: lock.entries[0].path.clone(),
+                    change: RowChange::Modified { oid: oid("after") },
+                }]
+            );
+            queries() - before
+        };
+        assert_eq!(compare(), 0);
+
+        // Even a same-size rewrite with the original timestamp must fall
+        // back to the pinned rows. So must an unavailable checkout file.
+        let metadata = std::fs::metadata(&path).unwrap();
+        std::fs::write(&path, old).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(metadata.modified().unwrap())
+            .unwrap();
+        let replaced = std::fs::metadata(&path).unwrap();
+        assert_eq!(replaced.len(), metadata.len());
+        assert_eq!(replaced.modified().unwrap(), metadata.modified().unwrap());
+        assert_eq!(compare(), 1);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(compare(), 1);
+    }
+
     /// The mirror is a shortcut: both sources give the same answer to every
     /// comparison.
     #[test]
