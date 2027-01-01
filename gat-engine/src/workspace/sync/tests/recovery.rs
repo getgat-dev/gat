@@ -357,18 +357,17 @@ fn a_warm_copy_can_restore_another_selected_path_after_an_individual_eviction() 
             vec![],
             vec![],
         );
-        let scoped = sync_with_limits(
-            &repo,
-            &SyncOptions {
-                selection: selected,
-                ..Default::default()
-            },
-            limits,
-        )
-        .unwrap();
-        assert_eq!(scoped.missing.len(), 1);
-        assert_eq!(scoped.recovered, 0);
-        assert!(!object.exists());
+        let opts = SyncOptions {
+            selection: selected,
+            ..Default::default()
+        };
+        for dry_run in [true, false] {
+            let scoped = sync_or_preview_with_limits(dry_run, &repo, &opts, limits).unwrap();
+            assert_eq!(scoped.missing.len(), 1);
+            assert_eq!(scoped.recovered, 0);
+            assert!(!object.exists());
+            assert!(!path.exists());
+        }
 
         for dry_run in [true, false] {
             let before = gat_io::worktree_test_support::status_probes();

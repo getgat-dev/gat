@@ -117,8 +117,8 @@ impl BufferedRow {
 }
 
 /// A preview must account for file/directory transitions in path order,
-/// without publishing any objects. Seek into its in-memory lock for a
-/// matching copy before the path leaves the window. Execution can instead
+/// without publishing any objects. Seek into its selected generation for
+/// a matching copy before the path leaves the window. Execution can instead
 /// reconcile actual misses after the streaming pass.
 struct PreviewRecovery<'a> {
     sources: gat_io::RecoverySources<'a>,
@@ -538,12 +538,11 @@ fn process_window(
         }
     };
     let (batch, next) = match buffer.pass.preview() {
-        Some(preview) => (
+        Some(preview) => {
             preview
                 .sources
-                .preview_files(&checks, &mut buffer.validation, on_match),
-            prefetch(),
-        ),
+                .preview_files_while(&checks, &mut buffer.validation, on_match, prefetch)
+        }
         None => buffer.validation.verify_files_while(
             &repo.recovery_source(),
             &checks,
@@ -696,6 +695,7 @@ impl<'a> Checkout<'a> {
 }
 
 /// An authoritative desired source, with prior materialized state when available.
+#[derive(Clone, Copy)]
 pub(super) enum DesiredSource<'a> {
     /// Use a freshly loaded lock when the desired mirror may be stale or absent.
     Lock {
@@ -703,8 +703,34 @@ pub(super) enum DesiredSource<'a> {
         selection: &'a Selection,
         checkout: Option<&'a Checkout<'a>>,
     },
-    /// Stream desired and materialized rows from an already refreshed store.
+    /// Stream desired and materialized rows from one current store.
     Store(&'a Checkout<'a>),
+}
+
+impl<'a> DesiredSource<'a> {
+    pub(super) const fn checkout(self) -> Option<&'a Checkout<'a>> {
+        match self {
+            Self::Store(checkout) => Some(checkout),
+            Self::Lock { checkout, .. } => checkout,
+        }
+    }
+
+    fn preview_recovery(self, repo: &Repo, policy: ReconciliationPolicy) -> PreviewRecovery<'a> {
+        let store = self.checkout().map(|view| view.store);
+        let source = repo.recovery_source();
+        let sources = match self {
+            Self::Store(view) => {
+                gat_io::RecoverySources::from_store(source, view.store, view.selection, |_| true)
+            }
+            Self::Lock {
+                lock, selection, ..
+            } => gat_io::RecoverySources::from_lock(source, lock, selection, store),
+        };
+        PreviewRecovery {
+            sources,
+            trusted: store.filter(|_| policy.trusts_state()),
+        }
+    }
 }
 
 /// Delivers classified actions and stat refreshes in bounded batches to `sink`.
@@ -715,37 +741,30 @@ pub(super) fn plan_into_sink(
     desired: DesiredSource<'_>,
     policy: ReconciliationPolicy,
     merge_window: NonZeroUsize,
-    sink: &mut PlanTarget<'_>,
+    target: &mut PlanTarget<'_>,
 ) -> Result<HashSet<Oid>> {
-    let (selection, checkout, pass) = match desired {
-        DesiredSource::Store(checkout) => (
-            checkout.selection,
-            Some(checkout),
-            Pass::Checkout(Retirements::default()),
-        ),
-        DesiredSource::Lock {
-            lock,
-            selection,
-            checkout,
-        } => {
-            let store = checkout.map(|view| view.store);
-            let recovery = PreviewRecovery {
-                sources: gat_io::RecoverySources::from_lock(
-                    repo.recovery_source(),
-                    lock,
-                    selection,
-                    store,
-                ),
-                trusted: store.filter(|_| policy.trusts_state()),
-            };
-            let pass = Pass::Preview(Retirements::default(), Box::new(recovery));
-            (selection, checkout, pass)
-        }
+    // The sink decides whether recovery may publish. Both previews and
+    // mutations can stream the same desired/materialized cursor.
+    let pass = if target.sink.recovery_mode() == RecoveryMode::Preview {
+        Pass::Preview(
+            Retirements::default(),
+            Box::new(desired.preview_recovery(repo, policy)),
+        )
+    } else {
+        Pass::Checkout(Retirements::default())
     };
-    let mut buffer = MergeBuffer::new(cache, merge_window, sink, policy, checkout, pass)?;
-    match desired {
+    let mut buffer = MergeBuffer::new(
+        cache,
+        merge_window,
+        target,
+        policy,
+        desired.checkout(),
+        pass,
+    )?;
+    let selection = match desired {
         DesiredSource::Store(checkout) => {
             let store = checkout.store;
+            let selection = checkout.selection;
             let mut cursor = if policy.trusts_state() {
                 store.dirty_checkout_rows(selection)?
             } else {
@@ -753,9 +772,14 @@ pub(super) fn plan_into_sink(
             };
             plan_ordered_rows(repo, &mut buffer, |rows, limit| {
                 Ok(cursor.read(limit, |row| rows.push(row))?)
-            })
+            })?;
+            selection
         }
-        DesiredSource::Lock { lock, .. } => {
+        DesiredSource::Lock {
+            lock,
+            selection,
+            checkout,
+        } => {
             let mut entries = lock.ordered_entries(Some(selection)).map(Entry::from);
             let mut merge = |prior: &mut dyn FnMut() -> Result<Option<MaterializedRow>>| {
                 merge_desired_with_prior(
@@ -771,9 +795,10 @@ pub(super) fn plan_into_sink(
                     merge(&mut || Ok(materialized.next()?))
                 }),
                 None => merge(&mut || Ok(None)),
-            }
+            }?;
+            selection
         }
-    }?;
+    };
     // Trusted state leaves the clean rows unchecked, like a partial selection.
     let full = selection.is_unrestricted() && !policy.trusts_state();
     Ok(buffer.validation.complete(full)?)

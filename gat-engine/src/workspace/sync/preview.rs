@@ -19,8 +19,18 @@ use gat_io::{
 /// uninitialized state counts as empty. Supported older schemas are read in place.
 pub(crate) struct PreviewState<'repo> {
     repo: &'repo Repo,
-    store: Option<StateStore>,
-    desired_lock: ValidatedLock,
+    rows: PreviewRows,
+}
+
+enum PreviewRows {
+    Mirror {
+        store: StateStore,
+        levels: Option<LockShardLevels>,
+    },
+    Lock {
+        lock: ValidatedLock,
+        store: Option<StateStore>,
+    },
 }
 
 /// What a sync would do.
@@ -38,12 +48,17 @@ impl<'repo> PreviewState<'repo> {
         set_phase(progress, ProgressActivity::LoadingMaterializedState);
         let store = StateStore::open_pinned_if_exists(repo.layout())?;
         set_phase(progress, ProgressActivity::LoadingTrackedState);
-        let desired_lock = LockStore::read_repository(repo.layout())?;
-        Ok(Self {
-            repo,
-            store,
-            desired_lock,
-        })
+        let rows = match store {
+            Some(store) if let Some(catalog) = store.sync_preview_catalog(repo.layout()) => {
+                let levels = catalog.shard_identities().next().map(|(id, _)| id.levels());
+                PreviewRows::Mirror { store, levels }
+            }
+            store => PreviewRows::Lock {
+                lock: LockStore::read_repository(repo.layout())?,
+                store,
+            },
+        };
+        Ok(Self { repo, rows })
     }
 
     pub(crate) fn plan(
@@ -54,55 +69,83 @@ impl<'repo> PreviewState<'repo> {
         opts: &SyncOptions,
         progress: Option<&ProgressHandle>,
     ) -> Result<SyncPreview> {
-        let Self {
-            repo,
-            store,
-            desired_lock,
-        } = self;
-        let merge_window = limits.sync.merge_window;
-        // `gat system repair state` can rebuild the materialized ledger without
-        // proving it reflects the working tree and records that in the database.
-        // While the flag is set, trust-state reconciliation must validate.
-        let policy = opts
-            .policy
-            .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
+        let Self { repo, mut rows } = self;
         set_phase(progress, ProgressActivity::ValidatingWorkingTree);
-        // Tally while streaming: collecting a plan would retain one action per
-        // selected path (every path under `--rematerialize`) just to count it.
-        let checkout = store
-            .as_ref()
-            .map(|store| plan::Checkout::new(store, &opts.selection, Some(&desired_lock)));
-        let mut sink = DryRunPlanSink::new(repo);
-        if let Some(view) = &checkout {
-            sink = sink.with_spellings(&view.spellings);
-        }
-        let planned = plan::plan_into_sink(
-            repo,
-            &cache_root.preview_client(),
-            plan::DesiredSource::Lock {
-                checkout: checkout.as_ref(),
-                lock: &desired_lock,
-                selection: &opts.selection,
-            },
-            policy,
-            merge_window,
-            &mut PlanTarget {
-                force: opts.force,
-                sink: &mut sink,
-                progress: progress.map(SyncProgress::all),
-            },
-        );
-        set_phase(progress, ProgressActivity::PlanningChanges);
-        // Another process may have rewritten the ledger under the plan.
-        if store.as_ref().is_some_and(|store| !store.is_unchanged()) {
+        // Only the source of rows varies. Both plans inspect working files
+        // and simulate publications using the same read-only cache client.
+        let planned = rows.preview(repo, cfg, &opts.selection, |desired| {
+            let checkout = desired.checkout();
+            // A repair may have rebuilt the ledger without checking files.
+            let policy = opts
+                .policy
+                .for_ledger(checkout.is_some_and(|view| view.store.validation_required()));
+            let mut sink = DryRunPlanSink::new(repo);
+            if let Some(view) = checkout {
+                sink = sink.with_spellings(&view.spellings);
+            }
+            let planned = plan::plan_into_sink(
+                repo,
+                &cache_root.preview_client(),
+                desired,
+                policy,
+                limits.sync.merge_window,
+                &mut PlanTarget {
+                    force: opts.force,
+                    sink: &mut sink,
+                    progress: progress.map(SyncProgress::all),
+                },
+            );
+            set_phase(progress, ProgressActivity::PlanningChanges);
+            planned?;
+            sink.finish()
+        });
+        // Include all ledger reads, even a failed plan or a block preview.
+        if !rows.is_unchanged() {
             return Err(DesiredRevisionError::from(StaleDesiredRevisionError).into());
         }
-        planned?;
-        let mut outcome = sink.finish()?;
-        outcome.gitignore = gitignore::preview(repo, cfg, &desired_lock)?;
+        planned
+    }
+}
+
+impl PreviewRows {
+    fn is_unchanged(&self) -> bool {
+        match self {
+            Self::Mirror { store, .. } => store.is_unchanged(),
+            Self::Lock { store, .. } => store.as_ref().is_none_or(StateStore::is_unchanged),
+        }
+    }
+
+    /// The plan, managed block and shard layout must all describe the
+    /// same generation. Only file checks are restricted to the selection.
+    fn preview(
+        &mut self,
+        repo: &Repo,
+        cfg: &gat_core::config::Config,
+        selection: &gat_core::selection::Selection,
+        plan: impl FnOnce(plan::DesiredSource<'_>) -> Result<SyncOutcome>,
+    ) -> Result<SyncPreview> {
+        let (outcome, levels) = match self {
+            Self::Mirror { store, levels } => {
+                let checkout = plan::Checkout::new(store, selection, None);
+                let mut outcome = plan(plan::DesiredSource::Store(&checkout))?;
+                outcome.gitignore = gitignore::preview_mirror(repo, cfg, &store.gitignore_state())?;
+                (outcome, *levels)
+            }
+            Self::Lock { lock, store } => {
+                let checkout = store
+                    .as_ref()
+                    .map(|s| plan::Checkout::new(s, selection, Some(lock)));
+                let mut outcome = plan(plan::DesiredSource::Lock {
+                    checkout: checkout.as_ref(),
+                    lock,
+                    selection,
+                })?;
+                outcome.gitignore = gitignore::preview(repo, cfg, lock)?;
+                (outcome, lock.shard_levels())
+            }
+        };
         let target = cfg.lock.shard_levels();
-        let reshape = desired_lock
-            .shard_levels()
+        let reshape = levels
             .is_some_and(|levels| levels != target)
             .then_some(target);
         Ok(SyncPreview { outcome, reshape })

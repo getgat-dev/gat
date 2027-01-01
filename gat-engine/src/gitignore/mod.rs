@@ -84,12 +84,12 @@ pub struct GitIgnoreStatus {
     pub count: usize,
 }
 
-/// Maintenance has a validated lock in memory. Mutations can stream the
-/// desired paths from the store and propose rules for newly tracked paths.
+/// A current store can stream the same desired paths as the validated lock.
+/// Mutations can also propose rules for newly tracked paths.
 #[derive(Clone, Copy)]
 enum Tracked<'a> {
     Lock(&'a ValidatedLock),
-    Mutation {
+    Store {
         state: &'a gat_io::GitIgnoreState<'a>,
         proposed: &'a [GitIgnoreRule<'a>],
     },
@@ -373,7 +373,7 @@ impl<'cfg> BlockConfig<'cfg> {
                 }
                 &[]
             }
-            Tracked::Mutation { state, proposed } => {
+            Tracked::Store { state, proposed } => {
                 if only_paths
                     && proposed.is_empty()
                     && let Some(body) = body
@@ -399,7 +399,7 @@ impl<'cfg> BlockConfig<'cfg> {
             Tracked::Lock(lock) => {
                 DesiredWalk::over_paths(lock.entries().map(|entry| entry.path), visit)
             }
-            Tracked::Mutation { state, .. } => state.walk_desired_paths(visit),
+            Tracked::Store { state, .. } => state.walk_desired_paths(visit),
         })?;
         let replacement = self.replacement(body, &rules);
         let apply = |text: &[u8]| {
@@ -434,9 +434,8 @@ impl<'cfg> BlockConfig<'cfg> {
         Ok((edit, self.pinned.len() + rules.len()))
     }
 
-    /// What reconciling `existing` with `lock` would do, without doing it.
-    fn preview(&self, existing: &[u8], lock: &ValidatedLock) -> Result<GitIgnoreStatus> {
-        let (edit, count) = self.reconcile(existing, Tracked::Lock(lock))?;
+    fn preview(&self, existing: &[u8], tracked: Tracked<'_>) -> Result<GitIgnoreStatus> {
+        let (edit, count) = self.reconcile(existing, tracked)?;
         Ok(GitIgnoreStatus {
             changed: edit != Edit::Unchanged,
             count,
@@ -477,7 +476,39 @@ pub(crate) fn preview(
         return Ok(None);
     };
     let existing = gat_io::read_gitignore(repo.layout())?.unwrap_or_default();
-    block.preview(&existing, lock).map(Some)
+    block.preview(&existing, Tracked::Lock(lock)).map(Some)
+}
+
+/// Check the same inputs as a mutating sync without recording evidence or
+/// writing a block. If the record is stale, reuse the file that proved it.
+pub(crate) fn preview_mirror(
+    repo: &Repo,
+    cfg: &Config,
+    state: &gat_io::GitIgnoreState<'_>,
+) -> Result<Option<GitIgnoreStatus>> {
+    let Some(block) = BlockConfig::of(cfg) else {
+        return Ok(None);
+    };
+    let expected = block.fingerprint(&state.desired_identity()?);
+    let existing = match state.preview_proof::<GitIgnoreError>(repo.layout(), expected)? {
+        GitIgnoreProof::Current { count } => {
+            return Ok(Some(GitIgnoreStatus {
+                changed: false,
+                count,
+            }));
+        }
+        GitIgnoreProof::Stale(Some(file)) => file.into_contents(),
+        GitIgnoreProof::Stale(None) => gat_io::read_gitignore(repo.layout())?.unwrap_or_default(),
+    };
+    block
+        .preview(
+            &existing,
+            Tracked::Store {
+                state,
+                proposed: &[],
+            },
+        )
+        .map(Some)
 }
 
 /// The reconciliation sync and every repository mutation share. `proposed`
@@ -520,12 +551,7 @@ pub(crate) fn reconcile_proven(
         }
         GitIgnoreProof::Stale(observed) => observed,
     };
-    let (status, update) = publish(
-        repo,
-        &block,
-        Tracked::Mutation { state, proposed },
-        observed,
-    )?;
+    let (status, update) = publish(repo, &block, Tracked::Store { state, proposed }, observed)?;
     state.record_gitignore_output(expected, status.count, update)?;
     Ok(Some(status))
 }
@@ -614,7 +640,7 @@ fn inspect_existing(
     let lock = lock
         .get_or_init(|| LockStore::read_repository(repo.layout()).ok())
         .as_ref()?;
-    block.preview(existing, lock).ok()
+    block.preview(existing, Tracked::Lock(lock)).ok()
 }
 
 /// Outcome of cleaning the root `.gitignore` in this worktree.

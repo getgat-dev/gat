@@ -61,6 +61,15 @@ pub(crate) enum GitIgnoreVerification {
 /// One coherent read of `.gitignore`, or of its absence.
 pub struct GitIgnoreObservation(Source);
 
+impl GitIgnoreObservation {
+    /// Reuse an observed stale file when planning a read-only reconciliation.
+    /// As in a mutation, a missing file starts with an empty body.
+    #[must_use]
+    pub fn into_contents(self) -> Vec<u8> {
+        self.0.into_contents().unwrap_or_default()
+    }
+}
+
 /// Physical failures while observing or publishing `.gitignore`.
 #[derive(Debug, thiserror::Error)]
 pub enum GitIgnoreFileError {

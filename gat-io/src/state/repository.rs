@@ -666,6 +666,33 @@ impl GitIgnoreState<'_> {
     where
         E: From<StateStoreError> + From<crate::git::GitIgnoreFileError>,
     {
+        self.check_proof(layout, fingerprint, |proof| {
+            self.store.refresh_gitignore_proof(proof)
+        })
+    }
+
+    /// Check the same record for a read-only preview. Even when reading
+    /// the block proves it current, leave the persisted stat untouched.
+    pub fn preview_proof<E>(
+        &self,
+        layout: &RepositoryLayout,
+        fingerprint: [u8; 32],
+    ) -> Result<GitIgnoreProof, E>
+    where
+        E: From<StateStoreError> + From<crate::git::GitIgnoreFileError>,
+    {
+        self.check_proof(layout, fingerprint, |_| Ok(()))
+    }
+
+    fn check_proof<E>(
+        &self,
+        layout: &RepositoryLayout,
+        fingerprint: [u8; 32],
+        refresh: impl FnOnce(crate::file_state::StatProof) -> Result<(), StateStoreError>,
+    ) -> Result<GitIgnoreProof, E>
+    where
+        E: From<StateStoreError> + From<crate::git::GitIgnoreFileError>,
+    {
         let Some(record) = self
             .store
             .gitignore_record()?
@@ -676,7 +703,7 @@ impl GitIgnoreState<'_> {
         Ok(match crate::git::verify_gitignore(layout, &record)? {
             GitIgnoreVerification::Current(refreshed) => {
                 if let Some(proof) = refreshed {
-                    self.store.refresh_gitignore_proof(proof)?;
+                    refresh(proof)?;
                 }
                 GitIgnoreProof::Current {
                     count: record.count,

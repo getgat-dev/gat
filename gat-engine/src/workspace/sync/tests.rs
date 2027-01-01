@@ -173,6 +173,73 @@ fn warm_validated_sync_does_not_read_gat_lock_content() {
     assert_eq!(access.count(), 0, "a warm sync must not read gat.lock");
 }
 
+#[test]
+fn a_preview_reuses_the_mirror_only_while_it_matches_the_checkout() {
+    let tmp = git_repo();
+    let repo = repository(tmp.path());
+    track(&repo, "a.bin", b"first");
+    sync(&repo, &SyncOptions::default()).unwrap();
+
+    let path = tmp.path().join("gat.lock");
+    let reads = crate::test_harness::observe_lock_shard_content_access(&path);
+    for opts in [SyncOptions::default(), trust_state_opts()] {
+        assert!(preview(&repo, &opts).unwrap().did_nothing());
+    }
+    assert_eq!(reads.count(), 0);
+
+    // A Git checkout changes the desired rows without updating the ledger.
+    // Repeated previews must neither use nor repair the stale mirror.
+    track(&repo, "b.bin", b"second");
+    let before = reads.count();
+    for opts in [SyncOptions::default(), trust_state_opts()] {
+        let result = preview(&repo, &opts).unwrap();
+        assert_eq!(result.materialized, 1);
+        assert_eq!(result.gitignore.unwrap().count, 2);
+    }
+    assert_eq!(reads.count() - before, 2);
+    assert!(!tmp.path().join("b.bin").exists());
+    std::fs::write(path, b"invalid lock\n").unwrap();
+    assert!(preview(&repo, &trust_state_opts()).is_err());
+}
+
+#[test]
+fn a_preview_checks_the_managed_block_without_writing_a_new_proof() {
+    let tmp = git_repo();
+    let repo = repository(tmp.path());
+    track(&repo, "a.bin", b"first");
+    sync(&repo, &SyncOptions::default()).unwrap();
+    let path = tmp.path().join(".gitignore");
+    let contents = std::fs::read_to_string(&path).unwrap();
+    let reads = gat_io::gitignore_test_support::content_read_count;
+    let before = reads();
+    let check = || {
+        preview(&repo, &trust_state_opts())
+            .unwrap()
+            .gitignore
+            .unwrap()
+    };
+    assert!(!check().changed);
+    assert_eq!(reads(), before);
+
+    // A different file with the same block forces a coherent read. A
+    // mutating sync would record the new evidence after the first read.
+    let updated = format!("# local rule\n{contents}");
+    std::fs::write(&path, &updated).unwrap();
+    for n in 1..=2 {
+        assert!(!check().changed);
+        assert_eq!(reads() - before, n);
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), updated);
+
+    std::fs::write(&path, "# no managed block\n").unwrap();
+    assert!(check().changed);
+    assert_eq!(reads() - before, 3);
+    assert_eq!(
+        std::fs::read_to_string(path).unwrap(),
+        "# no managed block\n"
+    );
+}
+
 /// A warm validated sync must confirm `.gitignore` from its stat
 /// proof alone.
 #[test]

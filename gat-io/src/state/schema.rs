@@ -719,6 +719,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_requires_the_reverse_index_even_for_a_matching_catalog() {
+        for version in 1..SCHEMA_VERSION {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+            drop(legacy_store(&repo, version));
+            let old = StateStore::open_pinned_if_exists(&repo).unwrap().unwrap();
+            assert!(old.sync_preview_catalog(&repo).is_none());
+            drop(old);
+            drop(StateStore::open(&repo).unwrap());
+            let upgraded = StateStore::open_pinned_if_exists(&repo).unwrap().unwrap();
+            assert!(upgraded.sync_preview_catalog(&repo).is_some());
+        }
+    }
+
+    #[test]
     fn unknown_binary_proofs_do_not_block_preview_or_upgrade() {
         for version in 1..SCHEMA_VERSION {
             let tmp = tempfile::tempdir().unwrap();

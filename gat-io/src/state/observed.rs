@@ -82,12 +82,8 @@ impl ObservedDesired {
 
     fn open_mirror(layout: &RepositoryLayout) -> Option<(StateStore, DesiredRefresh)> {
         let store = StateStore::open_pinned_if_exists(layout).ok()??;
-        let catalog = store.stored_catalog().ok()?;
-        LockStore::matches_proofs(layout.root_path(), catalog.catalog.len(), |id| {
-            catalog.catalog.get(&id)?.proof
-        })
-        .ok()?
-        .then_some((store, catalog))
+        let catalog = store.matching_catalog(layout)?;
+        Some((store, catalog))
     }
 
     #[must_use]
@@ -152,6 +148,30 @@ impl ObservedDesired {
                     .try_for_each(|row| visit(row.into()))
             }
         }
+    }
+}
+
+impl StateStore {
+    /// A sync preview can stream this pinned ledger if the catalog matches
+    /// and recovery can look up copies by OID. Older schemas would scan
+    /// the selection once per missing object. Keep using their materialized
+    /// rows, but read the desired lock and index copies in memory.
+    /// Check [`Self::is_unchanged`] after the last read in either case.
+    #[must_use]
+    pub fn sync_preview_catalog(&self, layout: &RepositoryLayout) -> Option<DesiredRefresh> {
+        if self.schema != super::Schema::Current {
+            return None;
+        }
+        self.matching_catalog(layout)
+    }
+
+    fn matching_catalog(&self, layout: &RepositoryLayout) -> Option<DesiredRefresh> {
+        let catalog = self.stored_catalog().ok()?;
+        LockStore::matches_proofs(layout.root_path(), catalog.catalog.len(), |id| {
+            catalog.catalog.get(&id)?.proof
+        })
+        .ok()?
+        .then_some(catalog)
     }
 }
 

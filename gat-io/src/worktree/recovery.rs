@@ -916,12 +916,25 @@ impl<'a> RecoverySources<'a> {
         validation: &mut WorktreeValidation<'_>,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
+        self.preview_files_while(checks, validation, on_match, || ())
+            .0
+    }
+
+    /// The coordinator can read the next window while workers verify this one.
+    #[must_use]
+    pub fn preview_files_while<T>(
+        &mut self,
+        checks: &[WorktreeCheck<'_>],
+        validation: &mut WorktreeValidation<'_>,
+        on_match: impl Fn() + Sync,
+        prefetch: impl FnOnce() -> T,
+    ) -> (WorktreeBatch, T) {
         let root = &self.source.root;
         let prior = self
             .observations
             .as_mut()
             .map_or_else(Vec::new, |proofs| proofs.take(root, checks));
-        let (batch, ()) = validation.verify_window(
+        let (batch, next) = validation.verify_window(
             &self.source,
             checks,
             super::verification::WindowProofs {
@@ -929,10 +942,10 @@ impl<'a> RecoverySources<'a> {
                 preview: Some(&self.preview),
             },
             on_match,
-            || (),
+            prefetch,
         );
         self.preview_publications(batch.recovered.iter().copied());
-        batch
+        (batch, next)
     }
 
     fn fill_page(
