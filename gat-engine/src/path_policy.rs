@@ -77,11 +77,9 @@ pub struct UnknownRemoteOverrideError {
 /// An indexed, segment-aware, most-specific-prefix map keyed by
 /// `gat.lock`-style root-relative, `/`-separated path prefixes.
 ///
-/// Lookups walk the query path's own ancestor prefixes (from most-specific to
-/// least) and probe an exact-match index, so a single lookup performs at most
-/// `path.depth()` comparisons regardless of how many prefixes are configured.
-/// This is the key difference from a linear `find`/`filter` over every
-/// configured mount or route.
+/// A single target needs only a segment-aware comparison. With multiple
+/// targets, probe the query's ancestors from most to least specific. The
+/// number of probes is bounded by the path depth, independent of target count.
 #[derive(Clone, Debug)]
 struct PathPrefixMap<T> {
     entries: HashMap<GatPath, T>,
@@ -96,20 +94,22 @@ impl<T> PathPrefixMap<T> {
     /// segment-wise ancestor of, `path`, together with its value. `None` when
     /// no configured prefix matches.
     fn longest_prefix(&self, path: GatPathRef<'_>) -> Option<(&GatPath, &T)> {
-        if self.entries.is_empty() {
-            return None;
+        match self.entries.len() {
+            0 => None,
+            1 => self
+                .entries
+                .iter()
+                .next()
+                .filter(|(target, _)| path.is_or_under(target)),
+            _ => path
+                .ancestors()
+                .find_map(|prefix| self.entries.get_key_value(prefix.as_str())),
         }
-        for prefix in path.ancestors() {
-            if let Some((key, value)) = self.entries.get_key_value(prefix.as_str()) {
-                return Some((key, value));
-            }
-        }
-        None
     }
 }
 
 /// Indexed mount ownership derived once from an effective configuration.
-/// Lookups probe only the query path's ancestors, independent of mount count.
+/// Lookup cost is independent of mount count.
 /// This can be used by read-only reports without compiling remote routing.
 #[derive(Clone, Debug)]
 pub struct MountOwnership {
@@ -628,6 +628,21 @@ mod tests {
                 EffectivePathPolicy::from_config(&config, &catalog),
                 Err(PathPolicyError::Mounts(_))
             ));
+        }
+    }
+
+    #[test]
+    fn a_single_target_matches_whole_segments_only() {
+        let index = PathPrefixMap::from_entries(HashMap::from([(gp("vendor/data"), "data")]));
+        for (path, expected) in [
+            ("vendor", None),
+            ("vendor/data", Some("data")),
+            ("vendor/data/a/b", Some("data")),
+            ("vendor/data-old/a", None),
+            ("vendor/datasets", None),
+        ] {
+            let found = index.longest_prefix((&gp(path)).into()).map(|(_, v)| *v);
+            assert_eq!(found, expected, "{path}");
         }
     }
 
