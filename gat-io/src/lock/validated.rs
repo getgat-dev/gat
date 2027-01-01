@@ -42,6 +42,17 @@ impl ValidatedLock {
         self.files.iter().map(|(_, file)| file.len()).sum()
     }
 
+    /// A plain scope is one exact range per certified file. Globs still
+    /// require matching each candidate.
+    pub(crate) fn selected_len(&self, selection: &Selection) -> Option<usize> {
+        (!selection.has_globs()).then(|| {
+            self.files
+                .iter()
+                .map(|(_, file)| file.scoped_entries(selection.scope_path()).len())
+                .sum()
+        })
+    }
+
     /// The shard depth of the files that supplied the rows, or `None` if
     /// there were no files.
     #[must_use]

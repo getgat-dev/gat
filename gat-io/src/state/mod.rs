@@ -133,7 +133,7 @@ pub use self::maintenance::{
 };
 use self::schema::{Schema, configure};
 
-pub use self::observed::ObservedDesired;
+pub use self::observed::{ObservedDesired, TrackedEntries};
 pub(crate) use self::query::{CandidateBound, CopyQuery};
 pub use self::query::{CheckoutRow, CheckoutRows, DesiredQuery, DesiredWalk, EarlierCopies};
 #[cfg(test)]

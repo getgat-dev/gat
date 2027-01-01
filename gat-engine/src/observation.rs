@@ -13,16 +13,16 @@
 //! configuration file was replaced meanwhile. If the configuration that was
 //! read is unchanged at the end too, both belong together.
 
+mod listing;
+
 use crate::operation::Operation;
 use crate::operation_config::OperationConfig;
 use crate::repo_snapshot::RepoSnapshotError;
 use crate::repository::{PinnedConfig, Repository, RepositoryError};
 use gat_core::config::Config;
-use gat_core::lock::{Entry, LockEntry};
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
-use gat_core::selection::Selection;
-use gat_io::{LiveLockOids, LockStore, ObservedDesired, ValidatedLock};
+use gat_io::{LiveLockOids, ObservedDesired, ValidatedLock};
 
 const ATTEMPTS: usize = 3;
 
@@ -183,63 +183,13 @@ impl Repository {
     pub fn observe_config(&self) -> std::result::Result<PinnedConfig, RepositoryError> {
         pin_config(self)
     }
-
-    /// Stream the selected tracked entries in path order. `config` is the one
-    /// that chose the selection, if any did.
-    ///
-    /// # Errors
-    /// Returns the first error from `visit`, or a failure to observe the lock.
-    pub fn visit_current_entries<E: From<RepoSnapshotError>>(
-        &self,
-        selection: &Selection,
-        config: Option<&PinnedConfig>,
-        mut visit: impl FnMut(LockEntry<'_>) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        let selected = (!selection.is_unrestricted()).then_some(selection);
-        // Reading all of a flat lock is faster than reading it from the mirror,
-        // but opening every file of a sharded one is not.
-        let read = || {
-            let found = (selected.is_some() || LockStore::is_directory(self.layout()))
-                .then(|| self.mirrored_entries(selection))
-                .flatten();
-            let lock = match found {
-                Some(_) => ValidatedLock::default(),
-                None => LockStore::read_repository(self.layout()).map_err(lock_error)?,
-            };
-            Ok((found, lock))
-        };
-        let (found, lock) = until_settled(self, || read_between_mounts(self, read))?;
-        if let Some(config) = config
-            && !is_current(self, config)?
-        {
-            return Err(changed().into());
-        }
-        for row in found.into_iter().flatten() {
-            visit(row.into())?;
-        }
-        lock.ordered_entries(selected)
-            .try_for_each(|row| visit(row.into()))
-    }
-
-    /// The mirror's rows count only once it proves unchanged, so they cannot be
-    /// streamed.
-    fn mirrored_entries(&self, selection: &Selection) -> Option<Vec<Entry>> {
-        let mirror = ObservedDesired::from_mirror(self.layout())?;
-        let mut found = Vec::new();
-        mirror
-            .visit_entries::<gat_io::StateStoreError>(selection, |row| {
-                found.push(row.into_owned());
-                Ok(())
-            })
-            .ok()?;
-        mirror.is_intact().then_some(found)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::RepoSnapshotErrorKind;
+    use gat_io::LockStore;
     use std::cell::Cell;
 
     fn save(repo: &Repository, auto_fetch: bool) {

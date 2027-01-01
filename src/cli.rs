@@ -1,5 +1,5 @@
 use crate::lifecycle::Surface;
-use crate::output::{FileListing, RecordFormat};
+use crate::output::RecordFormat;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum};
 use gat_command::{CachePurge, CleanTarget, LockRepairRequest, RecoveryChoice, RepairTarget};
@@ -816,14 +816,13 @@ pub enum ListFormat {
 }
 
 impl ListFormat {
-    /// An empty listing in this format; a report is bounded unless
-    /// `full_output`.
+    /// The record encoding, or `None` for the human report.
     #[must_use]
-    pub const fn listing(self, full_output: bool) -> FileListing {
+    pub const fn record_format(self) -> Option<RecordFormat> {
         match self {
-            Self::Default => FileListing::report(full_output),
-            Self::Raw => FileListing::records(RecordFormat::Raw),
-            Self::Jsonl => FileListing::records(RecordFormat::Jsonl),
+            Self::Default => None,
+            Self::Raw => Some(RecordFormat::Raw),
+            Self::Jsonl => Some(RecordFormat::Jsonl),
         }
     }
 }

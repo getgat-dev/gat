@@ -899,18 +899,18 @@ fn remove_reports_the_first_owned_path_for_the_earliest_selector() {
     ));
     // The error owns its path. No candidate needs a complete owned entry.
     assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
-    let mut remaining = Vec::new();
-    gat_command::visit_ls_files(
+    let (_, remaining) = gat_command::ls_files(
         &repo,
         &gat_command::RequestedSelection::Configured,
         &NoopProgress,
-        |entry| {
-            remaining.push(entry.into_owned().path);
-        },
+        None,
     )
     .unwrap();
     assert_eq!(
-        remaining.iter().map(GatPath::as_str).collect::<Vec<_>>(),
+        remaining
+            .entries()
+            .map(|row| row.path.as_str())
+            .collect::<Vec<_>>(),
         paths
     );
 }

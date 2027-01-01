@@ -23,8 +23,8 @@ mod terminal;
 pub mod usage;
 mod writer;
 
-pub use layout::{OutputLayout, ReportPaths};
-pub use records::{FileListing, RecordFormat};
+pub use layout::{OutputLayout, report_limit};
+pub use records::RecordFormat;
 pub use standard_stream::StandardStream;
 pub use writer::{Output, Stream, WriteFailure};
 

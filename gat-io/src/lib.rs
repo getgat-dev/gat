@@ -184,7 +184,7 @@ pub use state::{
     GitIgnoreProof, GitIgnoreState, LockOutcome, MaterializationPreparationError, MaterializedRow,
     MountMutationSession, ObservedDesired, PinnedDesired, PreparedMaterialization,
     PreparedRepositoryMove, RemovalCheck, StateDatabaseHealth, StateMaintenanceError,
-    StateMutation, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
+    StateMutation, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError, TrackedEntries,
     count_stale_sidecars, inspect_database, inspect_database_for_repair, rebuild_atomically,
     remove_stale_sidecars,
 };

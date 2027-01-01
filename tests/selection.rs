@@ -3,8 +3,8 @@ mod common;
 
 use gat_command::{
     DiffOutcome, DiffRequest, DiffTarget, RequestedSelection, SelectionScope, StatusOutcome,
-    SyncRequest, TransferRequest, diff, fetch, hook, pull, push, remote_status, status, sync,
-    visit_ls_files,
+    SyncRequest, TransferRequest, diff, fetch, hook, ls_files, pull, push, remote_status, status,
+    sync,
 };
 use gat_core::config::{Config, SelectionConfig};
 use gat_core::globs::GatGlobPattern;
@@ -55,11 +55,8 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         ),
         (root.clone().into(), 3, SelectionScope::Unrestricted),
     ] {
-        let mut listed = Vec::new();
-        let listed_scope = visit_ls_files(&repo, &selection, &NoopProgress, |entry| {
-            listed.push(entry.into_owned().path);
-        })
-        .unwrap();
+        let (listed_scope, entries) = ls_files(&repo, &selection, &NoopProgress, None).unwrap();
+        let listed: Vec<_> = entries.entries().map(|row| row.path.to_owned()).collect();
         assert_eq!(listed.len(), count);
         assert_eq!(listed_scope, scope);
         let StatusOutcome::WorkingTree {

@@ -499,8 +499,8 @@ pub enum Outcome {
     Diff(gat_command::DiffOutcome),
     ListedFiles {
         scope: gat_command::SelectionScope,
-        /// Tracked files in repository order, shaped for the output format.
-        listing: crate::output::FileListing,
+        entries: gat_engine::TrackedEntries,
+        format: Option<crate::output::RecordFormat>,
     },
     Pushed(gat_command::PushOutcome),
     Fetched(gat_command::FetchOutcome),
@@ -676,11 +676,14 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
         }
         Command::LsFiles { format, selection } => {
             let selection = resolve_requested_selection(selection, repo.pathspec_base())?;
-            let mut listing = format.listing(cli.full_output);
-            let scope = gat_command::visit_ls_files(repo, &selection, progress, |entry| {
-                listing.push(entry);
-            })?;
-            Ok(Outcome::ListedFiles { scope, listing })
+            let format = format.record_format();
+            let limit = crate::output::report_limit(cli.full_output || format.is_some());
+            let (scope, entries) = gat_command::ls_files(repo, &selection, progress, limit)?;
+            Ok(Outcome::ListedFiles {
+                scope,
+                entries,
+                format,
+            })
         }
         Command::Push {
             selection,
@@ -1153,14 +1156,15 @@ mod tests {
             let full = cli.full_output;
             let outcome = run(cli, &context, &NoopProgress).unwrap();
             let Outcome::ListedFiles {
-                listing: crate::output::FileListing::Report(paths),
+                entries,
+                format: None,
                 ..
             } = &outcome
             else {
                 panic!("expected a listed-files report");
             };
-            assert_eq!((paths.total(), paths.retained().len()), (25, retained));
-            let paths = paths.retained();
+            let paths: Vec<_> = entries.entries().map(|row| row.path).collect();
+            assert_eq!((entries.total(), paths.len()), (25, retained));
             assert_eq!(paths[0].as_str(), "data-00.bin");
             assert_eq!(
                 paths[retained - 1].as_str(),

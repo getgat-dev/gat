@@ -55,9 +55,11 @@ fn render_outcome(output: &mut Output<'_>, outcome: Outcome) -> Result<(), Write
         Outcome::Status(outcome) => tracked::render_status(output, &outcome),
         Outcome::RemoteStatus(outcome) => transfer::render_remote_status(output, &outcome),
         Outcome::Diff(outcome) => tracked::render_diff(output, &outcome),
-        Outcome::ListedFiles { scope, listing } => {
-            tracked::render_listed_files(output, scope, &listing)
-        }
+        Outcome::ListedFiles {
+            scope,
+            entries,
+            format,
+        } => tracked::render_listed_files(output, scope, &entries, format),
         Outcome::Pushed(outcome) => transfer::render_pushed(output, &outcome),
         Outcome::Fetched(outcome) => transfer::render_fetched(output, &outcome),
         Outcome::Pulled(outcome) => sync::render(output, &outcome, "Pull"),
@@ -198,11 +200,8 @@ mod tests {
                 (
                     Outcome::ListedFiles {
                         scope,
-                        listing: {
-                            let mut paths = crate::output::ReportPaths::new(false);
-                            paths.push(|| GatPath::parse_canonical("data.bin").unwrap());
-                            crate::output::FileListing::Report(paths)
-                        },
+                        entries: Default::default(),
+                        format: None,
                     },
                     Stream::Stdout,
                 ),
@@ -261,6 +260,7 @@ mod tests {
                     Stream::Stderr,
                 ),
             ] {
+                let empty_listing = matches!(outcome, Outcome::ListedFiles { .. });
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 render(&mut Output::new(&mut stdout, &mut stderr), outcome).unwrap();
@@ -273,15 +273,16 @@ mod tests {
                 if let Some(note) = selection_scope_note(scope) {
                     assert_eq!(styled.matches(note.as_str()).count(), 1);
                     let lines: Vec<_> = styled.lines().collect();
-                    let index = lines
-                        .iter()
-                        .position(|line| line.contains("hint:"))
-                        .unwrap();
+                    let index = if empty_listing {
+                        assert!(lines[2].contains("No tracked files match"));
+                        3
+                    } else {
+                        2
+                    };
                     let hint = ui::list_hint_text(&note, 100);
                     let hint_lines: Vec<_> = hint.lines().collect();
                     let end = index + hint_lines.len();
                     assert_eq!(&lines[index..end], hint_lines.as_slice());
-                    assert_eq!(index, 2, "{styled}");
                     assert_eq!(lines[1], "");
                 } else {
                     assert!(!styled.contains("Results cover"), "{styled}");

@@ -4,6 +4,9 @@
 //! `.gat`, so they cannot refresh the mirror. They use it as it is while it
 //! describes the live `gat.lock`, and read the lock itself otherwise.
 
+mod listing;
+pub use listing::TrackedEntries;
+
 use super::{DesiredQuery, DesiredRefresh, StateStore, StateStoreError};
 use crate::lock::{LockError, LockStore, ValidatedLock};
 use crate::repository_layout::RepositoryLayout;
@@ -65,16 +68,21 @@ impl ObservedDesired {
     /// single generation, even if a writer replaced some files meanwhile.
     #[must_use]
     pub fn from_mirror(layout: &RepositoryLayout) -> Option<Self> {
+        let (store, catalog) = Self::open_mirror(layout)?;
+        Some(Self {
+            catalog,
+            rows: Rows::Mirror(store),
+        })
+    }
+
+    fn open_mirror(layout: &RepositoryLayout) -> Option<(StateStore, DesiredRefresh)> {
         let store = StateStore::open_pinned_if_exists(layout).ok()??;
         let catalog = store.stored_catalog().ok()?;
         LockStore::matches_proofs(layout.root_path(), catalog.catalog.len(), |id| {
             catalog.catalog.get(&id)?.proof
         })
         .ok()?
-        .then_some(Self {
-            catalog,
-            rows: Rows::Mirror(store),
-        })
+        .then_some((store, catalog))
     }
 
     #[must_use]

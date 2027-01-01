@@ -93,7 +93,7 @@ impl Selection {
 
     /// Whether a row already known to be in scope still needs glob matching.
     #[must_use]
-    pub(crate) const fn has_globs(&self) -> bool {
+    pub const fn has_globs(&self) -> bool {
         !self.filter.is_unrestricted()
     }
 

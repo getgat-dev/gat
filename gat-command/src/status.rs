@@ -201,13 +201,14 @@ pub enum LsFilesError {
     Snapshot(#[from] gat_engine::RepoSnapshotError),
 }
 
-/// Visit selected tracked entries in repository order.
-pub fn visit_ls_files(
+/// List the first `limit` selected entries, counting all matches. With no
+/// limit every selected entry is retained.
+pub fn ls_files(
     repo: &Repository,
     selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(gat_core::lock::LockEntry<'_>),
-) -> Result<super::SelectionScope, LsFilesError> {
+    limit: Option<usize>,
+) -> Result<(super::SelectionScope, gat_engine::TrackedEntries), LsFilesError> {
     // An inline selection needs no configuration, not even a valid one.
     let config = match selection {
         RequestedSelection::Inline(_) => None,
@@ -222,20 +223,12 @@ pub fn visit_ls_files(
             .as_ref()
             .map_or(&defaults, gat_engine::PinnedConfig::config),
     )?;
-    with_progress(
+    let entries = with_progress(
         progress,
         ProgressSpec::items(ProgressOperation::LoadingState, ProgressUnit::Entries, None),
-        |task| -> Result<(), LsFilesError> {
-            let handle = task.handle();
-            repo.visit_current_entries(&selection, config.as_ref(), |entry| {
-                repo.check_cancelled()?;
-                visit(entry);
-                handle.inc(1);
-                Ok(())
-            })
-        },
+        |task| repo.current_entries(&selection, config.as_ref(), limit, &task.handle()),
     )?;
-    Ok(scope)
+    Ok((scope, entries))
 }
 
 #[cfg(test)]

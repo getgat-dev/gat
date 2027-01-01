@@ -752,7 +752,7 @@ impl FullColumns {
         &self,
         lines: &mut Lines<'_, '_>,
         status: Status,
-        path: &gat_core::lexical_path::GatPath,
+        path: gat_core::lexical_path::GatPathRef<'_>,
         detail: Option<&UserLine>,
     ) -> Result<(), WriteFailure> {
         let label = crate::presentation::display_identity(path.as_str());

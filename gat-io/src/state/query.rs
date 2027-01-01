@@ -209,17 +209,15 @@ impl<'a> DesiredQuery<'a> {
         }
     }
 
-    /// The query a selection-aware command should run: narrow storage by
-    /// the selection's scope, then let `Selection::matches` remain the
-    /// final authority over every candidate row. An unrestricted
-    /// selection skips per-row matching entirely.
+    /// A plain scope is an exact point and descendant range. Only globs
+    /// require residual matching against candidates from the query.
     #[must_use]
     pub fn for_selection(selection: &'a Selection) -> Self {
         let query = query_for_selection(selection);
-        if selection.is_unrestricted() {
-            query
-        } else {
+        if selection.has_globs() {
             query.with_residual(selection)
+        } else {
+            query
         }
     }
 
@@ -1069,6 +1067,19 @@ impl StateStore {
     /// Whether any desired row matches `query`, stopping at the first one.
     pub fn desired_any(&self, query: DesiredQuery<'_>) -> Result<bool> {
         self.with_desired_rows(query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
+    }
+
+    /// Two index seeks tell whether scanning this subtree would read
+    /// the entire desired state. An exact file is outside the subtree.
+    pub(super) fn all_desired_below(&self, scope: &GatPath) -> Result<bool> {
+        let (lower, upper) = descendant_range(scope.as_str());
+        self.conn
+            .prepare_cached(
+                "SELECT NOT EXISTS(SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path < ?1)
+                AND NOT EXISTS(SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path >= ?2)",
+            )?
+            .query_row((lower, upper), |row| row.get(0))
+            .state_context("checking desired path bounds")
     }
 
     /// The number of desired rows, without decoding any.

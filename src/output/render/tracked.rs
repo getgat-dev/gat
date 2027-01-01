@@ -6,7 +6,7 @@ use crate::output::list::{render_paths, render_projected_rows, render_selected_r
 use crate::output::rows;
 use crate::output::rows::RowDetail;
 use crate::output::terminal as ui;
-use crate::output::{FileListing, Output, Stream, WriteFailure};
+use crate::output::{Output, RecordFormat, Stream, WriteFailure};
 use crate::presentation::UserLine;
 use gat_command::{CachePresence, DiffOutcome, DiffTarget};
 
@@ -155,7 +155,7 @@ pub(super) fn render_removed(
     output.section(Stream::Stdout);
     render_paths(
         output,
-        &outcome.paths,
+        outcome.paths.iter().map(Into::into),
         outcome.paths.len(),
         Stream::Stdout,
         rows::ListStatus::Deleted,
@@ -381,7 +381,7 @@ fn render_tracked_rows<'a>(
                 Some((prior, detail)) if *prior == key => detail,
                 _ => &previous.insert((key, row.metadata())).1,
             };
-            columns.path(lines, row.status, row.path, Some(detail))?;
+            columns.path(lines, row.status, row.path.into(), Some(detail))?;
         }
         Ok(())
     })
@@ -496,18 +496,15 @@ fn diff_target_label(target: &DiffTarget) -> &str {
 pub(super) fn render_listed_files(
     output: &mut Output<'_>,
     scope: gat_command::SelectionScope,
-    listing: &FileListing,
+    entries: &gat_engine::TrackedEntries,
+    format: Option<RecordFormat>,
 ) -> Result<(), WriteFailure> {
-    let paths = match listing {
-        FileListing::Report(paths) => paths,
-        FileListing::Records(records) => {
-            records.render(output)?;
-            // Stdout carries only records; the coverage note still reaches
-            // the caller on stderr.
-            return render_scope_note(output, Stream::Stderr, scope);
-        }
-    };
-    let total = paths.total();
+    if let Some(format) = format {
+        format.render(output, entries.entries())?;
+        // Stdout carries only records. Keep the coverage note on stderr.
+        return render_scope_note(output, Stream::Stderr, scope);
+    }
+    let total = entries.total();
     let count = UserLine::count(total);
     resource_heading(
         output,
@@ -526,7 +523,7 @@ pub(super) fn render_listed_files(
         output.section(Stream::Stdout);
         render_paths(
             output,
-            paths.retained(),
+            entries.entries().map(|row| row.path),
             total,
             Stream::Stdout,
             rows::ListStatus::Neutral,

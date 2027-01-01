@@ -1,8 +1,8 @@
 //! Machine-readable record output: complete, unstyled rows encoded from
 //! validated domain values, never from presentation text.
 
-use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::{EntryBuffer, EntryRef, LockEntry};
+use super::{Output, WriteFailure};
+use gat_core::lock::EntryRef;
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -15,66 +15,14 @@ pub enum RecordFormat {
     Jsonl,
 }
 
-/// The tracked files selected by `gat ls-files`, shaped for their destination:
-/// a bounded human report or complete machine-readable records.
-#[derive(Debug)]
-pub enum FileListing {
-    Report(ReportPaths),
-    Records(FileRecords),
-}
-
-/// A late read error must never expose a partial listing. Keep compact
-/// rows until the command succeeds, then encode directly into the output buffer.
-#[derive(Debug)]
-pub struct FileRecords {
-    format: RecordFormat,
-    batches: Vec<EntryBuffer>,
-}
-
-impl FileListing {
-    /// An empty human report, bounded unless `full_output`.
-    #[must_use]
-    pub const fn report(full_output: bool) -> Self {
-        Self::Report(ReportPaths::new(full_output))
-    }
-
-    /// An empty, unbounded record listing.
-    #[must_use]
-    pub const fn records(format: RecordFormat) -> Self {
-        Self::Records(FileRecords {
-            format,
-            batches: Vec::new(),
-        })
-    }
-
-    /// Record the next entry in repository order.
-    pub fn push(&mut self, entry: LockEntry<'_>) {
-        match self {
-            Self::Report(paths) => paths.push(|| entry.into_owned().path),
-            Self::Records(records) => records.push(entry.as_borrowed()),
-        }
-    }
-}
-
-impl FileRecords {
-    // Limit how much buffered data must move as a listing grows.
-    const BATCH_SIZE: usize = 1024;
-
-    fn push(&mut self, entry: EntryRef<'_>) {
-        let batch = match self.batches.last_mut() {
-            Some(batch) if batch.len() < Self::BATCH_SIZE => batch,
-            _ => self.batches.push_mut(EntryBuffer::new()),
-        };
-        batch.push(entry);
-    }
-
-    pub(super) fn render(&self, output: &mut Output<'_>) -> Result<(), WriteFailure> {
-        output.stdout_records(|out| {
-            self.batches
-                .iter()
-                .flat_map(EntryBuffer::entries)
-                .try_for_each(|entry| write_record(out, self.format, entry))
-        })
+impl RecordFormat {
+    /// Encode only after the entire listing has passed snapshot validation.
+    pub(super) fn render<'a>(
+        self,
+        output: &mut Output<'_>,
+        mut entries: impl Iterator<Item = EntryRef<'a>>,
+    ) -> Result<(), WriteFailure> {
+        output.stdout_records(|out| entries.try_for_each(|entry| write_record(out, self, entry)))
     }
 }
 
@@ -137,15 +85,11 @@ mod tests {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         let before = test_probes::owned_entries();
-        let mut listing = FileListing::records(format);
-        for entry in entries {
-            listing.push(entry.as_borrowed().into());
-        }
-        let FileListing::Records(records) = listing else {
-            unreachable!()
-        };
-        records
-            .render(&mut Output::new(&mut stdout, &mut stderr))
+        format
+            .render(
+                &mut Output::new(&mut stdout, &mut stderr),
+                entries.iter().map(Entry::as_borrowed),
+            )
             .unwrap();
         assert_eq!(test_probes::owned_entries(), before);
         assert!(stderr.is_empty());
@@ -196,20 +140,6 @@ mod tests {
             lines[0],
             format!(r#"{{"path":"data/plain.bin","oid":"{}"}}"#, "0".repeat(64))
         );
-    }
-
-    #[test]
-    fn record_batches_preserve_order_in_both_formats() {
-        let entries: Vec<_> = (0..=FileRecords::BATCH_SIZE)
-            .map(|index| entry(&format!("dir/{index:05}"), 0xab))
-            .collect();
-        for format in [RecordFormat::Raw, RecordFormat::Jsonl] {
-            let mut expected = Vec::new();
-            for entry in &entries {
-                write_record(&mut expected, format, entry.as_borrowed()).unwrap();
-            }
-            assert_eq!(rendered(format, &entries).as_bytes(), expected);
-        }
     }
 
     #[test]

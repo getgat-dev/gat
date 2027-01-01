@@ -4,7 +4,7 @@ mod common;
 use common::commit_all;
 use common::{RecordingProgress, add_paths, git, repository};
 use gat_command::{
-    ComparisonError, LsFilesError, RequestedSelection, StatusOutcome, status, visit_ls_files,
+    ComparisonError, LsFilesError, RequestedSelection, StatusOutcome, ls_files, status,
 };
 use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::progress::{
@@ -15,6 +15,7 @@ use gat_core::selection::Selection;
 use gat_engine::Repository;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn scoped_selection(path: &Path) -> Selection {
     Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
@@ -33,19 +34,21 @@ fn run_ls_files(
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<Vec<GatPath>, LsFilesError> {
-    let mut paths = Vec::new();
-    visit_ls_files(repo, &selection.into(), progress, |entry| {
-        paths.push(entry.into_owned().path);
-    })?;
-    Ok(paths)
+    let (_, entries) = ls_files(repo, &selection.into(), progress, None)?;
+    Ok(entries.entries().map(|row| row.path.to_owned()).collect())
 }
 
 /// Cancels the invocation as soon as a task reports finished work.
-struct CancelOnProgress(gat_engine::TransferCancellation);
+#[derive(Clone)]
+struct CancelOnProgress {
+    cancellation: gat_engine::TransferCancellation,
+    completed: Arc<AtomicU64>,
+}
 
 impl ActivityBackend for CancelOnProgress {
-    fn inc(&self, _delta: u64) {
-        self.0.cancel();
+    fn inc(&self, delta: u64) {
+        self.completed.fetch_add(delta, Ordering::Relaxed);
+        self.cancellation.cancel();
     }
 
     fn set_activity(&self, _activity: &ProgressActivity) {}
@@ -55,7 +58,7 @@ impl ActivityBackend for CancelOnProgress {
 
 impl ProgressReporter for CancelOnProgress {
     fn begin(&self, _spec: ProgressSpec) -> ProgressTask {
-        ProgressTask::from_backend(Arc::new(Self(self.0.clone())))
+        ProgressTask::from_backend(Arc::new(self.clone()))
     }
 }
 
@@ -69,21 +72,20 @@ fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
     add_paths(&repo, &paths);
     let cancellable = || {
         let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
-        let progress = CancelOnProgress(invocation.cancellation());
+        let progress = CancelOnProgress {
+            cancellation: invocation.cancellation(),
+            completed: Arc::default(),
+        };
         (invocation.repository_at(temp.path().to_owned()), progress)
     };
 
     let (repo, progress) = cancellable();
-    let mut listed = 0;
-    let error = visit_ls_files(&repo, &RequestedSelection::Configured, &progress, |_| {
-        listed += 1;
-    })
-    .unwrap_err();
+    let error = ls_files(&repo, &RequestedSelection::Configured, &progress, Some(1)).unwrap_err();
     assert!(matches!(
         error,
-        LsFilesError::Repository(gat_engine::RepositoryError::Cancelled)
+        LsFilesError::Snapshot(error) if error.kind() == &gat_engine::RepoSnapshotErrorKind::Cancelled
     ));
-    assert_eq!(listed, 1);
+    assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
 
     let (repo, progress) = cancellable();
     assert!(matches!(
@@ -116,9 +118,8 @@ fn a_named_selection_is_read_from_the_configuration_the_command_uses() {
     assert_eq!(loads() - before, 1);
 
     let before = loads();
-    let mut listed = 0;
-    visit_ls_files(&repo, &one, &NoopProgress, |_| listed += 1).unwrap();
-    assert_eq!(listed, 1);
+    let (_, listed) = ls_files(&repo, &one, &NoopProgress, None).unwrap();
+    assert_eq!(listed.total(), 1);
     assert_eq!(loads() - before, 1);
 }
 

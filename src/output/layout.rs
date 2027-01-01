@@ -65,45 +65,10 @@ impl OutputLayout {
     }
 }
 
-/// Paths streamed into a single-group list report: only the prefix that the
-/// report can show is retained, while the count stays complete.
-#[derive(Debug)]
-pub struct ReportPaths {
-    retained: Vec<gat_core::lexical_path::GatPath>,
-    total: usize,
-    limit: Option<usize>,
-}
-
-impl ReportPaths {
-    /// Collect for the same detail mode that `Output::set_full_output` selects.
-    #[must_use]
-    pub const fn new(full_output: bool) -> Self {
-        Self {
-            retained: Vec::new(),
-            total: 0,
-            limit: DetailMode::new(full_output).row_limit(),
-        }
-    }
-
-    /// Count each path in report order. Take ownership only for visible rows.
-    pub fn push(&mut self, path: impl FnOnce() -> gat_core::lexical_path::GatPath) {
-        if self.limit.is_none_or(|limit| self.total < limit) {
-            self.retained.push(path());
-        }
-        self.total += 1;
-    }
-
-    /// The retained prefix, in report order.
-    #[must_use]
-    pub fn retained(&self) -> &[gat_core::lexical_path::GatPath] {
-        &self.retained
-    }
-
-    /// Every pushed path, including ones that were not retained.
-    #[must_use]
-    pub const fn total(&self) -> usize {
-        self.total
-    }
+/// Maximum number of entries needed to render a single-group report.
+#[must_use]
+pub const fn report_limit(full_output: bool) -> Option<usize> {
+    DetailMode::new(full_output).row_limit()
 }
 
 /// Shared by all row groups in a report. The omission marker consumes the
@@ -166,40 +131,6 @@ impl RowBudget {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn report_paths_retain_the_visible_prefix_and_count_every_path() {
-        for (full, pushed, retained) in [
-            (false, 0, 0),
-            (false, 20, 20),
-            (false, 25, 20),
-            (true, 25, 25),
-        ] {
-            let mut paths = ReportPaths::new(full);
-            for index in 0..pushed {
-                paths.push(|| {
-                    assert!(index < retained);
-                    gat_core::lexical_path::GatPath::parse_canonical(&format!("{index:02}.bin"))
-                        .unwrap()
-                });
-            }
-            assert_eq!(paths.total(), pushed);
-            assert_eq!(paths.retained().len(), retained);
-            assert!(
-                paths
-                    .retained()
-                    .iter()
-                    .enumerate()
-                    .all(|(index, path)| path.as_str() == format!("{index:02}.bin"))
-            );
-            let visible = OutputLayout::default()
-                .with_full_output(full)
-                .budget(pushed)
-                .take(pushed)
-                .visible;
-            assert!(visible <= retained);
-        }
-    }
 
     #[test]
     fn group_boundaries_preserve_totals_and_emit_one_omission_marker() {
