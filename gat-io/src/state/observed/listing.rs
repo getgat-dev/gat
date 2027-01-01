@@ -8,6 +8,9 @@ use gat_core::lock::{CanonicalDesiredIdentity, EntryBuffer, EntryRef};
 use gat_core::selection::Selection;
 use rayon::iter::Either;
 
+/// A small scope fits in one buffer. Longer listings grow in batches.
+const BATCH_ROWS: usize = 1024;
+
 /// The beginning of a path-ordered selection and its exact, untruncated count.
 #[derive(Debug)]
 pub struct TrackedEntries {
@@ -72,7 +75,7 @@ impl TrackedEntries {
             && catalog.prefers_full_read()
             && match scope {
                 None => true,
-                Some(path) => store.all_desired_below(path)?,
+                Some(path) => store.prefers_lock_for_subtree(path)?,
             }
         {
             // This is only a cost decision. The direct read must still
@@ -163,7 +166,7 @@ impl ObservedDesired {
     ) -> Option<(CanonicalDesiredIdentity, EntryBuffer)> {
         // A union can buffer an entire page of literal include keys before
         // yielding the first one. Keep that plan within a batch too.
-        if selection.include_globs().len() > Prefix::BATCH_SIZE {
+        if selection.include_globs().len() > BATCH_ROWS {
             return None;
         }
         let query = DesiredQuery::narrow_candidates(selection)?;
@@ -171,7 +174,7 @@ impl ObservedDesired {
         let mut batch = EntryBuffer::new();
         let complete = store
             .with_desired_rows(query, |mut rows| {
-                for _ in 0..Prefix::BATCH_SIZE {
+                for _ in 0..BATCH_ROWS {
                     let next = rows.map_next(|row| {
                         let entry = row.as_borrowed();
                         if !selection.has_globs() || selection.matches_str(entry.path.as_str()) {
@@ -215,15 +218,13 @@ struct Prefix {
 }
 
 impl Prefix {
-    const BATCH_SIZE: usize = 1024;
-
     fn push(&mut self, entry: EntryRef<'_>, limit: Option<usize>) {
         self.total += 1;
         if limit.is_some_and(|limit| self.total > limit) {
             return;
         }
         let batch = match self.batches.last_mut() {
-            Some(batch) if batch.len() < Self::BATCH_SIZE => batch,
+            Some(batch) if batch.len() < BATCH_ROWS => batch,
             _ => self.batches.push_mut(EntryBuffer::new()),
         };
         batch.push(entry);

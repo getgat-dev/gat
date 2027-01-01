@@ -1077,17 +1077,35 @@ impl StateStore {
         self.with_desired_rows(query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
     }
 
-    /// Two index seeks tell whether scanning this subtree would read
-    /// the entire desired state. An exact file is outside the subtree.
-    pub(super) fn all_desired_below(&self, scope: &GatPath) -> Result<bool> {
+    /// A complete subtree can be read directly. Above two pages of matches,
+    /// allow up to one page of extra OIDs' worth of unselected data. Charge
+    /// for the path bytes too, so a few very long names can keep the query
+    /// on the index. Both probes are bounded regardless of repository size.
+    pub(super) fn prefers_lock_for_subtree(&self, scope: &GatPath) -> Result<bool> {
+        const PAGE: i64 = PAGE_ROWS as i64;
+        const HEX_BYTES: i64 = 64;
         let (lower, upper) = descendant_range(scope.as_str());
-        self.conn
+        let large = self
+            .conn
             .prepare_cached(
-                "SELECT NOT EXISTS(SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path < ?1)
-                AND NOT EXISTS(SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path >= ?2)",
+                "SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 AND path < ?2
+                 LIMIT 1 OFFSET ?3",
             )?
-            .query_row((lower, upper), |row| row.get(0))
-            .state_context("checking desired path bounds")
+            .exists((&lower, &upper, 2 * PAGE))?;
+        let allowance = if large { PAGE } else { 0 };
+        let outside: i64 = self
+            .conn
+            .prepare_cached(
+                "SELECT coalesce(sum(?4 + length(CAST(path AS BLOB))), 0) FROM (
+                     SELECT path FROM state WHERE desired_oid IS NOT NULL AND path < ?1
+                     UNION ALL
+                     SELECT path FROM state WHERE desired_oid IS NOT NULL AND path >= ?2
+                     LIMIT ?3
+                 )",
+            )?
+            .query_row((lower, upper, allowance + 1, HEX_BYTES), |row| row.get(0))
+            .state_context("checking desired path bounds")?;
+        Ok(outside <= allowance * HEX_BYTES)
     }
 
     /// The number of desired rows, without decoding any.
@@ -1474,6 +1492,40 @@ mod tests {
                 .conn
                 .execute("DELETE FROM state WHERE desired_oid IS NOT NULL", [])
                 .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_direct_subtree_listing_bounds_extra_work_on_both_sides() {
+        let scope = gp("data");
+        let (_tmp, mut store) = store_with(&["data/one"]);
+        assert!(store.prefers_lock_for_subtree(&scope).unwrap());
+        store
+            .upsert_desired_for_test(
+                &[entry("data.txt", 1), entry("z.txt", 2)],
+                LockShardLevels::FLAT,
+            )
+            .unwrap();
+        assert!(!store.prefers_lock_for_subtree(&scope).unwrap());
+        let rows: Vec<_> = (0..2 * PAGE_ROWS)
+            .map(|n| entry(&format!("data/{n:04}"), 3))
+            .collect();
+        store
+            .upsert_desired_for_test(&rows, LockShardLevels::FLAT)
+            .unwrap();
+        assert!(store.prefers_lock_for_subtree(&scope).unwrap());
+        assert!(!store.prefers_lock_for_subtree(&gp("data/one")).unwrap());
+        assert!(!store.prefers_lock_for_subtree(&gp("absent")).unwrap());
+
+        for prefix in ["a", "z"] {
+            let long = format!("{prefix}/{}", "é".repeat(10_000));
+            store
+                .upsert_desired_for_test(&[entry(&long, 4)], LockShardLevels::FLAT)
+                .unwrap();
+            assert_eq!(
+                store.prefers_lock_for_subtree(&scope).unwrap(),
+                prefix == "a"
+            );
         }
     }
 

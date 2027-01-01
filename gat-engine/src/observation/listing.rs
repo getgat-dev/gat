@@ -85,7 +85,7 @@ mod tests {
     }
 
     #[test]
-    fn listing_from_the_mirror_retains_only_the_requested_prefix_in_order() {
+    fn listings_retain_only_the_ordered_prefix_across_read_plans() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
         let lock = listing(1100);
@@ -95,7 +95,7 @@ mod tests {
             oid: Oid::from_bytes([1; 32]),
         });
         repo.publish_lock_fixture(&stored).unwrap();
-        for limit in [None, Some(0), Some(20), Some(lock.entries.len() + 1)] {
+        let check = |limit, expected_mirror_rows| {
             let before = test_probes::owned_entries();
             let reads = gat_io::state_test_support::snapshot().candidate_rows;
             let found = repo
@@ -112,9 +112,23 @@ mod tests {
             assert_eq!(test_probes::owned_entries(), before);
             assert_eq!(
                 gat_io::state_test_support::snapshot().candidate_rows - reads,
-                limit.unwrap_or(usize::MAX).min(found.total())
+                expected_mirror_rows
             );
-        }
+        };
+        // Only the unlimited report should read the nearly complete lock.
+        check(None, 0);
+        check(Some(0), 0);
+        check(Some(20), 20);
+        check(Some(lock.entries.len() + 1), lock.entries.len());
+
+        // With a substantial unrelated subtree the index wins even for
+        // an unlimited report.
+        stored.entries.extend((0..1100).map(|i| Entry {
+            path: GatPath::parse_canonical(&format!("outside/{i:05}")).unwrap(),
+            oid: Oid::from_bytes([2; 32]),
+        }));
+        repo.publish_lock_fixture(&stored).unwrap();
+        check(None, lock.entries.len());
     }
 
     #[test]
