@@ -138,10 +138,16 @@ impl ObservedDesired {
         mut visit: impl FnMut(LockEntry<'_>) -> Result<(), E>,
     ) -> Result<(), E> {
         match &self.rows {
-            Rows::Mirror { store, .. } => store
-                .with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
+            Rows::Mirror { store, root } => {
+                if selection.is_unrestricted()
+                    && let Some(file) = self.catalog.checkout_shard(root, LockShardId::flat())
+                {
+                    return file.entries().try_for_each(|row| visit(row.into()));
+                }
+                store.with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
                     rows.try_for_each(visit)
-                }),
+                })
+            }
             Rows::Lock(lock) => {
                 let selection = (!selection.is_unrestricted()).then_some(selection);
                 lock.ordered_entries(selection)
@@ -176,15 +182,21 @@ impl StateStore {
 }
 
 impl DesiredRefresh {
-    /// Reading a substantial shard sequentially avoids scattered primary-key
-    /// lookups through the shard index. Tiny shards rarely save a file open's
-    /// worth of lookups. Keep oversized inputs on the streaming cursor too,
-    /// bounding the extra memory needed alongside the Git read window.
+    /// Full scans can decode a validated file faster than walking the index.
+    /// Skip tiny files and keep oversized inputs on the streaming cursor.
+    /// A flat scan has no other shards competing for the read window.
     fn checkout_shard(&self, root: &Path, id: LockShardId) -> Option<ValidatedLockFile<'static>> {
-        const LOCAL_SHARD_BYTES: std::ops::RangeInclusive<u64> = 8 * 1024..=4 * 1024 * 1024;
+        const MIN_BYTES: u64 = 8 * 1024;
+        const MAX_SHARD_BYTES: u64 = 4 * 1024 * 1024;
+        const MAX_FLAT_BYTES: u64 = 16 * 1024 * 1024;
         let shard = self.catalog.get(&id)?;
         let proof = shard.proof?;
-        if id.is_flat() || !LOCAL_SHARD_BYTES.contains(&proof.size) {
+        let max = if id.is_flat() {
+            MAX_FLAT_BYTES
+        } else {
+            MAX_SHARD_BYTES
+        };
+        if !(MIN_BYTES..=max).contains(&proof.size) {
             return None;
         }
         LockStore::verified_shard(root, id, proof, shard.identity)

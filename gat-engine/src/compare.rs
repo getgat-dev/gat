@@ -544,11 +544,16 @@ mod tests {
     }
 
     #[test]
-    fn a_large_changed_shard_can_supply_only_the_exact_observed_rows() {
+    fn a_large_file_can_supply_only_the_exact_observed_rows() {
+        check_observed_rows(LockShardLevels::new(1).unwrap(), Unchanged::Drop);
+        check_observed_rows(LockShardLevels::FLAT, Unchanged::Drop);
+        check_observed_rows(LockShardLevels::FLAT, Unchanged::Keep);
+    }
+
+    fn check_observed_rows(levels: LockShardLevels, unchanged: Unchanged) {
         let tmp = crate::test_harness::test_repo();
         let root = tmp.path();
         let layout = layout(root);
-        let levels = LockShardLevels::new(1).unwrap();
         let id = LockShardId::for_path(&gp("file-0000344.bin"), levels);
         let mut lock = Lock {
             entries: (0..)
@@ -568,25 +573,42 @@ mod tests {
         StateStore::publish_repository_for_test(&layout, &lock, levels).unwrap();
         let pinned = mirrored(&layout);
         let compare = || {
-            let queries = || gat_io::state_test_support::snapshot().shard_queries;
+            let queries = || {
+                let counters = gat_io::state_test_support::snapshot();
+                counters.shard_queries + counters.row_queries
+            };
             let before = queries();
-            let changes = compare_snapshot_with_current(
-                &staged,
-                &pinned,
-                &Selection::root(),
-                Unchanged::Drop,
-            )
-            .unwrap();
+            let rows =
+                compare_snapshot_with_current(&staged, &pinned, &Selection::root(), unchanged)
+                    .unwrap();
+            let expected = match unchanged {
+                Unchanged::Keep => lock.entries.len(),
+                Unchanged::Drop => 1,
+            };
+            assert_eq!(rows.len(), expected);
             assert_eq!(
-                changes,
-                [ChangedRow {
+                rows[0],
+                ChangedRow {
                     path: lock.entries[0].path.clone(),
                     change: RowChange::Modified { oid: oid("after") },
-                }]
+                }
             );
+            assert!(rows[1..].iter().all(|row| !is_change(row)));
             queries() - before
         };
         assert_eq!(compare(), 0);
+
+        if unchanged == Unchanged::Keep {
+            let scope = scoped_selection(std::path::Path::new(lock.entries[0].path.as_str()));
+            let before = gat_io::state_test_support::snapshot();
+            let rows = compare_snapshot_with_current(&staged, &pinned, &scope, unchanged).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(is_change(&rows[0]));
+            assert_eq!(
+                gat_io::state_test_support::snapshot().candidate_rows - before.candidate_rows,
+                1
+            );
+        }
 
         // Even a same-size rewrite with the original timestamp must fall
         // back to the pinned rows. So must an unavailable checkout file.
