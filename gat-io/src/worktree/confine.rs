@@ -1,6 +1,7 @@
 //! Confinement of repository-relative paths to the working tree.
 
 use gat_core::lexical_path::GatPath;
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +34,14 @@ pub enum WorktreePathError {
 
 pub(super) type PathResult<T> = std::result::Result<T, WorktreePathError>;
 
+/// Joining the leaf and walking the ancestors both extend the root. Reserve
+/// the complete path once, including a possible separator after the root.
+fn path_buffer(root: &Path, rel: &GatPath) -> PathBuf {
+    let mut buffer = PathBuf::with_capacity(root.as_os_str().len() + 1 + rel.as_str().len());
+    buffer.push(root);
+    buffer
+}
+
 pub(super) fn resolve_worktree_path(root: &Path, rel: &GatPath) -> PathResult<PathBuf> {
     // A lock or materialized row may predate the checks at selector entry.
     reject_infrastructure_path(rel.as_str())?;
@@ -47,7 +56,9 @@ pub(super) fn resolve_worktree_path(root: &Path, rel: &GatPath) -> PathResult<Pa
             path: rel.to_string(),
         });
     }
-    Ok(root.join(rel.as_str()))
+    let mut full = path_buffer(root, rel);
+    full.push(rel.as_str());
+    Ok(full)
 }
 
 pub(super) fn ensure_no_symlink_ancestors(root: &Path, path: &GatPath) -> PathResult<()> {
@@ -82,7 +93,10 @@ pub(super) enum Access {
 pub(super) fn check_ancestors(root: &Path, path: &GatPath, access: Access) -> PathResult<Ancestry> {
     let mut ancestors = Path::new(path.as_str()).components();
     ancestors.next_back();
-    let mut ancestor = root.to_path_buf();
+    if ancestors.as_path().as_os_str().is_empty() {
+        return Ok(Ancestry::Directories);
+    }
+    let mut ancestor = path_buffer(root, path);
     for component in ancestors {
         ancestor.push(component);
         match entry_kind(&ancestor, path)? {
@@ -128,9 +142,10 @@ pub(super) fn confine_read(root: &Path, path: &GatPath) -> PathResult<PathBuf> {
 /// Whether `rel` names something Gat or Git owns: a reserved name at the
 /// root, or a Git directory at any depth.
 pub(crate) fn is_infrastructure_path(rel: &str) -> bool {
-    let root = rel.split('/').next().unwrap_or_default();
+    let mut parts = rel.split('/');
+    let root = parts.next().unwrap_or_default();
     resolves_to_any(root, &crate::repository_layout::RESERVED_ROOT_NAMES)
-        || enters_git_directory(rel)
+        || parts.any(is_git_directory_name)
 }
 
 /// Whether any component of `rel` is a Git directory's name.
@@ -155,19 +170,27 @@ fn resolves_to_any(name: &str, reserved: &[&str]) -> bool {
     if !name.starts_with(|first: char| matches!(first, '.' | 'g' | 'G') || !first.is_ascii()) {
         return false;
     }
-    let name: String = name
-        .chars()
-        .take_while(|&c| c != ':')
-        .filter(|c| {
-            !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
-                | '\u{206a}'..='\u{206f}' | '\u{feff}')
-        })
-        .map(|c| if c == '\u{212a}' { 'k' } else { c })
-        .collect();
+    // Stream suffixes and trailing punctuation only shorten the slice.
+    // Only the Unicode aliases can require rewriting the name.
+    let name = name.split_once(':').map_or(name, |(base, _)| base);
+    let name = if name.is_ascii() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(
+            name.chars()
+                .filter(|c| {
+                    !matches!(c, '\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{206a}'..='\u{206f}' | '\u{feff}')
+                })
+                .map(|c| if c == '\u{212a}' { 'k' } else { c })
+                .collect(),
+        )
+    };
     let name = name.trim_end_matches(['.', ' ']);
-    reserved
-        .iter()
-        .any(|reserved| name.eq_ignore_ascii_case(reserved) || is_short_name(name, reserved))
+    let short = name.contains('~');
+    reserved.iter().any(|reserved| {
+        name.eq_ignore_ascii_case(reserved) || (short && is_short_name(name, reserved))
+    })
 }
 
 /// Whether NTFS could generate `name` as the short name of `long`: six
@@ -360,6 +383,8 @@ mod tests {
             ".git. .",
             ".git::$INDEX_ALLOCATION",
             "git~1:stream",
+            "GI1234~2. :stream",
+            ".Gi\u{200c}T. :stream",
             ".g\u{200c}it",
             "\u{feff}.GIT",
         ] {
@@ -414,6 +439,8 @@ mod tests {
             "gi7eba~1",
             "gatign~1",
             "gat.loc\u{212a}",
+            "GAT.LOC\u{212a} :stream",
+            "ga1f0e~9.LOC:stream",
         ] {
             assert!(is_infrastructure_path(alias), "{alias:?}");
         }
@@ -424,6 +451,8 @@ mod tests {
             "gat.yml",
             ".gatx",
             "genome/gat~1",
+            "group-0001/.gitkeep",
+            "group-0001/ga1f0e~9.LOC:stream",
             "data/.gat.",
             "g\u{e9}t~1",
             "g\u{20ac}ab~1",

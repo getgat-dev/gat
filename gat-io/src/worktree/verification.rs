@@ -783,13 +783,16 @@ impl<P: std::borrow::Borrow<str> + Eq + std::hash::Hash> SiblingChecks<P> {
         // In path order, another sibling is possible only if the next
         // candidate is still under this directory. A child subtree can
         // intervene. Disjoint directories need no allocation or lookup.
+        // Consecutive siblings need just one insertion for the whole run.
         let mut previous = None;
+        let mut shared = None;
         for prefix in prefixes {
             if let Some(parent) = previous.replace(prefix)
+                && shared != Some(parent)
                 && prefix.starts_with(parent)
-                && !parents.contains_key(parent)
             {
-                parents.insert(P::from(parent), OnceLock::new());
+                parents.entry(P::from(parent)).or_default();
+                shared = Some(parent);
             }
         }
         Self { parents }
