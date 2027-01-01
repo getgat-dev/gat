@@ -6,8 +6,8 @@ use std::fs::File;
 use std::path::Path;
 
 use super::objects::can_read_local;
-use super::{FILES_PER_WORKER, LockSnapshot, SnapshotShard};
-use crate::file_state::read_bounded;
+use super::{CheckoutHint, FILES_PER_WORKER, LockSnapshot, SnapshotShard};
+use crate::file_state::{StatProof, read_bounded};
 use crate::lock::CheckoutPaths;
 
 /// A shared plan for trying local files before opening Git objects.
@@ -15,6 +15,7 @@ use crate::lock::CheckoutPaths;
 pub(super) struct Checkout<'a> {
     root: &'a Path,
     candidates: Option<HashSet<gix::ObjectId>>,
+    staged_flat: Option<StatProof>,
 }
 
 impl Checkout<'_> {
@@ -67,6 +68,7 @@ impl LockSnapshot {
         Some(Checkout {
             root,
             candidates: None,
+            staged_flat: None,
         })
     }
 
@@ -81,11 +83,18 @@ impl LockSnapshot {
         }
         let mut checkout = self.checkout(shards)?;
         if first.id.is_flat() {
-            let tree = self.tree?;
-            return (self.repo.head_tree_id().ok()? == tree).then_some(checkout);
+            match self.hint? {
+                CheckoutHint::StagedFlat(proof) => checkout.staged_flat = Some(proof),
+                CheckoutHint::Tree(tree) => {
+                    if self.repo.head_tree_id().ok()? != tree {
+                        return None;
+                    }
+                }
+            }
+            return Some(checkout);
         }
         if self.shard_levels.get() == 1
-            && let Some(tree) = self.tree
+            && let Some(CheckoutHint::Tree(tree)) = self.hint
         {
             let head = self.repo.head_tree_id().ok()?;
             if head != tree {
@@ -126,6 +135,15 @@ impl CheckoutBatch<'_> {
         }
         let path = self.paths.candidate(shard.id)?;
         let stat = crate::file_state::observe_regular_file_no_follow(path)?;
+        // Avoid reading and hashing a large working file after an edit.
+        // An apparent match still needs full Git object verification below.
+        if self
+            .checkout
+            .staged_flat
+            .is_some_and(|indexed| !stat.matches(&indexed))
+        {
+            return None;
+        }
         // Check the header before allocating for a large local edit. Opening
         // thousands of tiny loose objects just for their size defeats reuse.
         if stat.size > 1024 * 1024 {

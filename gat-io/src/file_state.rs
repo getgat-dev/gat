@@ -125,7 +125,7 @@ pub fn stat_proof_from_metadata(meta: &std::fs::Metadata) -> Option<StatProof> {
     proof_from_timestamp(meta.len(), mtime)
 }
 
-fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatProof> {
+pub(crate) fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatProof> {
     let nanos = match mtime.duration_since(UNIX_EPOCH) {
         Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
         Err(before) => -i128::try_from(before.duration().as_nanos()).ok()?,

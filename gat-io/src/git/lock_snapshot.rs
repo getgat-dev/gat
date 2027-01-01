@@ -180,12 +180,19 @@ impl BatchSource<'_> {
     }
 }
 
+/// A hint to avoid hashing unlikely checkout candidates. Only an exact
+/// Git object ID match can authorize reuse of any local bytes.
+#[derive(Clone, Copy)]
+enum CheckoutHint {
+    StagedFlat(crate::file_state::StatProof),
+    Tree(gix::ObjectId),
+}
+
 /// A staged or committed `gat.lock` snapshot with all Gix state owned privately.
 pub struct LockSnapshot {
     repo: Rc<gix::Repository>,
     shard_levels: LockShardLevels,
-    // A staged snapshot has no commit tree to compare against HEAD.
-    tree: Option<gix::ObjectId>,
+    hint: Option<CheckoutHint>,
     shards: Vec<SnapshotShard>,
     label: String,
 }
@@ -199,6 +206,7 @@ impl LockSnapshot {
             .index_or_empty()
             .map_err(|source| LockSnapshotError::Index(Box::new(source)))?;
         let label = STAGED_LABEL;
+        let mut hint = None;
         let mut shards = Vec::new();
         for (entry, path) in recorded::lock_entries(&index) {
             // A conflict can supply up to three versions of one shard.
@@ -219,12 +227,19 @@ impl LockSnapshot {
                 // A sparse index can store a whole subtree in one entry.
                 TreeReader::new(reader).collect_shards(label, text, entry.id, &mut shards)?;
             } else {
-                shards.push(SnapshotShard::from_entry(
-                    label, text, entry.mode, entry.id,
-                )?);
+                let shard = SnapshotShard::from_entry(label, text, entry.mode, entry.id)?;
+                if shard.id.is_flat() {
+                    let stat = entry.stat;
+                    hint = crate::file_state::proof_from_timestamp(
+                        stat.size.into(),
+                        stat.mtime.into(),
+                    )
+                    .map(CheckoutHint::StagedFlat);
+                }
+                shards.push(shard);
             }
         }
-        Self::new(reader, None, shards, label.to_owned())
+        Self::new(reader, hint, shards, label.to_owned())
     }
 
     /// Local projects can supply committed bytes without decompressing
@@ -352,7 +367,7 @@ impl LockSnapshot {
 
     fn new(
         reader: &GitReader,
-        tree: Option<gix::ObjectId>,
+        hint: Option<CheckoutHint>,
         mut shards: Vec<SnapshotShard>,
         label: String,
     ) -> Result<Self, LockSnapshotError> {
@@ -365,7 +380,7 @@ impl LockSnapshot {
         Ok(Self {
             repo: Rc::clone(&reader.repo),
             shard_levels,
-            tree,
+            hint,
             shards,
             label,
         })
@@ -1062,6 +1077,52 @@ mod ownership_tests {
         assert_eq!(changes(&left, &right, &new), 2);
         std::fs::write(&path, "invalid").unwrap();
         assert_eq!(changes(&right, &left, &old), 2);
+    }
+
+    #[test]
+    fn a_staged_flat_lock_is_reused_only_when_the_bytes_match_git() {
+        let (_tmp, root) = numbered_snapshot(LockShardLevels::FLAT);
+        let path = root.join("gat.lock");
+        let mut snapshot = staged(&root).unwrap();
+        assert!(matches!(snapshot.hint, Some(CheckoutHint::StagedFlat(_))));
+        // Git may record times at a lower precision than this filesystem.
+        // Exercise the matching hint even there.
+        let stat = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
+        snapshot.hint = Some(CheckoutHint::StagedFlat(stat));
+        let reads = test_support::shard_blob_reads;
+        let before = reads();
+        let original = snapshot.read_lock().unwrap();
+        assert_eq!(reads(), before);
+
+        // A stale hint skips the checkout even when the bytes match.
+        let mut stale = stat;
+        stale.size += 1;
+        snapshot.hint = Some(CheckoutHint::StagedFlat(stale));
+        snapshot.read_lock().unwrap();
+        assert_eq!(reads(), before + 1);
+        snapshot.hint = Some(CheckoutHint::StagedFlat(stat));
+
+        let mtime = path.metadata().unwrap().modified().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("p000", "q000")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert_eq!(
+            crate::file_state::observe_regular_file_no_follow(&path),
+            Some(stat)
+        );
+        assert!(
+            snapshot
+                .read_lock()
+                .unwrap()
+                .entries()
+                .eq(original.entries())
+        );
+        assert_eq!(reads(), before + 2);
     }
 
     #[test]

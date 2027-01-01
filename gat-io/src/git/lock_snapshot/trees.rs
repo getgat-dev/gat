@@ -54,7 +54,12 @@ impl<'a> TreeReader<'a> {
     ) -> Result<LockSnapshot, LockSnapshotError> {
         let label = format!("gat.lock at `{revision}`");
         let shards = self.committed_shards(tree, &label)?;
-        LockSnapshot::new(self.reader, Some(tree.id), shards, label)
+        LockSnapshot::new(
+            self.reader,
+            Some(super::CheckoutHint::Tree(tree.id)),
+            shards,
+            label,
+        )
     }
 
     fn find_tree(&mut self, id: gix::ObjectId) -> gix::Result<gix::Tree<'a>> {
