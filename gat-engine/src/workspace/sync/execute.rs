@@ -149,7 +149,7 @@ pub(super) struct ExecutePlanSink<'a> {
     cache: &'a CacheClient,
     mode: &'a gat_core::config::MaterializationStrategy,
     spellings: &'a gat_io::CheckoutSpellings<'a>,
-    store: &'a mut StateStore,
+    writer: Option<StateStore>,
     checkout: gat_io::WorktreeCheckout<'a>,
     pending: PendingBatch,
     flush_failed: bool,
@@ -169,7 +169,6 @@ impl<'a> ExecutePlanSink<'a> {
         cache: &'a CacheClient,
         mode: &'a gat_core::config::MaterializationStrategy,
         spellings: &'a gat_io::CheckoutSpellings<'a>,
-        store: &'a mut StateStore,
         outcome: &'a mut SyncOutcome,
     ) -> Self {
         Self {
@@ -178,7 +177,7 @@ impl<'a> ExecutePlanSink<'a> {
             cache,
             mode,
             spellings,
-            store,
+            writer: None,
             checkout: repo.worktree_client().checkout().with_spellings(spellings),
             pending: PendingBatch::default(),
             flush_failed: false,
@@ -200,7 +199,10 @@ impl<'a> ExecutePlanSink<'a> {
         match result {
             Ok(value) => {
                 self.flush_pending()?;
-                self.checkout.finish_aliases(self.store).map(|()| value)
+                if let Some(writer) = &self.writer {
+                    self.checkout.finish_aliases::<SyncError>(writer)?;
+                }
+                Ok(value)
             }
             Err(primary) if self.flush_failed => Err(primary),
             Err(primary) => Err(flush_after_failure(primary, self.flush_pending())),
@@ -209,6 +211,17 @@ impl<'a> ExecutePlanSink<'a> {
 }
 
 impl ExecutePlanSink<'_> {
+    /// The planner keeps its read snapshot open across batches. Only
+    /// publications and metadata updates need a second connection. Open
+    /// it before allowing any working file to change.
+    fn prepare_writer(&mut self) -> Result<()> {
+        if self.writer.is_none() {
+            self.writer = Some(StateStore::open(self.repo.layout())?);
+            self.repo.check_cancelled()?;
+        }
+        Ok(())
+    }
+
     fn apply_action(&mut self, action: SyncAction) -> Result<PathDisposition> {
         match action {
             SyncAction::Publish(publication) => match self.publish(&publication)? {
@@ -307,8 +320,12 @@ impl ExecutePlanSink<'_> {
     }
 
     fn flush_pending(&mut self) -> Result<()> {
+        let Some(writer) = &mut self.writer else {
+            debug_assert!(self.pending.ops.is_empty());
+            return Ok(());
+        };
         let result = self.pending.flush(
-            self.store,
+            writer,
             self.spellings,
             self.worktree,
             &mut self.checkout,
@@ -342,6 +359,9 @@ impl super::PlanSink for ExecutePlanSink<'_> {
     fn apply(&mut self, action: SyncAction) -> Result<PathDisposition> {
         // One window can copy thousands of files.
         self.repo.check_cancelled()?;
+        if !matches!(action, SyncAction::Unresolved(_)) {
+            self.prepare_writer()?;
+        }
         let disposition = self.apply_action(action)?;
         self.flush_if_full()?;
         Ok(disposition)
@@ -351,6 +371,7 @@ impl super::PlanSink for ExecutePlanSink<'_> {
         let Some(refresh) = refresh else {
             return Ok(());
         };
+        self.prepare_writer()?;
         self.pending.ops.push(refresh);
         self.flush_if_full()
     }
@@ -370,20 +391,11 @@ pub(super) fn execute_plan<T>(
     produce: impl FnOnce(&gat_io::CacheClient, &mut super::PlanTarget<'_>) -> Result<T>,
 ) -> Result<T> {
     let (repo, config, session) = operation.split_for_sync();
-    let mut write_store = StateStore::open(repo.layout())?;
     let mode = config.config().cache.materialization_strategy();
     session
         .cache
         .sync_scoped_cache(config.cache_root(), |cache| {
-            ExecutePlanSink::new(
-                repo,
-                cache,
-                &mode,
-                &checkout.spellings,
-                &mut write_store,
-                outcome,
-            )
-            .run(|sink| {
+            ExecutePlanSink::new(repo, cache, &mode, &checkout.spellings, outcome).run(|sink| {
                 produce(
                     cache,
                     &mut super::PlanTarget {
@@ -403,7 +415,6 @@ fn apply_actions(
     repo: &Repo,
     cache: &CacheClient,
     mode: &gat_core::config::MaterializationStrategy,
-    store: &mut StateStore,
     actions: Vec<SyncAction>,
 ) -> Result<SyncOutcome> {
     use super::PlanSink as _;
@@ -414,7 +425,6 @@ fn apply_actions(
         cache,
         mode,
         &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout())?, None),
-        store,
         &mut outcome,
     )
     .run(|sink| {
@@ -510,12 +520,10 @@ mod tests {
         assert!(tmp.path().join("remove.bin").exists());
         assert!(materialized_row(&repo, "remove.bin").is_some());
 
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let executed = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &gat_core::config::MaterializationMode::Copy.into(),
-            &mut store,
             actions,
         )
         .unwrap();
@@ -553,12 +561,10 @@ mod tests {
             let tail = track(&repo, "tail.bin", b"tail");
             let cache = repo.resolved_cache_root().unwrap().open_client();
             let mode = gat_core::config::MaterializationMode::Copy.into();
-            let mut store = StateStore::open(repo.layout()).unwrap();
             let mut outcome = SyncOutcome::default();
             let reader = StateStore::open(repo.layout()).unwrap();
             let spellings = gat_io::CheckoutSpellings::new(&reader, None);
-            let mut sink =
-                ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
+            let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut outcome);
             // No-op state removals fill the batch without extra filesystem work.
             let refresh =
                 StateMutation::remove_exact(GatPath::parse_canonical("absent.bin").unwrap());
@@ -611,12 +617,10 @@ mod tests {
             std::fs::write(tmp.path().join("file"), b"concurrent edit").unwrap();
             std::fs::write(tmp.path().join("new"), b"concurrent file").unwrap();
 
-            let mut store = StateStore::open(repo.layout()).unwrap();
             let result = apply_actions(
                 &repo,
                 &repo.resolved_cache_root().unwrap().open_client(),
                 &Default::default(),
-                &mut store,
                 planned.actions,
             )
             .unwrap();
@@ -636,6 +640,35 @@ mod tests {
     }
 
     #[test]
+    fn a_clean_pass_needs_no_writer_and_open_failure_precedes_removal() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let cache = repo.resolved_cache_root().unwrap().open_client();
+        // Keep a valid read snapshot separate from the obstructed writer.
+        // Windows does not allow moving an open database out of the way.
+        let other = tempfile::tempdir().unwrap();
+        let reader =
+            StateStore::open(&gat_io::RepositoryLayout::at(other.path().to_owned())).unwrap();
+        let spellings = gat_io::CheckoutSpellings::new(&reader, None);
+        std::fs::create_dir_all(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
+        let file = tmp.path().join("a.bin");
+        std::fs::write(&file, b"present").unwrap();
+        let path = GatPath::parse_canonical("a.bin").unwrap();
+        let mut outcome = SyncOutcome::default();
+        let mode = Default::default();
+        ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut outcome)
+            .run(|sink| sink.unchanged(None))
+            .unwrap();
+        assert!(outcome.is_clean());
+        let error = ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut outcome)
+            .run(|sink| sink.action(SyncAction::remove(path)).map(drop))
+            .unwrap_err();
+        assert!(matches!(error.kind(), SyncErrorKind::State(_)));
+        assert_eq!(outcome.removed, 0);
+        assert_eq!(std::fs::read(file).unwrap(), b"present");
+    }
+
+    #[test]
     fn a_failed_flush_counts_only_removals_that_changed_the_worktree() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
@@ -645,7 +678,7 @@ mod tests {
         std::fs::remove_file(tmp.path().join("b.bin")).unwrap();
 
         // A read-only connection makes the batch fail after the unlink.
-        let mut store = StateStore::open_if_exists(repo.layout()).unwrap().unwrap();
+        let store = StateStore::open_if_exists(repo.layout()).unwrap().unwrap();
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mut outcome = SyncOutcome::default();
         let error = ExecutePlanSink::new(
@@ -653,10 +686,10 @@ mod tests {
             &cache,
             &Default::default(),
             &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout()).unwrap(), None),
-            &mut store,
             &mut outcome,
         )
         .run(|sink| {
+            sink.writer = Some(store);
             sink.action(SyncAction::remove(present.path))?;
             sink.action(SyncAction::Forget(missing.path))?;
             Ok(())
@@ -674,14 +707,12 @@ mod tests {
         let repo = repository(tmp.path());
         let entry = track(&repo, "first.bin", b"first");
         let cache = repo.resolved_cache_root().unwrap().open_client();
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let mut outcome = SyncOutcome::default();
         let error = ExecutePlanSink::new(
             &repo,
             &cache,
             &gat_core::config::MaterializationMode::Copy.into(),
             &gat_io::CheckoutSpellings::new(&StateStore::open(repo.layout()).unwrap(), None),
-            &mut store,
             &mut outcome,
         )
         .run(|sink| -> Result<()> {
@@ -735,12 +766,10 @@ mod tests {
             SyncAction::materialize(ok_entry),
             SyncAction::materialize(bad_entry),
         ];
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let err = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             plan,
         )
         .unwrap_err();
@@ -752,7 +781,6 @@ mod tests {
             },
             "expected symlink-ancestor rejection"
         );
-        drop(store);
 
         let materialized = crate::repository_mutation::load_materialized_for_test(&repo).unwrap();
         assert!(
@@ -797,16 +825,13 @@ mod tests {
             ),
             SyncAction::materialize(bad_entry),
         ];
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let err = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             plan,
         )
         .unwrap_err();
-        drop(store);
 
         let mut perms = std::fs::metadata(tmp.path()).unwrap().permissions();
         perms.set_mode(0o700);
@@ -841,17 +866,14 @@ mod tests {
         let repo = repository(tmp.path());
 
         let a_entry = track(&repo, "a", b"old");
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let setup = vec![SyncAction::materialize(a_entry)];
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             setup,
         )
         .unwrap();
-        drop(store);
 
         // Replace desired state while retaining the old materialized row for
         // the batch's removal action; the desired lock itself must be valid.
@@ -862,16 +884,13 @@ mod tests {
             SyncAction::remove(gat_core::lexical_path::GatPath::parse_canonical("a").unwrap()),
             SyncAction::materialize(ab_entry),
         ];
-        let mut store = StateStore::open(repo.layout()).unwrap();
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             plan,
         )
         .unwrap();
-        drop(store);
 
         assert_eq!(std::fs::read(tmp.path().join("a/b")).unwrap(), b"new");
         let materialized = crate::repository_mutation::load_materialized_for_test(&repo).unwrap();
@@ -897,17 +916,14 @@ mod tests {
         let repo = repository(tmp.path());
 
         let ab_entry = track(&repo, "a/b", b"old");
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let setup = vec![SyncAction::materialize(ab_entry)];
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             setup,
         )
         .unwrap();
-        drop(store);
 
         // Replace desired state while retaining the old materialized row for
         // the batch's removal action; the desired lock itself must be valid.
@@ -918,16 +934,13 @@ mod tests {
             SyncAction::remove(gat_core::lexical_path::GatPath::parse_canonical("a/b").unwrap()),
             SyncAction::materialize(a_entry),
         ];
-        let mut store = StateStore::open(repo.layout()).unwrap();
         apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             plan,
         )
         .unwrap();
-        drop(store);
 
         assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"new");
         assert!(!tmp.path().join("a.gat-tmp").exists());
@@ -968,16 +981,13 @@ mod tests {
         );
         std::fs::write(tmp.path().join("a.bin"), b"created after planning").unwrap();
 
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let outcome = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &gat_core::config::MaterializationMode::Copy.into(),
-            &mut store,
             planned.actions,
         )
         .unwrap();
-        drop(store);
 
         assert_eq!(outcome.removed, 1);
         assert_eq!(
@@ -1029,12 +1039,10 @@ mod tests {
 
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mode = gat_core::config::MaterializationMode::Copy.into();
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let mut outcome = SyncOutcome::default();
         let reader = StateStore::open(repo.layout()).unwrap();
         let spellings = gat_io::CheckoutSpellings::new(&reader, None);
-        let mut sink =
-            ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
+        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut outcome);
         reconcile(&mut sink);
         sink.finish(Ok(())).unwrap();
         for result in [preview, outcome] {
@@ -1068,12 +1076,10 @@ mod tests {
         }
         let cache = repo.resolved_cache_root().unwrap().open_client();
         let mode = gat_core::config::MaterializationMode::Copy.into();
-        let mut store = StateStore::open(repo.layout()).unwrap();
         let mut outcome = SyncOutcome::default();
         let reader = StateStore::open(repo.layout()).unwrap();
         let spellings = gat_io::CheckoutSpellings::new(&reader, None);
-        let mut sink =
-            ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut store, &mut outcome);
+        let mut sink = ExecutePlanSink::new(&repo, &cache, &mode, &spellings, &mut outcome);
 
         sink.action(SyncAction::materialize(entry("a"))).unwrap();
         sink.action(SyncAction::remove(GatPath::parse_canonical("a/b").unwrap()))
@@ -1137,12 +1143,10 @@ mod tests {
             .object_path_for_test(&ingested.oid);
         std::fs::remove_file(&obj_path).unwrap();
 
-        let mut store = gat_io::StateStore::open(repo.layout()).unwrap();
         let result = apply_actions(
             &repo,
             &repo.resolved_cache_root().unwrap().open_client(),
             &Default::default(),
-            &mut store,
             plan.actions,
         );
         assert!(
