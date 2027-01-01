@@ -407,10 +407,13 @@ impl<'a> DesiredDelta<'a> {
         }
     }
 
+    /// Return `None` if enough removals justify replacing the complete
+    /// mirror. Drop the cursor and the partial delta before rebuilding.
     fn compare(
         mut previous: rusqlite::Rows<'_>,
         incoming: &mut std::iter::Peekable<impl Iterator<Item = ShardRow<'a>>>,
-    ) -> Result<Self> {
+        should_replace: impl Fn() -> Result<bool>,
+    ) -> Result<Option<Self>> {
         let mut delta = Self {
             stale: Vec::new(),
             edits: Some(Vec::new()),
@@ -432,12 +435,17 @@ impl<'a> DesiredDelta<'a> {
                     delta.unchanged += 1;
                 }
                 Some(edit) => delta.record(edit),
-                None => delta
-                    .stale
-                    .push(super::decode_path(path.to_owned(), "desired-shard row")?),
+                None => {
+                    delta
+                        .stale
+                        .push(super::decode_path(path.to_owned(), "desired-shard row")?);
+                    if delta.stale.len() == BulkImport::MIN_REMOVALS && should_replace()? {
+                        return Ok(None);
+                    }
+                }
             }
         }
-        Ok(delta)
+        Ok(Some(delta))
     }
 }
 
@@ -458,8 +466,9 @@ impl RefreshRows<'_> {
     fn compare<'a>(
         &self,
         tx: &rusqlite::Transaction<'_>,
+        count: usize,
         incoming: &mut std::iter::Peekable<impl Iterator<Item = ShardRow<'a>>>,
-    ) -> Result<DesiredDelta<'a>> {
+    ) -> Result<Option<DesiredDelta<'a>>> {
         match self {
             Self::Complete(_) => {
                 let source = if super::query::prefer_primary(tx)? {
@@ -471,7 +480,9 @@ impl RefreshRows<'_> {
                     "SELECT path, desired_oid, desired_shard_id FROM {source}
                      WHERE desired_oid IS NOT NULL ORDER BY path"
                 ))?;
-                DesiredDelta::compare(stmt.query([])?, incoming)
+                DesiredDelta::compare(stmt.query([])?, incoming, || {
+                    BulkImport::should_replace(tx, count)
+                })
             }
             Self::Shard(shard) => {
                 debug_assert!(!shard.meta.shard_id.is_flat());
@@ -480,7 +491,7 @@ impl RefreshRows<'_> {
                     "SELECT path, desired_oid, desired_shard_id FROM state
                      WHERE {IN_NESTED_SHARD} ORDER BY path"
                 ))?;
-                DesiredDelta::compare(stmt.query([id.as_str()])?, incoming)
+                DesiredDelta::compare(stmt.query([id.as_str()])?, incoming, || Ok(false))
             }
         }
     }
@@ -502,11 +513,14 @@ impl RefreshRows<'_> {
         let complete = matches!(self, Self::Complete(_));
         let multiple = self.shards().len() > 1;
         let count = self.shards().iter().map(|s| s.entries.len()).sum();
-        if complete && let Some(import) = BulkImport::plan(tx, count)? {
-            return import.run(tx, multiple, || self.import(tx));
+        if complete && BulkImport::is_empty(tx)? {
+            return BulkImport::Merge.run(tx, multiple, || self.import(tx));
         }
         let mut incoming = self.ordered().peekable();
-        let delta = self.compare(tx, &mut incoming)?;
+        let Some(delta) = self.compare(tx, count, &mut incoming)? else {
+            drop(incoming);
+            return BulkImport::Replace.run(tx, multiple, || self.import(tx));
+        };
         let changes = count - delta.unchanged + delta.stale.len();
         let rebuild = complete
             && changes > INDEXED_CHANGES
@@ -794,6 +808,48 @@ mod tests {
     }
 
     #[test]
+    fn only_a_large_complete_contraction_probes_for_replacement() {
+        let half = BulkImport::MIN_REMOVALS;
+        let original: Vec<_> = (0..2 * half)
+            .map(|index| Entry {
+                path: GatPath::parse_canonical(&format!("file-{index:06}")).unwrap(),
+                oid: gat_core::oid::Oid::from_bytes([1; 32]),
+            })
+            .collect();
+        let flat = LockShardId::flat();
+        let nested = LockShardId::parse_canonical("gat.lock/01.tsv").unwrap();
+        for (shard, retained, replace) in [
+            (flat, half + 1, false),
+            (flat, half, true),
+            (flat, 0, true),
+            (nested, half, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+            let mut store = StateStore::open(&layout).unwrap();
+            let tx = store.conn.transaction().unwrap();
+            apply_shard_entries_tx(&tx, shard, &original).unwrap();
+            tx.execute_batch("UPDATE state SET stored_oid = X''")
+                .unwrap();
+            let revision = schema_revision(&tx);
+            let next = &original[..retained];
+            apply_shard_entries_tx(&tx, shard, next).unwrap();
+            assert_eq!(schema_revision(&tx) > revision, replace);
+            if !replace {
+                let probe = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1",
+                    )
+                    .unwrap();
+                assert_eq!(probe.get_status(rusqlite::StatementStatus::VmStep), 0);
+            }
+            tx.commit().unwrap();
+            assert_eq!(store.load_desired_as_lock().unwrap().entries, next);
+            assert_eq!(store.load_all().unwrap().entries, original);
+        }
+    }
+
+    #[test]
     fn dense_refresh_rolls_back_the_indexes_and_preserves_every_previous_identity() {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
@@ -1031,7 +1087,10 @@ mod tests {
                 }))
                 .peekable();
             let source = refresh_rows(shard, &rows);
-            let delta = source.compare(&tx, &mut incoming).unwrap();
+            let delta = source
+                .compare(&tx, rows.len(), &mut incoming)
+                .unwrap()
+                .unwrap();
             assert_eq!(delta.stale, ["a", "c"]);
             assert_eq!(
                 delta.edits.unwrap(),

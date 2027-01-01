@@ -296,22 +296,17 @@ impl BulkImport {
         Ok(changed >= unchanged.div_ceil(16) && super::query::at_most_retired(tx, changed)?)
     }
 
-    pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
-        if Self::is_empty(tx)? {
-            return Ok(Some(Self::Merge));
-        }
+    /// Replacement requires at least 4,096 live paths and a contraction
+    /// by at least half. Every such merge encounters at least 2,048 stale
+    /// paths, so smaller edits never need to probe the live index.
+    pub(super) const MIN_REMOVALS: usize = 2_048;
 
-        // Rebuilding is worthwhile for large contractions. Probe only the
-        // narrow indexes and leave sparse checkouts with large retirement
-        // backlogs alone, since a rebuild would revisit all those rows.
-        let threshold = incoming.saturating_mul(2).max(4096);
-        if !super::query::at_most_desired(tx, threshold - 1)?
-            && super::query::at_most_retired(tx, threshold / 2)?
-        {
-            Ok(Some(Self::Replace))
-        } else {
-            Ok(None)
-        }
+    pub(super) fn should_replace(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<bool> {
+        // Leave sparse checkouts with large retirement backlogs alone,
+        // since a rebuild would revisit all those rows.
+        let threshold = incoming.max(Self::MIN_REMOVALS).saturating_mul(2);
+        Ok(!super::query::at_most_desired(tx, threshold - 1)?
+            && super::query::at_most_retired(tx, threshold / 2)?)
     }
 
     /// The caller's transaction owns both DDL and data. A failed write
@@ -545,7 +540,7 @@ mod tests {
         let row = "INSERT INTO state(path, target_oid, desired_shard_id)
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Merge));
+        assert!(BulkImport::is_empty(&tx).unwrap());
         let failure = BulkImport::Merge.run(&tx, true, || {
             assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
@@ -565,7 +560,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(indexes(&tx), 4);
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
+        assert!(!BulkImport::is_empty(&tx).unwrap());
         tx.commit().unwrap();
     }
 
@@ -579,13 +574,14 @@ mod tests {
              SELECT printf('file-%05d', n), zeroblob(32), 'gat.lock', X'' FROM items;",
         )
         .unwrap();
-        assert_eq!(BulkImport::plan(&tx, 8191).unwrap(), None);
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Replace));
+        assert!(!BulkImport::should_replace(&tx, 4097).unwrap());
+        assert!(BulkImport::should_replace(&tx, 4096).unwrap());
+        assert!(BulkImport::should_replace(&tx, 1).unwrap());
         assert!(!BulkImport::should_rebuild(&tx, 1, 8191).unwrap());
         assert!(BulkImport::should_rebuild(&tx, 2048, 6144).unwrap());
         tx.execute_batch(&format!("{RETIRE_DESIRED} AND path <= 'file-04096'"))
             .unwrap();
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
+        assert!(!BulkImport::should_replace(&tx, 1).unwrap());
         assert!(!BulkImport::should_rebuild(&tx, 2048, 2048).unwrap());
     }
 
