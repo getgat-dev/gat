@@ -425,26 +425,36 @@ pub struct PreparedCacheVerification {
 
 enum ObjectCheck {
     Confirmed(CacheObservation),
-    Inspect {
-        path: PathBuf,
-        prior: Option<StatProof>,
-    },
+    Inspect(Option<StatProof>),
 }
 
 impl ObjectCheck {
-    fn verify(self, oid: Oid) -> std::result::Result<VerificationResult, CacheVerificationFailure> {
-        let (observation, publication) = match self {
-            Self::Confirmed(observation) => (observation, None),
-            Self::Inspect { path, prior } => {
-                super::proof::verify_object_path_fs(&path, &oid, prior.as_ref())
-                    .map_err(|source| CacheVerificationFailure::Inspect { oid, source })?
+    /// Reuse a recovery probe only with a matching persisted content proof.
+    const fn new(prior: Option<StatProof>, observed: Option<StatProof>) -> Self {
+        if let Some(stat) = observed
+            && matches!(check_stat(prior.as_ref(), Some(stat)), StatCheck::Proven)
+        {
+            Self::Confirmed(CacheObservation::Valid { size: stat.size })
+        } else {
+            Self::Inspect(prior)
+        }
+    }
+
+    /// Only a filesystem inspection needs a path. Each worker reuses its
+    /// own buffer for the objects it inspects in either kind of batch.
+    fn verify(
+        self,
+        oid: &Oid,
+        objects_dir: &Path,
+        path: &mut PathBuf,
+    ) -> Result<(CacheObservation, Option<CachePublication>)> {
+        match self {
+            Self::Confirmed(observation) => Ok((observation, None)),
+            Self::Inspect(prior) => {
+                super::layout::set_object_path(path, objects_dir, oid);
+                super::proof::verify_object_path_fs(path, oid, prior.as_ref())
             }
-        };
-        Ok(VerificationResult {
-            oid,
-            observation: Some(observation),
-            publication,
-        })
+        }
     }
 }
 
@@ -452,7 +462,7 @@ impl ObjectCheck {
 /// proof-database commit.
 pub struct CompletedCacheVerification {
     generation: VerificationGeneration,
-    writer: crate::CacheWriter,
+    root: Arc<crate::cache::root::CacheRootInner>,
     oids: Vec<Oid>,
     known: std::collections::HashMap<Oid, CacheObservation>,
     results: Vec<VerificationResult>,
@@ -466,17 +476,6 @@ struct VerificationResult {
     // another remote.
     observation: Option<CacheObservation>,
     publication: Option<CachePublication>,
-}
-
-/// Recovery already inspected this regular leaf. Reuse its observation
-/// only when supported by a matching, persisted content proof.
-fn verified_probe(
-    prior: Option<&StatProof>,
-    observed: Option<StatProof>,
-) -> Option<CacheObservation> {
-    let stat = observed?;
-    (check_stat(prior, Some(stat)) == StatCheck::Proven)
-        .then_some(CacheObservation::Valid { size: stat.size })
 }
 
 /// A worker failure attributed to the object and the operation that failed.
@@ -571,19 +570,6 @@ impl CompletedCacheVerification {
 
 type FreshResult = Result<(ObjectVerification, Option<CachePublication>)>;
 
-fn verify_fresh_object(
-    objects_dir: &Path,
-    oid: &Oid,
-    prior: Option<&StatProof>,
-    probe: Option<StatProof>,
-) -> FreshResult {
-    let (observation, publication) = match verified_probe(prior, probe) {
-        Some(valid) => (valid, None),
-        None => crate::cache::proof::verify_object_fs(objects_dir, oid, prior)?,
-    };
-    Ok((observation.status(), publication))
-}
-
 /// Owned verification work that neither reads nor fills the operation memo.
 /// Like [`PreparedCacheVerification`], it can move to a worker.
 pub struct PreparedFreshVerification {
@@ -627,16 +613,13 @@ impl PreparedFreshVerification {
             .oids
             .par_iter()
             .enumerate()
-            .map(|(index, oid)| {
+            .map_init(PathBuf::new, |path, (index, oid)| {
                 if is_cancelled() {
                     return None;
                 }
-                let result = verify_fresh_object(
-                    &self.root.objects_dir,
-                    oid,
-                    self.priors.get(oid),
-                    probe(oid),
-                );
+                let result = ObjectCheck::new(self.priors.get(oid).copied(), probe(oid))
+                    .verify(oid, &self.root.objects_dir, path)
+                    .map(|(observation, publication)| (observation.status(), publication));
                 if let Ok((status, publication)) = &result
                     && (*status != ObjectVerification::Valid || publication.is_some())
                 {
@@ -666,7 +649,8 @@ impl PreparedCacheVerification {
             pending,
         } = self;
         if let Some(batch) = &mut ticket.recovery {
-            for (slot, result) in batch.run(Some(&ticket.writer), None, |_| {}) {
+            let writer = crate::CacheWriter::new(Arc::clone(&ticket.root));
+            for (slot, result) in batch.run(Some(&writer), None, |_| {}) {
                 let entry = &mut ticket.results[slot];
                 let Some(file) = result.map_err(|source| CacheVerificationFailure::Recover {
                     oid: entry.oid,
@@ -681,7 +665,7 @@ impl PreparedCacheVerification {
         } else {
             ticket.results = pending
                 .into_par_iter()
-                .map(|(oid, check)| {
+                .map_init(PathBuf::new, |path, (oid, check)| {
                     if is_cancelled() {
                         return Ok(VerificationResult {
                             oid,
@@ -689,9 +673,16 @@ impl PreparedCacheVerification {
                             publication: None,
                         });
                     }
-                    check.verify(oid)
+                    let (observation, publication) = check
+                        .verify(&oid, &ticket.root.objects_dir, path)
+                        .map_err(|source| CacheVerificationFailure::Inspect { oid, source })?;
+                    Ok(VerificationResult {
+                        oid,
+                        observation: Some(observation),
+                        publication,
+                    })
                 })
-                .collect::<std::result::Result<_, _>>()?;
+                .collect::<std::result::Result<_, CacheVerificationFailure>>()?;
         }
         Ok(ticket)
     }
@@ -952,17 +943,7 @@ impl CacheClient {
         }
         let pending = pending_oids
             .into_iter()
-            .map(|oid| {
-                let prior = priors.remove(&oid);
-                let check = match verified_probe(prior.as_ref(), probe(&oid)) {
-                    Some(valid) => ObjectCheck::Confirmed(valid),
-                    None => ObjectCheck::Inspect {
-                        path: cache_path_oid(&self.root.objects_dir, &oid),
-                        prior,
-                    },
-                };
-                (oid, check)
-            })
+            .map(|oid| (oid, ObjectCheck::new(priors.remove(&oid), probe(&oid))))
             .collect();
 
         PreparedCacheVerification {
@@ -971,7 +952,7 @@ impl CacheClient {
                 oids: oids.to_vec(),
                 known,
                 results: Vec::new(),
-                writer: self.writer(),
+                root: Arc::clone(&self.root),
                 recovery: None,
             },
             pending,
@@ -1027,7 +1008,7 @@ impl CacheClient {
         };
         let CompletedCacheVerification {
             generation: _,
-            writer: _,
+            root: _,
             recovery: _,
             oids,
             known,
@@ -1403,6 +1384,36 @@ mod tests {
                 .into_par_iter()
                 .map(|i| write_object(objects_dir, format!("obj-{i}").as_bytes()))
                 .collect()
+        }
+
+        #[test]
+        fn a_worker_reuses_the_path_only_for_checks_requiring_inspection() {
+            let tmp = tempfile::tempdir().unwrap();
+            let root = tmp.path();
+            let hit = write_object(root, b"cached");
+            let miss = Oid::from_bytes([7; 32]);
+            let mut path = PathBuf::new();
+            let hit_path = cache_path_oid(root, &hit);
+            let proof = crate::file_state::observe_regular_file_no_follow(&hit_path).unwrap();
+            let (confirmed, _) = ObjectCheck::new(Some(proof), Some(proof))
+                .verify(&hit, root, &mut path)
+                .unwrap();
+            assert_eq!(confirmed, CacheObservation::Valid { size: 6 });
+            assert_eq!(path.capacity(), 0);
+
+            let changed = StatProof::for_test(7, 0, 0);
+            let (rechecked, _) = ObjectCheck::new(Some(proof), Some(changed))
+                .verify(&hit, root, &mut path)
+                .unwrap();
+            assert_eq!(rechecked, confirmed);
+            assert_eq!(path, hit_path);
+            let capacity = path.capacity();
+            let (absent, _) = ObjectCheck::new(None, None)
+                .verify(&miss, root, &mut path)
+                .unwrap();
+            assert_eq!(absent, CacheObservation::Missing);
+            assert_eq!(path, cache_path_oid(root, &miss));
+            assert_eq!(path.capacity(), capacity);
         }
 
         #[test]
