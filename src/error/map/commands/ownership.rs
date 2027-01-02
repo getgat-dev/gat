@@ -1,14 +1,25 @@
 //! `Failure` mapping for `gat_command::OwnershipError`, shared by
 //! `add`/`rm`/`mv`'s mount-ownership guard.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::OwnershipError;
 
 impl From<OwnershipError> for Failure {
     fn from(err: OwnershipError) -> Self {
-        Self::expected(
-            Diagnostic::new(ErrorCode::MountOwnedPath, "A mount manages this path")
+        let (summary, action) = if err.target != err.path && err.target.is_or_under(&err.path) {
+            (
+                "A mount needs this path to be a directory",
+                " to see how to move the mount target.",
+            )
+        } else {
+            (
+                "A mount manages this path",
+                " to see how to change the mounted files.",
+            )
+        };
+        Self::new(
+            Diagnostic::new(summary)
                 .with_subject(UserLine::gat_path(&err.path))
                 .with_detail(UserLine::compose([
                     UserLine::authored("Mount "),
@@ -17,10 +28,7 @@ impl From<OwnershipError> for Failure {
                     UserLine::gat_path(&err.target).inline(),
                     UserLine::authored("."),
                 ]))
-                .with_hint(UserLine::run_hint(
-                    "gat mount update --help",
-                    " to see how to change the mounted files.",
-                )),
+                .with_hint(UserLine::run_hint("gat mount update --help", action)),
         )
     }
 }

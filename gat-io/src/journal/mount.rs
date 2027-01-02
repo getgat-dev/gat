@@ -1,4 +1,11 @@
 //! Durable storage for crash-recoverable mount transactions.
+//!
+//! A transaction stages its rows in numbered windows, then publishes a journal
+//! that declares them. Files are synced before their atomic rename, and each
+//! directory change the next step depends on is synced too: the windows before
+//! the journal, the journal before the mutation it describes, and the
+//! journal's removal before the windows go. A power loss therefore never
+//! leaves a journal without its windows, nor a mutation without its journal.
 
 use gat_core::config::{Config, ConfigScope};
 use gat_core::lexical_path::GatPath;
@@ -9,10 +16,9 @@ use serde::{Deserialize, Serialize};
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
-use crate::lock::{LockError, LockStore};
-use crate::{PreparedGitWorktree, RepositoryLayout};
+use crate::{RepositoryLayout, ValidatedLock, WorktreeClient, WorktreePathError};
 
-pub const MOUNT_TXN_VERSION: u32 = 2;
+const MOUNT_TXN_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum MountTxnOp {
@@ -80,14 +86,6 @@ impl MountTxnChange {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MountTxnPhase {
-    /// Configuration and desired rows may be incomplete; replay uses staged rows.
-    Publish,
-    /// Publication is durable; only `.gitignore` reconciliation and journal cleanup remain.
-    Regenerate,
-}
-
 #[derive(Debug, Clone)]
 pub struct MountTxnRecord {
     pub change: MountTxnChange,
@@ -96,7 +94,6 @@ pub struct MountTxnRecord {
     pub post_config: Config,
     pub pre_config: Config,
     pub shard_levels: gat_core::lock::LockShardLevels,
-    pub phase: MountTxnPhase,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -145,12 +142,18 @@ struct EncodedMountTxnRecord<'a> {
     pre_config: &'a Config,
     row_windows: usize,
     shard_levels: gat_core::lock::LockShardLevels,
-    published: bool,
+}
+
+/// The fields every journal version shares, decoded before the rest so that a
+/// journal from another version is reported as such.
+#[derive(Deserialize)]
+struct MountTxnHeader {
+    version: u32,
+    name: String,
 }
 
 #[derive(Deserialize)]
 struct DecodedMountTxnRecord {
-    version: u32,
     op: MountTxnOp,
     scope: String,
     name: MountName,
@@ -160,19 +163,22 @@ struct DecodedMountTxnRecord {
     pre_config: Config,
     row_windows: usize,
     shard_levels: gat_core::lock::LockShardLevels,
-    published: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum MountJournalError {
-    #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
+    #[error(transparent)]
+    Path(#[from] WorktreePathError),
+    #[error("staged mount rows do not form a valid lock")]
+    InvalidRows(#[from] gat_core::lock::LockDomainError),
+    #[error("{operation} the mount transaction journal at `{}` failed", path.display())]
     Io {
         operation: &'static str,
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-    #[error("could not {operation} the mount transaction journal at `{}`", path.display())]
+    #[error("{operation} the mount transaction journal at `{}` failed", path.display())]
     Serde {
         operation: &'static str,
         path: PathBuf,
@@ -201,8 +207,6 @@ pub enum MountJournalError {
         #[source]
         reason: MountJournalValidationError,
     },
-    #[error(transparent)]
-    Lock(#[from] LockError),
     #[error(transparent)]
     Atomic(#[from] crate::atomic::AtomicError),
 }
@@ -277,17 +281,21 @@ impl MountJournal {
         let Some(body) = read_journal_text(&path)? else {
             return Ok(None);
         };
-        let decoded: DecodedMountTxnRecord = serde_json::from_str(&body)
+        let header: MountTxnHeader = serde_json::from_str(&body)
             .map_err(|source| MountJournalError::serde("parsing", &path, source))?;
-        if decoded.version != MOUNT_TXN_VERSION {
+        if header.version != MOUNT_TXN_VERSION {
             return Err(MountJournalError::UnsupportedVersion {
                 path,
-                found: decoded.version,
-                name: decoded.name.to_string(),
+                found: header.version,
+                name: header.name,
             });
         }
-        let scope =
-            decode_scope(&decoded.scope).ok_or_else(|| MountJournalError::UnknownConfigScope {
+        let decoded: DecodedMountTxnRecord = serde_json::from_str(&body)
+            .map_err(|source| MountJournalError::serde("parsing", &path, source))?;
+        let scope = ConfigScope::ALL
+            .into_iter()
+            .find(|scope| scope.as_str() == decoded.scope)
+            .ok_or_else(|| MountJournalError::UnknownConfigScope {
                 path: path.clone(),
                 tag: decoded.scope.clone(),
             })?;
@@ -305,18 +313,12 @@ impl MountJournal {
             post_config: decoded.post_config,
             pre_config: decoded.pre_config,
             shard_levels: decoded.shard_levels,
-            phase: if decoded.published {
-                MountTxnPhase::Regenerate
-            } else {
-                MountTxnPhase::Publish
-            },
         };
-        if record.phase == MountTxnPhase::Publish {
-            self.validate_staged_files(record.change.row_windows())?;
-            for window in self.validated_staged_windows(&record) {
-                window?;
-            }
+        if let Some(target) = record.change.new_target() {
+            WorktreeClient::reject_infrastructure(target)?;
         }
+        self.validate_staged_files(record.change.row_windows())?;
+        gat_core::lock::validated::validate_entry_windows(self.validated_staged_windows(&record))?;
         Ok(Some(record))
     }
 
@@ -325,7 +327,7 @@ impl MountJournal {
         let encoded = EncodedMountTxnRecord {
             version: MOUNT_TXN_VERSION,
             op: record.change.operation(),
-            scope: encode_scope(record.scope),
+            scope: record.scope.as_str(),
             name: &record.name,
             old_target: record.change.old_target(),
             new_target: record.change.new_target(),
@@ -333,13 +335,13 @@ impl MountJournal {
             pre_config: &record.pre_config,
             row_windows: record.change.row_windows(),
             shard_levels: record.shard_levels,
-            published: record.phase == MountTxnPhase::Regenerate,
         };
         let body = serde_json::to_string_pretty(&encoded)
             .map_err(|source| MountJournalError::serde("serializing", &path, source))?;
         self.ensure_directory()?;
-        crate::atomic::write_atomic(&path, &body)?;
-        Ok(())
+        // The record holds two configurations, whose URLs can carry credentials.
+        crate::atomic::write_atomic_private(&path, &body)?;
+        sync_directory(self.directory.path())
     }
 
     fn ensure_directory(&self) -> Result<()> {
@@ -360,7 +362,6 @@ impl MountJournal {
         let path = self.staged_window_path(window);
         let body = serde_json::to_string(rows)
             .map_err(|source| MountJournalError::serde("serializing", &path, source))?;
-        self.ensure_directory()?;
         crate::atomic::write_atomic(&path, &body)?;
         Ok(())
     }
@@ -378,8 +379,8 @@ impl MountJournal {
             .map_err(|source| MountJournalError::serde("parsing", path, source))
     }
 
-    /// Read exactly the declared windows, rejecting empty windows and rows
-    /// outside the transaction's destination before exposing logical entries.
+    /// Read exactly the declared windows, rejecting empty windows, reserved
+    /// paths and rows outside the destination before exposing logical entries.
     /// Remove transactions have no destination and therefore yield no rows.
     ///
     /// ```compile_fail
@@ -404,60 +405,78 @@ impl MountJournal {
                             MountJournalValidationError::EmptyStagedWindow { window },
                         ));
                     }
-                    if rows.iter().any(|row| !row.path.is_or_under(target)) {
-                        return Err(MountJournalError::invalid(
-                            self.staged_window_path(window),
-                            MountJournalValidationError::StagedRowOutsideTarget { window },
-                        ));
-                    }
-                    Ok(rows
-                        .into_iter()
-                        .map(|row| gat_core::lock::Entry {
-                            path: row.path,
-                            oid: row.oid,
+                    rows.into_iter()
+                        .map(|row| {
+                            if !row.path.is_or_under(target) {
+                                return Err(MountJournalError::invalid(
+                                    self.staged_window_path(window),
+                                    MountJournalValidationError::StagedRowOutsideTarget { window },
+                                ));
+                            }
+                            WorktreeClient::reject_infrastructure(&row.path)?;
+                            Ok(gat_core::lock::Entry {
+                                path: row.path,
+                                oid: row.oid,
+                            })
                         })
-                        .collect())
+                        .collect()
                 })
             })
     }
 
-    /// Stream the selected source lock into bounded, durable staging
-    /// windows. The source layout and persisted row DTO never escape this
-    /// I/O capability.
+    /// Project validated source rows into bounded, durable staging windows.
+    /// The caller must have recovered any pending transaction first.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the target or any projected row is reserved by
+    /// Gat or Git, or the staging directory and windows cannot be written.
     pub fn stage_selected(
         &self,
-        source: &PreparedGitWorktree,
+        source: &ValidatedLock,
+        selection: &Selection,
+        target: &GatPath,
+        window_size: NonZeroUsize,
+    ) -> Result<usize> {
+        // Even a selection without files reserves its target. Check the
+        // projected names too, since Git metadata is reserved at any depth.
+        WorktreeClient::reject_infrastructure(target)?;
+        self.reset_staged_rows()?;
+        self.write_selected_windows(source, selection, target, window_size)
+            .and_then(|windows| {
+                sync_directory(&self.staged_rows_dir())?;
+                Ok(windows)
+            })
+            .inspect_err(|_| {
+                // A late validation error can leave many windows. No journal
+                // references them until staging has succeeded.
+                let _ = self.remove_staged_rows();
+            })
+    }
+
+    fn write_selected_windows(
+        &self,
+        source: &ValidatedLock,
         selection: &Selection,
         target: &GatPath,
         window_size: NonZeroUsize,
     ) -> Result<usize> {
         let window_size = window_size.get();
-        self.reset_staged_rows()?;
-        let exact_source_path = selection.exact_scope_path();
-        let mut rows = Vec::with_capacity(window_size);
+        let mut rows = Vec::with_capacity(window_size.min(source.len()));
         let mut windows = 0usize;
-        LockStore::visit_selected(
-            source.root(),
-            exact_source_path,
-            |path, oid| -> Result<()> {
-                let Some(relative) = selection.selected_relative(path) else {
-                    return Ok(());
-                };
-                rows.push(StagedRow {
-                    path: match relative {
-                        gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
-                        gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
-                    },
-                    oid,
-                });
-                if rows.len() == window_size {
-                    self.write_staged_window(windows, &rows)?;
-                    windows += 1;
-                    rows.clear();
-                }
-                Ok(())
-            },
-        )?;
+        for (relative, oid) in source.relative_entries(selection) {
+            let path = match relative {
+                gat_core::lexical_path::GatSubpathRef::Root => target.clone(),
+                gat_core::lexical_path::GatSubpathRef::Path(path) => target.join_rel(path),
+            };
+            WorktreeClient::reject_infrastructure(&path)?;
+            rows.push(StagedRow { path, oid });
+            if rows.len() == window_size {
+                self.write_staged_window(windows, &rows)?;
+                windows += 1;
+                rows.clear();
+            }
+        }
         if !rows.is_empty() {
             self.write_staged_window(windows, &rows)?;
             windows += 1;
@@ -465,8 +484,12 @@ impl MountJournal {
         Ok(windows)
     }
 
+    /// Durably remove the journal, after which its staged rows may go.
     pub fn remove_journal(&self) -> Result<()> {
-        remove_file_if_exists(&self.path(), "removing")
+        if remove_file_if_exists(&self.path(), "removing")? {
+            sync_directory(self.directory.path())?;
+        }
+        Ok(())
     }
 
     pub fn remove_staged_rows(&self) -> Result<()> {
@@ -513,9 +536,6 @@ impl MountJournal {
             found.push(window);
         }
         found.sort_unstable();
-        if found.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(unexpected_entry());
-        }
         let mut expected = 0;
         for window in found {
             if window != expected {
@@ -594,29 +614,17 @@ fn decode_change(
     }
 }
 
-const fn encode_scope(scope: ConfigScope) -> &'static str {
-    match scope {
-        ConfigScope::Global => "global",
-        ConfigScope::Project => "project",
-        ConfigScope::Local => "local",
-    }
+/// Durably record the entries of `path`.
+fn sync_directory(path: &Path) -> Result<()> {
+    crate::directory_sync::DirectorySync::Required
+        .sync(path)
+        .map_err(|source| MountJournalError::io("syncing", path, source))
 }
 
-fn decode_scope(tag: &str) -> Option<ConfigScope> {
-    match tag {
-        "global" => Some(ConfigScope::Global),
-        "project" => Some(ConfigScope::Project),
-        "local" => Some(ConfigScope::Local),
-        _ => None,
-    }
-}
-
-fn remove_file_if_exists(path: &Path, operation: &'static str) -> Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(MountJournalError::io(operation, path, source)),
-    }
+/// Returns whether there was a file to remove.
+fn remove_file_if_exists(path: &Path, operation: &'static str) -> Result<bool> {
+    crate::local_directory::remove_file_if_present(path)
+        .map_err(|source| MountJournalError::io(operation, path, source))
 }
 
 fn remove_dir_if_exists(path: &Path, operation: &'static str) -> Result<()> {
@@ -646,7 +654,6 @@ mod tests {
             post_config: Config::default(),
             pre_config: Config::default(),
             shard_levels: gat_core::lock::LockShardLevels::FLAT,
-            phase: MountTxnPhase::Publish,
         }
     }
 
@@ -854,12 +861,52 @@ mod tests {
 
         let text = std::fs::read_to_string(journal.path()).unwrap();
         assert!(text.contains("\"scope\": \"project\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(journal.path())
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
         let decoded = journal.read().unwrap().unwrap();
         assert_eq!(decoded.change.operation(), MountTxnOp::Add);
         assert_eq!(decoded.scope, ConfigScope::Project);
         assert_eq!(decoded.name.as_str(), "data");
         assert_eq!(decoded.change.new_target().unwrap().as_str(), "data");
         assert_eq!(decoded.change.row_windows(), 0);
+    }
+
+    /// Without read permission a directory still accepts renames but cannot be
+    /// opened to be synced.
+    #[cfg(unix)]
+    #[test]
+    fn journal_changes_report_a_failed_directory_sync() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        journal.ensure_directory().unwrap();
+        let mode = |mode| {
+            let permissions = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(journal.directory.path(), permissions).unwrap();
+        };
+        mode(0o300);
+        let written = journal.write(&record());
+        let removed = journal.remove_journal();
+        mode(0o700);
+        for result in [written, removed] {
+            assert!(matches!(
+                result,
+                Err(MountJournalError::Io {
+                    operation: "syncing",
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
@@ -872,6 +919,8 @@ mod tests {
         let mut wire: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string(journal.path()).unwrap()).unwrap();
         wire["version"] = (MOUNT_TXN_VERSION + 1).into();
+        // Another version may lack fields that this one requires.
+        wire.as_object_mut().unwrap().remove("post_config");
         std::fs::write(journal.path(), serde_json::to_vec(&wire).unwrap()).unwrap();
         assert!(matches!(
             journal.read(),
@@ -926,6 +975,65 @@ mod tests {
     }
 
     #[test]
+    fn recovery_rejects_reserved_targets_and_projected_paths() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        let mut transaction = record();
+        for (target, row) in [("gat.lock", None), ("data", Some("data/.git/config"))] {
+            journal.reset_staged_rows().unwrap();
+            transaction.change = MountTxnChange::Add {
+                target: GatPath::parse_canonical(target).unwrap(),
+                row_windows: usize::from(row.is_some()),
+            };
+            if let Some(path) = row {
+                journal
+                    .write_staged_window(
+                        0,
+                        &[StagedRow {
+                            path: GatPath::parse_canonical(path).unwrap(),
+                            oid: Oid::from_bytes([7; 32]),
+                        }],
+                    )
+                    .unwrap();
+            }
+            journal.write(&transaction).unwrap();
+            assert!(matches!(journal.read(), Err(MountJournalError::Path(
+                WorktreePathError::ForbiddenInfrastructurePath { path }
+            )) if path == row.unwrap_or(target)));
+        }
+    }
+
+    #[test]
+    fn journal_read_rejects_conflicts_across_staged_windows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let journal = MountJournal::open(&layout(tmp.path()));
+        journal.reset_staged_rows().unwrap();
+        let mut transaction = record();
+        transaction.change = MountTxnChange::Add {
+            target: GatPath::parse_canonical("data").unwrap(),
+            row_windows: 3,
+        };
+        journal.write(&transaction).unwrap();
+        for last in ["data/file.bin", "data/a", "data/file/child"] {
+            for (window, path) in ["data/file", "data/file.bin", last].into_iter().enumerate() {
+                journal
+                    .write_staged_window(
+                        window,
+                        &[StagedRow {
+                            path: GatPath::parse_canonical(path).unwrap(),
+                            oid: Oid::from_bytes([7; 32]),
+                        }],
+                    )
+                    .unwrap();
+            }
+            assert!(
+                matches!(journal.read(), Err(MountJournalError::InvalidRows(_))),
+                "{last}"
+            );
+        }
+    }
+
+    #[test]
     fn operation_target_and_window_combinations_fail_closed_at_decoding() {
         use MountJournalValidationError as E;
         let tmp = tempfile::tempdir().unwrap();
@@ -957,33 +1065,6 @@ mod tests {
                 matches!(journal.read(), Err(MountJournalError::InvalidRecord { reason, .. }) if reason == expected)
             );
         }
-    }
-
-    #[test]
-    fn completed_publication_does_not_require_staged_rows() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repository = layout(tmp.path());
-        let journal = MountJournal::open(&repository);
-        let mut completed = record();
-        completed.change = MountTxnChange::Add {
-            target: GatPath::parse_canonical("data").unwrap(),
-            row_windows: 1,
-        };
-        completed.phase = MountTxnPhase::Regenerate;
-        journal.write(&completed).unwrap();
-        assert_eq!(
-            journal.read().unwrap().unwrap().phase,
-            MountTxnPhase::Regenerate
-        );
-        completed.phase = MountTxnPhase::Publish;
-        journal.write(&completed).unwrap();
-        assert!(matches!(
-            journal.read(),
-            Err(MountJournalError::InvalidRecord {
-                reason: MountJournalValidationError::MissingStagedWindow { window: 0 },
-                ..
-            })
-        ));
     }
 
     #[test]

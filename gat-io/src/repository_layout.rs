@@ -7,7 +7,7 @@ use crate::CacheRoot;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gat_core::lexical_path::{GatSubpath, LexicalPathError};
+use gat_core::lexical_path::{GatPath, GatSubpath, LexicalPathError};
 use gat_core::{cache_location::CacheLocation, config::ConfigScope, pathspec::PathspecBase};
 
 /// Typed failures from repository discovery and layout-path resolution.
@@ -42,7 +42,9 @@ fn is_git_marker(path: &Path) -> bool {
     match std::fs::metadata(path) {
         Ok(meta) if meta.is_dir() => true,
         Ok(meta) if meta.is_file() => {
-            std::fs::read_to_string(path).is_ok_and(|s| s.trim_start().starts_with("gitdir:"))
+            // The path after the prefix need not be UTF-8.
+            std::fs::read(path)
+                .is_ok_and(|marker| marker.trim_ascii_start().starts_with(b"gitdir:"))
         }
         _ => false,
     }
@@ -51,12 +53,13 @@ fn is_git_marker(path: &Path) -> bool {
 /// Anchors path arguments at `start`, where discovery of `root` began.
 /// Discovery only pops trailing components, so the anchor is lexical: a
 /// start inside repository infrastructure (such as `.git/`) or with a
-/// name Gat cannot represent anchors nothing.
+/// name Gat cannot represent anchors nothing. Its components are the host's:
+/// a backslash in a Unix directory name is no separator, unlike in user input.
 fn anchor_path_arguments(root: PathBuf, start: &Path) -> PathspecBase {
     let relative = start
         .strip_prefix(&root)
         .expect("discovery pops trailing components of its start");
-    match GatSubpath::normalize(relative) {
+    match host_subpath(relative) {
         Ok(GatSubpath::Path(directory))
             if crate::worktree::is_infrastructure_path(directory.as_str()) =>
         {
@@ -69,6 +72,29 @@ fn anchor_path_arguments(root: PathBuf, start: &Path) -> PathspecBase {
         Ok(directory) => PathspecBase::in_directory(root, directory),
         Err(reason) => PathspecBase::unanchored(root, reason),
     }
+}
+
+fn host_subpath(relative: &Path) -> Result<GatSubpath, LexicalPathError> {
+    let mut path = String::new();
+    for component in relative {
+        let name = component
+            .to_str()
+            .ok_or_else(|| LexicalPathError::NonUtf8 {
+                display: relative.display().to_string(),
+            })?;
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+    }
+    if path.is_empty() {
+        return Ok(GatSubpath::Root);
+    }
+    GatPath::from_canonical_string(path)
+        .map(GatSubpath::Path)
+        .map_err(|_| LexicalPathError::WorkingDirectoryNotInWorkTree {
+            directory: relative.display().to_string(),
+        })
 }
 
 /// The physical layout of a `gat` repository: its root directory and the
@@ -232,9 +258,9 @@ impl RepositoryLayout {
         Ok(match scope {
             ConfigScope::Global => global_config_dir
                 .ok_or(LayoutError::ConfigPathUnavailable)?
-                .join("gat.yaml"),
+                .join(CONFIG),
             ConfigScope::Project => self.config_path(),
-            ConfigScope::Local => self.local_directory.path().join("gat.yaml"),
+            ConfigScope::Local => self.local_directory.path().join(CONFIG),
         })
     }
 }
@@ -251,7 +277,9 @@ mod tests {
         let cache = clone.resolve_cache_root(None);
         let writer = cache.writer();
         crate::StateStore::open(&layout).unwrap();
-        cache.maintenance().rebuild_database().unwrap();
+        drop(cache.lease().unwrap());
+        let claim = cache.claim().unwrap().unwrap();
+        cache.maintenance().rebuild_database(&claim).unwrap();
         for _ in 0..32 {
             writer.ingest(&b"content"[..]).unwrap();
             assert!(crate::StateStore::open_if_exists(&clone).unwrap().is_some());
@@ -284,37 +312,6 @@ mod tests {
         assert_eq!(
             std::fs::read(temp.path().join(".gat/.gitignore")).unwrap(),
             b"*\n"
-        );
-    }
-
-    #[test]
-    fn at_derives_cache_root_under_dot_gat() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(layout.root_path(), Path::new("/repo"));
-        assert_eq!(layout.cache_root_path(), Path::new("/repo/.gat"));
-    }
-
-    #[test]
-    fn config_path_is_project_scoped_at_repo_root() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(layout.config_path(), PathBuf::from("/repo/gat.yaml"));
-    }
-
-    #[test]
-    fn materialized_db_path_is_under_cache_root_state() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(
-            layout.materialized_db_path(),
-            PathBuf::from("/repo/.gat/state/state.sqlite3")
-        );
-    }
-
-    #[test]
-    fn sync_lock_path_is_under_cache_root_state() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(
-            layout.sync_lock_path(),
-            PathBuf::from("/repo/.gat/state/sync.lock")
         );
     }
 
@@ -375,38 +372,6 @@ mod tests {
     #[test]
     fn global_config_dir_from_is_none_without_a_home() {
         assert_eq!(RepositoryLayout::global_config_dir_from(None), None);
-    }
-
-    #[test]
-    fn scoped_config_path_resolves_project_scope() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(
-            layout
-                .scoped_config_path(ConfigScope::Project, None)
-                .unwrap(),
-            PathBuf::from("/repo/gat.yaml")
-        );
-    }
-
-    #[test]
-    fn scoped_config_path_resolves_local_scope() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        assert_eq!(
-            layout.scoped_config_path(ConfigScope::Local, None).unwrap(),
-            PathBuf::from("/repo/.gat/gat.yaml")
-        );
-    }
-
-    #[test]
-    fn scoped_config_path_resolves_global_scope_from_an_explicit_dir() {
-        let layout = RepositoryLayout::at(PathBuf::from("/repo"));
-        let global_dir = PathBuf::from("/home/alice/.gat");
-        assert_eq!(
-            layout
-                .scoped_config_path(ConfigScope::Global, Some(&global_dir))
-                .unwrap(),
-            PathBuf::from("/home/alice/.gat/gat.yaml")
-        );
     }
 
     #[test]
@@ -473,18 +438,40 @@ mod tests {
         assert_eq!(base.subpath(&absolute).unwrap().to_string(), "data/a.bin");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_in_the_start_directory_is_not_a_separator() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let start = dir.path().join("a\\b");
+        std::fs::create_dir(&start).unwrap();
+
+        let (_, base) = RepositoryLayout::discover_from(start).unwrap();
+        assert_eq!(base.working_directory(), None);
+        assert_eq!(
+            base.subpath(Path::new("x.bin")).unwrap_err(),
+            LexicalPathError::WorkingDirectoryNotInWorkTree {
+                directory: "a\\b".to_owned()
+            }
+        );
+        let absolute = dir.path().join("data/a.bin");
+        assert_eq!(base.subpath(&absolute).unwrap().to_string(), "data/a.bin");
+    }
+
     #[test]
     fn discover_from_recognizes_a_gitdir_file_marker() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".git"),
-            "gitdir: /elsewhere/.git/worktrees/x\n",
-        )
-        .unwrap();
-        let layout = RepositoryLayout::discover_from(dir.path().to_path_buf())
-            .unwrap()
-            .0;
-        assert_eq!(layout.root_path(), dir.path());
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+        let worktree = dir.path().join("worktree");
+        std::fs::create_dir(&worktree).unwrap();
+        for marker in [
+            &b"gitdir: /elsewhere/.git/worktrees/x\n"[..],
+            b"gitdir: /\xff/.git/worktrees/x\n",
+        ] {
+            std::fs::write(worktree.join(".git"), marker).unwrap();
+            let layout = RepositoryLayout::discover_from(worktree.clone()).unwrap().0;
+            assert_eq!(layout.root_path(), worktree);
+        }
     }
 
     #[test]

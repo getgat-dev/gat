@@ -1,27 +1,21 @@
 //! Enforces that `src/lifecycle.rs`'s static tables stay
 //! in sync with the three places that can otherwise drift independently:
 //! concise Clap `--help` text, `app::run`'s runtime notices, and command
-//! reference metadata. Every entry in
-//! `lifecycle::commands()` is enumerated here so a status
+//! reference metadata. Every command in
+//! `lifecycle::REGISTRY` is enumerated here so a status
 //! change added to the table without updating `cli.rs`/regenerating docs
 //! fails a test immediately instead of silently drifting.
 
 use clap::CommandFactory;
 use gat::app::{self, Context};
 use gat::cli::Cli;
-use gat::lifecycle::{self, NoticeKind, Status};
+use gat::lifecycle::{self, Status};
 use gat_core::progress::NoopProgress;
 
 #[path = "common/mod.rs"]
 mod common;
 use common::test_repo;
-
-/// Delegates to the shared `test-support` crate's `parse_cli`, so this
-/// file doesn't keep its own duplicate of the fixed `"gat"` argv[0]
-/// prepending logic.
-fn parse(args: &[&str]) -> Cli {
-    test_support::parse_cli(args)
-}
+use test_support::parse_cli as parse;
 
 /// One minimal, always-successful invocation per experimental command,
 /// used both to check dispatch notices and (indirectly) that the command
@@ -38,9 +32,8 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
 }
 
 /// Every [`Status::Experimental`] command in
-/// [`lifecycle::experimental_commands`] must have concise `--help` text
-/// without lifecycle wording, dispatch to exactly one
-/// [`NoticeKind::Experimental`] notice naming it, and have command
+/// [`lifecycle::REGISTRY`] must have concise `--help` text
+/// without lifecycle wording, dispatch to exactly its own notice, and have command
 /// reference metadata with `tag: "Experimental"` and the standard callout
 /// -- proving `cli.rs`, `app::run`, and the command references all agree
 /// with the lifecycle table.
@@ -48,15 +41,12 @@ fn minimal_success_args(name: &str) -> &'static [&'static str] {
 fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
     let root = Cli::command();
 
-    for spec in lifecycle::experimental_commands() {
-        assert_eq!(
-            spec.status,
-            Status::Experimental,
-            "experimental_commands() must only yield Experimental-status commands"
-        );
-        let name = match spec.surface {
-            lifecycle::Surface::Command(name) => name,
-            other => panic!("unexpected non-command surface in lifecycle::commands(): {other:?}"),
+    let experimental = lifecycle::REGISTRY
+        .iter()
+        .filter(|spec| spec.status == Status::Experimental);
+    for spec in experimental {
+        let lifecycle::Surface::Command(name) = spec.surface else {
+            continue;
         };
 
         // 1. `--help` text.
@@ -69,8 +59,7 @@ fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
             .unwrap_or_else(|| panic!("`{name}` has no about/long_about text"))
             .to_string();
         assert!(
-            !about.contains(lifecycle::EXPERIMENTAL_COMMAND_HELP_PREFIX)
-                && !about.contains("Experimental"),
+            !about.contains("Experimental"),
             "`gat {name} --help` must leave lifecycle rendering to the registry, got: {about}"
         );
 
@@ -86,13 +75,7 @@ fn every_experimental_command_stays_in_sync_across_help_notices_and_docs() {
             )
         });
         let notices = context.lifecycle.take_notices();
-        assert_eq!(
-            notices.len(),
-            1,
-            "`gat {name}` must produce exactly one lifecycle notice, got {notices:?}"
-        );
-        assert_eq!(notices[0].kind, NoticeKind::Experimental);
-        assert_eq!(notices[0].subject, spec.subject);
+        assert_eq!(notices, [spec], "`gat {name}` must produce its own notice");
 
         // 3. Command references.
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -125,38 +108,9 @@ fn no_command_help_duplicates_the_experimental_lifecycle_prefix() {
             .map(std::string::ToString::to_string)
             .unwrap_or_default();
         assert!(
-            !about.contains(lifecycle::EXPERIMENTAL_COMMAND_HELP_PREFIX),
+            !about.contains("Experimental"),
             "`gat {}` duplicates lifecycle wording in clap help",
             sub.get_name()
         );
     }
-}
-
-/// A failing experimental command must still surface its notice: the
-/// dispatch match arm reports the command was observed before calling
-/// into the command implementation itself, so `context.lifecycle`
-/// carries the notice independent of whether the command goes on to
-/// succeed (see `app::run`'s doc comment).
-#[test]
-fn failing_experimental_command_still_returns_its_notice() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    // `gat mount list` never fails, so force a failure via `gat gc
-    // --remote <name>` naming a remote that was never configured.
-    let result = app::run(
-        parse(&["gc", "--dry-run", "--remote", "does-not-exist"]),
-        &context,
-        &NoopProgress,
-    );
-
-    assert!(
-        result.is_err(),
-        "expected gc against an unknown remote to fail"
-    );
-    let notices = context.lifecycle.take_notices();
-    assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
-    assert_eq!(notices[0].subject, "`gat gc`");
 }

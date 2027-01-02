@@ -11,25 +11,25 @@
 
 mod error;
 
+use crate::file_state::StatProof;
+use gat_core::lock::CanonicalDesiredIdentity;
+use gat_core::lock::validated::ValidatedLockFile;
+use std::path::Path;
+
 pub use error::{
-    InvalidOidReason, LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError,
-    Result,
+    LockDomainError, LockError, MalformedRowReason, OnDiskKind, PersistenceError, Result,
 };
 
-pub(crate) use gat_core::lock::validated::{entry_from_validated_parts, validate_sorted_paths};
-pub(crate) use gat_core::lock::{Entry, Lock, VERSION};
+pub(crate) use gat_core::lock::validated::validate_sorted_paths;
+pub(crate) use gat_core::lock::{Entry, EntryRef, Lock, VERSION};
 
 mod identity;
 mod maintenance;
-mod observation;
 mod persistence;
 mod reshape_record;
+mod validated;
 
-pub use gat_core::lock::{
-    CanonicalDesiredIdentity, LockShardId, LockShardLevels, ShardContentIdentity,
-};
-#[cfg(any(test, feature = "test-support"))]
-pub use identity::desired_identity_from_shards;
+pub use gat_core::lock::{LockShardId, LockShardLevels, ShardContentIdentity};
 #[cfg(any(test, feature = "test-support"))]
 pub use identity::hash_shard_bytes;
 #[cfg(any(test, feature = "test-support"))]
@@ -44,18 +44,32 @@ pub(crate) use identity::{
 pub use maintenance::{
     CandidateInvalidReason, LiveLockInvalidReason, LiveLockState, LockMaintenanceState,
     PreparedReshapeState, PreparedReshapeStatus, RecoveryCandidateOutcome, RecoveryCandidateState,
-    ReshapeTransactionKind, ReshapeTransactionState, TransactionMalformedReason,
+    ReshapeTransactionKind, ReshapeTransactionState,
 };
-pub(crate) use observation::{ShardObservation, ShardObservationChange};
 
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::simulate_crash_after_first_rename;
 #[cfg(any(test, feature = "test-support"))]
 pub use persistence::test_support as flat_publish_test_support;
-pub use persistence::{CompletedLockReshape, LockWriteGuard, PendingLockReshape};
-pub(crate) use persistence::{EvidenceRows, FullLockEvidence, check_shard_placement, merged_rows};
+pub(crate) use persistence::{
+    CheckoutPaths, EvidenceRows, FullShardEvidence, ObservedShards, PathSummary, ResidentShard,
+    merged_paths, merged_rows, retain_shard,
+};
+pub use persistence::{CompletedLockReshape, LiveLockOids, LockWriteGuard, PendingLockReshape};
 pub use persistence::{ReshapeRecoveryChoice, shard_levels_for_ids};
-pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
+pub(crate) use persistence::{ShardEvidence, SparsePublication, SparseShardPublish};
+pub use validated::ValidatedLock;
+pub(crate) use validated::{DecodedShard, merged_entries};
+
+/// A selection from a single ordered file needs no global merge. Other
+/// layouts keep their complete lock until after cross-file validation.
+pub(crate) enum LockListing {
+    Complete(ValidatedLock),
+    Selected {
+        total: usize,
+        batches: Vec<gat_core::lock::EntryBuffer>,
+    },
+}
 
 /// The lock-persistence façade: a stateless, zero-sized type whose
 /// associated functions are the only entry points callers outside this
@@ -65,6 +79,131 @@ pub(crate) use persistence::{ShardEvidence, SparseShardPublish};
 pub struct LockStore;
 
 impl LockStore {
+    /// Whether the live lock is a directory of shard files. This picks a way to
+    /// read it and proves nothing about its contents.
+    #[must_use]
+    pub(crate) fn is_directory(layout: &crate::RepositoryLayout) -> bool {
+        std::fs::symlink_metadata(layout.root_path().join("gat.lock"))
+            .is_ok_and(|metadata| metadata.is_dir())
+    }
+
+    /// Validate the complete repository lock before exposing borrowed rows.
+    /// A repository without a lock yields an empty view. Files that change
+    /// around the read never combine two generations, so the caller need not
+    /// hold the repository lock.
+    pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
+        persistence::read(layout.root_path())
+    }
+
+    /// Apply the same worktree restrictions as a refresh without hashing
+    /// the files or building a mirror.
+    pub fn read_for_checkout(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
+        persistence::read_for_checkout(layout.root_path())
+    }
+
+    pub(crate) fn read_listing(
+        layout: &crate::RepositoryLayout,
+        selection: &gat_core::selection::Selection,
+        limit: Option<usize>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<LockListing>> {
+        if limit.is_none() && selection.is_unrestricted() {
+            return Self::read_repository(layout).map(|lock| Some(LockListing::Complete(lock)));
+        }
+        persistence::read_listing(layout.root_path(), selection, limit, is_cancelled)
+    }
+
+    /// As [`Self::read_repository`], with the evidence of every file.
+    pub(crate) fn observe_unlocked(root: &Path) -> Result<(Vec<ShardEvidence>, ValidatedLock)> {
+        persistence::settled(root, || {
+            persistence::observe_shards(root, |_| None).map(ObservedShards::into_lock)
+        })
+    }
+
+    /// Whether the live lock consists of exactly `count` files whose stats
+    /// all match their recorded proofs. Reads no file.
+    pub(crate) fn matches_proofs(
+        root: &Path,
+        count: usize,
+        recorded: impl Fn(LockShardId) -> Option<StatProof>,
+    ) -> Result<bool> {
+        let files = persistence::shard_stats(root)?;
+        Ok(files.len() == count
+            && files.into_iter().all(|(id, live)| {
+                live.zip(recorded(id))
+                    .is_some_and(|(live, recorded)| live.matches(&recorded))
+            }))
+    }
+
+    /// Use the contents of a known shard from the checkout only if its
+    /// bytes still match the exact generation the caller observed. This is
+    /// a possible source of those rows, never a new observation of the lock.
+    pub(crate) fn verified_shard(
+        root: &Path,
+        id: LockShardId,
+        proof: StatProof,
+        expected: ShardContentIdentity,
+    ) -> Option<ValidatedLockFile<'static>> {
+        let mut bytes = Vec::new();
+        Self::read_verified(root, id, proof, expected, &mut bytes)?;
+        ValidatedLockFile::from_owned(String::from_utf8(bytes).ok()?).ok()
+    }
+
+    /// Recover a complete, already certified generation. Only an exact
+    /// match for every member of the pinned catalog can reuse the original
+    /// placement and cross-file checks. Discard a partial match in full.
+    pub(crate) fn verified_lock(
+        root: &Path,
+        mut shards: Vec<(LockShardId, StatProof, ShardContentIdentity)>,
+        expected: CanonicalDesiredIdentity,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Option<ValidatedLock> {
+        use rayon::prelude::*;
+
+        let identity = shards
+            .iter()
+            .fold(CanonicalDesiredIdentity::empty(), |sum, &(id, _, hash)| {
+                sum.toggle_shard(id, &hash)
+            });
+        if identity != expected {
+            return None;
+        }
+        shards.sort_unstable_by_key(|&(id, ..)| id);
+        let files = shards
+            .into_par_iter()
+            .map_init(Vec::new, |bytes, (id, proof, hash)| {
+                if is_cancelled() {
+                    return None;
+                }
+                Self::read_verified(root, id, proof, hash, bytes)?;
+                let view =
+                    ValidatedLockFile::parse_compact(std::str::from_utf8(bytes).ok()?).ok()?;
+                Some((id, view))
+            })
+            .collect::<Option<_>>()?;
+        Some(ValidatedLock { files })
+    }
+
+    fn read_verified(
+        root: &Path,
+        id: LockShardId,
+        proof: StatProof,
+        expected: ShardContentIdentity,
+        bytes: &mut Vec<u8>,
+    ) -> Option<()> {
+        use crate::file_state::{observe_regular_file_no_follow, read_bounded};
+
+        let mut paths = CheckoutPaths::new(root);
+        let path = paths.candidate(id)?;
+        if !observe_regular_file_no_follow(path)?.matches(&proof) {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        (read_bounded(file, proof.size, bytes)? == proof.size
+            && identity::hash_shard_bytes(bytes) == expected)
+            .then_some(())
+    }
+
     /// Load and fully validate the logical lock, independent of its
     /// physical flat or sharded representation.
     pub fn load_repository(layout: &crate::RepositoryLayout) -> Result<Lock> {
@@ -74,75 +213,57 @@ impl LockStore {
     /// Whether the working tree has a live `gat.lock` entry of any shape.
     /// One `lstat`; neither reads nor validates the lock.
     pub fn repository_lock_present(layout: &crate::RepositoryLayout) -> Result<bool> {
-        persistence::live_lock_present(layout.root_path())
+        persistence::is_present(&layout.root_path().join("gat.lock"))
     }
 
     #[cfg(test)]
-    pub(crate) fn load_all(root: &std::path::Path) -> Result<Lock> {
+    pub(crate) fn load_all(root: &Path) -> Result<Lock> {
         persistence::load(root)
     }
 
-    /// Load and fully validate one self-contained lock document at an
-    /// arbitrary path without repository shape discovery.
-    pub fn load_file(path: &std::path::Path) -> Result<Lock> {
-        persistence::load_file(path)
-    }
-
-    /// Read one arbitrary lock document without parsing it. Returns `None`
-    /// when the file is absent and performs no separate existence probe.
-    pub fn read_file_if_present(path: &std::path::Path) -> Result<Option<String>> {
-        persistence::read_file_if_present(path)
+    /// Read one arbitrary lock document without parsing it. A missing file is
+    /// an error.
+    pub fn read_document(path: &Path) -> Result<String> {
+        persistence::read_document(path)
     }
 
     /// Atomically publish one self-contained lock document at an arbitrary
     /// path, such as the `%A` file supplied by Git's merge-driver protocol.
     /// Reject duplicate paths and file/directory conflicts before any write.
-    pub fn publish_file_atomic(lock: &Lock, path: &std::path::Path) -> Result<()> {
+    pub fn publish_file_atomic(lock: &Lock, path: &Path) -> Result<()> {
         persistence::save_file_atomic(&lock.validated_entries()?, path)
     }
 
-    /// Stream selected typed rows while preserving whole-lock validation.
+    /// Borrow selected rows after validating the whole lock. When an exact
+    /// path exists, only that row reaches `keep`. Otherwise the path might
+    /// name a directory, so `keep` decides for every row in path order.
+    /// Use [`Entry::from`] to retain a row after the callback returns.
     pub fn visit_repository(
         layout: &crate::RepositoryLayout,
         exact_path: Option<&gat_core::lexical_path::GatPath>,
         keep: impl Fn(&str) -> bool,
-        visit: impl FnMut(&Entry) -> Result<()>,
+        visit: impl FnMut(EntryRef<'_>) -> Result<()>,
     ) -> Result<()> {
         persistence::visit_lock_rows_validated(
             layout.root_path(),
-            exact_path.map(gat_core::lexical_path::GatPath::as_str),
+            exact_path.map(gat_core::lexical_path::GatPath::as_borrowed),
             keep,
             visit,
         )
     }
 
-    /// Visit every tracked object ID after whole-lock validation. Order is
-    /// unspecified and paths sharing content yield the same ID repeatedly.
-    pub fn visit_repository_oids(
-        layout: &crate::RepositoryLayout,
-        visit: impl FnMut(gat_core::oid::Oid),
-    ) -> Result<()> {
-        persistence::visit_oids(layout.root_path(), visit)
-    }
-
-    pub(crate) fn visit_selected<E: From<LockError>>(
-        root: &std::path::Path,
-        exact_path: Option<&gat_core::lexical_path::GatPath>,
-        visit: impl FnMut(
-            gat_core::lexical_path::GatPathRef<'_>,
-            gat_core::oid::Oid,
-        ) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E> {
-        persistence::visit_borrowed_rows(
-            root,
-            exact_path.map(gat_core::lexical_path::GatPath::as_str),
-            visit,
-        )
+    /// Make the last publication survive a power loss. Publishing syncs only
+    /// file contents, so a caller that durably records it must do this first.
+    ///
+    /// # Errors
+    /// Fails if a directory of the live lock cannot be read or synced.
+    pub fn sync_repository(layout: &crate::RepositoryLayout) -> Result<()> {
+        persistence::sync_live(layout.root_path())
     }
 
     /// Publish the complete logical lock at the configured shard depth,
-    /// returning an opaque receipt for the I/O-owned desired-state mirror to
-    /// consume without rereading files. Physical shape selection and any
+    /// returning the evidence of every file for the I/O-owned desired-state
+    /// mirror to consume without rereading files. Physical shape selection and any
     /// required reshape remain internal. Validate the complete path set
     /// before writing or reshaping, including conflicts between paths that
     /// would land in different shards.
@@ -150,7 +271,7 @@ impl LockStore {
         layout: &crate::RepositoryLayout,
         lock: &'lock Lock,
         shard_levels: LockShardLevels,
-    ) -> Result<FullLockEvidence<'lock>> {
+    ) -> Result<Vec<FullShardEvidence<'lock>>> {
         persistence::publish_complete_with_evidence(layout, lock.validated_entries()?, shard_levels)
     }
 
@@ -165,19 +286,22 @@ impl LockStore {
         persistence::begin_reshape(layout, target)
     }
 
-    /// Test-support observation of the live lock representation.
-    #[cfg(any(test, feature = "test-support"))]
-    #[doc(hidden)]
+    /// The shape of the live lock, or `None` if nothing is tracked.
+    ///
+    /// # Errors
+    /// Fails if the lock cannot be read or an interrupted reshape moved it.
     pub fn current_repository_shard_levels(
         layout: &crate::RepositoryLayout,
     ) -> Result<Option<LockShardLevels>> {
         persistence::on_disk_shape(layout.root_path())
-            .map(|shape| shape.map(persistence::OnDiskShape::shard_levels))
     }
 
-    /// Inspect the live lock and interrupted-reshape state without exposing
-    /// physical transaction paths or the on-disk shape codec.
-    pub fn inspect_repository(layout: &crate::RepositoryLayout) -> Result<LockMaintenanceState> {
+    /// Inspect the live lock and interrupted reshapes. The validated desired
+    /// set is empty for an absent lock and unavailable for an invalid lock
+    /// or a missing live path during an interrupted reshape.
+    pub fn inspect_repository(
+        layout: &crate::RepositoryLayout,
+    ) -> Result<(LockMaintenanceState, Option<ValidatedLock>)> {
         maintenance::inspect(layout.root_path())
     }
 
@@ -187,43 +311,34 @@ impl LockStore {
         transaction_id: &str,
         choice: ReshapeRecoveryChoice,
     ) -> Result<()> {
-        maintenance::recover(layout.root_path(), transaction_id, choice)
+        persistence::recover_prepared_reshape(layout.root_path(), transaction_id, choice)
     }
 
     /// Remove reshape scratch proven safe to discard.
     pub fn clean_repository_reshape_scratch(layout: &crate::RepositoryLayout) -> Result<usize> {
-        maintenance::clean(layout.root_path())
+        persistence::clean_disposable_reshape_scratch(layout.root_path())
     }
 
     /// Observe all live lock shards using the caller's prior identity and proof,
     /// retaining physical shard discovery and paths inside `gat-io`.
     pub(crate) fn observe_shards(
-        root: &std::path::Path,
-        prior_for: impl Fn(
-            LockShardId,
-        )
-            -> Option<(ShardContentIdentity, Option<crate::file_state::StatProof>)>
-        + Sync,
-    ) -> Result<Vec<ShardObservation>> {
-        observation::observe_shards(root, prior_for)
+        root: &Path,
+        prior_for: impl Fn(LockShardId) -> Option<(ShardContentIdentity, Option<StatProof>)> + Sync,
+    ) -> Result<ObservedShards> {
+        persistence::observe_shards(root, prior_for)
     }
 
     /// Observe and validate the complete live lock once, retaining the
     /// resulting physical evidence inside the I/O crate.
     pub(crate) fn observe_full_with_evidence(
-        root: &std::path::Path,
-    ) -> Result<FullLockEvidence<'static>> {
+        root: &Path,
+    ) -> Result<Vec<FullShardEvidence<'static>>> {
         persistence::observe_full_lock_with_evidence(root)
     }
 
-    /// Acquire the repo-wide lock and resolve whether
-    /// the sparse, touched-shard-scoped publication pipeline applies --
-    /// [`LockWriteGuard::can_publish_incrementally`] is `true` only when the
-    /// current on-disk shape already matches `target`. `target` is
-    /// caller-supplied rather than loaded here: `gat-io` owns filesystem
-    /// state, the repo-wide lock, and shape observation, while config/policy
-    /// resolution stays the engine's responsibility.
-    /// See [`LockWriteGuard`].
+    /// Acquire the repo-wide lock and resolve whether the live shape allows
+    /// [incremental publication](LockWriteGuard::can_publish_incrementally)
+    /// at `target`, which the caller resolved from the configuration.
     pub(crate) fn acquire_matching_shape(
         layout: &crate::RepositoryLayout,
         target: LockShardLevels,
@@ -231,44 +346,13 @@ impl LockStore {
         persistence::acquire_matching_shape(layout, target)
     }
 
-    /// As [`Self::acquire_matching_shape`], but treats "nothing tracked on
-    /// disk yet" as eligible for the sparse pipeline too, using the shape
-    /// `target` calls for. See [`LockWriteGuard`].
-    pub(crate) fn acquire_current_or_target_shape(
+    /// Begin rewriting individual shards of a sharded lock. Kept crate-private
+    /// because the state store is the sole consumer of the physical rows,
+    /// prior proofs, and publication evidence.
+    pub(crate) fn begin_sparse_publication(
         layout: &crate::RepositoryLayout,
-        target: LockShardLevels,
-    ) -> Result<LockWriteGuard> {
-        persistence::acquire_current_or_target_shape(layout, target)
-    }
-
-    /// Publish the complete post-mutation rows for exactly the logical
-    /// shards in `touched_shard_ids`, dispatching flat versus sharded
-    /// persistence from the locked shape. Kept crate-private because the
-    /// state store is the sole consumer of the physical rows, prior proofs,
-    /// and publication evidence.
-    pub(crate) fn publish_touched(
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        touched_shard_ids: &std::collections::BTreeSet<LockShardId>,
-        rows_by_shard: &std::collections::BTreeMap<LockShardId, Vec<Entry>>,
-        priors: &std::collections::BTreeMap<
-            LockShardId,
-            (ShardContentIdentity, crate::file_state::StatProof),
-        >,
-    ) -> Result<persistence::SparseShardPublish> {
-        if shape_lock.is_flat() {
-            let entries = rows_by_shard
-                .get(&LockShardId::flat())
-                .map_or(&[][..], Vec::as_slice);
-            let published = persistence::publish_flat_shard(
-                layout,
-                entries,
-                priors.get(&LockShardId::flat()).copied(),
-            )?;
-            Ok(persistence::SparseShardPublish::flat(published))
-        } else {
-            persistence::save_sparse_shards(layout, touched_shard_ids, rows_by_shard, priors)
-        }
+    ) -> Result<SparsePublication> {
+        SparsePublication::begin(layout)
     }
 
     /// Stream the complete flat desired state into one publication. This is
@@ -276,10 +360,9 @@ impl LockStore {
     /// cursor into the physical writer.
     pub(crate) fn publish_flat_streaming(
         layout: &crate::RepositoryLayout,
-        next_row: impl FnMut() -> Result<Option<Entry>>,
-    ) -> Result<persistence::SparseShardPublish> {
-        persistence::publish_flat_shard_streaming(layout, next_row)
-            .map(persistence::SparseShardPublish::flat)
+        visit_rows: impl FnOnce(&mut dyn FnMut(EntryRef<'_>) -> Result<()>) -> Result<()>,
+    ) -> Result<SparseShardPublish> {
+        persistence::publish_flat_streaming(layout, visit_rows)
     }
 }
 
@@ -287,6 +370,17 @@ impl LockStore {
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
     use std::cell::Cell;
+
+    /// Round-trip a fixture through the production lock codec.
+    ///
+    /// # Panics
+    /// Panics if the fixture is not a valid single-file lock.
+    #[must_use]
+    pub fn validated_lock(lock: &super::Lock) -> super::ValidatedLock {
+        gat_core::lock::validated::ValidatedLockFile::from_owned(lock.to_string())
+            .expect("valid lock fixture")
+            .into()
+    }
 
     /// Acquire the production shape-selection guard for cross-layer
     /// synchronization characterization without publishing the raw-path
@@ -327,12 +421,12 @@ pub mod test_support {
     }
 
     thread_local! {
-        static SELECTED_SHARD_PARSES: Cell<usize> = const { Cell::new(0) };
         static MERGE_HEAD_COMPARISONS: Cell<usize> = const { Cell::new(0) };
         static FULL_SHARD_TEXT_READS: Cell<usize> = const { Cell::new(0) };
         static RENDER_ENTRIES_CALLS: Cell<usize> = const { Cell::new(0) };
         static FULL_LOCK_EVIDENCE_SHARD_READS: Cell<usize> = const { Cell::new(0) };
         static RESHAPE_FULL_LOADS: Cell<usize> = const { Cell::new(0) };
+        static SHARD_STAT_PASSES: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn record_render_entries_call() {
@@ -359,17 +453,18 @@ pub mod test_support {
         RESHAPE_FULL_LOADS.with(Cell::get)
     }
 
+    pub fn record_shard_stat_pass() {
+        SHARD_STAT_PASSES.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Passes on this thread that took the stat of every live lock file.
+    pub fn shard_stat_passes() -> usize {
+        SHARD_STAT_PASSES.with(Cell::get)
+    }
+
     #[must_use]
     pub fn file_validation_parses() -> usize {
         gat_core::lock::test_probes::file_validation_parses()
-    }
-
-    pub fn record_selected_shard_parse() {
-        SELECTED_SHARD_PARSES.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn selected_shard_parses() -> usize {
-        SELECTED_SHARD_PARSES.with(Cell::get)
     }
 
     pub fn record_merge_head_comparison() {

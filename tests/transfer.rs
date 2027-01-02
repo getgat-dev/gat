@@ -5,10 +5,12 @@ mod common;
 #[path = "transfer/network.rs"]
 mod network;
 
-use common::RecordingProgress;
+use common::{
+    RecordingProgress, cache_path, cache_root, file_remote, gp, layout, only_tracked_oid, push,
+    remote_has, scoped_selection,
+};
 use gat_core::config::{MaterializationMode, MountConfig, RouteConfig};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal};
-use gat_core::lexical_path::GatSubpath;
 use gat_core::name::RemoteName;
 use gat_core::progress::{ProgressActivity, ProgressOperation, ProgressReporter};
 use gat_core::selection::Selection;
@@ -24,39 +26,6 @@ use test_support_git::{commit_all, stage_all};
 /// Enough distinct objects to exceed several tiny in-flight limits.
 const REPAIR_FILLERS: usize = 64;
 
-fn layout(root: &Path) -> gat_io::RepositoryLayout {
-    gat_io::RepositoryLayout::at(root.to_path_buf())
-}
-
-fn scoped_selection(path: &Path) -> Selection {
-    Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
-}
-
-fn cache_path(repo: &Repo) -> PathBuf {
-    cache_root(repo).display_path().to_path_buf()
-}
-
-fn cache_root(repo: &Repo) -> gat_io::CacheRoot {
-    gat_engine::test_support::cache_root(repo)
-}
-
-fn push(
-    repo: &Repo,
-    selection: Option<&Selection>,
-    remote: Option<&RemoteName>,
-    progress: &dyn ProgressReporter,
-) -> Result<gat_command::PushOutcome, gat_command::PushError> {
-    gat_command::push(
-        repo,
-        gat_command::TransferRequest {
-            selection: selection.cloned(),
-            remote: remote.cloned(),
-            history: None,
-        },
-        progress,
-    )
-}
-
 fn push_with_history(
     repo: &Repo,
     selection: &Selection,
@@ -67,7 +36,7 @@ fn push_with_history(
     gat_command::push(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: Some(history.clone()),
         },
@@ -83,7 +52,7 @@ fn push_selected(
     gat_command::test_support::push_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -102,6 +71,7 @@ fn repair_corrupted(
         gat_command::test_support::RepairRequest { corrupted, remote },
         progress,
     )
+    .unwrap()
 }
 
 fn fetch_current(
@@ -113,7 +83,7 @@ fn fetch_current(
     gat_command::fetch(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -131,7 +101,7 @@ fn fetch_history(
     gat_command::fetch(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: Some(history.clone()),
         },
@@ -148,7 +118,7 @@ fn fetch_selected(
     gat_command::test_support::fetch_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(selection.clone()),
+            selection: selection.clone().into(),
             remote: remote.cloned(),
             history: None,
         },
@@ -165,7 +135,7 @@ fn pull_current(
     gat_command::pull(
         repo,
         gat_command::TransferRequest {
-            selection: Some(selection),
+            selection: selection.into(),
             remote,
             history: None,
         },
@@ -183,7 +153,7 @@ fn pull_selected(
     gat_command::test_support::pull_with_desired_operation(
         desired,
         gat_command::TransferRequest {
-            selection: Some(selection),
+            selection: selection.into(),
             remote,
             history,
         },
@@ -191,13 +161,8 @@ fn pull_selected(
     )
 }
 
-fn gp(path: &str) -> gat_core::lexical_path::GatPath {
-    gat_core::lexical_path::GatPath::parse_canonical(path).unwrap()
-}
-
 fn mount_config(target: &str) -> MountConfig {
     MountConfig {
-        // hygiene-ok: pure config-value string for a fixture MountConfig; never dialed as a real URL.
         url: "https://example.com/source.git".to_string().into(),
         target: gp(target),
         path: gat_core::lexical_path::GatSubpath::Root,
@@ -216,18 +181,12 @@ fn history_aware_push_reports_resolution_before_pushing() {
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     let progress = RecordingProgress::new();
-    let selection = gat_core::history::HistorySelection {
-        roots: vec![HistoryRoot::Revision("HEAD".to_string().into())],
-        ..Default::default()
-    };
+    let selection = gat_core::history::HistorySelection::new(
+        vec![HistoryRoot::Revision("HEAD".to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
 
     push_with_history(&repo, &Selection::root(), None, &selection, &progress).unwrap();
 
@@ -255,13 +214,7 @@ fn fetch_progress_reports_completed_objects() {
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     let progress = RecordingProgress::new();
@@ -282,15 +235,10 @@ fn push_then_fetch_roundtrips_through_file_remote() {
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
@@ -315,14 +263,11 @@ fn push_accepts_each_dir_sync_mode_and_rejects_unknown_modes() {
         let repo = ::test_support::repository(tmp.path());
         std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
         add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-        let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries[0]
-            .oid;
+        let oid = only_tracked_oid(tmp.path());
         let remote_dir = tempfile::tempdir().unwrap();
         let url = format!(
             "{}?dir_sync={mode}",
-            gat_io::remote_file_url_for_test(remote_dir.path())
+            test_support_git::file_remote_url(remote_dir.path())
         );
         let pushed = remote_add_with_default(&repo, "origin", url)
             .map_err(drop)
@@ -351,15 +296,10 @@ fn fetch_succeeds_when_the_proof_db_fails_after_opening_successfully() {
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
@@ -383,15 +323,10 @@ fn repair_succeeds_when_the_proof_db_fails_after_opening_successfully() {
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
@@ -401,7 +336,9 @@ fn repair_succeeds_when_the_proof_db_fails_after_opening_successfully() {
     let mut operation =
         gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
     let corrupted = vec![(gp("big.bin"), oid)];
-    let task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
     let outcome = repair_corrupted(&mut operation, None, &corrupted, &task.handle());
 
     assert!(outcome.failures.is_empty(), "{:?}", outcome.failures);
@@ -417,9 +354,7 @@ fn fetch_skips_remote_and_hash_when_cached_object_is_already_verified() {
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     let handle = rt.handle().clone();
 
     let fetched = with_exclusive_hash_file_call_count(|| {
@@ -442,15 +377,10 @@ fn fetch_downloads_a_file_added_but_not_yet_git_added_or_committed() {
     // deliberately no `git add`/commit: push/fetch both always use the
     // on-disk (unstaged) lock.
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
     assert!(cache_root(&repo).presence().contains(&oid));
@@ -461,13 +391,7 @@ fn pull_recovers_from_a_matching_working_file_while_fetch_remains_cache_only() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     std::fs::write(tmp.path().join("a.bin"), b"local").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     let object = common::only_cached_object_path(tmp.path());
@@ -516,13 +440,7 @@ fn pull_counts_cached_recovered_and_downloaded_objects_once_and_preserves_edits(
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let remote = file_remote(&repo, "origin");
     for file in ["cached", "recover", "download", "edited"] {
         std::fs::write(tmp.path().join(file), file).unwrap();
     }
@@ -568,13 +486,7 @@ fn push_recovers_current_content_only_when_the_remote_also_needs_it() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let remote = file_remote(&repo, "origin");
     std::fs::write(tmp.path().join("a.bin"), b"local").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     let oid = common::only_tracked_oid(tmp.path());
@@ -599,13 +511,7 @@ fn current_transfers_skip_a_proven_previous_version_before_trying_another_copy()
     for (pulling, edited) in [(true, true), (true, false), (false, false)] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
-        let remote = tempfile::tempdir().unwrap();
-        remote_add_with_default(
-            &repo,
-            "origin",
-            gat_io::remote_file_url_for_test(remote.path()),
-        )
-        .unwrap();
+        let remote = file_remote(&repo, "origin");
         let prior = tmp.path().join("a.bin");
         std::fs::write(&prior, b"stale previous version").unwrap();
         std::fs::write(tmp.path().join("z.bin"), b"desired").unwrap();
@@ -653,7 +559,7 @@ fn current_transfers_skip_a_proven_previous_version_before_trying_another_copy()
 /// The first path can restore the cache before any worker visits the
 /// edited destination. Its old length and timestamp still look valid.
 fn prepare_replacement(repo: &Repo, root: &Path, remote: &Path) -> [gat_core::oid::Oid; 2] {
-    remote_add_with_default(repo, "origin", gat_io::remote_file_url_for_test(remote)).unwrap();
+    remote_add_with_default(repo, "origin", test_support_git::file_remote_url(remote)).unwrap();
     for (name, bytes) in [
         ("a.bin", "one"),
         ("b.bin", "other"),
@@ -710,7 +616,7 @@ fn rematerialize(
     let mut operation = DesiredOperation::acquire(repo, &NoopProgress)
         .unwrap()
         .finish_selection();
-    gat_engine::sync_from_snapshot(
+    gat_engine::test_support::sync_from_snapshot(
         &mut operation,
         &gat_engine::SyncOptions {
             selection,
@@ -778,13 +684,7 @@ fn interrupting_local_recovery_skips_siblings_and_discards_unpublished_bytes() {
         for matching in [true, false] {
             let tmp = test_repo();
             let repo = ::test_support::repository(tmp.path());
-            let remote = tempfile::tempdir().unwrap();
-            remote_add_with_default(
-                &repo,
-                "origin",
-                gat_io::remote_file_url_for_test(remote.path()),
-            )
-            .unwrap();
+            let _remote = file_remote(&repo, "origin");
             for name in ["a.bin", "b.bin", "z.bin"] {
                 std::fs::write(tmp.path().join(name), b"shared").unwrap();
             }
@@ -827,13 +727,7 @@ fn pull_starts_an_earlier_download_while_later_local_reads_are_pending() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let remote = file_remote(&repo, "origin");
     std::fs::write(tmp.path().join("a.bin"), b"remote").unwrap();
     std::fs::write(tmp.path().join("z.bin"), b"local").unwrap();
     add(&repo, &[PathBuf::from("*.bin")], &NoopProgress).unwrap();
@@ -843,9 +737,7 @@ fn pull_starts_an_earlier_download_while_later_local_reads_are_pending() {
 
     let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"remote").as_bytes());
     let (start, started) = std::sync::mpsc::channel();
-    // The file remote opens a canonical path, including the verbatim
-    // path prefix on Windows.
-    let object = std::fs::canonicalize(remote.path().join(storage::object_key_oid(&oid))).unwrap();
+    let object = remote.path().join(storage::object_key_oid(&oid));
     let _remote = gat_io::cache_race_test_hooks::install(object, move |_| start.send(()).unwrap());
     let _local = gat_io::cache_race_test_hooks::install(tmp.path().join("z.bin"), move |_| {
         started
@@ -865,13 +757,7 @@ fn pull_starts_an_earlier_download_while_later_local_reads_are_pending() {
 fn check_recovery_evidence(interrupted: bool, recover: impl FnOnce(&Repo, &Path)) {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     let edited = tmp.path().join("a.bin");
     let sibling = tmp.path().join("b.bin");
     std::fs::write(&edited, b"old").unwrap();
@@ -1002,7 +888,7 @@ fn stopped_pull_discards_only_disproved_stats_before_another_checkout() {
             std::fs::remove_dir_all(cache_path(repo)).unwrap();
 
             // Exercise both an error during the walk and cancellation at drain.
-            let limits = ExecutionLimits::for_test(if cancel { 8 } else { 1 }, 10_000, 4096, 8, 4);
+            let limits = ExecutionLimits::for_test(if cancel { 8 } else { 1 }, 4096, 8, 4);
             let desired =
                 DesiredOperation::acquire_with_limits(repo, &NoopProgress, limits).unwrap();
             let _hook = cancel.then(|| {
@@ -1039,6 +925,41 @@ fn push_discards_disproved_stats_even_when_recovery_is_cancelled() {
                 ));
             } else {
                 assert!(result.unwrap().is_complete());
+            }
+        });
+    }
+}
+
+/// The desired state changes during an interrupted transfer, so committing
+/// its recovery evidence fails too. The interruption is what gets reported.
+#[test]
+fn an_interrupted_transfer_is_reported_over_a_conflicting_recovery_commit() {
+    common::enter_remote_runtime!();
+    for push in [true, false] {
+        check_recovery_evidence(true, |repo, root| {
+            let desired = DesiredOperation::acquire(repo, &NoopProgress).unwrap();
+            std::fs::write(root.join("unrelated"), b"other").unwrap();
+            add(repo, &[PathBuf::from("unrelated")], &NoopProgress).unwrap();
+            let token = desired.operation().transfer_cancellation();
+            let _hook = gat_io::cache_race_test_hooks::install(root.join("b.bin"), move |_| {
+                token.cancel();
+            });
+            if push {
+                let error = push_selected(desired, None, &NoopProgress).unwrap_err();
+                assert!(
+                    matches!(
+                        error,
+                        gat_command::PushError::Upload(gat_engine::UploadError::Cancelled)
+                    ),
+                    "{error:?}"
+                );
+            } else {
+                let error = pull_selected(desired, Selection::root(), None, None, &NoopProgress)
+                    .unwrap_err();
+                assert!(
+                    matches!(error, gat_command::SyncError::Fetch(_)),
+                    "{error:?}"
+                );
             }
         });
     }
@@ -1130,13 +1051,7 @@ fn pull_uses_a_failed_recovery_read_to_report_a_conflict_once() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     let path = tmp.path().join("edited.bin");
     std::fs::write(&path, b"desired").unwrap();
     add(&repo, &[PathBuf::from("edited.bin")], &NoopProgress).unwrap();
@@ -1163,13 +1078,7 @@ fn selected_copies_can_supply_an_earlier_missing_path_across_transfer_windows() 
     for pulling in [true, false] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
-        let remote = tempfile::tempdir().unwrap();
-        remote_add_with_default(
-            &repo,
-            "origin",
-            gat_io::remote_file_url_for_test(remote.path()),
-        )
-        .unwrap();
+        let remote = file_remote(&repo, "origin");
         for (path, bytes) in [("a.bin", "shared"), ("b.bin", "other"), ("c.bin", "shared")] {
             std::fs::write(tmp.path().join(path), bytes).unwrap();
         }
@@ -1192,7 +1101,7 @@ fn selected_copies_can_supply_an_earlier_missing_path_across_transfer_windows() 
         }
 
         let progress = RecordingProgress::new();
-        let limits = ExecutionLimits::for_test(1, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(1, 4096, 8, 4);
         let desired = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
         if pulling {
             let outcome = pull_selected(desired, Selection::root(), None, None, &progress).unwrap();
@@ -1220,13 +1129,7 @@ fn broad_push_never_recovers_from_an_excluded_mount() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     std::fs::create_dir(tmp.path().join("vendor")).unwrap();
     for file in ["a.bin", "vendor/a.bin"] {
         std::fs::write(tmp.path().join(file), b"shared").unwrap();
@@ -1257,9 +1160,7 @@ fn pull_fetches_and_checks_out() {
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
     let mut cfg = repo.load_config().unwrap();
     cfg.sync.trust_state = Some(false);
@@ -1291,9 +1192,7 @@ fn pull_never_rematerializes_an_already_correct_file_after_a_strategy_change() {
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
     pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
 
@@ -1348,16 +1247,11 @@ fn assert_stale_pull(evict: bool) {
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     let root = cache_root(&repo);
     if evict {
         root.make_object_writable_for_test(&oid).unwrap();
@@ -1429,9 +1323,7 @@ fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_an
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_file(tmp.path().join("big.bin")).unwrap();
@@ -1451,7 +1343,7 @@ fn hook_and_repair_resync_share_pulls_stale_desired_revision_rejection_before_an
     let err = gat_command::test_support::sync_with_operation(
         &mut operation,
         gat_command::SyncRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,
@@ -1521,15 +1413,11 @@ fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
     .unwrap();
     commit_all(tmp.path(), "add fetched.bin, a.bin, and b.bin");
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     // A second, configured-but-never-used remote: nothing routes to
     // it and it isn't the default, so a well-behaved pull must never
     // initialize its operator.
-    let unused_remote_dir = tempfile::tempdir().unwrap();
-    let unused_url = gat_io::remote_file_url_for_test(unused_remote_dir.path());
-    remote_add_with_default(&repo, "unused", unused_url).unwrap();
+    let _unused_remote_dir = file_remote(&repo, "unused");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     // Force a genuine fetch: remove the local checkout and cache
@@ -1564,8 +1452,6 @@ fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
 
     let config_loads_before = gat_engine::test_support::config_loads();
     let remote_opens_before = gat_engine::test_support::remote_opens();
-    let materialization_strategy_resolutions_before =
-        gat_engine::test_support::materialization_strategy_resolutions();
     let cache_db_opens_before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
     pull_current(&repo, Selection::root(), None, &NoopProgress).unwrap();
     let cache_db_opens_after = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
@@ -1582,14 +1468,6 @@ fn pull_shares_one_coherent_context_across_fetch_sync_and_repair() {
         "fetching from and repairing against the same effective remote \
              must initialize its operator at most once, and the unused \
              second remote must never be initialized"
-    );
-    assert_eq!(
-        gat_engine::test_support::materialization_strategy_resolutions()
-            - materialization_strategy_resolutions_before,
-        1,
-        "one gat pull invocation (fetch, sync, and its repair pass, \
-             including the post-repair reconciliation rerun) must resolve \
-             the cache.materialization_strategy materialization mode exactly once"
     );
     // This one operation's fetch, repair, and
     // (post-repair) resync phases must all share exactly one proof-index
@@ -1629,7 +1507,7 @@ fn pull_fetch_failure_never_advances_past_fetching() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(&not_a_dir),
+        test_support_git::file_remote_url(&not_a_dir),
     )
     .unwrap();
 
@@ -1655,11 +1533,6 @@ fn pull_fetch_failure_never_advances_past_fetching() {
         0,
         "Synchronizing must never begin once the Fetching phase has already failed"
     );
-    assert_eq!(
-        progress.count_of(ProgressOperation::Repairing),
-        0,
-        "Repairing must never begin once the Fetching phase has already failed"
-    );
 }
 
 #[test]
@@ -1670,25 +1543,10 @@ fn push_and_fetch_use_an_explicitly_named_non_default_remote() {
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add big.bin");
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
     let backup = RemoteName::from_string("backup".to_string());
     push(&repo, None, Some(&backup), &NoopProgress).unwrap();
     assert!(
@@ -1697,12 +1555,7 @@ fn push_and_fetch_use_an_explicitly_named_non_default_remote() {
             .join(storage::object_key_oid(&oid))
             .is_file()
     );
-    assert!(
-        !origin_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists()
-    );
+    assert!(!remote_has(origin_dir.path(), &oid));
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     let outcome = fetch_current(&repo, &Selection::root(), Some(&backup), &NoopProgress).unwrap();
@@ -1780,9 +1633,7 @@ fn push_with_nothing_tracked_reports_zero_items() {
     let repo = ::test_support::repository(tmp.path());
     // Nothing has ever been `gat add`ed, so gat.lock has no entries.
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     push(&repo, None, None, &NoopProgress).unwrap();
     assert!(
@@ -1809,9 +1660,7 @@ fn push_skips_entries_missing_from_local_cache_without_erroring() {
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
     std::fs::create_dir_all(cache_path(&repo)).unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     // Push must not error just because an object isn't cached locally.
     let progress = RecordingProgress::new();
@@ -1861,7 +1710,7 @@ fn push_fatal_presence_check_error_does_not_advance_the_pushing_position() {
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(&not_a_dir),
+        test_support_git::file_remote_url(&not_a_dir),
     )
     .unwrap();
 
@@ -1887,18 +1736,13 @@ fn push_skips_corrupt_cached_objects_with_a_distinct_message() {
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     let cache_root = cache_root(&repo);
     let path = cache_root.object_path_for_test(&oid);
     cache_root.make_object_writable_for_test(&oid).unwrap();
     std::fs::write(&path, b"corrupted bytes").unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let progress = RecordingProgress::new();
     let outcome = push(&repo, None, None, &progress).unwrap();
@@ -1942,13 +1786,7 @@ fn shared_remote_copies_can_be_pushed_via_non_mount_paths() {
     )
     .unwrap();
     commit_all(tmp.path(), "shared objects");
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     let mut cfg = repo.load_config().unwrap();
     cfg.mounts
         .by_name
@@ -1984,9 +1822,9 @@ fn shared_remote_copies_can_be_pushed_via_non_mount_paths() {
         assert_eq!(gat_engine::test_support::transfer_admissions() - before, 2);
         assert_eq!(status.checked, 2);
         assert_eq!(status.missing.len(), 2);
-        assert_eq!(status.missing[0].object.representative_path, "a.bin");
+        assert_eq!(status.missing[0].representative_path, "a.bin");
         assert_eq!(status.missing[0].route, None);
-        assert_eq!(status.missing[1].object.representative_path, "vendor/z.bin");
+        assert_eq!(status.missing[1].representative_path, "vendor/z.bin");
         assert_eq!(status.missing[1].route, Some("models".into()));
         assert!(status.missing.iter().all(|copy| !copy.requires_mount_scope));
     }
@@ -2023,25 +1861,10 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
         &NoopProgress,
     )
     .unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
     let mut cfg = repo.load_config().unwrap();
     cfg.mounts.by_name.insert(
         gat_core::name::MountName::from_string("models".to_string()),
@@ -2078,17 +1901,11 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
         }
     );
     assert!(
-        origin_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        remote_has(origin_dir.path(), &oid),
         "the root-owned duplicate oid should still be pushed"
     );
     assert!(
-        !backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        !remote_has(backup_dir.path(), &oid),
         "the mount-owned path should be skipped by the broad push"
     );
 
@@ -2110,15 +1927,13 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     assert_eq!(configured.total, 0);
     assert!(configured.skipped.is_empty());
     assert_eq!(configured.excluded_mounts, broad.excluded_mounts);
-    assert!(
-        !backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists()
-    );
+    assert!(!remote_has(backup_dir.path(), &oid));
 
     let selection = scoped_selection(Path::new("vendor/models"));
-    for (scope, requires_mount_scope) in [(None, true), (Some(selection.clone()), false)] {
+    for (scope, requires_mount_scope) in [
+        (gat_command::RequestedSelection::Configured, true),
+        (selection.clone().into(), false),
+    ] {
         let status = gat_command::remote_status(
             &repo,
             gat_command::TransferRequest {
@@ -2136,10 +1951,7 @@ fn broad_push_skips_mount_owned_paths_but_explicit_mount_root_push_is_allowed() 
     assert!(explicit.skipped.is_empty());
     assert!(explicit.excluded_mounts.is_empty());
     assert!(
-        backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        remote_has(backup_dir.path(), &oid),
         "an explicit mount-root selection should be allowed to seed its routed remote"
     );
 }
@@ -2154,9 +1966,7 @@ fn push_uploads_files_added_but_not_yet_git_added_or_committed() {
     // deliberately no `git add`/commit of gat.lock: push always uses
     // the on-disk (unstaged) lock, so `gat add` alone is enough.
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     push(&repo, None, None, &NoopProgress).unwrap();
     assert!(
@@ -2178,9 +1988,7 @@ fn push_uses_verified_cache_state_without_rehashing_when_remote_is_missing() {
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
     assert!(cache_path(&repo).join("cache.sqlite3").is_file());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
     let handle = rt.handle().clone();
     let (outcome, hashes) = with_exclusive_hash_file_call_count(|| {
         let _enter = handle.enter();
@@ -2191,10 +1999,7 @@ fn push_uses_verified_cache_state_without_rehashing_when_remote_is_missing() {
     assert!(outcome.skipped.is_empty());
     assert_eq!(hashes, 0, "the first push must reuse the first add's proof");
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     std::fs::remove_file(remote_dir.path().join(storage::object_key_oid(&oid))).unwrap();
     // The first add established a persisted cache proof. Removing only the
     // remote object makes this second push need the local bytes again while
@@ -2226,17 +2031,11 @@ fn push_batches_cache_proof_work_for_remote_missing_objects() {
     }
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     let _ = std::fs::remove_file(cache_path(&repo).join("cache.sqlite3"));
 
     let before = test_support::snapshot();
-    let limits = ExecutionLimits::for_test(count, 10_000, 4096, count, count);
+    let limits = ExecutionLimits::for_test(count, 4096, count, count);
     let operation = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
     let outcome = push_selected(operation, None, &NoopProgress).unwrap();
     let after = test_support::snapshot();
@@ -2269,34 +2068,11 @@ fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
         &NoopProgress,
     )
     .unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
+    route_add(&repo, "b.bin", "backup", "b.bin").unwrap();
 
     let _ = std::fs::remove_file(cache_path(&repo).join("cache.sqlite3"));
     let handle = rt.handle().clone();
@@ -2310,18 +2086,8 @@ fn push_uploads_one_oid_to_two_routed_remotes_and_hashes_it_once() {
     assert_eq!(outcome.total, 1);
     assert!(outcome.skipped.is_empty());
     assert_eq!(fs_verifications, 1);
-    assert!(
-        origin_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists()
-    );
-    assert!(
-        backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists()
-    );
+    assert!(remote_has(origin_dir.path(), &oid));
+    assert!(remote_has(backup_dir.path(), &oid));
 }
 
 /// Four paths, two obligations and one unique object.
@@ -2338,20 +2104,8 @@ fn push_credits_every_path_once_across_duplicate_routes() {
     }
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let _backup_dir = file_remote(&repo, "backup");
     let mut cfg = repo.load_config().unwrap();
     for path in ["b.bin", "d.bin"] {
         cfg.routes.by_name.insert(
@@ -2410,20 +2164,8 @@ fn push_never_opens_a_configured_remote_that_no_object_routes_to() {
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let unused_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "unused",
-        gat_io::remote_file_url_for_test(unused_dir.path()),
-    )
-    .unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let _unused_dir = file_remote(&repo, "unused");
 
     let origin_opens_before = gat_engine::test_support::remote_open_count_for("origin");
     let unused_opens_before = gat_engine::test_support::remote_open_count_for("unused");
@@ -2450,15 +2192,10 @@ fn push_does_not_verify_local_bytes_when_remote_already_has_the_oid() {
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     let cache_root = cache_root(&repo);
     let path = cache_root.object_path_for_test(&oid);
     cache_root.make_object_writable_for_test(&oid).unwrap();
@@ -2491,9 +2228,7 @@ fn push_with_everything_already_remote_opens_no_proof_db_and_hashes_nothing() {
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     let handle = rt.handle().clone();
     // Prime the remote so the second push sees everything present.
     push(&repo, None, None, &NoopProgress).unwrap();
@@ -2525,14 +2260,9 @@ fn push_uploads_the_latest_unstaged_content_even_after_staging_older_content() {
     // has a newer oid for a.bin than what's staged.
     std::fs::write(tmp.path().join("a.bin"), b"a-content-v2").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    let newest_oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let newest_oid = only_tracked_oid(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     push(&repo, None, None, &NoopProgress).unwrap();
     let uploaded = remote_dir.path().join(storage::object_key_oid(&newest_oid));
@@ -2551,45 +2281,31 @@ fn historical_push_selects_the_old_object_not_current_state() {
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version a");
-    let oid_a = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_a = only_tracked_oid(tmp.path());
 
     std::fs::write(tmp.path().join("a.bin"), b"version-b-longer").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version b");
-    let oid_b = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_b = only_tracked_oid(tmp.path());
     assert_ne!(oid_a, oid_b);
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
-    let selection = HistorySelection {
-        roots: vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
-        ..Default::default()
-    };
+    let selection = HistorySelection::new(
+        vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
     let outcome =
         push_with_history(&repo, &Selection::root(), None, &selection, &NoopProgress).unwrap();
     assert_eq!(outcome.total, 1);
     assert!(outcome.skipped.is_empty());
 
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_a))
-            .exists(),
+        remote_has(remote_dir.path(), &oid_a),
         "the historically selected (older) object should be on the remote"
     );
     assert!(
-        !remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_b))
-            .exists(),
+        !remote_has(remote_dir.path(), &oid_b),
         "current state should not be pushed by an explicit historical selection"
     );
 }
@@ -2599,13 +2315,7 @@ fn shared_content_credits_files_only_after_the_object_is_available() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     // Include a reference after the first scheduling window has retired.
     let files = u64::try_from(ExecutionLimits::default().transfer.in_flight.get()).unwrap() + 1;
     for n in 0..files {
@@ -2667,9 +2377,7 @@ fn duplicate_oids_are_pushed_only_once() {
     )
     .unwrap();
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let outcome = push(&repo, None, None, &NoopProgress).unwrap();
     assert_eq!(outcome.total, 1);
@@ -2685,14 +2393,9 @@ fn historical_fetch_selects_the_old_object_not_current_state() {
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version a");
-    let oid_a = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_a = only_tracked_oid(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     // Push once per commit, since push always uploads whatever's
     // currently the desired content, so the remote ends up with both.
     push(&repo, None, None, &NoopProgress).unwrap();
@@ -2700,18 +2403,15 @@ fn historical_fetch_selects_the_old_object_not_current_state() {
     std::fs::write(tmp.path().join("a.bin"), b"version-b-longer").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version b");
-    let oid_b = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_b = only_tracked_oid(tmp.path());
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
-    let selection = HistorySelection {
-        roots: vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
-        ..Default::default()
-    };
+    let selection = HistorySelection::new(
+        vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
     let outcome =
         fetch_history(&repo, &Selection::root(), None, &selection, &NoopProgress).unwrap();
     assert_eq!(outcome.fetched, 1);
@@ -2734,34 +2434,11 @@ fn fetch_uses_the_first_selected_paths_route_for_duplicate_oids() {
         &NoopProgress,
     )
     .unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
+    route_add(&repo, "b.bin", "backup", "b.bin").unwrap();
 
     let origin = RemoteName::from_string("origin".to_string());
     push(&repo, None, Some(&origin), &NoopProgress).unwrap();
@@ -2771,10 +2448,7 @@ fn fetch_uses_the_first_selected_paths_route_for_duplicate_oids() {
     assert_eq!(outcome.fetched, 1);
     assert!(cache_root(&repo).presence().contains(&oid));
     assert!(
-        !backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        !remote_has(backup_dir.path(), &oid),
         "the later routed path must not trigger a second remote fetch or fallback"
     );
 }
@@ -2794,29 +2468,9 @@ fn fetch_does_not_fall_back_to_a_later_paths_remote_when_the_first_route_is_miss
     )
     .unwrap();
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("a.bin".to_string()),
-        RouteConfig {
-            path: gp("a.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let _backup_dir = file_remote(&repo, "backup");
+    route_add(&repo, "a.bin", "backup", "a.bin").unwrap();
 
     let origin = RemoteName::from_string("origin".to_string());
     push(&repo, None, Some(&origin), &NoopProgress).unwrap();
@@ -2836,10 +2490,7 @@ fn fetch_leaves_a_corrupt_local_object_in_place_until_the_download_is_verified()
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
     let cache_root = cache_root(&repo);
     let path = cache_root.object_path_for_test(&oid);
     cache_root.make_object_writable_for_test(&oid).unwrap();
@@ -2850,7 +2501,7 @@ fn fetch_leaves_a_corrupt_local_object_in_place_until_the_download_is_verified()
     let remote_path = remote_dir.path().join(&key);
     std::fs::create_dir_all(remote_path.parent().unwrap()).unwrap();
     std::fs::write(&remote_path, b"wrong-remote-bytes").unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
+    let url = test_support_git::file_remote_url(remote_dir.path());
     remote_add_with_default(&repo, "origin", url).unwrap();
 
     let err = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap_err();
@@ -2877,20 +2528,8 @@ fn pull_fetches_mount_owned_paths_from_their_routed_remote() {
     .unwrap();
     commit_all(tmp.path(), "add mount-owned file");
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let _backup_dir = file_remote(&repo, "backup");
     let mut cfg = repo.load_config().unwrap();
     cfg.mounts.by_name.insert(
         gat_core::name::MountName::from_string("models".to_string()),
@@ -2927,23 +2566,15 @@ fn history_aware_pull_still_materializes_current_desired_state() {
     std::fs::write(tmp.path().join("a.bin"), b"version-a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version a");
-    let oid_a = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_a = only_tracked_oid(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     std::fs::write(tmp.path().join("a.bin"), b"version-b-longer").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "version b");
-    let oid_b = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid_b = only_tracked_oid(tmp.path());
     push(&repo, None, None, &NoopProgress).unwrap();
 
     let mut cfg = repo.load_config().unwrap();
@@ -2953,10 +2584,10 @@ fn history_aware_pull_still_materializes_current_desired_state() {
     std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
-    let selection = HistorySelection {
-        roots: vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
-        ..Default::default()
-    };
+    let selection = HistorySelection::new(
+        vec![HistoryRoot::Revision("HEAD~1".to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
     let desired_op = DesiredOperation::acquire(&repo, &NoopProgress).unwrap();
     let progress = RecordingProgress::new();
     let outcome = pull_selected(
@@ -3005,14 +2636,12 @@ fn path_scope_restricts_historical_push_before_oid_dedup() {
     let oid_a = entries.iter().find(|e| e.path == "a.bin").unwrap().oid;
     let oid_b = entries.iter().find(|e| e.path == "dir/b.bin").unwrap().oid;
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
-    let selection = HistorySelection {
-        roots: vec![HistoryRoot::Revision("HEAD".to_string().into())],
-        ..Default::default()
-    };
+    let selection = HistorySelection::new(
+        vec![HistoryRoot::Revision("HEAD".to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
     let outcome = push_with_history(
         &repo,
         &scoped_selection(Path::new("dir")),
@@ -3024,17 +2653,11 @@ fn path_scope_restricts_historical_push_before_oid_dedup() {
     assert_eq!(outcome.total, 1);
 
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_b))
-            .exists(),
+        remote_has(remote_dir.path(), &oid_b),
         "the in-scope historical object should be pushed"
     );
     assert!(
-        !remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_a))
-            .exists(),
+        !remote_has(remote_dir.path(), &oid_a),
         "the out-of-scope historical object should not be pushed"
     );
 }
@@ -3048,18 +2671,13 @@ fn repair_corrupted_dedups_the_same_oid_across_the_whole_list() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     std::fs::write(tmp.path().join("shared.bin"), b"shared").unwrap();
     add(&repo, &[PathBuf::from("shared.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add shared.bin");
     push(&repo, None, None, &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
     let mut operation =
         gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
@@ -3079,7 +2697,7 @@ fn repair_corrupted_dedups_the_same_oid_across_the_whole_list() {
 
     let progress = RecordingProgress::new();
     let repair_task = progress.begin(ProgressSpec::items(
-        ProgressOperation::Repairing,
+        ProgressOperation::Synchronizing,
         gat_core::progress::ProgressUnit::Entries,
         Some(corrupted.len() as u64),
     ));
@@ -3094,7 +2712,7 @@ fn repair_corrupted_dedups_the_same_oid_across_the_whole_list() {
         REPAIR_FILLERS + 1,
         "route resolution must run once per distinct object"
     );
-    let recorded = progress.only(ProgressOperation::Repairing);
+    let recorded = progress.only(ProgressOperation::Synchronizing);
     assert_eq!(recorded.position, corrupted.len() as u64);
 
     assert_eq!(
@@ -3117,13 +2735,7 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
     for in_flight in [1, 3, 4] {
         let tmp = test_repo();
         let repo = ::test_support::repository(tmp.path());
-        let remote_dir = tempfile::tempdir().unwrap();
-        remote_add_with_default(
-            &repo,
-            "origin",
-            gat_io::remote_file_url_for_test(remote_dir.path()),
-        )
-        .unwrap();
+        let remote_dir = file_remote(&repo, "origin");
 
         let hash = |bytes: &[u8]| gat_core::oid::Oid::from_bytes(*blake3::hash(bytes).as_bytes());
         let wrong_bytes = vec![41; 2 * gat_io::TRANSFER_CHUNK_SIZE + 17];
@@ -3150,11 +2762,11 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
             .map(|(path, oid)| (gp(path), oid))
             .collect::<Vec<_>>();
         // One slot forces failures to finish before the valid objects start.
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 1, 1);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 1, 1);
         let desired = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
         let progress = RecordingProgress::new();
         let task = progress.begin(ProgressSpec::items(
-            ProgressOperation::Repairing,
+            ProgressOperation::Synchronizing,
             gat_core::progress::ProgressUnit::Entries,
             Some(4),
         ));
@@ -3170,7 +2782,7 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
         assert!(matches!(
             outcome.failures[0].error.as_ref(),
             gat_command::RepairError::DataPlane(gat_engine::ReceiveError::RemoteRead {
-                kind: gat_engine::ReceiveRemoteFailureKind::NotFound,
+                kind: gat_engine::RemoteErrorClass::NotFound,
                 ..
             })
         ));
@@ -3180,7 +2792,7 @@ fn repair_continues_after_missing_and_mismatched_objects_with_one_transfer_slot(
                 expected, actual, ..
             }) if *expected == oids[1] && *actual == hash(&wrong_bytes)
         ));
-        assert_eq!(progress.only(ProgressOperation::Repairing).position, 4);
+        assert_eq!(progress.only(ProgressOperation::Synchronizing).position, 4);
         let root = cache_root(&repo);
         let cache = root.open_client();
         for oid in [oids[0], oids[1], hash(&wrong_bytes)] {
@@ -3207,7 +2819,9 @@ fn repair_route_failures_do_not_open_the_cache() {
         gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
     let corrupted = vec![(gp("unrouted.bin"), gat_core::oid::Oid::from_bytes([7; 32]))];
     let cache_db_opens_before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
-    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
 
     let outcome = repair_corrupted(&mut operation, None, &corrupted, &repair_task.handle());
 
@@ -3231,12 +2845,8 @@ fn repair_corrupted_opens_the_shared_remote_once_for_several_distinct_oids_and_n
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    let unused_remote_dir = tempfile::tempdir().unwrap();
-    let unused_url = gat_io::remote_file_url_for_test(unused_remote_dir.path());
-    remote_add_with_default(&repo, "unused", unused_url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
+    let _unused_remote_dir = file_remote(&repo, "unused");
 
     std::fs::write(tmp.path().join("a.bin"), b"a-content").unwrap();
     std::fs::write(tmp.path().join("b.bin"), b"b-content").unwrap();
@@ -3268,7 +2878,9 @@ fn repair_corrupted_opens_the_shared_remote_once_for_several_distinct_oids_and_n
     let mut operation =
         gat_engine::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
     let remote_opens_before = gat_engine::test_support::remote_opens();
-    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
     let outcome = repair_corrupted(&mut operation, None, &corrupted, &repair_task.handle());
 
     assert_eq!(
@@ -3298,12 +2910,8 @@ fn repair_corrupted_resolves_the_same_oid_different_route_representative_determi
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let default_remote_dir = tempfile::tempdir().unwrap();
-    let default_url = gat_io::remote_file_url_for_test(default_remote_dir.path());
-    remote_add_with_default(&repo, "origin", default_url).unwrap();
-    let routed_remote_dir = tempfile::tempdir().unwrap();
-    let routed_url = gat_io::remote_file_url_for_test(routed_remote_dir.path());
-    remote_add_with_default(&repo, "alt", routed_url).unwrap();
+    let _default_remote_dir = file_remote(&repo, "origin");
+    let _routed_remote_dir = file_remote(&repo, "alt");
 
     // Only the first path for the shared OID selects its download source.
     // The later duplicate's route cannot affect the repair outcome.
@@ -3336,10 +2944,7 @@ fn repair_corrupted_resolves_the_same_oid_different_route_representative_determi
             .unwrap();
     }
 
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
     // First variant: the `alt`-routed path is the first occurrence in
     // `corrupted`'s order, with more than `REPAIR_FILLERS` filler oids
@@ -3362,7 +2967,9 @@ fn repair_corrupted_resolves_the_same_oid_different_route_representative_determi
     let alt_opens_before = gat_engine::test_support::remote_open_count_for("alt");
     let origin_opens_before = gat_engine::test_support::remote_open_count_for("origin");
     let corrupted_len = corrupted.len();
-    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
     let outcome = repair_corrupted(&mut operation, None, &corrupted, &repair_task.handle());
 
     assert_eq!(
@@ -3420,7 +3027,9 @@ fn repair_corrupted_resolves_the_same_oid_different_route_representative_determi
     let origin_opens_before_2 = gat_engine::test_support::remote_open_count_for("origin");
     let route_resolutions_before_2 = gat_engine::test_support::remote_route_resolutions();
     let second_corrupted_len = corrupted2.len();
-    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
     let outcome2 = repair_corrupted(&mut operation2, None, &corrupted2, &repair_task.handle());
     assert_eq!(outcome2.repaired, 2);
     assert_eq!(
@@ -3460,13 +3069,7 @@ fn push_invocation_loads_effective_config_exactly_once() {
         &NoopProgress,
     )
     .unwrap();
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let config_loads_before = gat_engine::test_support::config_loads();
     push(&repo, None, None, &NoopProgress).unwrap();
@@ -3487,13 +3090,7 @@ fn fetch_invocation_loads_effective_config_exactly_once() {
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
@@ -3516,13 +3113,7 @@ fn push_never_retains_more_than_the_in_flight_limit_of_obligation_metadata() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -3556,13 +3147,7 @@ fn push_streams_a_selection_larger_than_the_in_flight_limit() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -3602,13 +3187,7 @@ fn push_global_dedup_pushes_a_repeated_oid_exactly_once_beyond_the_in_flight_lim
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -3670,34 +3249,11 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
         &NoopProgress,
     )
     .unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("b.bin".to_string()),
-        RouteConfig {
-            path: gp("b.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
+    route_add(&repo, "b.bin", "backup", "b.bin").unwrap();
 
     let progress = RecordingProgress::new();
     let outcome = push(&repo, None, None, &progress).unwrap();
@@ -3713,17 +3269,11 @@ fn push_multi_remote_creates_one_obligation_per_remote_for_the_same_oid() {
     // reported, even though it was published to two remotes.
     assert_eq!(outcome.total, 1);
     assert!(
-        origin_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        remote_has(origin_dir.path(), &oid),
         "the oid must be published to the first routed remote"
     );
     assert!(
-        backup_dir
-            .path()
-            .join(storage::object_key_oid(&oid))
-            .exists(),
+        remote_has(backup_dir.path(), &oid),
         "the oid must be published to the second routed remote"
     );
 }
@@ -3733,27 +3283,15 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
     common::enter_remote_runtime!();
     let temp = test_repo();
     let repo = ::test_support::repository(temp.path());
-    let origin = tempfile::tempdir().unwrap();
-    let backup = tempfile::tempdir().unwrap();
-    for (name, remote) in [("origin", &origin), ("backup", &backup)] {
-        remote_add_with_default(&repo, name, gat_io::remote_file_url_for_test(remote.path()))
-            .unwrap();
-    }
+    let _origin = file_remote(&repo, "origin");
+    let _backup = file_remote(&repo, "backup");
 
     let paths = ["first.bin", "second.bin"].map(PathBuf::from);
     for path in &paths {
         std::fs::write(temp.path().join(path), b"shared bytes").unwrap();
     }
     add(&repo, &paths, &NoopProgress).unwrap();
-    let mut config = repo.load_config().unwrap();
-    config.routes.by_name.insert(
-        "backup".into(),
-        RouteConfig {
-            path: gp("second.bin"),
-            remote: "backup".into(),
-        },
-    );
-    repo.write_config_fixture(&config).unwrap();
+    route_add(&repo, "backup", "backup", "second.bin").unwrap();
 
     let oid = gat_core::oid::Oid::from_bytes(*blake3::hash(b"shared bytes").as_bytes());
     let cache = cache_root(&repo);
@@ -3765,7 +3303,7 @@ fn push_reports_one_cache_skip_per_object_across_remotes() {
     }
     for in_flight in [1, 2] {
         let progress = RecordingProgress::new();
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let desired = DesiredOperation::acquire_with_limits(&repo, &progress, limits).unwrap();
         let outcome = push_selected(desired, None, &progress).unwrap();
         assert_eq!(outcome.total, 1);
@@ -3794,13 +3332,7 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
     common::enter_remote_runtime!();
     let temp = test_repo();
     let repo = ::test_support::repository(temp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let remote = file_remote(&repo, "origin");
     let count = 12;
     let paths: Vec<_> = (0..count)
         .map(|i| PathBuf::from(format!("obj-{i:02}.bin")))
@@ -3841,7 +3373,7 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
     for in_flight in limits {
         std::fs::remove_dir_all(remote.path()).unwrap();
         std::fs::create_dir(remote.path()).unwrap();
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let desired = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
         let outcome = push_selected(desired, None, &NoopProgress).unwrap();
         assert_eq!(outcome.total, count, "in-flight limit {in_flight}");
@@ -3852,13 +3384,13 @@ fn push_skips_and_errors_are_identical_for_every_in_flight_limit() {
     // reported failure whatever the limit and completion order.
     let not_a_dir = temp.path().join("not-a-directory");
     std::fs::write(&not_a_dir, b"not a directory").unwrap();
-    remote_add_with_default(&repo, "bad", gat_io::remote_file_url_for_test(&not_a_dir)).unwrap();
+    remote_add_with_default(&repo, "bad", test_support_git::file_remote_url(&not_a_dir)).unwrap();
     route_add(&repo, "bad-5", "bad", "obj-05.bin").unwrap();
     route_add(&repo, "bad-10", "bad", "obj-10.bin").unwrap();
     let errors: Vec<_> = limits
         .into_iter()
         .map(|in_flight| {
-            let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
             let desired =
                 DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
             push_selected(desired, None, &NoopProgress)
@@ -3882,7 +3414,7 @@ fn push_and_fetch_report_the_earlier_of_a_walk_and_a_transfer_failure() {
     let transfer_first = ["a-bad.bin", "b-good.bin", "m-unrouted.bin"];
     let walk_first = ["b-good.bin", "m-unrouted.bin", "z-bad.bin"];
     for in_flight in [1, 8] {
-        let limits = || ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = || ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let push = |fixture: &common::PrecedenceRepo| {
             let desired =
                 DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits())
@@ -3944,7 +3476,7 @@ fn a_failed_push_counts_the_uploads_that_completed() {
     common::enter_remote_runtime!();
     for in_flight in [1, 8] {
         let fixture = common::precedence_repo(&["a-good.bin", "z-bad.bin"]);
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let push = || {
             let desired =
                 DesiredOperation::acquire_with_limits(&fixture.repo, &NoopProgress, limits)
@@ -3970,13 +3502,7 @@ fn batch_cache_failures_are_attributed_identically_for_every_in_flight_limit() {
     common::enter_remote_runtime!();
     let temp = test_repo();
     let repo = ::test_support::repository(temp.path());
-    let remote = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
-    )
-    .unwrap();
+    let _remote = file_remote(&repo, "origin");
     let count = 12;
     let paths: Vec<_> = (0..count)
         .map(|i| PathBuf::from(format!("obj-{i:02}.bin")))
@@ -4017,7 +3543,7 @@ fn batch_cache_failures_are_attributed_identically_for_every_in_flight_limit() {
     let pushes: Vec<_> = limits
         .into_iter()
         .map(|in_flight| {
-            let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
             let desired =
                 DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
             push_selected(desired, None, &NoopProgress)
@@ -4033,13 +3559,13 @@ fn batch_cache_failures_are_attributed_identically_for_every_in_flight_limit() {
     let fetches: Vec<_> = limits
         .into_iter()
         .map(|in_flight| {
-            let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+            let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
             let mut desired =
                 DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
             gat_command::test_support::fetch_with_desired_operation(
                 &mut desired,
                 gat_command::TransferRequest {
-                    selection: Some(Selection::root()),
+                    selection: Selection::root().into(),
                     ..gat_command::TransferRequest::default()
                 },
                 &NoopProgress,
@@ -4071,20 +3597,8 @@ fn push_verifies_a_distant_fanned_out_oid_exactly_once() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -4102,15 +3616,7 @@ fn push_verifies_a_distant_fanned_out_oid_exactly_once() {
     paths.push(PathBuf::from("z-shared.bin"));
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("a-shared.bin".to_string()),
-        RouteConfig {
-            path: gp("a-shared.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    route_add(&repo, "a-shared.bin", "backup", "a-shared.bin").unwrap();
 
     let before = gat_io::cache_proof_test_support::snapshot().fs_verifications;
     let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
@@ -4133,17 +3639,11 @@ fn push_verifies_a_distant_fanned_out_oid_exactly_once() {
         .unwrap()
         .oid;
     assert!(
-        backup_dir
-            .path()
-            .join(storage::object_key_oid(&shared_oid))
-            .exists(),
+        remote_has(backup_dir.path(), &shared_oid),
         "the shared oid must be published to its routed remote"
     );
     assert!(
-        origin_dir
-            .path()
-            .join(storage::object_key_oid(&shared_oid))
-            .exists(),
+        remote_has(origin_dir.path(), &shared_oid),
         "the shared oid must be published to the default remote via the other path"
     );
 }
@@ -4162,13 +3662,7 @@ fn push_progress_is_invariant_across_in_flight_limits() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     let mut paths = Vec::new();
     for i in 0..object_count {
@@ -4184,7 +3678,7 @@ fn push_progress_is_invariant_across_in_flight_limits() {
         std::fs::remove_dir_all(remote_dir.path()).unwrap();
         std::fs::create_dir(remote_dir.path()).unwrap();
 
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let ctx = DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
         let outcome = push_selected(ctx, None, &progress).unwrap();
@@ -4255,15 +3749,9 @@ fn push_high_concurrency_never_creates_more_than_one_pushing_task() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
-    let limits = ExecutionLimits::for_test(4, 10_000, 4096, 8, 4);
+    let limits = ExecutionLimits::for_test(4, 4096, 8, 4);
     let count = limits.transfer.in_flight.get() * 20;
     seed_progress_objects(&repo, &cache_path(&repo), count);
     let oids: Vec<_> = gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -4316,13 +3804,7 @@ fn fetch_progress_is_invariant_across_in_flight_limits() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let mut paths = Vec::new();
     for i in 0..object_count {
@@ -4337,7 +3819,7 @@ fn fetch_progress_is_invariant_across_in_flight_limits() {
         // operation from the previous iteration has already been dropped.
         std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
-        let limits = ExecutionLimits::for_test(in_flight, 10_000, 4096, 8, 4);
+        let limits = ExecutionLimits::for_test(in_flight, 4096, 8, 4);
         let progress = RecordingProgress::new();
         let mut desired_op =
             DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
@@ -4380,15 +3862,9 @@ fn fetch_high_concurrency_never_creates_more_than_one_fetching_task() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
-    let limits = ExecutionLimits::for_test(4, 10_000, 4096, 8, 4);
+    let limits = ExecutionLimits::for_test(4, 4096, 8, 4);
     let count = limits.transfer.in_flight.get() * 20;
     seed_progress_objects(&repo, remote_dir.path(), count);
 
@@ -4420,20 +3896,8 @@ fn fetch_distant_dedup_uses_the_first_selected_paths_route_once() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let origin_dir = tempfile::tempdir().unwrap();
-    let backup_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "backup",
-        gat_io::remote_file_url_for_test(backup_dir.path()),
-    )
-    .unwrap();
+    let _origin_dir = file_remote(&repo, "origin");
+    let backup_dir = file_remote(&repo, "backup");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -4451,15 +3915,7 @@ fn fetch_distant_dedup_uses_the_first_selected_paths_route_once() {
     paths.push(PathBuf::from("z-shared.bin"));
     add(&repo, &paths, &NoopProgress).unwrap();
 
-    let mut cfg = repo.load_config().unwrap();
-    cfg.routes.by_name.insert(
-        gat_core::name::RouteName::from_string("z-shared.bin".to_string()),
-        RouteConfig {
-            path: gp("z-shared.bin"),
-            remote: gat_core::name::RemoteName::from_string("backup".to_string()),
-        },
-    );
-    repo.write_config_fixture(&cfg).unwrap();
+    route_add(&repo, "z-shared.bin", "backup", "z-shared.bin").unwrap();
 
     push(&repo, None, None, &NoopProgress).unwrap();
 
@@ -4494,20 +3950,14 @@ fn fetch_distant_dedup_uses_the_first_selected_paths_route_once() {
 /// `Valid` before any operator would be opened.
 #[test]
 fn warm_fetch_opens_zero_remote_operators() {
+    common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     // Objects are already cached locally and proof-verified from `add`.
-    // Fetching them requires neither remote initialization nor a Tokio runtime.
     let remote_opens_before = gat_engine::test_support::remote_opens();
     let outcome = fetch_current(&repo, &Selection::root(), None, &NoopProgress).unwrap();
 
@@ -4523,37 +3973,24 @@ fn warm_fetch_opens_zero_remote_operators() {
     );
 }
 
-/// When the cache verifier's own chunk (`gat_io::VERIFY_WINDOW`, overridden
-/// here via the test-only injection point) is smaller than the downloader's
-/// verification batch, one batch spans several cache chunks, each reported
-/// separately. Fetch must associate every status with the object it belongs
-/// to, so a mixed valid/missing fetch spanning several chunks still
-/// downloads exactly the intended objects.
+/// Fetch must associate every status of a verification batch with the object
+/// it belongs to, so a mixed valid/missing batch downloads exactly the intended
+/// objects.
 #[test]
-fn fetch_aligns_verification_statuses_across_cache_chunks() {
+fn fetch_aligns_verification_statuses_within_a_mixed_batch() {
     use gat_engine::ExecutionLimits;
 
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
-    // A small cache chunk (3) under an in-flight limit (20) that lets one
-    // verification batch hold every object, so the batch spans several
-    // cache chunks.
-    let _verify_guard = gat_io::cache_object_test_support::with_verify_window(3);
+    // An in-flight limit that lets one verification batch hold every object.
     let mut limits = ExecutionLimits::tiny();
     limits.transfer.in_flight = std::num::NonZeroUsize::new(20).unwrap();
 
     // 10 objects: every 3rd object (by selection order) will be "missing"
-    // locally after removal below, straddling several cache chunks of
-    // size 3.
+    // locally after removal below.
     let count = 10;
     let mut paths = Vec::with_capacity(count);
     for i in 0..count {
@@ -4591,8 +4028,7 @@ fn fetch_aligns_verification_statuses_across_cache_chunks() {
         fetched,
         removed_oids.len(),
         "exactly the objects removed from the local cache must be \
-         redownloaded, regardless of how verification batches and \
-         cache chunks relate"
+         redownloaded"
     );
     assert_eq!(
         gat_engine::test_support::remote_open_count_for("origin") - opens,
@@ -4623,14 +4059,8 @@ fn push_stops_admitting_after_the_first_obligation_fails() {
     std::fs::write(&not_a_dir, b"not a directory").unwrap();
     // "good" is added first so it becomes the repository default remote;
     // "bad" is only ever reached via the explicit routes below.
-    let good_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "good",
-        gat_io::remote_file_url_for_test(good_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(&repo, "bad", gat_io::remote_file_url_for_test(&not_a_dir)).unwrap();
+    let _good_dir = file_remote(&repo, "good");
+    remote_add_with_default(&repo, "bad", test_support_git::file_remote_url(&not_a_dir)).unwrap();
 
     // The first two paths are routed to the broken remote, so their
     // remote-presence checks fail.
@@ -4678,7 +4108,7 @@ fn push_stops_admitting_after_the_first_obligation_fails() {
         err,
         gat_command::PushError::Upload(
             gat_engine::UploadError::FileWrite { remote_name, .. }
-            | gat_engine::UploadError::WriterOpen { remote_name, .. }
+            | gat_engine::UploadError::RemoteWrite { remote_name, .. }
         ) | gat_command::PushError::Presence(
             gat_engine::RemotePresenceError::RemoteOpen { remote_name, .. }
             | gat_engine::RemotePresenceError::PresenceCheck { remote_name, .. }
@@ -4697,13 +4127,7 @@ fn status_remote_streams_bounded_presence_checks_instead_of_materializing_the_wh
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -4719,12 +4143,11 @@ fn status_remote_streams_bounded_presence_checks_instead_of_materializing_the_wh
 
     gat_engine::test_support::reset_transfer_in_flight_high_water();
     let before = gat_engine::test_support::transfer_admissions();
-    let mut desired_op =
-        DesiredOperation::acquire_with_limits(&repo, &NoopProgress, limits).unwrap();
-    let outcome = gat_command::test_support::remote_status_with_desired_operation(
-        &mut desired_op,
+    let outcome = gat_command::test_support::remote_status_with_limits(
+        &repo,
+        limits,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             ..gat_command::TransferRequest::default()
         },
         &NoopProgress,
@@ -4761,9 +4184,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     std::fs::write(tmp.path().join("shared.bin"), b"shared").unwrap();
     add(&repo, &[PathBuf::from("shared.bin")], &NoopProgress).unwrap();
@@ -4771,10 +4192,7 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
     // This setup push runs under its own, separate operation -- only the
     // fetch/repair/mutate sequence below is the one operation under test.
     push(&repo, None, None, &NoopProgress).unwrap();
-    let oid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let oid = only_tracked_oid(tmp.path());
 
     let cache_db_opens_before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
 
@@ -4794,7 +4212,9 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
 
     // Repair phase, sharing the same `Operation`/`CacheSession`.
     let corrupted = vec![(gp("shared.bin"), oid)];
-    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(ProgressOperation::Repairing));
+    let repair_task = NoopProgress.begin(ProgressSpec::indeterminate(
+        ProgressOperation::Synchronizing,
+    ));
     let repair = repair_corrupted(&mut operation, None, &corrupted, &repair_task.handle());
     assert_eq!(repair.repaired, 1, "the one corrupted oid must be repaired");
     assert!(
@@ -4805,8 +4225,12 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
 
     // Authoritative sync phase, sharing the same opaque Operation/session.
     // The engine owns mutation admission and the guard's lock lifetime.
-    gat_engine::sync_from_snapshot(&mut operation, &gat_engine::SyncOptions::default(), None)
-        .unwrap();
+    gat_engine::test_support::sync_from_snapshot(
+        &mut operation,
+        &gat_engine::SyncOptions::default(),
+        None,
+    )
+    .unwrap();
 
     let cache_db_opens_after = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
     assert_eq!(
@@ -4820,13 +4244,10 @@ fn fetch_then_repair_then_sync_share_one_proof_session() {
     // the same operation must recognize the just-repaired object as valid
     // without downloading or opening a second cache session.
     let path = gp("shared.bin");
-    let remote = operation
-        .policy()
-        .resolved_remote_for_path(operation.remotes_catalog(), None, &path)
-        .unwrap()
-        .unwrap();
+    let remote = operation.policy().resolved_remote_for_path(&path).unwrap();
     let outcome = operation
         .downloader(repair_task.handle())
+        .unwrap()
         .download(gat_engine::ReceiveObject::new(oid, path, remote))
         .unwrap()
         .finish()
@@ -4861,20 +4282,8 @@ fn push_beyond_the_in_flight_limit_to_the_default_remote_opens_its_operator_exac
 
     // `origin` is added first, so it (not `unused`) becomes the implicit
     // default remote every unrouted path resolves to.
-    let origin_dir = tempfile::tempdir().unwrap();
-    let unused_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(origin_dir.path()),
-    )
-    .unwrap();
-    remote_add_with_default(
-        &repo,
-        "unused",
-        gat_io::remote_file_url_for_test(unused_dir.path()),
-    )
-    .unwrap();
+    let origin_dir = file_remote(&repo, "origin");
+    let _unused_dir = file_remote(&repo, "unused");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -4913,10 +4322,7 @@ fn push_beyond_the_in_flight_limit_to_the_default_remote_opens_its_operator_exac
     let lock = gat_io::LockStore::load_repository(&layout(tmp.path())).unwrap();
     for entry in &lock.entries {
         assert!(
-            origin_dir
-                .path()
-                .join(storage::object_key_oid(&entry.oid))
-                .exists(),
+            remote_has(origin_dir.path(), &entry.oid),
             "every object must actually have been published to the resolved default remote"
         );
     }
@@ -4935,13 +4341,7 @@ fn pull_with_tiny_limits_fetches_and_materializes_every_path() {
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-    let remote_dir = tempfile::tempdir().unwrap();
-    remote_add_with_default(
-        &repo,
-        "origin",
-        gat_io::remote_file_url_for_test(remote_dir.path()),
-    )
-    .unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
 
     let limits = ExecutionLimits::tiny();
     let in_flight = limits.transfer.in_flight.get();
@@ -4986,11 +4386,21 @@ fn pull_with_tiny_limits_fetches_and_materializes_every_path() {
 /// CLI-to-domain conversion itself is covered beside `app`; these workflows
 /// verify that transfer commands honor the resulting public contract.
 fn rev_history_selection(rev: &str) -> HistorySelection {
-    HistorySelection {
-        roots: vec![HistoryRoot::Revision(rev.to_string().into())],
-        traversal: HistoryTraversal::Tips,
-        ..Default::default()
-    }
+    HistorySelection::new(
+        vec![HistoryRoot::Revision(rev.to_string().into())],
+        HistoryTraversal::Tips,
+    )
+}
+
+/// Commits three successive contents of `a.bin` and returns their object IDs,
+/// oldest first.
+fn commit_three_versions(repo: &Repo, root: &Path) -> [gat_core::oid::Oid; 3] {
+    ["version-1", "version-2-mid", "version-3-head-longer"].map(|version| {
+        std::fs::write(root.join("a.bin"), version).unwrap();
+        add(repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+        commit_all(root, version);
+        only_tracked_oid(root)
+    })
 }
 
 #[test]
@@ -4999,37 +4409,9 @@ fn push_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    assert_ne!(oid_1, oid_mid);
-    assert_ne!(oid_mid, oid_head);
-    assert_ne!(oid_1, oid_head);
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     // `--rev HEAD~1` selects the middle snapshot only: an `Ancestors`
     // traversal would also walk back to `oid_1`.
@@ -5039,25 +4421,16 @@ fn push_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
     assert_eq!(outcome.total, 1);
 
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_mid))
-            .exists(),
+        remote_has(remote_dir.path(), &oid_mid),
         "the explicitly selected revision's object must be pushed"
     );
     assert!(
-        !remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_1))
-            .exists(),
+        !remote_has(remote_dir.path(), &oid_1),
         "`--rev` alone must not walk ancestry: the selected revision's \
          ancestor object must not be pushed"
     );
     assert!(
-        !remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_head))
-            .exists(),
+        !remote_has(remote_dir.path(), &oid_head),
         "current/head state must not be implicitly unioned into an \
          explicit `--rev` selection"
     );
@@ -5069,36 +4442,16 @@ fn fetch_rev_flag_selects_only_that_snapshot_not_its_ancestry() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
+    let _remote_dir = file_remote(&repo, "origin");
+    push_with_history(
+        &repo,
+        &Selection::root(),
+        None,
+        &all_history_selection(),
+        &NoopProgress,
+    )
+    .unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
@@ -5129,36 +4482,16 @@ fn pull_rev_flag_prefetches_only_that_snapshot_alongside_current_state() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
+    let _remote_dir = file_remote(&repo, "origin");
+    push_with_history(
+        &repo,
+        &Selection::root(),
+        None,
+        &all_history_selection(),
+        &NoopProgress,
+    )
+    .unwrap();
 
     let mut cfg = repo.load_config().unwrap();
     cfg.sync.trust_state = Some(false);
@@ -5199,35 +4532,9 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    assert_ne!(oid_1, oid_mid);
-    assert_ne!(oid_mid, oid_head);
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     // Nothing has ever been pushed, so every reachable object is
     // "missing" from the remote; `--rev` must still narrow which objects
     // get checked/reported down to just the selected revision's, not its
@@ -5236,7 +4543,7 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     let outcome = gat_command::remote_status(
         &repo,
         gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             remote: None,
             history: Some(selection),
         },
@@ -5245,8 +4552,7 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
     .unwrap();
 
     assert_eq!(outcome.checked, 1);
-    let missing_oids: Vec<gat_core::oid::Oid> =
-        outcome.missing.iter().map(|obj| obj.object.oid).collect();
+    let missing_oids: Vec<gat_core::oid::Oid> = outcome.missing.iter().map(|obj| obj.oid).collect();
     assert!(
         missing_oids.contains(&oid_mid),
         "the explicitly selected revision's object must be checked/reported"
@@ -5265,31 +4571,28 @@ fn remote_status_rev_flag_checks_only_that_snapshot_not_its_ancestry() {
 
 /// Builds the typed selection produced by `--rev X --ancestors`.
 fn rev_with_ancestors_history_selection(rev: &str) -> HistorySelection {
-    HistorySelection {
-        roots: vec![HistoryRoot::Revision(rev.to_string().into())],
-        traversal: HistoryTraversal::Ancestors { per_root: None },
-        ..Default::default()
-    }
+    HistorySelection::new(
+        vec![HistoryRoot::Revision(rev.to_string().into())],
+        HistoryTraversal::Ancestors { per_root: None },
+    )
 }
 
 /// Builds the typed selection produced by `--rev X --depth N`.
 fn rev_with_depth_history_selection(rev: &str, depth: usize) -> HistorySelection {
-    HistorySelection {
-        roots: vec![HistoryRoot::Revision(rev.to_string().into())],
-        traversal: HistoryTraversal::Ancestors {
+    HistorySelection::new(
+        vec![HistoryRoot::Revision(rev.to_string().into())],
+        HistoryTraversal::Ancestors {
             per_root: std::num::NonZeroUsize::new(depth),
         },
-        ..Default::default()
-    }
+    )
 }
 
 /// Builds the typed selection produced by `--all-history`.
 fn all_history_selection() -> HistorySelection {
-    HistorySelection {
-        roots: vec![HistoryRoot::AllRefs],
-        traversal: HistoryTraversal::Ancestors { per_root: None },
-        ..Default::default()
-    }
+    HistorySelection::new(
+        vec![HistoryRoot::AllRefs],
+        HistoryTraversal::Ancestors { per_root: None },
+    )
 }
 
 #[test]
@@ -5302,35 +4605,9 @@ fn push_rev_with_ancestors_flag_walks_full_ancestry_but_not_head() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    assert_ne!(oid_1, oid_mid);
-    assert_ne!(oid_mid, oid_head);
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     // `--rev HEAD~1 --ancestors` selects the middle snapshot and its
     // ancestor (the first commit's snapshot), but not the (newer) head
@@ -5341,24 +4618,15 @@ fn push_rev_with_ancestors_flag_walks_full_ancestry_but_not_head() {
     assert_eq!(outcome.total, 2);
 
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_1))
-            .exists(),
+        remote_has(remote_dir.path(), &oid_1),
         "an ancestor of the selected revision must be pushed under --ancestors"
     );
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_mid))
-            .exists(),
+        remote_has(remote_dir.path(), &oid_mid),
         "the selected revision itself must be pushed"
     );
     assert!(
-        !remote_dir
-            .path()
-            .join(storage::object_key_oid(&oid_head))
-            .exists(),
+        !remote_has(remote_dir.path(), &oid_head),
         "--ancestors walks backwards from the named revision only, never \
          forwards to HEAD"
     );
@@ -5372,36 +4640,16 @@ fn fetch_rev_with_depth_flag_bounds_the_walked_ancestry() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
 
-    std::fs::write(tmp.path().join("a.bin"), b"version-1").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 1");
-    let oid_1 = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-2-mid").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 2");
-    let oid_mid = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    std::fs::write(tmp.path().join("a.bin"), b"version-3-head-longer").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "version 3");
-    let oid_head = gat_io::LockStore::load_repository(&layout(tmp.path()))
-        .unwrap()
-        .entries[0]
-        .oid;
-    push(&repo, None, None, &NoopProgress).unwrap();
+    let [oid_1, oid_mid, oid_head] = commit_three_versions(&repo, tmp.path());
+    let _remote_dir = file_remote(&repo, "origin");
+    push_with_history(
+        &repo,
+        &Selection::root(),
+        None,
+        &all_history_selection(),
+        &NoopProgress,
+    )
+    .unwrap();
 
     std::fs::remove_dir_all(cache_path(&repo)).unwrap();
 
@@ -5418,6 +4666,11 @@ fn fetch_rev_with_depth_flag_bounds_the_walked_ancestry() {
     );
 }
 
+fn head_commit(dir: &Path) -> String {
+    let output = test_support_git::run_git(dir, &["rev-parse", "HEAD"]);
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
 #[test]
 fn push_all_history_includes_a_commit_only_reachable_via_a_custom_ref() {
     // `--all-history` must protect any commit-bearing ref, not just the
@@ -5432,8 +4685,7 @@ fn push_all_history_includes_a_commit_only_reachable_via_a_custom_ref() {
     add(&repo, &[PathBuf::from("branch.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add branch.bin");
     let branch_oid = gat_io::LockStore::load_repository(&layout).unwrap().entries[0].oid;
-    let branch_tip =
-        gat_io::resolve_commit(&layout, &gat_core::git::GitRevisionSpec::from("HEAD")).unwrap();
+    let branch_tip = head_commit(tmp.path());
 
     std::fs::write(tmp.path().join("custom.bin"), b"custom").unwrap();
     add(&repo, &[PathBuf::from("custom.bin")], &NoopProgress).unwrap();
@@ -5445,186 +4697,95 @@ fn push_all_history_includes_a_commit_only_reachable_via_a_custom_ref() {
         .find(|e| e.path == "custom.bin")
         .unwrap()
         .oid;
-    let custom_tip =
-        gat_io::resolve_commit(&layout, &gat_core::git::GitRevisionSpec::from("HEAD")).unwrap();
+    let custom_tip = head_commit(tmp.path());
     test_support_git::run_git(
         tmp.path(),
-        &["update-ref", "refs/gat-tests/kept", &custom_tip.to_string()],
+        &["update-ref", "refs/gat-tests/kept", &custom_tip],
     );
     // Detach the branch from `custom_tip` so `custom.bin`'s commit is
     // reachable *only* via the custom ref, never a branch tip.
-    test_support_git::run_git(tmp.path(), &["reset", "--hard", &branch_tip.to_string()]);
+    test_support_git::run_git(tmp.path(), &["reset", "--hard", &branch_tip]);
 
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let remote_dir = file_remote(&repo, "origin");
 
     let selection = all_history_selection();
     push_with_history(&repo, &Selection::root(), None, &selection, &NoopProgress).unwrap();
 
+    assert!(remote_has(remote_dir.path(), &branch_oid));
     assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&branch_oid))
-            .exists()
-    );
-    assert!(
-        remote_dir
-            .path()
-            .join(storage::object_key_oid(&custom_oid))
-            .exists(),
+        remote_has(remote_dir.path(), &custom_oid),
         "a commit only reachable via a custom (non-branch, non-tag) ref \
          must still be pushed under --all-history"
     );
 }
 
-/// Writes a dangling ref (syntactically valid target OID that was never
-/// written to the object database) directly into `.git/refs`, bypassing
-/// `git update-ref`'s own validation that the target exists --
-/// mirroring what an interrupted transfer or a corrupted repository can
-/// leave behind in practice. Shared by the `--all-history` fail-closed
-/// regression tests below for `push`/`fetch`/`pull`/`gat status
-/// --remote`.
-fn write_dangling_ref(dir: &std::path::Path, name: &str) {
-    let fake_oid = "0123456789abcdef0123456789abcdef01234567";
-    let ref_path = dir.join(".git").join("refs").join(name);
-    std::fs::create_dir_all(ref_path.parent().unwrap())
-        .unwrap_or_else(|e| panic!("creating parent dir for dangling ref {name}: {e}"));
-    std::fs::write(&ref_path, format!("{fake_oid}\n"))
-        .unwrap_or_else(|e| panic!("writing dangling ref {name}: {e}"));
+/// Writes a ref whose target object was never written, bypassing
+/// `git update-ref`'s validation, as an interrupted transfer or a corrupted
+/// repository can leave behind.
+fn write_dangling_ref(dir: &Path, name: &str) {
+    let ref_path = dir.join(".git/refs").join(name);
+    std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+    std::fs::write(&ref_path, "0123456789abcdef0123456789abcdef01234567\n").unwrap();
 }
 
-/// `--all-history` resolves `HistoryRoot::AllRefs`, so a dangling ref
-/// (its target object was never written -- e.g. a corrupted repo or an
-/// interrupted transfer) must make `push --all-history` fail outright
-/// rather than silently pushing only what the *other* refs' history
-/// happens to reach, which could under-report what actually needs
-/// pushing.
+/// A dangling ref makes `--all-history` fail outright: walking only the other
+/// refs would silently under-report what the selection contains.
 #[test]
-fn push_with_all_history_fails_closed_on_a_dangling_ref() {
+fn all_history_fails_closed_on_a_dangling_ref() {
+    use gat_command::{
+        FetchError, PushError, RemoteStatusError, SyncError, TransferRequest, TransferSetupError,
+    };
+
     common::enter_remote_runtime!();
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
-
     std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
     add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
     commit_all(tmp.path(), "add a.bin");
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-
-    write_dangling_ref(tmp.path(), "custom/dangling");
-
-    let selection = all_history_selection();
-    let result = push_with_history(&repo, &Selection::root(), None, &selection, &NoopProgress);
-    assert!(
-        matches!(result, Err(gat_command::PushError::History(_))),
-        "push --all-history must fail closed on a dangling ref instead \
-         of silently pushing an incomplete selection"
-    );
-}
-
-/// As [`push_with_all_history_fails_closed_on_a_dangling_ref`], but for
-/// `fetch --all-history`.
-#[test]
-fn fetch_with_all_history_fails_closed_on_a_dangling_ref() {
-    common::enter_remote_runtime!();
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-
-    std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "add a.bin");
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
+    let _remote_dir = file_remote(&repo, "origin");
     push(&repo, None, None, &NoopProgress).unwrap();
 
     write_dangling_ref(tmp.path(), "custom/dangling");
+    let history = all_history_selection();
 
-    let selection = all_history_selection();
-    let result = fetch_history(&repo, &Selection::root(), None, &selection, &NoopProgress);
-    assert!(
-        matches!(result, Err(gat_command::FetchError::History(_))),
-        "fetch --all-history must fail closed on a dangling ref instead \
-         of silently fetching an incomplete selection"
-    );
-}
+    let pushed = push_with_history(&repo, &Selection::root(), None, &history, &NoopProgress);
+    assert!(matches!(
+        pushed,
+        Err(PushError::Setup(TransferSetupError::History(_)))
+    ));
 
-/// As [`push_with_all_history_fails_closed_on_a_dangling_ref`], but for
-/// `pull --all-history`'s historical-prefetch phase.
-#[test]
-fn pull_with_all_history_fails_closed_on_a_dangling_ref() {
-    common::enter_remote_runtime!();
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
+    let fetched = fetch_history(&repo, &Selection::root(), None, &history, &NoopProgress);
+    assert!(matches!(
+        fetched,
+        Err(FetchError::Setup(TransferSetupError::History(_)))
+    ));
 
-    std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "add a.bin");
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-    push(&repo, None, None, &NoopProgress).unwrap();
-
-    write_dangling_ref(tmp.path(), "custom/dangling");
-
-    let selection = all_history_selection();
-    let desired_op = DesiredOperation::acquire(&repo, &NoopProgress).unwrap();
-    let result = pull_selected(
-        desired_op,
+    let pulled = pull_selected(
+        DesiredOperation::acquire(&repo, &NoopProgress).unwrap(),
         Selection::root(),
         None,
-        Some(selection),
+        Some(history.clone()),
         &NoopProgress,
     );
-    assert!(
-        matches!(
-            result,
-            Err(gat_command::SyncError::Fetch(ref fetch))
-                if matches!(**fetch, gat_command::FetchError::History(_))
-        ),
-        "pull --all-history must fail closed on a dangling ref instead \
-         of silently prefetching an incomplete selection"
-    );
-}
+    assert!(matches!(
+        pulled,
+        Err(SyncError::Fetch(fetch))
+            if matches!(*fetch, FetchError::Setup(TransferSetupError::History(_)))
+    ));
 
-/// As [`push_with_all_history_fails_closed_on_a_dangling_ref`], but for
-/// `gat status --remote --all-history`.
-#[test]
-fn remote_status_with_all_history_fails_closed_on_a_dangling_ref() {
-    common::enter_remote_runtime!();
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-
-    std::fs::write(tmp.path().join("a.bin"), b"a").unwrap();
-    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-    commit_all(tmp.path(), "add a.bin");
-
-    let remote_dir = tempfile::tempdir().unwrap();
-    let url = gat_io::remote_file_url_for_test(remote_dir.path());
-    remote_add_with_default(&repo, "origin", url).unwrap();
-
-    write_dangling_ref(tmp.path(), "custom/dangling");
-
-    let selection = all_history_selection();
-    let result = gat_command::remote_status(
+    let status = gat_command::remote_status(
         &repo,
-        gat_command::TransferRequest {
-            selection: Some(Selection::root()),
+        TransferRequest {
+            selection: Selection::root().into(),
             remote: None,
-            history: Some(selection),
+            history: Some(history),
         },
         &NoopProgress,
     );
-    assert!(
-        matches!(result, Err(gat_command::RemoteStatusError::History(_))),
-        "status --remote --all-history must fail closed on a dangling \
-         ref instead of silently reporting an incomplete selection"
-    );
+    assert!(matches!(
+        status,
+        Err(RemoteStatusError::Setup(TransferSetupError::History(_)))
+    ));
 }
 
 #[test]

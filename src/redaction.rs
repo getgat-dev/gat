@@ -1,5 +1,5 @@
 //! User-facing diagnostic redaction policy: renders remote URLs for
-//! humans (errors, `gat remote` output, verbose logs, config display, ...)
+//! humans (errors, `gat remote` output, config display, ...)
 //! without ever leaking userinfo or query-string secrets. This policy is
 //! fail-closed: input that can't be proven safe (either by successfully
 //! parsing as a URL, or by being clearly free of URL-shaped/secret-bearing
@@ -9,41 +9,14 @@
 //! Git-location and remote diagnostics need a shared presentation policy
 //! without moving credential-bearing display logic into lower crates.
 //! `redaction` has no dependency on `output`, `error`, or any rendering
-//! type -- it only turns a raw `&str` into an already-redacted
-//! [`RedactedUrl`].
+//! type. Everyone but the usage-error renderer reaches it through
+//! [`UserLine::git_location`] and [`UserLine::remote_template`], which pick
+//! the right policy.
+//!
+//! [`UserLine::git_location`]: crate::presentation::UserLine::git_location
+//! [`UserLine::remote_template`]: crate::presentation::UserLine::remote_template
 
 use crate::presentation::sanitize_line;
-use std::fmt;
-
-/// An already-redacted remote URL, safe to embed in any user-facing
-/// diagnostic, log line, or `gat remote`/`gat mount` display. Unlike a
-/// plain `String`, a `RedactedUrl` can only be constructed via
-/// [`RedactedUrl::render`] or [`render_remote_template`], so a caller can
-/// never accidentally attach an un-redacted raw URL where a `RedactedUrl`
-/// is expected -- the type itself is the guarantee that userinfo and query
-/// values have already been stripped/replaced.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RedactedUrl(String);
-
-impl RedactedUrl {
-    /// Redacts `raw` (a remote URL, scp-like Git location, or arbitrary
-    /// configured string) for display: see `display_url` for the exact
-    /// policy applied.
-    pub fn render(raw: &str) -> Self {
-        Self(display_url(raw))
-    }
-
-    /// Borrows the already-redacted text.
-    pub const fn as_str(&self) -> &str {
-        self.0.as_str()
-    }
-}
-
-impl fmt::Display for RedactedUrl {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
 
 /// Placeholder shown for input that failed structured URL parsing and
 /// can't otherwise be proven safe to echo. Deliberately generic (no part
@@ -140,65 +113,96 @@ fn is_visible_query_value(key: &str, value: &str) -> bool {
 /// Renders an original remote template without resolving variables or opening a backend.
 /// Whole query references and allowlisted non-secret values remain visible; Azure
 /// endpoints are sanitized as nested URLs.
-pub fn render_remote_template(template: &gat_core::endpoint::RemoteUrlTemplate) -> RedactedUrl {
+pub(crate) fn render_remote_template(template: &gat_core::endpoint::RemoteUrlTemplate) -> String {
     use gat_core::endpoint::{RemoteScheme, TemplateScheme};
     let azblob = template.scheme() == TemplateScheme::Supported(RemoteScheme::Azblob);
-    RedactedUrl(with_templates_shielded(
-        template.as_template_str(),
-        |raw, references| render_template_url(raw, references, azblob),
-    ))
+    with_templates_shielded(template.as_template_str(), |raw, references| {
+        redact(raw, references, azblob)
+    })
 }
 
-fn render_template_url(raw: &str, references: &[String], azblob: bool) -> String {
-    if raw.chars().any(char::is_control) {
-        return UNPARSEABLE_URL_PLACEHOLDER.to_string();
+/// Redacts `raw`, keeping only query values that are one of `references` or known to be safe.
+/// Text that does not parse, or that hides part of an authority in its path, fails closed.
+fn redact(raw: &str, references: &[String], azblob: bool) -> String {
+    if !is_windows_drive_path(raw) {
+        if let Some(shown) = redacted_scp_like(raw, references) {
+            return shown;
+        }
+        // `Url::parse` drops or encodes control characters instead of rejecting them.
+        if !raw.chars().any(char::is_control)
+            && let Ok(parsed) = url::Url::parse(raw)
+            && let Some(shown) = redacted_parsed(parsed, references, azblob)
+        {
+            return shown;
+        }
     }
-    if is_windows_drive_path(raw) {
-        return unparsed_url(raw);
-    }
-    if let Some(shown) = redacted_scp_like(raw, |query| template_query(query, false, references)) {
-        return shown;
-    }
-    let Ok(mut parsed) = url::Url::parse(raw) else {
-        return unparsed_url(raw);
-    };
-    let Some(query) = template_query(parsed.query().unwrap_or_default(), azblob, references) else {
-        return sanitize_url(parsed);
-    };
-    let fragment = if parsed.fragment().is_some() {
-        "#REDACTED"
+    if looks_safe_to_display_raw(raw) {
+        raw.to_string()
     } else {
-        ""
-    };
-    strip_userinfo(&mut parsed);
-    format!("{}?{query}{fragment}", &parsed[..url::Position::AfterPath])
+        UNPARSEABLE_URL_PLACEHOLDER.to_string()
+    }
 }
 
-/// Renders a typed template's raw query, keeping a value only when it is a
-/// whole template reference (or, for `azblob`, a sanitized nested endpoint).
+/// Renders a parsed URL without its userinfo, unsafe query values or fragment.
+///
+/// Returns `None` for an `@` in the host or path, literal or percent-encoded.
+/// An encoded separator, an extra slash before the authority or an unescaped
+/// `/` in a secret moves credentials there, and they cannot be told apart from
+/// a harmless name. `file` URLs carry no credentials.
+fn redacted_parsed(mut parsed: url::Url, references: &[String], azblob: bool) -> Option<String> {
+    let location = &parsed[url::Position::BeforeHost..url::Position::AfterPath];
+    if parsed.scheme() != "file" && (location.contains('@') || location.contains("%40")) {
+        return None;
+    }
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    let query = parsed
+        .query()
+        .and_then(|query| redacted_query(query, azblob, references));
+    parsed.set_query(query.as_deref());
+    // A fragment can carry a secret as easily as a query value, for example an
+    // OAuth `#access_token=...`.
+    if parsed.fragment().is_some() {
+        parsed.set_fragment(Some("REDACTED"));
+    }
+    Some(parsed.into())
+}
+
+/// Renders a raw query, keeping each key but a value only when it is a whole
+/// template reference, a known non-secret option or, for `azblob`, a sanitized
+/// nested endpoint. A pair without `=` may itself be a secret, such as a bare
+/// token or the rest of a value containing `&`, so only a reference survives.
+/// The same applies when nothing but `=` follows, since that is also how a
+/// padded base64 token ends.
 /// Returns `None` when the query has no non-empty pairs.
-fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<String> {
+fn redacted_query(query: &str, azblob: bool, references: &[String]) -> Option<String> {
     let pairs: Vec<_> = query
         .split('&')
         .filter(|p| !p.is_empty())
         .map(|pair| {
-            let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-            let safe = if references.iter().any(|reference| reference == value)
-                || is_visible_query_value(key, value)
-            {
+            let is_reference = |text: &str| references.iter().any(|reference| reference == text);
+            let Some((key, value)) = pair.split_once('=') else {
+                return if is_reference(pair) { pair } else { "REDACTED" }.to_string();
+            };
+            if value.bytes().all(|byte| byte == b'=') && !VISIBLE_QUERY_KEYS.contains(&key) {
+                return "REDACTED".to_string();
+            }
+            let safe = if is_reference(value) || is_visible_query_value(key, value) {
                 value.to_string()
             } else if azblob && key == "endpoint" {
                 let decoded = url::form_urlencoded::parse(format!("v={value}").as_bytes())
                     .next()
                     .map(|(_, v)| v.into_owned())
                     .unwrap_or_default();
-                match url::Url::parse(&decoded) {
-                    Ok(endpoint)
-                        if endpoint.has_host()
-                            && !decoded.chars().any(char::is_control)
-                            && !decoded.contains('\\') =>
-                    {
-                        let mut shown = display_url_impl(&decoded);
+                let endpoint = url::Url::parse(&decoded).ok().filter(|endpoint| {
+                    endpoint.has_host()
+                        && !decoded.chars().any(char::is_control)
+                        && !decoded.contains('\\')
+                });
+                match endpoint.and_then(|endpoint| {
+                    Some((redacted_parsed(endpoint.clone(), &[], false)?, endpoint))
+                }) {
+                    Some((mut shown, endpoint)) => {
                         // Preserve an explicit default port, which Url serialization removes.
                         if endpoint.port().is_none()
                             && let Some((_, authority)) = decoded.split_once("://")
@@ -225,7 +229,7 @@ fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<St
                         }
                         shown
                     }
-                    _ => "REDACTED".to_string(),
+                    None => "REDACTED".to_string(),
                 }
             } else {
                 "REDACTED".to_string()
@@ -237,8 +241,8 @@ fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<St
     (!pairs.is_empty()).then(|| pairs.join("&"))
 }
 
-/// Render a remote URL for humans (errors, `gat remote` output, verbose
-/// logs, config display, ...): keeps the scheme/host/path so the backend and
+/// Render a remote URL for humans (errors, `gat remote` output,
+/// config display, ...): keeps the scheme/host/path so the backend and
 /// target are still recognizable, but never leaks userinfo or query-string
 /// values. Callers that need the *real* URL must keep using the original
 /// string -- this helper is for diagnostics only.
@@ -255,90 +259,14 @@ fn template_query(query: &str, azblob: bool, references: &[String]) -> Option<St
 /// Template spelling in host/path is preserved, but query values stay
 /// conservative even when they resemble references. Original typed templates
 /// should use [`render_remote_template`] instead.
-fn display_url(raw: &str) -> String {
-    with_templates_shielded(raw, |raw, _| display_url_impl(raw))
-}
-
-fn display_url_impl(raw: &str) -> String {
-    if is_windows_drive_path(raw) {
-        return unparsed_url(raw);
-    }
-    // Recognized through the presentation-only parser dependency, without
-    // constructing an engine location value or crossing into `gat-io`.
-    // Parse failures are discarded because they may retain the raw input.
-    if let Some(redacted) = redacted_scp_like(raw, redacted_query_keys) {
-        return redacted;
-    }
-    let Ok(parsed) = url::Url::parse(raw) else {
-        // Not a parseable URL. Failing to parse is not proof the input is
-        // *safe* -- a credential-bearing URL with a stray space, bad port,
-        // control character, or unsupported escaping can fail `Url::parse`
-        // just as easily as a harmless bare path. Only echo the raw input
-        // back when it's clearly free of URL-shaped, secret-carrying
-        // structure; otherwise fail closed with a placeholder rather than
-        // risk leaking a credential or query value.
-        return unparsed_url(raw);
-    };
-    sanitize_url(parsed)
+pub(crate) fn display_url(raw: &str) -> String {
+    with_templates_shielded(raw, |raw, _| redact(raw, &[], false))
 }
 
 /// Whether `raw` is a Windows drive path (`C:\repo`, `C:/repo`): a local
-/// path, never a one-letter scp-like host or URL scheme, so it gets the
-/// local-path policy of [`unparsed_url`] on every platform.
+/// path, never a one-letter scp-like host or URL scheme, on every platform.
 const fn is_windows_drive_path(raw: &str) -> bool {
     matches!(raw.as_bytes(), [drive, b':', b'\\' | b'/', ..] if drive.is_ascii_alphabetic())
-}
-
-fn unparsed_url(raw: &str) -> String {
-    if looks_safe_to_display_raw(raw) {
-        raw.to_string()
-    } else {
-        UNPARSEABLE_URL_PLACEHOLDER.to_string()
-    }
-}
-
-fn strip_userinfo(parsed: &mut url::Url) {
-    // Userinfo (user:pass@host) is never useful for diagnostics and often
-    // *is* the secret, so drop it unconditionally.
-    let _ = parsed.set_username("");
-    let _ = parsed.set_password(None);
-}
-
-fn sanitize_url(mut parsed: url::Url) -> String {
-    strip_userinfo(&mut parsed);
-    let query = parsed.query().and_then(redacted_query_keys);
-    parsed.set_query(query.as_deref());
-
-    // A URL fragment (`#...`) is exactly as capable of carrying a secret
-    // as a query value (e.g. an OAuth implicit-grant `#access_token=...`,
-    // or a signed-URL scheme that puts its signature after `#` instead of
-    // `?`), so it gets the same fail-closed treatment as query values
-    // rather than being left to pass through `url::Url`'s `Display`
-    // unredacted.
-    if parsed.fragment().is_some() {
-        parsed.set_fragment(Some("REDACTED"));
-    }
-
-    parsed.into()
-}
-
-/// Keeps only the (form-decoded) keys of a raw query, re-serialized with
-/// every value replaced by `REDACTED` except allowlisted non-secret values.
-/// Returns `None` when the query has no pairs, so an empty or `&&`-only
-/// query is dropped entirely.
-fn redacted_query_keys(query: &str) -> Option<String> {
-    let mut pairs = url::form_urlencoded::parse(query.as_bytes()).peekable();
-    pairs.peek()?;
-    let mut serializer = url::form_urlencoded::Serializer::new(String::new());
-    for (key, value) in pairs {
-        let shown = if is_visible_query_value(&key, &value) {
-            &value
-        } else {
-            "REDACTED"
-        };
-        serializer.append_pair(&key, shown);
-    }
-    Some(serializer.finish())
 }
 
 /// Renders a scp-like Git location (`[user@]host:path`) for diagnostics.
@@ -354,14 +282,11 @@ fn redacted_query_keys(query: &str) -> Option<String> {
 /// matching the URL policy of showing paths as encoded.
 ///
 /// `gix` keeps a `?query` and `#fragment` in `location.path`. They get a
-/// URL's treatment: the query is rendered by `render_query` (`None` drops
-/// it) and a fragment becomes `#REDACTED`. An `@` left in the path fails
+/// URL's treatment: the query goes through [`redacted_query`] and a fragment
+/// becomes `#REDACTED`. An `@` left in the path fails
 /// closed: it is indistinguishable from a misparsed
 /// `user:password@host:path` (which `gix` reads as host `user`).
-fn redacted_scp_like(
-    raw: &str,
-    render_query: impl FnOnce(&str) -> Option<String>,
-) -> Option<String> {
+fn redacted_scp_like(raw: &str, references: &[String]) -> Option<String> {
     let location = gix_url::parse(raw).ok()?;
     if location.scheme != gix_url::Scheme::Ssh || !location.serialize_alternative_form {
         return None;
@@ -387,7 +312,7 @@ fn redacted_scp_like(
     // as the host/path separator.
     let host = sanitize_line(location.host().unwrap_or_default());
     let mut shown = format!("{host}:{}", sanitize_line(path));
-    if let Some(query) = query.and_then(render_query) {
+    if let Some(query) = query.and_then(|query| redacted_query(query, false, references)) {
         shown.push('?');
         shown.push_str(&sanitize_line(&query));
     }
@@ -403,12 +328,9 @@ mod tests {
 
     #[test]
     fn typed_templates_preserve_only_safe_query_values() {
-        // hygiene-ok: synthetic URLs used exclusively for pure redaction tests; never dialed.
         let cases = [
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net",
             ),
             (
@@ -417,9 +339,40 @@ mod tests {
             ),
             (
                 "s3://user:secret@bucket/path?&&flag&x%20y=literal&x%20y=${VALUE}&&#secret",
-                "s3://bucket/path?flag=REDACTED&x%20y=REDACTED&x%20y=${VALUE}#REDACTED",
+                "s3://bucket/path?REDACTED&x%20y=REDACTED&x%20y=${VALUE}#REDACTED",
             ),
             ("s3://bucket/path?&&#secret", "s3://bucket/path#REDACTED"),
+            ("s3://bucket/path?${QUERY}", "s3://bucket/path?${QUERY}"),
+            (
+                "s3://bucket/path?secret_access_key=ab&SENTINEL",
+                "s3://bucket/path?secret_access_key=REDACTED&REDACTED",
+            ),
+            (
+                "s3://bucket/path?U0VOVElORUw==&U0VOVElORUw=&region=",
+                "s3://bucket/path?REDACTED&REDACTED&region=REDACTED",
+            ),
+            ("git@host:repo?U0VOVElORUw==", "host:repo?REDACTED"),
+            (
+                "s3:///KEY:SENTINEL@bucket/${PREFIX}",
+                UNPARSEABLE_URL_PLACEHOLDER,
+            ),
+            ("s3://KEYID/SENTINEL@bucket", UNPARSEABLE_URL_PLACEHOLDER),
+            (
+                "https://user:12/SENTINEL@host/",
+                UNPARSEABLE_URL_PLACEHOLDER,
+            ),
+            (
+                "azblob://bucket/path?endpoint=https://user:12/SENTINEL@host",
+                "azblob://bucket/path?endpoint=REDACTED",
+            ),
+            (
+                "azblob://bucket/path?endpoint=https://user/SENTINEL%2540host",
+                "azblob://bucket/path?endpoint=REDACTED",
+            ),
+            (
+                "s3://${KEY}%3ASENTINEL%40bucket",
+                UNPARSEABLE_URL_PLACEHOLDER,
+            ),
             (
                 "s3://bucket/p?access_key_id=SENTINEL-A&region=eu-west-1&secret_access_key=SENTINEL-B",
                 "s3://bucket/p?access_key_id=REDACTED&region=eu-west-1&secret_access_key=REDACTED",
@@ -441,24 +394,18 @@ mod tests {
                 "s3://bucket/path?token=REDACTED&x=REDACTED&y=REDACTED&z=REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:8443/base",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:8443/base",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://user:secret@example.com/base%3Ftoken=secret%23secret",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com/base?token=REDACTED%23REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://host:bad/secret",
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://host/%0Asecret",
                 "azblob://bucket/path?endpoint=REDACTED",
             ),
@@ -483,11 +430,8 @@ mod tests {
                 UNPARSEABLE_URL_PLACEHOLDER,
             ),
             ("${REMOTE}", "${REMOTE}"),
-            // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
             (
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:443/base",
-                // hygiene-ok: synthetic nested URL for pure redaction; never dialed.
                 "azblob://bucket/path?endpoint=https://example.com:443/base",
             ),
             (
@@ -524,7 +468,7 @@ mod tests {
             ("C:/repo?x=${X}", UNPARSEABLE_URL_PLACEHOLDER),
         ];
         for (input, expected) in cases {
-            assert_eq!(render_remote_template(&input.into()).as_str(), expected);
+            assert_eq!(render_remote_template(&input.into()), expected);
         }
     }
 
@@ -542,6 +486,9 @@ mod tests {
             ),
             ("host:a\nb\u{1b}c", r"host:a\nb\u{1b}c"),
             ("host:a\u{202e}b\u{2028}c", r"host:a\u{202e}b\u{2028}c"),
+            ("git@host:a\rb", r"host:a\rb"),
+            // `gix` never percent-decodes scp-like shorthand.
+            ("host:my%20models.git", "host:my%20models.git"),
             ("[::1]:repo", "[::1]:repo"),
             // `gix` rejects userinfo before a bracketed host: fails closed.
             ("git@[::1]:repo", UNPARSEABLE_URL_PLACEHOLDER),
@@ -558,12 +505,6 @@ mod tests {
         for (input, expected) in cases {
             assert_eq!(display_url(input), expected, "input {input:?}");
         }
-    }
-
-    #[test]
-    fn display_url_redacts_scp_like_userinfo() {
-        let shown = display_url("git@github.com:acme/models.git");
-        assert_eq!(shown, "github.com:acme/models.git");
     }
 
     /// Table-driven regression suite for `display_url`: each case names a
@@ -583,42 +524,35 @@ mod tests {
         }
 
         let userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@bucket.example.com/prefix",
             "ACCESSKEY", "secretvalue"
         );
         let percent_encoded_userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@bucket.example.com/prefix",
             "someuser", "p%40ssw0rd"
         );
         // An invalid bracketed (IPv6-shaped) host with userinfo fails to
         // parse, keeping the `user:pass@` shape unresolved.
         let malformed_userinfo_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}:{}@{}invalid/path?token=abc",
             "user", "supersecretpassword", "["
         );
         // A NUL control character makes the authority unparseable while a
         // credential-bearing query string sits right next to it.
         let malformed_control_char_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://host{}{}/path?token=abc",
             '\u{0}', "supersecretpassword"
         );
         // A non-numeric port is rejected by `url::Url::parse`.
         let malformed_port_url =
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             format!("https://host:notaport/path?token={}", "supersecretpassword");
         // An invalid bracketed (IPv6-shaped) host fails to parse, with a
         // custom (non-denylisted) query key carrying the secret.
         let malformed_bracket_url = format!(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             "https://{}invalid/path?api_key={}",
             "[", "abc123supersecret"
         );
         let malformed_percent_encoded_url =
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
             format!("https://{}invalid/path?token={}", "[", "hunter%2Btwo");
         // A space inside the scheme breaks parsing entirely.
         let malformed_s3_style_url =
@@ -631,6 +565,60 @@ mod tests {
             format!("gcs://bucket:notaport/prefix?token={}", "supersecretgcs");
 
         let cases = [
+            Case {
+                name: "an extra slash turns the authority into a path",
+                input: "s3:///KEY:SENTINEL@bucket/p",
+                must_not_contain: &["KEY", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an unescaped slash in a secret ends the authority",
+                input: "s3://KEYID/SENTINEL@bucket",
+                must_not_contain: &["KEYID", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "a password starting like a port ends the authority",
+                input: "https://user:12/SENTINEL@host/",
+                must_not_contain: &["user", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "percent-encoded userinfo is read as the host",
+                input: "s3://KEY%3ASENTINEL%40bucket/p",
+                must_not_contain: &["KEY", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an encoded at sign after a slash in a secret",
+                input: "s3://KEY/SENTINEL%40bucket",
+                must_not_contain: &["KEY", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an encoded at sign in a special-scheme path",
+                input: "https://user/SENTINEL%40host/repo",
+                must_not_contain: &["user", "SENTINEL"],
+                must_contain: &[UNPARSEABLE_URL_PLACEHOLDER],
+            },
+            Case {
+                name: "an at sign in a local path is harmless",
+                input: "file:///srv/models@v2/a%40b",
+                must_not_contain: &[],
+                must_contain: &["file:///srv/models@v2/a%40b"],
+            },
+            Case {
+                name: "a bare query token is not a key",
+                input: "https://host/repo?ghp_SENTINEL",
+                must_not_contain: &["ghp_SENTINEL"],
+                must_contain: &["/repo?REDACTED"],
+            },
+            Case {
+                name: "an unescaped ampersand splits a secret value",
+                input: "s3://bucket/p?secret_access_key=ab&SENTINEL",
+                must_not_contain: &["SENTINEL"],
+                must_contain: &["secret_access_key=REDACTED&REDACTED"],
+            },
             Case {
                 name: "userinfo",
                 input: userinfo_url.as_str(),
@@ -753,14 +741,12 @@ mod tests {
             },
             Case {
                 name: "fragment carrying an implicit-grant-style access token is redacted",
-                // hygiene-ok: synthetic test URL exercising fragment-token redaction; never dialed.
                 input: "https://example.com/callback#access_token=supersecrettoken&type=bearer",
                 must_not_contain: &["supersecrettoken"],
                 must_contain: &["example.com/callback", "#REDACTED"],
             },
             Case {
                 name: "fragment alongside a query value is redacted independently of the query",
-                // hygiene-ok: synthetic test URL exercising fragment+query redaction; never dialed.
                 input: "https://example.com/path?token=us-east-1#supersecretfragment",
                 must_not_contain: &["supersecretfragment", "us-east-1"],
                 must_contain: &["token=REDACTED", "#REDACTED"],
@@ -862,74 +848,5 @@ mod tests {
                 );
             }
         }
-    }
-
-    /// Byte/char-level regression for scp-like diagnostic rendering:
-    /// scp-like shorthand isn't URI syntax, so `gix` never
-    /// percent-decodes it -- a literal *raw* control byte typed directly
-    /// into the input (not a `%`-encoded sequence) is what can reach
-    /// `location.path`/`location.host` unsanitized. This asserts on the
-    /// actual characters present in the rendered output -- not just a
-    /// visual read of the string -- so a regression that reintroduces a
-    /// raw control byte (e.g. by formatting `location.path` directly
-    /// again) fails here even if it "looks fine" printed to a terminal.
-    #[test]
-    fn display_url_scp_like_never_emits_raw_control_bytes() {
-        let cases: &[(String, char)] = &[
-            (
-                format!("git@github.com:acme/models{}injected.git", '\n'),
-                '\n',
-            ),
-            (
-                format!("git@github.com:acme/models{}injected.git", '\r'),
-                '\r',
-            ),
-            (
-                format!("git@github.com:acme/models{}injected.git", '\u{1b}'),
-                '\u{1b}',
-            ),
-            (
-                format!("git@github.com:acme/models{}[31minjected.git", '\u{1b}'),
-                '\u{1b}',
-            ),
-        ];
-        for (input, forbidden) in cases {
-            let shown = display_url(input);
-            assert!(
-                !shown.chars().any(|c| c == *forbidden),
-                "input `{input:?}`: rendered output `{shown:?}` contains a raw {forbidden:?} byte"
-            );
-            assert!(
-                !shown.chars().any(char::is_control),
-                "input `{input:?}`: rendered output `{shown:?}` contains a raw control byte"
-            );
-            assert!(
-                shown.contains("github.com:acme/models"),
-                "input `{input:?}`: rendered output `{shown:?}` lost the location"
-            );
-        }
-
-        // An scp-like path that merely *looks* percent-encoded is left
-        // as-is: scp shorthand is never percent-decoded by `gix`, so
-        // decoding it here would misrepresent what the location actually
-        // names.
-        let shown = display_url("git@github.com:acme/my%20models.git");
-        assert_eq!(shown, "github.com:acme/my%20models.git");
-    }
-
-    /// [`RedactedUrl`] itself (not just the free function it wraps) must
-    /// uphold the "never exposes userinfo/query values" invariant, since
-    /// it's the type production call sites construct and pass around.
-    #[test]
-    fn redacted_url_never_exposes_userinfo_or_query_values() {
-        let url = RedactedUrl::render(
-            // hygiene-ok: synthetic malformed/test URL string used only to exercise redaction logic; never dialed.
-            "https://ACCESSKEY:secretvalue@bucket.example.com/prefix?token=hunter2",
-        );
-        assert!(!url.as_str().contains("ACCESSKEY"));
-        assert!(!url.as_str().contains("secretvalue"));
-        assert!(!url.as_str().contains("hunter2"));
-        assert!(url.as_str().contains("bucket.example.com"));
-        assert_eq!(url.to_string(), url.as_str());
     }
 }

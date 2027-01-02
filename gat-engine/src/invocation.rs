@@ -81,7 +81,7 @@ mod tests {
         let repo = invocation.repository_at(PathBuf::from("unused"));
         let session = crate::session::Session::new(&repo, &Default::default());
         invocation.cancellation().cancel();
-        assert!(session.transfer_cancellation().is_cancelled());
+        assert!(session.remote_executor.cancellation().is_cancelled());
         assert!(
             repo.cancellation
                 .git_interrupt()
@@ -90,7 +90,8 @@ mod tests {
         let later = invocation.repository_at(PathBuf::from("later"));
         assert!(
             crate::session::Session::new(&later, &Default::default())
-                .transfer_cancellation()
+                .remote_executor
+                .cancellation()
                 .is_cancelled()
         );
         assert!(!isolated.cancellation().is_cancelled());

@@ -1,8 +1,8 @@
 //! Pure `gat init` orchestration.
 
 use gat_engine::{
-    InitializationError, IntegrationStatus, ManagedHook, MergeAttributes, Repository,
-    ResolvedCacheLocation,
+    GitIntegrationStatus, HookInstallation, InitializationError, ManagedHook, MergeAttributes,
+    Repository,
 };
 
 /// What `gat init` writes as a repository's first `.gatignore`. Gat adds
@@ -101,6 +101,14 @@ pub struct InitRequest {
 pub enum InitHooksOutcome {
     Installed(Vec<ManagedHook>),
     AlreadyInstalled,
+    /// Git runs hooks from `hooks_dir`, so Gat installed none.
+    Overridden {
+        hooks_dir: std::path::PathBuf,
+    },
+    /// The hook at `path` cannot hold Gat's block, so Gat installed none.
+    Foreign {
+        path: std::path::PathBuf,
+    },
     Removed(Vec<ManagedHook>),
     AlreadyAbsent,
 }
@@ -121,7 +129,7 @@ pub enum InitConfigOutcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitOutcome {
-    pub cache_location: ResolvedCacheLocation,
+    pub cache_location: gat_core::cache_location::CacheLocation,
     pub hooks: InitHooksOutcome,
     pub merge_driver: InitGitIntegrationOutcome,
     pub attributes: InitGitIntegrationOutcome,
@@ -143,13 +151,13 @@ pub enum InitError {
 
 pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, InitError> {
     let service = repo.initialization()?;
+    let config = repo
+        .load_config()
+        .map_err(|e| InitError::Repository(Box::new(e)))?;
+    let cache_location = repo.resolved_cache_location(&config);
     let wanted = MergeAttributes {
         lock: !request.no_merge_driver,
-        gitignore: repo
-            .load_config()
-            .map_err(|e| InitError::Repository(Box::new(e)))?
-            .git
-            .manage_gitignore(),
+        gitignore: config.git.manage_gitignore(),
     };
     // The attributes never name a merge driver that is not installed.
     let (merge_driver, attributes) = if wanted.lock {
@@ -166,18 +174,22 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
         installed_status(attributes)
     };
     let hooks = if request.no_hooks {
-        let changes = service.uninstall_hooks()?.changed;
+        let changes = service.uninstall_hooks()?;
         if changes.is_empty() {
             InitHooksOutcome::AlreadyAbsent
         } else {
             InitHooksOutcome::Removed(changes)
         }
     } else {
-        let changes = service.install_hooks()?.changed;
-        if changes.is_empty() {
-            InitHooksOutcome::AlreadyInstalled
-        } else {
-            InitHooksOutcome::Installed(changes)
+        match service.install_hooks()? {
+            HookInstallation::Installed(changes) if changes.is_empty() => {
+                InitHooksOutcome::AlreadyInstalled
+            }
+            HookInstallation::Installed(changes) => InitHooksOutcome::Installed(changes),
+            HookInstallation::Overridden { hooks_dir } => {
+                InitHooksOutcome::Overridden { hooks_dir }
+            }
+            HookInstallation::Foreign { path } => InitHooksOutcome::Foreign { path },
         }
     };
     let config = if request.example_config {
@@ -192,9 +204,6 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
         None
     };
     let gatignore_created = service.create_gatignore_if_absent(STARTER_GATIGNORE)?;
-    let cache_location = service
-        .initialize_cache()
-        .map_err(|e| InitError::Repository(Box::new(e)))?;
     // Recorded last, so an interrupted init still prompts for a rerun.
     service.record_initialized()?;
     Ok(InitOutcome {
@@ -208,16 +217,16 @@ pub fn init(repo: &Repository, request: InitRequest) -> Result<InitOutcome, Init
     })
 }
 
-const fn installed_status(status: IntegrationStatus) -> InitGitIntegrationOutcome {
+const fn installed_status(status: GitIntegrationStatus) -> InitGitIntegrationOutcome {
     match status {
-        IntegrationStatus::Changed => InitGitIntegrationOutcome::Installed,
-        IntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyInstalled,
+        GitIntegrationStatus::Changed => InitGitIntegrationOutcome::Installed,
+        GitIntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyInstalled,
     }
 }
 
-const fn removed_status(status: IntegrationStatus) -> InitGitIntegrationOutcome {
+const fn removed_status(status: GitIntegrationStatus) -> InitGitIntegrationOutcome {
     match status {
-        IntegrationStatus::Changed => InitGitIntegrationOutcome::Removed,
-        IntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyAbsent,
+        GitIntegrationStatus::Changed => InitGitIntegrationOutcome::Removed,
+        GitIntegrationStatus::Unchanged => InitGitIntegrationOutcome::AlreadyAbsent,
     }
 }

@@ -7,6 +7,7 @@
 //! narrow [`validated`] facade.
 
 mod codec;
+mod diff;
 /// Canonical byte serialization for resident and streaming destinations.
 pub mod encoding;
 mod error;
@@ -15,14 +16,16 @@ mod merge;
 mod reader;
 mod shard;
 
-pub(crate) use codec::EscapedPath;
-pub use codec::{Entry, Lock, VERSION};
-pub use error::{InvalidOidReason, LockDomainError, LockError, MalformedRowReason, Result};
+pub use codec::{Entry, EntryBuffer, EntryRef, Lock, LockEntry, VERSION};
+pub use diff::{ChangedRow, LockDiff, RowChange, Unchanged};
+pub use error::{LockDomainError, MalformedRowReason, Result};
 pub use identity::{
     CanonicalDesiredIdentity, ShardContentIdentity, ShardContentIdentityDecodeError,
 };
-pub use merge::{Conflict, MergeConflict, merge_three_way};
-pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsError};
+pub use merge::{Conflict, MergeConflict};
+pub use shard::{
+    CanonicalShardId, LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsError,
+};
 
 /// Validated, allocation-conscious row access for storage implementations.
 ///
@@ -37,20 +40,11 @@ pub use shard::{LockShardId, LockShardIdError, LockShardLevels, LockShardLevelsE
 /// ```
 pub mod validated {
     pub use super::codec::{
-        OrderedEntries, entry_from_validated_parts, exceeds_directory_upper_bound,
-        is_directory_prefix, validate_sorted_paths, visit_rows_validated,
+        OrderedEntries, exceeds_directory_upper_bound, is_directory_prefix, validate_entry_windows,
+        validate_sorted_paths,
     };
-    pub use super::reader::ValidatedLockFile;
-
-    /// Compute the shard identity for row text whose canonical path form was
-    /// already proven by this facade's parser/visitor contract.
-    ///
-    /// This hashes the borrowed row directly, avoiding a temporary
-    /// [`crate::lexical_path::GatPath`] allocation in storage readers.
-    #[must_use]
-    pub fn shard_id_for_path(path: &str, levels: super::LockShardLevels) -> super::LockShardId {
-        super::LockShardId::for_validated_path(path, levels)
-    }
+    pub use super::merge::merge_validated_files;
+    pub use super::reader::{LockFileDecoder, SelectedLockDecoder, ValidatedLockFile};
 }
 
 #[cfg(any(test, feature = "test-support"))]

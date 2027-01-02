@@ -1,14 +1,21 @@
 use super::desired::{RefreshRows, clear_shard_desired_tx};
 use super::{
-    CanonicalShardIdBuf, Connection, Oid, Result, StateResultExt, StateStore, StateStoreError,
-    decode_shard_id, descendant_range, params_from_iter, sql_chunk_size, sql_placeholders,
+    CanonicalShardId, Connection, DesiredPublicationError, Result, StateResultExt, StateStore,
+    StateStoreError, decode_shard_id, descendant_range, for_sql_chunks, params_from_iter,
+    sql_chunk_size, sql_placeholders,
 };
 use crate::atomic::{AtomicError, RepoLock};
 use crate::file_state::StatProof;
-use crate::lock::EvidenceRows;
-use crate::lock::{LockError, LockShardId, LockShardLevels, LockStore, ShardObservationChange};
+use crate::lock::{
+    EvidenceRows, FullShardEvidence, LockError, LockShardId, LockShardLevels, LockStore,
+    ObservedShards, ShardContentIdentity,
+};
 use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lock::validated::{exceeds_directory_upper_bound, is_directory_prefix};
 use gat_core::lock::{CanonicalDesiredIdentity, LockDomainError};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+type ShardCatalog = HashMap<LockShardId, StoredShard>;
 
 /// Failures while coherently observing the live desired lock and applying
 /// its incremental mirror refresh.
@@ -22,11 +29,12 @@ pub enum DesiredRefreshError {
     State(#[from] StateStoreError),
 }
 
-/// Semantic result of refreshing the live desired lock into local state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Identity, layout and catalog from one validated observation of the live lock.
+#[derive(Debug)]
 pub struct DesiredRefresh {
     identity: CanonicalDesiredIdentity,
     shard_levels: LockShardLevels,
+    pub(super) catalog: ShardCatalog,
 }
 
 impl DesiredRefresh {
@@ -39,6 +47,45 @@ impl DesiredRefresh {
     pub const fn shard_levels(&self) -> LockShardLevels {
         self.shard_levels
     }
+
+    /// The catalog of a lock that was read in full.
+    pub(super) fn from_evidence(
+        shards: &[crate::lock::ShardEvidence],
+    ) -> std::result::Result<Self, LockError> {
+        let mut identity = CanonicalDesiredIdentity::empty();
+        for shard in shards {
+            identity = identity.toggle_shard(shard.shard_id(), &shard.identity());
+        }
+        Ok(Self {
+            identity,
+            shard_levels: crate::lock::shard_levels_for_ids(
+                shards.iter().map(crate::lock::ShardEvidence::shard_id),
+            )?,
+            catalog: shards
+                .iter()
+                .map(|shard| {
+                    let stored = StoredShard {
+                        identity: shard.identity(),
+                        proof: Some(shard.proof()),
+                    };
+                    (shard.shard_id(), stored)
+                })
+                .collect(),
+        })
+    }
+
+    pub(crate) fn shard_identity(&self, id: LockShardId) -> Option<ShardContentIdentity> {
+        self.catalog.get(&id).map(|stored| stored.identity)
+    }
+
+    /// The content identities that established this revision, in arbitrary order.
+    pub fn shard_identities(
+        &self,
+    ) -> impl ExactSizeIterator<Item = (LockShardId, ShardContentIdentity)> {
+        self.catalog
+            .iter()
+            .map(|(&id, stored)| (id, stored.identity))
+    }
 }
 
 /// Only a refresh containing every live shard may replace the whole mirror.
@@ -48,102 +95,96 @@ pub(crate) enum RefreshScope {
     Complete,
 }
 
+/// Catalog delta shared by refresh and publication. The prior identity
+/// lets the writer update the lock fingerprint without re-reading the catalog.
+#[derive(Clone, Copy)]
+pub(crate) struct ChangedShardMeta {
+    pub shard_id: LockShardId,
+    pub prior_identity: Option<ShardContentIdentity>,
+    pub identity: ShardContentIdentity,
+    pub proof: Option<StatProof>,
+}
+
 /// Coherently observed contents of one new or changed shard.
 pub(crate) struct ChangedShard<'a> {
-    pub shard_id: LockShardId,
-    pub prior_identity: Option<ShardIdentity>,
-    pub identity: ShardIdentity,
-    pub proof: Option<StatProof>,
+    pub meta: ChangedShardMeta,
     pub entries: EvidenceRows<'a>,
 }
 
-/// Catalog delta shared by refresh and publication. The prior identity
-/// lets the writer update the lock fingerprint without re-reading the catalog.
-pub(crate) struct ChangedShardMeta {
-    pub shard_id: LockShardId,
-    pub prior_identity: Option<ShardIdentity>,
-    pub identity: ShardIdentity,
-    pub proof: Option<StatProof>,
-}
-
-impl From<&ChangedShard<'_>> for ChangedShardMeta {
-    fn from(shard: &ChangedShard<'_>) -> Self {
+impl<'a> ChangedShard<'a> {
+    fn from_evidence(
+        shard: FullShardEvidence<'a>,
+        prior_identity: Option<ShardContentIdentity>,
+    ) -> Self {
         Self {
-            shard_id: shard.shard_id,
-            prior_identity: shard.prior_identity,
-            identity: shard.identity,
-            proof: shard.proof,
+            meta: ChangedShardMeta {
+                shard_id: shard.shard_id(),
+                prior_identity,
+                identity: shard.identity(),
+                proof: Some(shard.proof()),
+            },
+            entries: shard.into_rows(),
         }
     }
 }
+
 /// `(shard_id, prior_identity)`: a shard absent from the new catalog. Its
 /// identity is always its prior one (there is no "new" identity for a
 /// removal) -- carried so [`apply_shard_catalog_tx`] can XOR its
 /// contribution back out of the persisted whole-lock identity.
 pub(crate) struct RemovedShard {
     pub shard_id: LockShardId,
-    pub prior_identity: ShardIdentity,
+    pub prior_identity: ShardContentIdentity,
 }
 
-/// Below this many changed paths, [`StateStore::find_directory_conflict`]
-/// uses [`StateStore::find_directory_conflict_sparse`]'s indexed
-/// lookup (cost proportional to the changed scope) instead of
-/// [`StateStore::find_directory_conflict_bulk`]'s single
-/// full-mirror merge-walk. This is an algorithmic crossover threshold,
-/// not a `SQLite` bind-variable transport budget, so it is chosen and kept
-/// independent of [`sql_chunk_size`]/`SQL_BIND_BUDGET`: below it, the
-/// sparse path's per-path descendant lookups plus one batch of chunked
-/// ancestor lookups stay cheap relative to the changed scope, and the
-/// bulk path's single-statement-regardless-of-size advantage only pays
-/// for itself once the changed set is at least this large.
-const SPARSE_DIRECTORY_CONFLICT_PATHS: usize = 500;
+/// Bound the paths and deduplicated ancestors retained for indexed checks.
+/// Small changes always fit in a single batch.
+const CONFLICT_BATCH_PATHS: usize = 500;
 
-// The bulk conflict check already walks the mirror in path order and
-// needs the shard key on every row. The path-only index would add a
-// primary-key lookup for each row. Sparse checks keep their ordered seeks.
-const CONFLICT_ROWS: &str = "SELECT path, desired_shard_id FROM state NOT INDEXED
-    WHERE desired_oid IS NOT NULL ORDER BY path";
+fn prefer_indexed_checks(changed: &[ChangedShard<'_>], catalog: &ShardCatalog) -> bool {
+    let paths: usize = changed.iter().map(|shard| shard.entries.len()).sum();
+    let incoming = changed
+        .iter()
+        .filter_map(|s| s.meta.proof)
+        .map(|p| u128::from(p.size))
+        .sum();
+    prefer_indexed_paths(paths, incoming, catalog)
+}
 
-/// Shared row-decoding for `lock_shards` catalog reads, run either over
-/// the whole table (`shard_ids: None`, [`StateStore::all_shard_identities`])
-/// or scoped to an exact, chunked set of shard ids (`Some`, used by sparse
-/// mutation publication so a touched-shard-only lookup never pays for the
-/// full catalog). Takes `&Connection` rather than `&StateStore` so it
-/// also works against an open [`DesiredStateWrite`](super::DesiredStateWrite)'s transaction, which
-/// derefs to the same connection.
-fn shard_identities_query(
-    conn: &Connection,
-    shard_ids: Option<&std::collections::BTreeSet<LockShardId>>,
-) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
-    let mut out = std::collections::HashMap::new();
-    // Instrumentation distinguishes a touched-shard-scoped
-    // catalog fetch from a whole-catalog one, so a test can prove a
-    // sparse mutation's single prior-lookup call site never falls back
-    // to (or duplicates into) the unscoped whole-catalog path.
-    #[cfg(any(test, feature = "test-support"))]
-    match shard_ids {
-        Some(_) => super::query::test_support::record_scoped_shard_identities_call(),
-        None => super::query::test_support::record_full_shard_identities_call(),
+fn prefer_indexed_paths(paths: usize, incoming: u128, catalog: &ShardCatalog) -> bool {
+    if paths <= CONFLICT_BATCH_PATHS {
+        return true;
     }
-    // A free `fn` (not a closure) so it can stay generic over `params`'s
-    // exact `Params` implementor: the unscoped branch binds no
-    // parameters at all (`()`), while the scoped branch binds a chunk of
-    // borrowed canonical shard-id strings (`ParamsFromIter`) -- neither
-    // needs a `Vec<&dyn ToSql>` allocation or a `CanonicalShardIdBuf: ToSql`
-    // impl to reach `rusqlite`.
+
+    // Beyond one batch, prefer seeks when fewer than about one path in
+    // sixteen changed. The catalog gives us a size estimate without a
+    // separate scan. Stale or missing sizes can only affect the query
+    // plan. Both strategies check every incoming path.
+    let bytes = |proof: Option<StatProof>| proof.map_or(0, |stat| u128::from(stat.size));
+    let indexed: u128 = catalog.values().map(|shard| bytes(shard.proof)).sum();
+    incoming > 0 && incoming * 16 < indexed
+}
+
+// The partial path index covers this scan, even after a large removal.
+// Fetch a shard ID only for a possible cross-source conflict.
+const CONFLICT_PATHS: &str = "SELECT path FROM state WHERE desired_oid IS NOT NULL ORDER BY path";
+
+/// Read the whole catalog, or only the shards a sparse mutation touched.
+/// The scoped read never costs more than those shards, however many others
+/// the catalog has.
+pub(super) fn shard_identities_query(
+    conn: &Connection,
+    shard_ids: Option<&BTreeSet<LockShardId>>,
+) -> Result<ShardCatalog> {
+    const ALL: &str = "SELECT shard_id, identity, proof FROM lock_shards";
     fn run(
         conn: &Connection,
-        out: &mut std::collections::HashMap<LockShardId, StoredShard>,
+        out: &mut ShardCatalog,
         sql: &str,
         params: impl rusqlite::Params,
     ) -> Result<()> {
-        // Instrumentation lets tests prove
-        // a scoped, touched-shard-only lookup (`shard_ids: Some(..)`,
-        // used by sparse mutation publication) never falls back to
-        // preparing as many statements as an unscoped full-catalog scan
-        // over the same total shard count would need.
         #[cfg(any(test, feature = "test-support"))]
-        super::query::test_support::record_sql_statement_prepared();
+        super::test_support::record_sql_statement_prepared();
         let mut stmt = conn
             .prepare(sql)
             .state_context("preparing shard catalog query")?;
@@ -154,116 +195,69 @@ fn shard_identities_query(
             let proof =
                 super::optional_blob_column(row, 2).state_context("reading shard catalog")?;
             let shard_id = decode_shard_id(shard_id, "stored shard id")?;
-            let identity =
-                ShardIdentity::decode(identity).map_err(|source| StateStoreError::InvalidRow {
+            let identity = ShardContentIdentity::decode(identity).map_err(|source| {
+                StateStoreError::InvalidRow {
                     detail: format!(
                         "decoding stored shard identity for shard {shard_id:?}: {source}"
                     ),
-                })?;
-            // A malformed/unrecognized encoded proof is never trusted as
-            // state -- it decodes to `None`, exactly like a `NULL` row,
-            // which just forces the next refresh to re-establish the
-            // identity from bytes instead of reusing a stat-only match.
+                }
+            })?;
+            // An unrecognized proof counts as absent. The next refresh then
+            // re-establishes the identity from bytes.
             let proof = proof.and_then(crate::file_state::decode_stat_proof);
             out.insert(shard_id, StoredShard { identity, proof });
         }
         Ok(())
     }
-    const BASE_SQL: &str = "SELECT shard_id, identity, proof FROM lock_shards";
-    match shard_ids {
-        None => run(conn, &mut out, BASE_SQL, ())?,
-        Some(ids) => {
-            // Never materializes a textual collection proportional to the
-            // complete requested shard-ID set: `bufs` is a small, reused
-            // buffer filled directly from the caller's `BTreeSet`
-            // iterator, one bounded chunk at a time, without first
-            // collecting the whole set into a `Vec<&LockShardId>`.
-            let chunk_size = sql_chunk_size(1);
-            let mut bufs: Vec<CanonicalShardIdBuf> = Vec::with_capacity(ids.len().min(chunk_size));
-            let mut ids = ids.iter();
-            loop {
-                bufs.clear();
-                bufs.extend(
-                    ids.by_ref()
-                        .take(chunk_size)
-                        .copied()
-                        .map(CanonicalShardIdBuf::encode),
-                );
-                if bufs.is_empty() {
-                    break;
-                }
-                let placeholders = sql_placeholders("?", bufs.len());
-                let sql = format!("{BASE_SQL} WHERE shard_id IN ({placeholders})");
-                run(
-                    conn,
-                    &mut out,
-                    &sql,
-                    params_from_iter(bufs.iter().map(CanonicalShardIdBuf::as_str)),
-                )?;
-            }
-        }
-    }
+
+    let mut out = ShardCatalog::new();
+    let Some(ids) = shard_ids else {
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::record_full_shard_identities_call();
+        run(conn, &mut out, ALL, ())?;
+        return Ok(out);
+    };
+    #[cfg(any(test, feature = "test-support"))]
+    super::test_support::record_scoped_shard_identities_call();
+    let ids = ids.iter().map(LockShardId::canonical);
+    for_sql_chunks(ids, sql_chunk_size(1), |chunk| {
+        let placeholders = sql_placeholders("?", chunk.len());
+        run(
+            conn,
+            &mut out,
+            &format!("{ALL} WHERE shard_id IN ({placeholders})"),
+            params_from_iter(chunk.iter().map(CanonicalShardId::as_str)),
+        )
+    })?;
     Ok(out)
 }
 
-/// The exact-shard-id-scoped counterpart of [`StateStore::all_shard_identities`],
-/// run against an open [`DesiredStateWrite`](super::DesiredStateWrite) transaction so sparse mutation
-/// publication (`gat add`/`rm`/`mv`) can look up only the shards it already
-/// knows it touched, instead of first materializing the entire `lock_shards`
-/// catalog (proportional to the total shard count `Q`).
-pub(crate) fn shard_identities_for_tx(
-    tx: &rusqlite::Transaction<'_>,
-    shard_ids: &std::collections::BTreeSet<LockShardId>,
-) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
-    shard_identities_query(tx, Some(shard_ids))
-}
-
 /// What `reconciliation_meta` records of the managed block's last
-/// reconciliation, read in one query: the fingerprint of its inputs, its
-/// rule count, the block's content identity and the file's stat proof.
-#[derive(Debug, Clone, Default)]
-pub struct GitIgnoreRecord {
-    /// `H(CanonicalDesiredIdentity, git.ignore_patterns, mount targets)` at the time the
-    /// managed block was last reconciled. `None` before it ever was.
-    fingerprint: Option<[u8; 32]>,
-    /// How many rules the managed block was last reconciled to.
-    count: usize,
+/// reconciliation. Absent before the first one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GitIgnoreRecord {
+    /// `H(CanonicalDesiredIdentity, git.ignore_patterns, mount targets)` of
+    /// the inputs.
+    pub fingerprint: [u8; 32],
+    /// How many rules the managed block has.
+    pub count: usize,
     /// `BLAKE3` of the managed block's lines, never of the whole file nor
-    /// of its line endings. `None` before the block was ever reconciled.
-    block_identity: Option<[u8; 32]>,
+    /// of its line endings. `None` if there were no rules to write.
+    pub block: Option<[u8; 32]>,
     /// The stat of `.gitignore` under which that block was last seen in
     /// place. `None` means only a read can establish it again.
-    proof: Option<StatProof>,
+    pub proof: Option<StatProof>,
 }
 
-impl GitIgnoreRecord {
-    pub(crate) const fn fingerprint(&self) -> Option<[u8; 32]> {
-        self.fingerprint
-    }
-
-    pub(crate) const fn count(&self) -> usize {
-        self.count
-    }
-
-    pub(crate) const fn block_identity(&self) -> Option<[u8; 32]> {
-        self.block_identity
-    }
-
-    pub(crate) const fn proof(&self) -> Option<StatProof> {
-        self.proof
-    }
-}
+/// The schema requires a block identity beside every fingerprint. This value
+/// stands for a reconciliation that left no block.
+const NO_BLOCK: [u8; 32] = [0; 32];
 
 impl StateStore {
-    // -- Desired-state mirror / dirty index (reconciliation) --
-    //
-    // Everything below is the *reconciliation* half of incremental sync
-    // planning (see `gat-engine` desired-state indexing): it tracks
-    // which paths' desired state (mirrored here from `gat.lock`) disagrees
-    // with materialized state, using a persisted stat-cache accelerator
-    // for deciding whether a shard needs reparsing. It never inspects the
-    // working-tree file content itself -- that remains `Validation`'s job
-    // in `sync::plan`, kept deliberately separate from reconciliation.
+    // Reconciliation tracks which paths' desired state, mirrored from
+    // `gat.lock`, disagrees with their materialized state. It never inspects
+    // working files: it only decides from recorded identities and proofs
+    // whether a lock file needs parsing again.
 
     /// Refresh the desired-state mirror from the live canonical lock and
     /// return the identity and topology established by that one live-lock
@@ -279,22 +273,16 @@ impl StateStore {
         layout: &crate::RepositoryLayout,
     ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         self.refresh_desired_state_inner(layout, false)
-            .map(|(refresh, _)| refresh)
     }
 
-    /// [`Self::refresh_desired_state`], then pin the resulting `SQLite` read
-    /// snapshot before releasing the repository lock, and hand back the
-    /// refreshed shard catalog for later revision checks.
-    pub(crate) fn refresh_and_pin_with_catalog(
+    /// Refresh and pin the corresponding `SQLite` read snapshot before
+    /// releasing the repository lock. Later row reads and the returned
+    /// catalog describe the same generation. Use the store only for reads
+    /// until it is dropped. A write could fail with `SQLITE_BUSY_SNAPSHOT`.
+    pub(super) fn refresh_and_pin_desired_state(
         &mut self,
         layout: &crate::RepositoryLayout,
-    ) -> std::result::Result<
-        (
-            DesiredRefresh,
-            std::collections::HashMap<LockShardId, StoredShard>,
-        ),
-        DesiredRefreshError,
-    > {
+    ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         self.refresh_desired_state_inner(layout, true)
     }
 
@@ -305,48 +293,26 @@ impl StateStore {
         &mut self,
         layout: &crate::RepositoryLayout,
         pin_snapshot: bool,
-    ) -> std::result::Result<
-        (
-            DesiredRefresh,
-            std::collections::HashMap<LockShardId, StoredShard>,
-        ),
-        DesiredRefreshError,
-    > {
+    ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
         let _guard = RepoLock::acquire_repository(layout)?;
         let mut catalog = self.all_shard_identities()?;
-        let shard_results = LockStore::observe_shards(layout.root_path(), |shard_id| {
+        let ObservedShards {
+            current_ids,
+            changed,
+            stat_only,
+        } = LockStore::observe_shards(layout.root_path(), |shard_id| {
             catalog
                 .get(&shard_id)
                 .map(|stored| (stored.identity, stored.proof))
         })?;
-        let current_ids: std::collections::HashSet<LockShardId> =
-            shard_results.iter().map(|shard| shard.shard_id).collect();
         let shard_levels = crate::lock::shard_levels_for_ids(current_ids.iter().copied())?;
-
-        let mut changed_or_new = Vec::new();
-        let mut stat_only_updates = Vec::new();
-        for shard in shard_results {
-            match shard.change {
-                ShardObservationChange::Unchanged => {}
-                ShardObservationChange::StatOnly(stat) => {
-                    stat_only_updates.push((shard.shard_id, Some(stat)));
-                }
-                ShardObservationChange::Content {
-                    prior_identity,
-                    identity,
-                    proof,
-                    entries,
-                } => {
-                    changed_or_new.push(ChangedShard {
-                        shard_id: shard.shard_id,
-                        prior_identity,
-                        identity,
-                        proof: Some(proof),
-                        entries: EvidenceRows::Validated(entries),
-                    });
-                }
-            }
-        }
+        let changed_or_new: Vec<_> = changed
+            .into_iter()
+            .map(|shard| {
+                let prior = catalog.get(&shard.shard_id()).map(|stored| stored.identity);
+                ChangedShard::from_evidence(shard, prior)
+            })
+            .collect();
 
         let removed_ids: Vec<RemovedShard> = catalog
             .iter()
@@ -360,13 +326,12 @@ impl StateStore {
         let scope = if changed_or_new.len() == current_ids.len() {
             RefreshScope::Complete
         } else {
+            self.check_indexed_paths(&changed_or_new, &removed_ids, &catalog)?;
             RefreshScope::Incremental
         };
-        self.check_sharded_lock_invariants(&changed_or_new, &removed_ids, scope)?;
-        let changed =
-            self.apply_shard_refresh(scope, changed_or_new, &stat_only_updates, &removed_ids)?;
+        let changed = self.apply_shard_refresh(scope, changed_or_new, &stat_only, &removed_ids)?;
 
-        let identity = CanonicalDesiredIdentity::from_bytes(self.desired_fingerprint()?);
+        let identity = self.desired_identity()?;
         if pin_snapshot {
             self.pin_snapshot()?;
         }
@@ -374,9 +339,9 @@ impl StateStore {
         for removed in removed_ids {
             catalog.remove(&removed.shard_id);
         }
-        for (id, proof) in stat_only_updates {
+        for (id, proof) in stat_only {
             if let Some(stored) = catalog.get_mut(&id) {
-                stored.proof = proof;
+                stored.proof = Some(proof);
             }
         }
         for changed in changed {
@@ -388,137 +353,130 @@ impl StateStore {
                 },
             );
         }
-        Ok((
-            DesiredRefresh {
-                identity,
-                shard_levels,
-            },
+        Ok(DesiredRefresh {
+            identity,
+            shard_levels,
             catalog,
-        ))
+        })
+    }
+
+    /// The catalog of the generation this database mirrors, without
+    /// comparing it with the live lock.
+    pub(super) fn stored_catalog(
+        &self,
+    ) -> std::result::Result<DesiredRefresh, DesiredRefreshError> {
+        let catalog = self.all_shard_identities()?;
+        Ok(DesiredRefresh {
+            identity: self.desired_identity()?,
+            shard_levels: crate::lock::shard_levels_for_ids(catalog.keys().copied())?,
+            catalog,
+        })
     }
 
     /// The entire shard catalog, keyed by `shard_id`, in one query --
     /// used by [`Self::refresh_desired_state`] instead of a per-shard lookup,
     /// so leaf enumeration over a large shard set costs one `SQLite`
     /// round trip rather than one per shard.
-    pub(crate) fn all_shard_identities(
-        &self,
-    ) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
+    pub(crate) fn all_shard_identities(&self) -> Result<ShardCatalog> {
         shard_identities_query(&self.conn, None)
     }
 
-    /// Validate changed/new shards against each other and the unchanged rows
-    /// already indexed in `store`, preserving full-lock placement, ownership,
-    /// and directory-prefix invariants without loading the whole lock.
-    fn check_sharded_lock_invariants(
+    /// The lock reader certified the changed files together. At a uniform
+    /// depth a correctly placed path can only belong to one shard. A partial
+    /// refresh must still rule out directory conflicts with untouched rows.
+    fn check_indexed_paths(
         &self,
         changed_or_new: &[ChangedShard<'_>],
         removed_ids: &[RemovedShard],
-        scope: RefreshScope,
+        catalog: &ShardCatalog,
     ) -> std::result::Result<(), DesiredRefreshError> {
-        // A flat lock is already a completely validated single file.
-        if changed_or_new.is_empty() || changed_or_new[0].shard_id.is_flat() {
+        if changed_or_new.is_empty() {
             return Ok(());
         }
-
-        // Every changed row must sit in the shard its path hashes to. Since
-        // `shard_levels_for_ids` already rejected mixed depths across all live
-        // shards, placement alone guarantees that no path appears in two
-        // live shards, whether both changed or one is already indexed.
-        // Duplicates within one shard are rejected by the shard parser.
-        for shard in changed_or_new {
-            for (path, _) in shard.entries.rows() {
-                crate::lock::check_shard_placement(shard.shard_id, path.as_str())
-                    .map_err(LockError::from)?;
-            }
-        }
-
-        let paths = || {
-            crate::lock::merged_rows(changed_or_new.iter().map(|shard| shard.entries.rows()))
-                .map(|(path, _, _)| path)
-        };
-        if changed_or_new.len() > 1 {
-            crate::lock::validate_sorted_paths(paths().map(GatPathRef::as_str))
-                .map_err(LockError::from)?;
-        }
-        // Every live row was just checked. No untouched shard can conflict.
-        if scope == RefreshScope::Complete {
-            return Ok(());
-        }
-        let mut exclude: std::collections::HashSet<LockShardId> =
-            changed_or_new.iter().map(|shard| shard.shard_id).collect();
-        exclude.extend(removed_ids.iter().map(|removed| removed.shard_id));
-
-        if let Some((file_path, descendant_path)) =
-            self.find_directory_conflict(paths(), &exclude)?
-        {
-            return Err(LockError::from(LockDomainError::DirectoryPrefixConflict {
-                ancestor: file_path.to_string(),
-                descendant: descendant_path.to_string(),
-            })
-            .into());
-        }
-        Ok(())
-    }
-
-    /// The first directory-prefix conflict between `paths` (this refresh
-    /// cycle's changed/new rows) and whatever `state` already has
-    /// recorded under a `desired_shard_id` outside `exclude_shard_ids` --
-    /// the cross-shard half of the same "a real tree cannot have a
-    /// tracked file *and* tracked descendants under it" invariant
-    /// `LockStore::load_all`'s directory-conflict validation
-    /// enforces over a full in-memory load, checked here against
-    /// `SQLite`'s already-indexed rows instead of reparsing every other
-    /// shard. Checks both directions: a `path` that already has a
-    /// tracked descendant elsewhere, and a `path` that is itself nested
-    /// under an already-tracked ancestor elsewhere. Returns
-    /// `(tracked-as-file path, tracked-as-descendant path)` for the first
-    /// conflict found, or `None`.
-    ///
-    /// Below `SPARSE_DIRECTORY_CONFLICT_PATHS` changed paths, delegates
-    /// to `Self::find_directory_conflict_sparse` -- an indexed lookup
-    /// proportional to the changed scope, so an ordinary small
-    /// mutation/refresh against a huge desired mirror never has to
-    /// stream every existing row just to prove there's no conflict.
-    /// Above that threshold, delegates to
-    /// `Self::find_directory_conflict_bulk`'s single ordered
-    /// merge-walk, which stays cheaper than one query per changed path
-    /// once the changed set is itself large (as in a big reshape).
-    fn find_directory_conflict<'a>(
-        &self,
-        sorted_paths: impl Iterator<Item = GatPathRef<'a>>,
-        exclude_shard_ids: &std::collections::HashSet<LockShardId>,
-    ) -> Result<Option<(GatPath, GatPath)>> {
-        let mut paths = sorted_paths;
-        let sample: Vec<_> = paths
-            .by_ref()
-            .take(SPARSE_DIRECTORY_CONFLICT_PATHS + 1)
-            .collect();
-        if sample.is_empty() {
-            return Ok(None);
-        }
-        if sample.len() <= SPARSE_DIRECTORY_CONFLICT_PATHS {
-            self.find_directory_conflict_sparse(&sample, exclude_shard_ids)
+        let indexed = prefer_indexed_checks(changed_or_new, catalog);
+        let shards = changed_or_new.iter().map(|shard| shard.entries.rows());
+        // Independent index probes work in shard order. Only the merge
+        // with the ordered SQLite cursor needs a globally sorted stream.
+        let paths = if indexed {
+            rayon::iter::Either::Left(shards.flatten().map(|(path, _)| path))
         } else {
-            self.find_directory_conflict_bulk(sample.into_iter().chain(paths), exclude_shard_ids)
+            rayon::iter::Either::Right(crate::lock::merged_paths(shards))
+        };
+        let mut exclude: HashSet<LockShardId> = changed_or_new
+            .iter()
+            .map(|shard| shard.meta.shard_id)
+            .collect();
+        exclude.extend(removed_ids.iter().map(|removed| removed.shard_id));
+        self.check_directory_conflicts(paths, &exclude, indexed)
+    }
+
+    /// Validate the complete set of new names before splitting it into SQL
+    /// batches. A file in one batch can be a parent of a file in another.
+    pub(super) fn check_new_paths<'a>(
+        &self,
+        paths: impl Iterator<Item = &'a GatPath>,
+    ) -> std::result::Result<(), DesiredPublicationError> {
+        let mut paths: Vec<_> = paths.collect();
+        if paths.is_empty() {
+            return Ok(());
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        crate::lock::validate_sorted_paths(paths.iter().map(|path| path.as_str()))
+            .map_err(LockError::from)?;
+        if super::query::at_most_desired(&self.conn, 0)? {
+            return Ok(());
+        }
+        // A sparse edit should never count or walk the entire mirror. For
+        // large imports, bound both the probe and the merge by the input size.
+        let indexed = paths.len() <= CONFLICT_BATCH_PATHS
+            || !super::query::at_most_desired(&self.conn, paths.len())?;
+        self.check_directory_conflicts(
+            paths.into_iter().map(GatPath::as_borrowed),
+            &HashSet::new(),
+            indexed,
+        )
+    }
+
+    /// Check the validated incoming names against the rows publication
+    /// will retain. The bulk plan requires incoming names in path order.
+    fn check_directory_conflicts<'a, E>(
+        &self,
+        paths: impl Iterator<Item = GatPathRef<'a>>,
+        exclude: &HashSet<LockShardId>,
+        indexed: bool,
+    ) -> std::result::Result<(), E>
+    where
+        E: From<StateStoreError> + From<LockError>,
+    {
+        let check = |conflict: Option<(GatPath, GatPath)>| {
+            if let Some((ancestor, descendant)) = conflict {
+                return Err(E::from(LockError::from(
+                    LockDomainError::DirectoryPrefixConflict {
+                        ancestor: ancestor.to_string(),
+                        descendant: descendant.to_string(),
+                    },
+                )));
+            }
+            Ok(())
+        };
+        if indexed {
+            for_sql_chunks(paths, CONFLICT_BATCH_PATHS, |batch| {
+                check(self.find_directory_conflict_sparse(batch, exclude)?)
+            })
+        } else {
+            check(self.find_directory_conflict_bulk(paths, exclude)?)
         }
     }
 
-    /// Indexed-lookup counterpart to `Self::find_directory_conflict_bulk`
-    /// used for a small changed-path set (see
-    /// `SPARSE_DIRECTORY_CONFLICT_PATHS`): one descendant-range query
-    /// per changed path (proportional to what's actually nested under
-    /// it, not to the total desired-state size) to catch a changed path
-    /// that already has tracked descendants elsewhere, plus one batch of
-    /// deduplicated, chunked (`sql_chunk_size`) exact ancestor-path lookups to
-    /// catch a changed path nested under an already-tracked ancestor.
-    /// Exclusion is applied in Rust against each returned row, so this
-    /// never binds `exclude_shard_ids` into SQL. Total `SQLite` work here
-    /// scales with the changed scope, never with total rows in `state`.
+    /// Check both directions within one batch. Seek the descendant range
+    /// of each changed file, then look up its deduplicated ancestors in
+    /// SQL chunks. Both queries filter excluded shard IDs in Rust so even
+    /// a large set of removed shards fits within the SQL parameter limit.
     fn find_directory_conflict_sparse(
         &self,
-        sorted_paths: &[GatPathRef<'_>],
-        exclude_shard_ids: &std::collections::HashSet<LockShardId>,
+        paths: &[GatPathRef<'_>],
+        exclude_shard_ids: &HashSet<LockShardId>,
     ) -> Result<Option<(GatPath, GatPath)>> {
         let mut stmt = self
             .conn
@@ -529,8 +487,8 @@ impl StateStore {
             )
             .state_context("preparing sparse directory-conflict descendant query")?;
         #[cfg(any(test, feature = "test-support"))]
-        super::query::test_support::record_sql_statement_prepared();
-        for &path in sorted_paths {
+        super::test_support::record_sql_statement_prepared();
+        for &path in paths {
             let (lower, upper) = descendant_range(path.as_str());
             let mut rows = stmt
                 .query((&lower, &upper))
@@ -554,8 +512,8 @@ impl StateStore {
         // path itself), mapped back to one changed path nested under
         // each -- used both to build the `IN (...)` lookup and to
         // report which changed path a hit conflicts with.
-        let mut ancestor_to_descendant = std::collections::BTreeMap::new();
-        for &path in sorted_paths {
+        let mut ancestor_to_descendant = BTreeMap::new();
+        for &path in paths {
             for ancestor in path.ancestors().skip(1) {
                 ancestor_to_descendant
                     .entry(ancestor.as_str())
@@ -573,7 +531,7 @@ impl StateStore {
                 ))
                 .state_context("preparing sparse directory-conflict ancestor query")?;
             #[cfg(any(test, feature = "test-support"))]
-            super::query::test_support::record_sql_statement_prepared();
+            super::test_support::record_sql_statement_prepared();
             let mut rows = stmt
                 .query(params_from_iter(chunk.iter()))
                 .state_context("querying sparse directory-conflict ancestors")?;
@@ -597,88 +555,90 @@ impl StateStore {
         Ok(None)
     }
 
-    /// Implemented as a single ordered merge-walk: one `ORDER BY path`
-    /// cursor over the existing, non-excluded desired state is streamed
-    /// alongside sorted `paths`, instead of one descendant range query
-    /// plus one ancestor point query *per changed path* (which is one
-    /// `SQLite` execution per path-component in the worst case) and
-    /// instead of binding every excluded shard id into a single `NOT IN
-    /// (...)` clause (which can exceed `SQLite`'s bind-variable limit on a
-    /// large reshape). Exclusion is applied row-by-row in Rust against
-    /// `exclude_shard_ids` as the cursor is consumed, so this issues
-    /// exactly one query regardless of how many shards are excluded or
-    /// how many paths changed. Used above
-    /// `SPARSE_DIRECTORY_CONFLICT_PATHS` changed paths, where reading
-    /// every existing row once is cheaper than one query per path.
+    /// For a large change, merge the incoming paths with one ordered
+    /// `SQLite` cursor. Both sources are valid separately. Only an ancestor
+    /// from the other source can conflict with the current path.
     fn find_directory_conflict_bulk<'a>(
         &self,
         sorted_paths: impl Iterator<Item = GatPathRef<'a>>,
-        exclude_shard_ids: &std::collections::HashSet<LockShardId>,
+        exclude_shard_ids: &HashSet<LockShardId>,
     ) -> Result<Option<(GatPath, GatPath)>> {
         let mut stmt = self
             .conn
-            .prepare(CONFLICT_ROWS)
+            .prepare(CONFLICT_PATHS)
             .state_context("preparing directory-conflict merge-walk")?;
         #[cfg(any(test, feature = "test-support"))]
-        super::query::test_support::record_sql_statement_prepared();
+        super::test_support::record_sql_statement_prepared();
         let mut rows = stmt
             .query([])
             .state_context("querying directory-conflict merge-walk")?;
 
-        let mut open = Vec::new();
-        let mut pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
-        for path in sorted_paths {
-            while let Some(existing) = pending.take_if(|existing| existing.as_borrowed() < path) {
-                if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
-                    return Ok(Some(conflict));
-                }
-                pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
+        let mut lookup = self
+            .conn
+            .prepare_cached("SELECT desired_shard_id FROM state WHERE path = ?1")
+            .state_context("preparing conflict shard lookup")?;
+        #[cfg(any(test, feature = "test-support"))]
+        super::test_support::record_sql_statement_prepared();
+        let mut retained = |path: &str| -> Result<bool> {
+            if exclude_shard_ids.is_empty() {
+                return Ok(true);
             }
-            if let Some(conflict) = check_and_open(&mut open, Candidate::Changed(path)) {
-                return Ok(Some(conflict));
+            let id = lookup
+                .query_row([path], |row| {
+                    Ok(decode_shard_id(
+                        super::text_column(row, 0)?,
+                        "desired_shard_id",
+                    ))
+                })
+                .state_context("reading conflict shard ID")??;
+            Ok(!exclude_shard_ids.contains(&id))
+        };
+
+        let mut paths = sorted_paths.peekable();
+        let mut indexed_parents = Vec::new();
+        let mut changed_parents = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .state_context("reading directory-conflict merge-walk row")?
+        {
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::record_existing_row_visited();
+            let name = super::text_column(row, 0)?;
+            let current = super::decode_path_ref(name, "directory-conflict merge-walk row")?;
+            // On a tie the stored row may be in a replaced shard. The
+            // incoming name must still be checked against retained rows.
+            while let Some(path) = paths.next_if(|&path| path <= current) {
+                if let Some(parent) = open_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                    return Ok(Some((parent.clone(), path.to_owned())));
+                }
+                if !exceeds_directory_upper_bound(name, path.as_str()) {
+                    changed_parents.push(path);
+                }
+            }
+
+            if let Some(&parent) = open_ancestor(&mut changed_parents, current, |p| p.as_str()) {
+                if retained(name)? {
+                    return Ok(Some((parent.to_owned(), current.to_owned())));
+                }
+            } else if let Some(next) = paths.peek() {
+                if !exceeds_directory_upper_bound(next.as_str(), name) && retained(name)? {
+                    indexed_parents.push(current.to_owned());
+                }
+            } else if changed_parents.is_empty() {
+                return Ok(None);
             }
         }
 
-        // Stop once no changed path can contain another existing row.
-        while let Some(existing) = pending {
-            if !open.iter().any(|candidate| {
-                candidate.is_changed() && candidate.in_range(existing.as_borrowed())
-            }) {
+        // A parent on the last indexed row can still have a new child.
+        for path in paths {
+            if let Some(parent) = open_ancestor(&mut indexed_parents, path, GatPath::as_str) {
+                return Ok(Some((parent.clone(), path.to_owned())));
+            }
+            if indexed_parents.is_empty() {
                 break;
             }
-            if let Some(conflict) = check_and_open(&mut open, Candidate::Existing(existing)) {
-                return Ok(Some(conflict));
-            }
-            pending = next_non_excluded_row(&mut rows, exclude_shard_ids)?;
         }
-
         Ok(None)
-    }
-
-    /// Every `shard_id` currently in the catalog, for detecting shards
-    /// that disappeared since the last refresh (reshape, or every path in
-    /// that shard removed). Production code derives this set from
-    /// `Self::all_shard_identities`'s already-fetched catalog map
-    /// instead (see `desired_index::refresh`) to avoid a second full
-    /// `lock_shards` scan; this remains test-only.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn all_shard_ids(&self) -> Result<Vec<LockShardId>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT shard_id FROM lock_shards")
-            .state_context("preparing shard catalog query")?;
-        let ids = stmt
-            .query_map([], |row| row.get::<_, String>(0))
-            .state_context("querying shard catalog")?
-            .collect::<rusqlite::Result<Vec<String>>>()
-            .state_context("reading shard catalog")?;
-        ids.into_iter()
-            .map(|id| {
-                LockShardId::parse_canonical(&id).map_err(|source| StateStoreError::InvalidRow {
-                    detail: format!("corrupt shard_id {id:?} in lock_shards: {source}"),
-                })
-            })
-            .collect()
     }
 
     /// Commit rows and catalog together. Unchanged checkouts open no writer.
@@ -686,7 +646,7 @@ impl StateStore {
         &mut self,
         scope: RefreshScope,
         changed: Vec<ChangedShard<'_>>,
-        stat_only_updates: &[(LockShardId, Option<StatProof>)],
+        stat_only_updates: &[(LockShardId, StatProof)],
         removed_shards: &[RemovedShard],
     ) -> Result<Vec<ChangedShardMeta>> {
         if changed.is_empty() && stat_only_updates.is_empty() && removed_shards.is_empty() {
@@ -701,25 +661,25 @@ impl StateStore {
     /// Rebuild the desired mirror and shard catalog from certified lock evidence.
     pub(crate) fn apply_full_lock_evidence(
         &mut self,
-        evidence: crate::lock::FullLockEvidence<'_>,
+        evidence: Vec<FullShardEvidence<'_>>,
     ) -> Result<()> {
         self.desired_write(|write| apply_full_lock_evidence_tx(&write.tx, evidence))
     }
 
-    /// The current whole-desired-lock-set [`crate::lock::CanonicalDesiredIdentity`]
-    /// (as raw bytes), maintained incrementally by `Self::apply_shard_refresh`.
+    /// The identity of the whole desired lock, maintained incrementally by
+    /// `Self::apply_shard_refresh`.
     /// With `git.ignore_patterns` and the mount targets it decides whether
     /// `.gitignore` needs reconciling, without loading the full desired
     /// lock.
-    pub fn desired_fingerprint(&self) -> Result<[u8; 32]> {
-        read_desired_fingerprint(&self.conn)
+    pub fn desired_identity(&self) -> Result<CanonicalDesiredIdentity> {
+        read_desired_identity(&self.conn)
     }
 
     /// See [`GitIgnoreRecord`].
-    pub(crate) fn gitignore_record(&self) -> Result<GitIgnoreRecord> {
+    pub(crate) fn gitignore_record(&self) -> Result<Option<GitIgnoreRecord>> {
         if !self.schema.records_gitignore() {
             // A read-only preview has no record for the root .gitignore.
-            return Ok(GitIgnoreRecord::default());
+            return Ok(None);
         }
         self.conn
             .query_row(
@@ -727,17 +687,22 @@ impl StateStore {
                  FROM reconciliation_meta WHERE id = 1",
                 [],
                 |row| {
-                    let fingerprint = super::optional_blob_column(row, 0)?;
+                    let digest = |index| -> rusqlite::Result<Option<[u8; 32]>> {
+                        Ok(super::optional_blob_column(row, index)?
+                            .and_then(|bytes| bytes.try_into().ok()))
+                    };
+                    let Some(fingerprint) = digest(0)? else {
+                        return Ok(None);
+                    };
                     let count: i64 = row.get(1)?;
-                    let block_identity = super::optional_blob_column(row, 2)?;
-                    let proof = super::optional_blob_column(row, 3)?;
-                    Ok(GitIgnoreRecord {
-                        fingerprint: fingerprint.and_then(|bytes| bytes.try_into().ok()),
+                    Ok(Some(GitIgnoreRecord {
+                        fingerprint,
                         count: usize::try_from(count).unwrap_or(0),
-                        block_identity: block_identity.and_then(|bytes| bytes.try_into().ok()),
+                        block: digest(2)?.filter(|block| *block != NO_BLOCK),
                         // Malformed proofs force identity verification from content.
-                        proof: proof.and_then(crate::file_state::decode_stat_proof),
-                    })
+                        proof: super::optional_blob_column(row, 3)?
+                            .and_then(crate::file_state::decode_stat_proof),
+                    }))
                 },
             )
             .state_context("reading .gitignore output identity")
@@ -759,13 +724,23 @@ impl StateStore {
     /// inputs `fingerprint` identifies and now holds `count` rules. `update`
     /// is the receipt of that publication: the block it left and the file's
     /// stat proof. With both on record, the next reconciliation can prove
-    /// inputs and output unchanged instead of reconciling again.
+    /// inputs and output unchanged instead of reconciling again. A record
+    /// that already says so is not written again.
     pub(crate) fn record_gitignore_output(
         &self,
         fingerprint: [u8; 32],
         count: usize,
         update: crate::git::GitIgnoreUpdate,
     ) -> Result<()> {
+        let record = GitIgnoreRecord {
+            fingerprint,
+            count,
+            block: update.block_identity(),
+            proof: update.proof(),
+        };
+        if self.gitignore_record()?.as_ref() == Some(&record) {
+            return Ok(());
+        }
         self.conn
             .execute(
                 "UPDATE reconciliation_meta
@@ -773,13 +748,11 @@ impl StateStore {
                      gitignore_block_identity = ?3, gitignore_proof = ?4
                  WHERE id = 1",
                 (
-                    fingerprint,
-                    i64::try_from(count).unwrap_or(i64::MAX),
-                    // All zeroes stand for no block. Verification never
-                    // takes an absent block as matching by content.
-                    update.block_identity().unwrap_or_default(),
-                    update
-                        .proof()
+                    record.fingerprint,
+                    i64::try_from(record.count).unwrap_or(i64::MAX),
+                    record.block.unwrap_or(NO_BLOCK),
+                    record
+                        .proof
                         .map(|p| crate::file_state::encode_stat_proof(&p)),
                 ),
             )
@@ -795,47 +768,12 @@ impl StateStore {
             .and_then(|mut probe| probe.exists([]))
             .state_context("checking dirty state")
     }
-
-    /// Every dirty path in order, for tests of the ledger.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn dirty_rows(&self) -> Result<Vec<DirtyRow>> {
-        self.dirty_rows_in_scope(None)
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn dirty_rows_in_scope(&self, scope: Option<&GatPath>) -> Result<Vec<DirtyRow>> {
-        let mut pages = super::query::CheckoutScan::new(super::DesiredQuery::in_scope(scope));
-        pages.read(&self.conn, DIRTY_ROWS, usize::MAX, decode_dirty_row)
-    }
-
-    /// Stream selected dirty paths in order, closing the index cursor before
-    /// the caller can apply each bounded batch.
-    pub fn visit_dirty_pages<E>(
-        &self,
-        selection: &gat_core::selection::Selection,
-        limit: std::num::NonZeroUsize,
-        mut visit: impl FnMut(Vec<DirtyRow>) -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError>,
-    {
-        let mut pages =
-            super::query::CheckoutScan::new(super::DesiredQuery::for_selection(selection));
-        loop {
-            let rows = pages.read(&self.conn, DIRTY_ROWS, limit.get(), decode_dirty_row)?;
-            if rows.is_empty() {
-                return Ok(());
-            }
-            visit(rows)?;
-        }
-    }
 }
 
-/// The sparse and bulk queries return the same two columns. Check the
-/// shard before copying any path out of SQLite's current row.
+/// Check the sparse query's shard before copying a path out of SQLite.
 fn included_path<'row>(
     row: &'row rusqlite::Row<'_>,
-    excluded: &std::collections::HashSet<LockShardId>,
+    excluded: &HashSet<LockShardId>,
 ) -> Result<Option<&'row str>> {
     let path = super::text_column(row, 0)?;
     let shard_id = match row.get_ref(1)? {
@@ -846,126 +784,43 @@ fn included_path<'row>(
         )?),
     };
     #[cfg(any(test, feature = "test-support"))]
-    super::query::test_support::record_existing_row_visited();
+    super::test_support::record_existing_row_visited();
     Ok((!shard_id.is_some_and(|id| excluded.contains(&id))).then_some(path))
 }
 
-/// Pull the next row from [`StateStore::find_directory_conflict`]'s
-/// `ORDER BY path` cursor whose `desired_shard_id` isn't in
-/// `exclude_shard_ids`, skipping any that is -- the row-at-a-time
-/// counterpart of filtering a `NOT IN (...)` clause in SQL, without
-/// binding the whole excluded set as query parameters.
-fn next_non_excluded_row(
-    rows: &mut rusqlite::Rows,
-    exclude_shard_ids: &std::collections::HashSet<LockShardId>,
-) -> Result<Option<gat_core::lexical_path::GatPath>> {
-    while let Some(row) = rows
-        .next()
-        .state_context("reading directory-conflict merge-walk row")?
-    {
-        if let Some(path) = included_path(row, exclude_shard_ids)? {
-            return super::decode_path(path.to_owned(), "directory-conflict merge-walk row")
-                .map(Some);
-        }
-    }
-    Ok(None)
-}
-
-/// Only SQLite rows need owned storage beyond the current cursor position.
-enum Candidate<'a> {
-    Existing(GatPath),
-    Changed(GatPathRef<'a>),
-}
-
-impl Candidate<'_> {
-    const fn is_changed(&self) -> bool {
-        matches!(self, Self::Changed(_))
-    }
-
-    fn in_range(&self, next: GatPathRef<'_>) -> bool {
-        !gat_core::lock::validated::exceeds_directory_upper_bound(
-            next.as_str(),
-            self.path().as_str(),
-        )
-    }
-
-    fn path(&self) -> GatPathRef<'_> {
-        match self {
-            Self::Existing(path) => path.as_borrowed(),
-            Self::Changed(path) => *path,
-        }
-    }
-
-    fn into_path(self) -> GatPath {
-        match self {
-            Self::Existing(path) => path,
-            Self::Changed(path) => path.to_owned(),
-        }
-    }
-}
-
-/// Both inputs are independently valid. Only cross-input pairs can conflict.
-/// In sorted order a surviving candidate is a prefix of every later open
-/// candidate, so expired ranges always form a suffix of the stack.
-fn check_and_open<'a>(
-    open: &mut Vec<Candidate<'a>>,
-    next: Candidate<'a>,
-) -> Option<(GatPath, GatPath)> {
+/// Open prefixes are nested, so expired ranges form a suffix. Only the
+/// longest remaining prefix can be a parent in a valid source. Keep it
+/// available in case the current child belongs to an excluded shard.
+fn open_ancestor<'a, T>(
+    open: &'a mut Vec<T>,
+    next: GatPathRef<'_>,
+    path: impl Fn(&T) -> &str,
+) -> Option<&'a T> {
     while open
         .last()
-        .is_some_and(|candidate| !candidate.in_range(next.path()))
+        .is_some_and(|parent| exceeds_directory_upper_bound(next.as_str(), path(parent)))
     {
         open.pop();
     }
-    if let Some(ancestor) = open.iter().find(|candidate| {
-        candidate.is_changed() != next.is_changed()
-            && gat_core::lock::validated::is_directory_prefix(
-                candidate.path().as_str(),
-                next.path().as_str(),
-            )
-    }) {
-        return Some((ancestor.path().to_owned(), next.into_path()));
-    }
-    open.push(next);
-    None
+    open.last()
+        .filter(|parent| is_directory_prefix(path(parent), next.as_str()))
 }
 
-/// One row of a shard's content identity as stored in `lock_shards`:
-/// `identity` is always known; `proof` is the shared, optional
-/// `StatProof` this identity may be reused from without reading the
-/// file again -- `None` means the identity is known but must be
-/// re-established from bytes before any stat-only reuse (stat-proof
-/// `lock_shards` does not persist a
-/// separate, richer stat/racy shape of its own -- the shared
-/// `StatProof` is the sole persisted proof type).
+/// One `lock_shards` row. `proof: None` means the identity must be
+/// re-established from bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredShard {
-    pub identity: ShardIdentity,
+    pub identity: ShardContentIdentity,
     pub proof: Option<StatProof>,
 }
 
-/// A shard file's canonical content identity -- see
-/// `crate::lock::ShardContentIdentity`, the shared type this is an
-/// alias for: `BLAKE3(raw shard file bytes)`, always
-/// computed the same way whether it comes from publication, refresh, or
-/// full live observation (see `desired_index`). It never overrides
-/// worktree content -- only to decide whether a shard needs reparsing, and
-/// to XOR-accumulate (via `crate::lock::CanonicalDesiredIdentity::toggle_shard`)
-/// into the whole-lock [`crate::lock::CanonicalDesiredIdentity`].
-pub(crate) type ShardIdentity = crate::lock::ShardContentIdentity;
-
-fn read_desired_identity_tx(
-    tx: &rusqlite::Transaction<'_>,
-) -> Result<crate::lock::CanonicalDesiredIdentity> {
-    read_desired_fingerprint(tx).map(crate::lock::CanonicalDesiredIdentity::from_bytes)
-}
-
-pub(super) fn read_desired_fingerprint(conn: &Connection) -> Result<[u8; 32]> {
+fn read_desired_identity(conn: &Connection) -> Result<CanonicalDesiredIdentity> {
     conn.prepare_cached("SELECT desired_fingerprint FROM reconciliation_meta WHERE id = 1")
         .state_context("preparing desired fingerprint query")?
         .query_row([], |row| {
             Ok(super::blob_column(row, 0)?
                 .try_into()
+                .map(CanonicalDesiredIdentity::from_bytes)
                 .map_err(|_| StateStoreError::InvalidRow {
                     detail: "invalid desired fingerprint length".to_string(),
                 }))
@@ -975,7 +830,7 @@ pub(super) fn read_desired_fingerprint(conn: &Connection) -> Result<[u8; 32]> {
 
 fn write_desired_identity_tx(
     tx: &rusqlite::Transaction<'_>,
-    identity: crate::lock::CanonicalDesiredIdentity,
+    identity: CanonicalDesiredIdentity,
 ) -> Result<()> {
     tx.prepare_cached("UPDATE reconciliation_meta SET desired_fingerprint = ?1 WHERE id = 1")
         .state_context("preparing desired fingerprint update")?
@@ -987,7 +842,7 @@ fn write_desired_identity_tx(
 /// Apply one refresh/publish cycle's catalog changes: upsert each changed
 /// or new shard's identity/stat, refresh stat-only updates without
 /// touching content identity, drop removed shards, and maintain the
-/// persisted whole-lock [`crate::lock::CanonicalDesiredIdentity`]
+/// persisted whole-lock [`gat_core::lock::CanonicalDesiredIdentity`]
 /// incrementally in the same transaction --
 /// reading it once, then `toggle_shard`-ing out every removed/replaced
 /// prior contribution and `toggle_shard`-ing in every new one. This never
@@ -998,31 +853,22 @@ fn write_desired_identity_tx(
 pub(super) fn apply_shard_catalog_tx(
     tx: &rusqlite::Transaction<'_>,
     changed_or_new: &[ChangedShardMeta],
-    stat_only_updates: &[(LockShardId, Option<StatProof>)],
+    stat_only_updates: &[(LockShardId, StatProof)],
     removed_shards: &[RemovedShard],
 ) -> Result<()> {
-    // A `stat_only`-only refresh never touches shard identities at all,
-    // so the persisted whole-lock identity is provably unchanged and
-    // doesn't need reading back, toggling, or rewriting.
-    let touches_identity = !changed_or_new.is_empty() || !removed_shards.is_empty();
-    let mut identity = if touches_identity {
-        Some(read_desired_identity_tx(tx)?)
-    } else {
-        None
-    };
+    let prior = read_desired_identity(tx)?;
+    let mut identity = prior;
 
     if !removed_shards.is_empty() {
         let mut delete = tx
             .prepare_cached("DELETE FROM lock_shards WHERE shard_id = ?1")
             .state_context("preparing shard-catalog removal")?;
         for removed in removed_shards {
-            let encoded = CanonicalShardIdBuf::encode(removed.shard_id);
+            let encoded = removed.shard_id.canonical();
             delete
                 .execute([encoded.as_str()])
                 .state_context("removing shard-catalog row for a disappeared shard")?;
-            if let Some(acc) = identity.as_mut() {
-                *acc = acc.toggle_shard(removed.shard_id, &removed.prior_identity);
-            }
+            identity = identity.toggle_shard(removed.shard_id, &removed.prior_identity);
         }
     }
     if !changed_or_new.is_empty() {
@@ -1036,7 +882,7 @@ pub(super) fn apply_shard_catalog_tx(
             )
             .state_context("preparing shard identity upsert")?;
         for shard in changed_or_new {
-            let encoded = CanonicalShardIdBuf::encode(shard.shard_id);
+            let encoded = shard.shard_id.canonical();
             upsert
                 .execute((
                     encoded.as_str(),
@@ -1046,12 +892,10 @@ pub(super) fn apply_shard_catalog_tx(
                         .map(|p| crate::file_state::encode_stat_proof(&p)),
                 ))
                 .state_context("upserting shard identity")?;
-            if let Some(acc) = identity.as_mut() {
-                if let Some(prior_identity) = &shard.prior_identity {
-                    *acc = acc.toggle_shard(shard.shard_id, prior_identity);
-                }
-                *acc = acc.toggle_shard(shard.shard_id, &shard.identity);
+            if let Some(prior_identity) = &shard.prior_identity {
+                identity = identity.toggle_shard(shard.shard_id, prior_identity);
             }
+            identity = identity.toggle_shard(shard.shard_id, &shard.identity);
         }
     }
     if !stat_only_updates.is_empty() {
@@ -1059,66 +903,30 @@ pub(super) fn apply_shard_catalog_tx(
             .prepare_cached("UPDATE lock_shards SET proof = ?2 WHERE shard_id = ?1")
             .state_context("preparing shard stat cache refresh")?;
         for (shard_id, proof) in stat_only_updates {
-            let encoded = CanonicalShardIdBuf::encode(*shard_id);
+            let encoded = shard_id.canonical();
             update_proof
                 .execute((
                     encoded.as_str(),
-                    proof.map(|p| crate::file_state::encode_stat_proof(&p)),
+                    crate::file_state::encode_stat_proof(proof),
                 ))
                 .state_context("refreshing shard stat cache")?;
         }
     }
 
-    if let Some(identity) = identity {
+    if identity != prior {
         write_desired_identity_tx(tx, identity)?;
     }
     Ok(())
-}
-
-/// A dirty path with its current desired/materialized halves, as
-/// produced by [`StateStore::visit_dirty_pages`]. Reconciliation identity
-/// is OID-only, so a dirty row carries just the desired/materialized OIDs
-/// (no size); the optional stat proof is a worktree acceleration recorded
-/// per-path in `materialized_proof` and consulted during full planning,
-/// not part of dirty-row identity.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DirtyRow {
-    pub path: gat_core::lexical_path::GatPath,
-    pub desired: Option<Oid>,
-    pub materialized: Option<Oid>,
-}
-
-const DIRTY_ROWS: (&str, &str) =
-    ordered_range_sql!("path, desired_oid, materialized_oid", "dirty = 1");
-
-fn decode_dirty_row(row: &rusqlite::Row<'_>) -> Result<DirtyRow> {
-    Ok(DirtyRow {
-        path: super::decode_path(row.get(0)?, "dirty-row join")?,
-        desired: decode_optional_oid(super::optional_blob_column(row, 1)?)?,
-        materialized: decode_optional_oid(super::optional_blob_column(row, 2)?)?,
-    })
-}
-
-fn decode_optional_oid(oid: Option<&[u8]>) -> Result<Option<Oid>> {
-    match oid {
-        Some(oid) => {
-            let oid: [u8; 32] = oid.try_into().map_err(|_| StateStoreError::InvalidRow {
-                detail: format!("invalid oid length {} in dirty-row join", oid.len()),
-            })?;
-            Ok(Some(Oid::from_bytes(oid)))
-        }
-        None => Ok(None),
-    }
 }
 
 fn apply_shard_refresh_tx(
     tx: &rusqlite::Transaction<'_>,
     scope: RefreshScope,
     changed: Vec<ChangedShard<'_>>,
-    stat_only_updates: &[(LockShardId, Option<StatProof>)],
+    stat_only_updates: &[(LockShardId, StatProof)],
     removed_shards: &[RemovedShard],
 ) -> Result<Vec<ChangedShardMeta>> {
-    let meta: Vec<_> = changed.iter().map(ChangedShardMeta::from).collect();
+    let meta: Vec<_> = changed.iter().map(|shard| shard.meta).collect();
     if scope == RefreshScope::Complete {
         RefreshRows::Complete(changed).apply(tx)?;
     } else {
@@ -1135,21 +943,16 @@ fn apply_shard_refresh_tx(
 
 pub(super) fn apply_full_lock_evidence_tx(
     tx: &rusqlite::Transaction<'_>,
-    evidence: crate::lock::FullLockEvidence<'_>,
+    evidence: Vec<FullShardEvidence<'_>>,
 ) -> Result<()> {
     let mut prior = shard_identities_query(tx, None)?;
     let changed = evidence
-        .into_shards()
         .into_iter()
         .map(|shard| {
-            let shard_id = shard.shard_id();
-            ChangedShard {
-                shard_id,
-                prior_identity: prior.remove(&shard_id).map(|stored| stored.identity),
-                identity: shard.identity(),
-                proof: Some(shard.proof()),
-                entries: shard.into_rows(),
-            }
+            let previous = prior
+                .remove(&shard.shard_id())
+                .map(|stored| stored.identity);
+            ChangedShard::from_evidence(shard, previous)
         })
         .collect();
     let removed: Vec<_> = prior
@@ -1190,38 +993,64 @@ mod tests {
         ))
     }
 
+    fn changed_shard(
+        shard_id: LockShardId,
+        byte: u8,
+        entries: Vec<Entry>,
+    ) -> ChangedShard<'static> {
+        ChangedShard {
+            meta: ChangedShardMeta {
+                shard_id,
+                prior_identity: None,
+                identity: ShardContentIdentity::from_bytes([byte; 32]),
+                proof: Some(StatProof::for_test(
+                    entries.len() as u64,
+                    i64::from(byte),
+                    0,
+                )),
+            },
+            entries: fixture_rows(entries),
+        }
+    }
+
     fn seed_shard(store: &mut StateStore, shard_id: LockShardId, byte: u8, entries: Vec<Entry>) {
-        let proof = Some(StatProof::for_test(
-            entries.len() as u64,
-            i64::from(byte),
-            0,
-        ));
         store
             .apply_shard_refresh(
                 RefreshScope::Incremental,
-                vec![ChangedShard {
-                    shard_id,
-                    prior_identity: None,
-                    identity: ShardIdentity::from_bytes([byte; 32]),
-                    proof,
-                    entries: fixture_rows(entries),
-                }],
+                vec![changed_shard(shard_id, byte, entries)],
                 &[],
                 &[],
             )
             .unwrap();
     }
 
+    fn assert_conflict(error: DesiredRefreshError, parent: &str, child: &str) {
+        let DesiredRefreshError::Lock(LockError::Domain(
+            LockDomainError::DirectoryPrefixConflict {
+                ancestor,
+                descendant,
+            },
+        )) = error
+        else {
+            panic!("expected a directory conflict, got {error:?}");
+        };
+        assert_eq!(ancestor, parent);
+        assert_eq!(descendant, child);
+    }
+
     fn entry(path: &str, byte: u8) -> Entry {
         Entry {
             path: gat_core::lexical_path::GatPath::parse_canonical(path).unwrap(),
-            oid: Oid::from_bytes([byte; 32]),
+            oid: gat_core::oid::Oid::from_bytes([byte; 32]),
         }
     }
 
     #[test]
     fn both_conflict_plans_see_ancestors_across_punctuation_and_excluded_shards() {
         for (stored, changed) in [
+            // The input containing the parent can run out before the child.
+            (vec!["a"], vec!["a!", "a.b", "a/child"]),
+            (vec!["a!", "a.b", "a/child"], vec!["a"]),
             (vec!["a", "a!", "a!x", "a.b"], vec!["a-", "a/child"]),
             (vec!["a-", "a/child"], vec!["a", "a!", "a!x", "a.b"]),
         ] {
@@ -1240,10 +1069,7 @@ mod tests {
                 .map(|name| entry(name, 11).path)
                 .collect();
             let changed: Vec<_> = paths.iter().map(GatPath::as_borrowed).collect();
-            for exclude in [
-                std::collections::HashSet::new(),
-                std::collections::HashSet::from([shard]),
-            ] {
+            for exclude in [HashSet::new(), HashSet::from([shard])] {
                 let expected = exclude
                     .is_empty()
                     .then(|| (entry("a", 10).path, entry("a/child", 11).path));
@@ -1270,7 +1096,7 @@ mod tests {
         let store = StateStore::open(&repo).unwrap();
         let ids = (0..(u32::try_from(sql_chunk_size(1)).unwrap() + 3))
             .map(nsid)
-            .collect::<std::collections::BTreeSet<_>>();
+            .collect::<BTreeSet<_>>();
 
         assert!(
             shard_identities_query(&store.conn, Some(&ids))
@@ -1279,193 +1105,225 @@ mod tests {
         );
     }
 
-    /// `find_directory_conflict` must find a real conflict against an
-    /// existing, non-excluded shard even when the excluded-shard set is
-    /// far larger than one SQL bind-variable chunk -- exclusion is applied row-by-row in
-    /// Rust as the single ordered cursor is consumed, not bound into one
-    /// SQL statement, so there is no `SQLite` bind-variable limit to
-    /// exceed regardless of how many shards this refresh is excluding.
-    /// Also asserts exactly one SQL statement is prepared, proving this
-    /// doesn't regress into one query per excluded shard or per changed
-    /// path.
     #[test]
-    fn find_directory_conflict_handles_an_exclude_set_larger_than_one_sql_chunk() {
+    fn both_conflict_plans_handle_more_excluded_shards_than_one_sql_chunk() {
         let tmp = state_directory();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
-
-        // Exclusion is applied row-by-row in Rust against `exclude` as
-        // each returned row is consumed -- it is never bound into SQL --
-        // so the excluded shard ids never need to correspond to real
-        // rows in the database. Only two real SQLite rows are needed to
-        // exercise the invariant: one real excluded shard that would
-        // otherwise itself be the conflict (proving it's actually
-        // skipped) and one real non-excluded shard holding the actual
-        // conflict this test expects to find.
-        let stat = Some(StatProof::for_test(1, 0, 0));
-        let excluded_real_shard = sid("gat.lock/aa.tsv");
-        let shards: Vec<ChangedShard<'_>> = vec![
-            ChangedShard {
-                shard_id: excluded_real_shard,
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([1; 32]),
-                proof: stat,
-                entries: fixture_rows(vec![entry("foo/excluded.bin", 1)]),
-            },
-            ChangedShard {
-                shard_id: sid("gat.lock/bb.tsv"),
-                prior_identity: None,
-                identity: ShardIdentity::from_bytes([250; 32]),
-                proof: stat,
-                entries: fixture_rows(vec![entry("foo/bar", 250)]),
-            },
-        ];
-        store
-            .apply_shard_refresh(RefreshScope::Incremental, shards, &[], &[])
-            .unwrap();
-
-        // Pad the exclude set, entirely in memory, with synthetic shard
-        // ids that never exist in the database, past one SQL
-        // bind-variable chunk -- proving the size of this set alone
-        // (regardless of how many of its entries are backed by real
-        // rows) can never blow a SQL bind-variable limit.
-        let mut exclude = std::collections::HashSet::new();
-        exclude.insert(excluded_real_shard);
-        for i in 0..u32::try_from(sql_chunk_size(1) * 2 + 3).unwrap() {
-            exclude.insert(nsid(i));
-        }
-
-        let path = GatPath::parse_canonical("foo").unwrap();
-        let before = crate::state::test_support::snapshot();
-        let conflict = store
-            .find_directory_conflict(std::iter::once(path.as_borrowed()), &exclude)
-            .unwrap();
-        let (statements_after, ..) = crate::state::test_support::snapshot();
-        assert_eq!(
-            conflict,
-            Some((
-                gat_core::lexical_path::GatPath::parse_canonical("foo").unwrap(),
-                gat_core::lexical_path::GatPath::parse_canonical("foo/bar").unwrap()
-            )),
-            "the real conflict against the non-excluded shard must still be found \
-             past an exclude set larger than one SQL chunk"
-        );
-        assert_eq!(
-            statements_after - before.0,
-            1,
-            "exactly one SQL statement must be prepared regardless of how many \
-             shards are excluded or how many paths are checked"
-        );
-    }
-
-    /// A small changed-path set (well under `SPARSE_DIRECTORY_CONFLICT_PATHS`)
-    /// must use the sparse, indexed-lookup plan and therefore only ever
-    /// visit rows actually near the changed paths -- never scan the bulk
-    /// of an otherwise-unrelated, much larger desired mirror. Proves the
-    /// "sparse where possible" contract with a *row-visited* count, not
-    /// just a statement count: a single full-mirror `ORDER BY path`
-    /// statement would still satisfy a statement-count assertion while
-    /// silently streaming every row.
-    #[test]
-    fn find_directory_conflict_does_not_scan_unrelated_rows_for_a_small_changed_set() {
-        let tmp = state_directory();
-        let repo = Repo::at(tmp.path().to_path_buf());
-        let mut store = StateStore::open(&repo).unwrap();
-
-        // A large, otherwise-unrelated desired mirror -- none of these
-        // paths are anywhere near the one path this refresh is changing.
-        const UNRELATED_ROWS: usize = 5_000;
-        let unrelated_entries: Vec<Entry> = (0..UNRELATED_ROWS)
-            .map(|i| entry(&format!("unrelated/{i:05}.bin"), (i % 256).to_le_bytes()[0]))
-            .collect();
-        seed_shard(&mut store, sid("gat.lock/aa.tsv"), 1, unrelated_entries);
-
-        let mut paths: Vec<_> = (0..20)
-            .map(|index| GatPath::parse_canonical(&format!("some/new/{index}.bin")).unwrap())
-            .collect();
-        paths.sort_unstable();
-        let exclude = std::collections::HashSet::new();
-
-        let before = crate::state::test_support::snapshot();
-        let conflict = store
-            .find_directory_conflict(paths.iter().map(GatPath::as_borrowed), &exclude)
-            .unwrap();
-        let (statements_after, _, _, _, rows_visited_after) =
-            crate::state::test_support::snapshot();
-        assert_eq!(conflict, None);
-        assert_eq!(
-            statements_after - before.0,
+        let excluded = sid("gat.lock/aa.tsv");
+        seed_shard(&mut store, excluded, 1, vec![entry("foo/0-excluded", 1)]);
+        seed_shard(
+            &mut store,
+            sid("gat.lock/bb.tsv"),
             2,
-            "all descendant lookups must reuse one statement, leaving one for the ancestor lookup"
+            vec![entry("foo/bar", 2)],
         );
-        assert!(
-            rows_visited_after - before.4 < 10,
-            "a small change must not visit anywhere near the {UNRELATED_ROWS} \
-             unrelated rows in the desired mirror just to prove there's no \
-             conflict, visited {}",
-            rows_visited_after - before.4
+
+        let mut exclude = HashSet::from([excluded]);
+        exclude.extend((0..u32::try_from(sql_chunk_size(1) * 2 + 3).unwrap()).map(nsid));
+        let path = GatPath::parse_canonical("foo").unwrap();
+        let expected = Some((path.clone(), entry("foo/bar", 2).path));
+        let before = crate::state::test_support::snapshot().statements;
+        assert_eq!(
+            store
+                .find_directory_conflict_sparse(&[path.as_borrowed()], &exclude)
+                .unwrap(),
+            expected
+        );
+        let after_sparse = crate::state::test_support::snapshot().statements;
+        assert_eq!(after_sparse - before, 1);
+        assert_eq!(
+            store
+                .find_directory_conflict_bulk(std::iter::once(path.as_borrowed()), &exclude)
+                .unwrap(),
+            expected
+        );
+        assert_eq!(
+            crate::state::test_support::snapshot().statements - after_sparse,
+            2
         );
     }
 
     #[test]
-    fn bulk_conflicts_read_shard_ids_in_primary_order_without_secondary_lookups() {
+    fn small_changes_reuse_index_queries_without_reading_unrelated_rows() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let unrelated = (0..5_000)
+            .map(|i| entry(&format!("earlier/{i:05}.bin"), 1))
+            .collect();
+        seed_shard(&mut store, sid("gat.lock/aa.tsv"), 1, unrelated);
+        let changed = [
+            changed_shard(sid("gat.lock/bb.tsv"), 2, vec![entry("new/z.bin", 2)]),
+            changed_shard(
+                sid("gat.lock/cc.tsv"),
+                2,
+                (0..20)
+                    .map(|i| entry(&format!("new/{i:02}.bin"), 2))
+                    .collect(),
+            ),
+        ];
+        let catalog = store.all_shard_identities().unwrap();
+        let before = crate::state::test_support::snapshot();
+        let comparisons = crate::lock::test_support::merge_head_comparisons();
+        store.check_indexed_paths(&changed, &[], &catalog).unwrap();
+        assert_eq!(
+            crate::lock::test_support::merge_head_comparisons(),
+            comparisons
+        );
+        let after = crate::state::test_support::snapshot();
+        assert_eq!(
+            after.statements - before.statements,
+            2,
+            "one statement per lookup direction"
+        );
+        assert_eq!(
+            after.conflict_rows - before.conflict_rows,
+            0,
+            "an ordered scan would read every prior row"
+        );
+    }
+
+    #[test]
+    fn a_sparse_refresh_checks_the_last_batch_without_scanning_the_mirror() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let prior = (0..10_000)
+            .map(|i| entry(&format!("earlier/{i:05}.bin"), 1))
+            .chain([entry("tail", 1)])
+            .collect();
+        seed_shard(&mut store, sid("gat.lock/aa.tsv"), 1, prior);
+        let mut entries: Vec<_> = (0..CONFLICT_BATCH_PATHS)
+            .map(|i| entry(&format!("new/{i:05}.bin"), 2))
+            .collect();
+        entries.push(entry("tail/child", 2));
+        let changed = changed_shard(sid("gat.lock/bb.tsv"), 2, entries);
+        let catalog = store.all_shard_identities().unwrap();
+
+        let before = crate::state::test_support::snapshot();
+        let error = store
+            .check_indexed_paths(&[changed], &[], &catalog)
+            .unwrap_err();
+        assert_conflict(error, "tail", "tail/child");
+        let after = crate::state::test_support::snapshot();
+        assert_eq!(
+            after.conflict_rows - before.conflict_rows,
+            1,
+            "only the conflicting ancestor is read"
+        );
+        assert_eq!(
+            after.statements - before.statements,
+            4,
+            "two statements per batch"
+        );
+    }
+
+    #[test]
+    fn bulk_conflicts_scan_only_the_covering_live_path_index() {
         let tmp = state_directory();
         let repo = Repo::at(tmp.path().to_path_buf());
         let store = StateStore::open(&repo).unwrap();
         let plan: String = store
             .conn
-            .query_row(&format!("EXPLAIN QUERY PLAN {CONFLICT_ROWS}"), [], |row| {
+            .query_row(&format!("EXPLAIN QUERY PLAN {CONFLICT_PATHS}"), [], |row| {
                 row.get(3)
             })
             .unwrap();
-        assert_eq!(plan, "SCAN state");
+        assert!(plan.contains("COVERING INDEX state_desired_path"), "{plan}");
     }
 
-    /// The same single-statement guarantee for a large *changed*-path
-    /// set: `find_directory_conflict` must not regress into one
-    /// descendant/ancestor query per path (or per `/`-separated
-    /// component) as the number of changed paths grows.
     #[test]
-    fn find_directory_conflict_checks_a_large_changed_path_set_with_one_statement() {
+    fn bulk_conflicts_ignore_retirements_and_keep_a_parent_across_excluded_children() {
         let tmp = state_directory();
         let repo = Repo::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&repo).unwrap();
+        let excluded = sid("gat.lock/aa.tsv");
+        seed_shard(
+            &mut store,
+            excluded,
+            1,
+            vec![entry("common", 1), entry("old", 1), entry("root/first", 1)],
+        );
+        seed_shard(
+            &mut store,
+            sid("gat.lock/bb.tsv"),
+            2,
+            vec![
+                entry("old-", 2),
+                entry("root.bin", 2),
+                entry("root/last", 2),
+            ],
+        );
+        store
+            .conn
+            .execute(
+                "INSERT INTO state(path,stored_oid) VALUES('gone/child',zeroblob(32))",
+                [],
+            )
+            .unwrap();
+        let incoming = ["common", "gone", "old/child", "root"].map(|name| entry(name, 3));
+        let result = store
+            .find_directory_conflict_bulk(
+                incoming.iter().map(|row| row.path.as_borrowed()),
+                &HashSet::from([excluded]),
+            )
+            .unwrap();
+        assert_eq!(
+            result,
+            Some((entry("root", 3).path, entry("root/last", 2).path))
+        );
+    }
 
+    #[test]
+    fn replacing_an_indexed_name_still_checks_retained_parents_and_children() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
+        let parent = sid("gat.lock/aa.tsv");
+        let child = sid("gat.lock/bb.tsv");
+        seed_shard(&mut store, parent, 1, vec![entry("a!", 1)]);
+        seed_shard(&mut store, child, 2, vec![entry("a!/0", 2)]);
+
+        // A stale index can contain both names. Replacing either shard
+        // must still expose the conflict with the retained name.
+        for (replaced, path) in [(parent, "a!"), (child, "a!/0")] {
+            let incoming = entry(path, 3);
+            let conflict = store
+                .find_directory_conflict_bulk(
+                    std::iter::once(incoming.path.as_borrowed()),
+                    &HashSet::from([replaced]),
+                )
+                .unwrap();
+            assert_eq!(conflict, Some((entry("a!", 1).path, entry("a!/0", 2).path)));
+        }
+    }
+
+    #[test]
+    fn large_changes_use_one_path_scan_and_reuse_the_shard_lookup() {
+        let tmp = state_directory();
+        let repo = Repo::at(tmp.path().to_path_buf());
+        let mut store = StateStore::open(&repo).unwrap();
         seed_shard(
             &mut store,
             sid("gat.lock/aa.tsv"),
-            10,
-            vec![entry("nested/deep/path/leaf", 10)],
-        );
-
-        let mut paths: Vec<gat_core::lexical_path::GatPath> = (0..2000)
-            .map(|i| {
-                gat_core::lexical_path::GatPath::parse_canonical(&format!("other-{i:05}.bin"))
-                    .unwrap()
-            })
-            .chain(std::iter::once(
-                gat_core::lexical_path::GatPath::parse_canonical("nested/deep/path").unwrap(),
-            ))
-            .collect();
-        paths.sort_unstable();
-        let exclude = std::collections::HashSet::new();
-
-        let before = crate::state::test_support::snapshot();
-        let conflict = store
-            .find_directory_conflict(paths.iter().map(GatPath::as_borrowed), &exclude)
-            .unwrap();
-        let (statements_after, ..) = crate::state::test_support::snapshot();
-        assert_eq!(
-            conflict,
-            Some((
-                gat_core::lexical_path::GatPath::parse_canonical("nested/deep/path").unwrap(),
-                gat_core::lexical_path::GatPath::parse_canonical("nested/deep/path/leaf").unwrap()
-            ))
-        );
-        assert_eq!(
-            statements_after - before.0,
             1,
-            "a large changed-path set must still be checked with exactly one SQL statement"
+            vec![entry("nested/deep/path/leaf", 1)],
+        );
+        let entries = std::iter::once(entry("nested/deep/path", 2))
+            .chain((0..2_000).map(|i| entry(&format!("other-{i:05}.bin"), 2)))
+            .collect();
+        let changed = changed_shard(sid("gat.lock/bb.tsv"), 2, entries);
+        let catalog = store.all_shard_identities().unwrap();
+
+        let before = crate::state::test_support::snapshot().statements;
+        let error = store
+            .check_indexed_paths(&[changed], &[], &catalog)
+            .unwrap_err();
+        assert_conflict(error, "nested/deep/path", "nested/deep/path/leaf");
+        assert_eq!(
+            crate::state::test_support::snapshot().statements - before,
+            2
         );
     }
 }

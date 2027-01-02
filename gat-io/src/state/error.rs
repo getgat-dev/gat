@@ -24,12 +24,10 @@ pub struct StateSqlError {
 impl StateSqlError {
     pub(crate) const fn from_sqlite(source: rusqlite::Error) -> Self {
         let kind = match &source {
+            source if crate::database_health::is_corrupt(source) => StateSqlErrorKind::Corrupt,
             rusqlite::Error::SqliteFailure(error, _) => match error.code {
                 rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked => {
                     StateSqlErrorKind::Busy
-                }
-                rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase => {
-                    StateSqlErrorKind::Corrupt
                 }
                 rusqlite::ErrorCode::PermissionDenied | rusqlite::ErrorCode::ReadOnly => {
                     StateSqlErrorKind::PermissionDenied
@@ -82,8 +80,8 @@ pub(crate) type Result<T> = std::result::Result<T, StateStoreError>;
 /// per-statement variant to be practical, and the *classification* that
 /// actually matters (busy/locked, corrupt, permission-denied, disk-full,
 /// or none of the above) is derived uniformly from the underlying
-/// [`rusqlite::Error`] by the mapping layer's rusqlite classifier, not
-/// from which statement failed.
+/// [`rusqlite::Error`] when [`StateSqlError`] wraps it, not from which
+/// statement failed.
 #[derive(Debug, thiserror::Error)]
 pub enum StateStoreError {
     /// The database file itself could not be opened (or opened
@@ -193,6 +191,15 @@ impl From<rusqlite::Error> for StateStoreError {
         Self::QueryFailed {
             operation: "reading a row".to_string(),
             source: StateSqlError::from_sqlite(source),
+        }
+    }
+}
+
+impl From<crate::local_directory::PreparationError> for StateStoreError {
+    fn from(error: crate::local_directory::PreparationError) -> Self {
+        Self::DirectoryUnavailable {
+            path: error.path,
+            source: error.source,
         }
     }
 }

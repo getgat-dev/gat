@@ -24,12 +24,17 @@ jobs:
     outputs:
       docs_only: ${{ steps.diff.outputs.docs_only }}
       installers: ${{ steps.diff.outputs.installers }}
+      release: ${{ steps.diff.outputs.release }}
+      skipped_os: ${{ steps.platforms.outputs.skipped_os }}
+      test_matrix: ${{ steps.platforms.outputs.test_matrix }}
+      build_matrix: ${{ steps.platforms.outputs.build_matrix }}
+      unix_installer_matrix: ${{ steps.platforms.outputs.unix_installer_matrix }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Detect documentation-only and installer changes
+      - name: Detect documentation-only, installer, and release build changes
         id: diff
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
@@ -38,6 +43,7 @@ jobs:
           # installers live in docs/ but must never take the docs-only path.
           docs_only=false
           installers=true
+          release=true
           if git diff --quiet "$BASE" HEAD -- \
             docs/install.sh docs/install.ps1 \
             tools/check/test-installers.sh tools/check/test-installers.ps1 \
@@ -49,8 +55,61 @@ jobs:
               docs_only=true
             fi
           fi
-          echo "installers=$installers" >> "$GITHUB_OUTPUT"
-          echo "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+          if git diff --quiet "$BASE" HEAD -- \
+            .github/workflows/release-build.yml .github/release-toolchain/ \
+            rust-toolchain.toml tools/check/ \
+            tests/cli_integration/release_artifact.rs
+          then
+            release=false
+          fi
+          printf '%s\n' "release=$release" "installers=$installers" "docs_only=$docs_only" >> "$GITHUB_OUTPUT"
+      # The repository variable CI_SKIP_OS temporarily drops operating systems
+      # from the test, build, and installer jobs. See CONTRIBUTING.md.
+      - name: Select operating systems
+        id: platforms
+        env:
+          SKIP_OS: ${{ vars.CI_SKIP_OS }}
+          # Process creation and small-file I/O make the test suite several
+          # times slower on Windows, so it is split across runners.
+          TEST_MATRIX: |
+            [
+              {"name": "linux", "os": "ubuntu-latest", "partition": "1/1"},
+              {"name": "macos", "os": "macos-latest", "partition": "1/1"},
+              {"name": "windows 1/3", "os": "windows-latest", "partition": "1/3"},
+              {"name": "windows 2/3", "os": "windows-latest", "partition": "2/3"},
+              {"name": "windows 3/3", "os": "windows-latest", "partition": "3/3"}
+            ]
+          BUILD_MATRIX: |
+            [
+              {"name": "linux", "os": "ubuntu-latest"},
+              {"name": "macos", "os": "macos-latest"},
+              {"name": "windows", "os": "windows-latest"}
+            ]
+          UNIX_INSTALLER_MATRIX: |
+            [
+              {"name": "Dash", "os": "ubuntu-latest", "installer-shell": "/bin/dash"},
+              {"name": "Bash 3.2", "os": "macos-latest", "installer-shell": "/bin/bash"}
+            ]
+        run: |
+          set -euo pipefail
+          runners='{"linux": "ubuntu-latest", "macos": "macos-latest", "windows": "windows-latest"}'
+          skipped="$(jq -cn --arg skip "$SKIP_OS" '$skip | [scan("[^\\s,]+")] | unique')"
+          if ! jq -en --argjson runners "$runners" --argjson skipped "$skipped" \
+            '$skipped - ($runners | keys) == []' > /dev/null
+          then
+            echo '::error::CI_SKIP_OS accepts only linux, macos, and windows'
+            exit 1
+          fi
+          select_os() {
+            jq -c --argjson runners "$runners" --argjson skipped "$skipped" \
+              'map(select(.os | IN($runners[$skipped[]]) | not))' <<< "$1"
+          }
+          test_matrix="$(select_os "$TEST_MATRIX")"
+          build_matrix="$(select_os "$BUILD_MATRIX")"
+          unix_installer_matrix="$(select_os "$UNIX_INSTALLER_MATRIX")"
+          printf '%s\n' "skipped_os=$skipped" "test_matrix=$test_matrix" \
+            "build_matrix=$build_matrix" "unix_installer_matrix=$unix_installer_matrix" \
+            >> "$GITHUB_OUTPUT"
 
   actionlint:
     needs: changes
@@ -93,10 +152,10 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Shell scripts
+        run: git ls-files -z '*.sh' | xargs -0 shellcheck
       - name: Release version bump fixtures
         run: bash tools/check/test-bump-version.sh
-      - name: Checker tests
-        run: cargo test --locked -p gat-check
       - name: Repository policy checks
         run: cargo run --quiet --locked -p gat-check -- all
       - name: Library crates without default features
@@ -107,19 +166,12 @@ jobs:
 
   test:
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.test_matrix != '[]'
     name: test (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux, os: ubuntu-latest, partition: 1/1 }
-          - { name: macos, os: macos-latest, partition: 1/1 }
-          # Process creation and small-file I/O make this suite several times
-          # slower on Windows, so it is split across runners.
-          - { name: windows 1/3, os: windows-latest, partition: 1/3 }
-          - { name: windows 2/3, os: windows-latest, partition: 2/3 }
-          - { name: windows 3/3, os: windows-latest, partition: 3/3 }
+        include: ${{ fromJSON(needs.changes.outputs.test_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -137,14 +189,9 @@ jobs:
           PARTITION: ${{ matrix.partition }}
         shell: bash
         run: cargo nextest run --workspace --profile ci --all-features --locked --no-fail-fast --partition "hash:$PARTITION"
-      # Nextest runs each test in its own process and skips doctests. Run the
-      # whole workspace once under Cargo's native harness so unit, integration,
-      # and doc targets stay valid there too.
-      - name: Standard harness (workspace, including doctests)
-        if: runner.os == 'Linux'
-        run: cargo test --workspace --all-features --locked
+      # Nextest skips doctests.
       - name: Doctests
-        if: runner.os != 'Linux' && startsWith(matrix.partition, '1/')
+        if: startsWith(matrix.partition, '1/')
         run: cargo test --workspace --doc --all-features --locked
 
   msrv:
@@ -170,9 +217,11 @@ jobs:
       - uses: ./.github/actions/setup-rust
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - name: Check and test with minimum supported Rust
+      # Also the only run of the suite under Cargo's native harness, which
+      # shares one process between tests.
+      - name: Build benches and test with minimum supported Rust
         run: |
-          cargo check --workspace --all-targets --all-features --locked
+          cargo test --workspace --benches --no-run --all-features --locked
           cargo test --workspace --all-features --locked
 
   docs:
@@ -201,15 +250,12 @@ jobs:
   # which builds and acceptance-tests the published artifacts.
   build:
     needs: changes
-    if: needs.changes.outputs.docs_only != 'true'
+    if: needs.changes.outputs.docs_only != 'true' && needs.changes.outputs.build_matrix != '[]'
     name: release build (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: linux, os: ubuntu-latest }
-          - { name: macos, os: macos-latest }
-          - { name: windows, os: windows-latest }
+        include: ${{ fromJSON(needs.changes.outputs.build_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     env:
@@ -234,17 +280,11 @@ jobs:
   installers-unix:
     name: installers (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.installers == 'true'
+    if: needs.changes.outputs.installers == 'true' && needs.changes.outputs.unix_installer_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            name: Dash
-            installer-shell: /bin/dash
-          - os: macos-latest
-            name: Bash 3.2
-            installer-shell: /bin/bash
+        include: ${{ fromJSON(needs.changes.outputs.unix_installer_matrix) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     env:
@@ -262,23 +302,21 @@ jobs:
             3.2.*) ;;
             *) echo 'Expected Bash 3.2'; exit 1 ;;
           esac
-      - name: Lint Unix installers
-        if: runner.os == 'Linux'
-        run: shellcheck docs/install.sh tools/check/test-installers.sh tools/check/test-linux-release.sh
       - name: Unix installer fixtures
         run: bash tools/check/test-installers.sh "$INSTALLER_SHELL"
-      # Enable once the v0.1.0 release and its assets are publicly downloadable.
-      # - name: Install v0.1.0 over HTTPS and smoke-test the binary
-      #   env:
-      #     GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
-      #   run: |
-      #     "$INSTALLER_SHELL" docs/install.sh --version v0.1.0
-      #     "$GAT_INSTALL_DIR/gat" --version
+      - name: Install v0.1.0 over HTTPS and smoke-test the binary
+        env:
+          GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
+        run: |
+          "$INSTALLER_SHELL" docs/install.sh --version v0.1.0
+          "$GAT_INSTALL_DIR/gat" --version
 
   installers-windows:
     name: installers (${{ matrix.name }})
     needs: changes
-    if: needs.changes.outputs.installers == 'true'
+    if: >-
+      needs.changes.outputs.installers == 'true' &&
+      !contains(fromJSON(needs.changes.outputs.skipped_os), 'windows')
     strategy:
       fail-fast: false
       matrix:
@@ -330,14 +368,20 @@ jobs:
           }
       - name: PowerShell installer fixtures
         run: ./tools/check/test-installers.ps1
-      # Enable once the v0.1.0 release and its assets are publicly downloadable.
-      # - name: Install v0.1.0 over HTTPS and smoke-test the binary
-      #   env:
-      #     GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
-      #   run: |
-      #     ./docs/install.ps1 -Version v0.1.0
-      #     & "$env:GAT_INSTALL_DIR/gat.exe" --version
-      #     if ($LASTEXITCODE -ne 0) { throw 'Installed gat failed its smoke test' }
+      - name: Install v0.1.0 over HTTPS and smoke-test the binary
+        env:
+          GAT_INSTALL_DIR: ${{ runner.temp }}/gat-install-smoke
+        run: |
+          ./docs/install.ps1 -Version v0.1.0
+          & "$env:GAT_INSTALL_DIR/gat.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed gat failed its smoke test' }
+
+  # Exercises release packaging before a toolchain change can merge. The merge
+  # queue already ran it for a push to `main`.
+  release-build:
+    needs: changes
+    if: needs.changes.outputs.release == 'true' && github.event_name != 'push'
+    uses: ./.github/workflows/release-build.yml
 
   # The only check the `main` ruleset requires. Jobs can be added, renamed,
   # or split without touching branch protection.
@@ -354,9 +398,15 @@ jobs:
       - build
       - installers-unix
       - installers-windows
+      - release-build
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      - name: Warn about skipped operating systems
+        if: needs.changes.result == 'success' && needs.changes.outputs.skipped_os != '[]'
+        env:
+          SKIPPED: ${{ join(fromJSON(needs.changes.outputs.skipped_os), ', ') }}
+        run: echo "::warning::CI_SKIP_OS disables test, build, and installer jobs on $SKIPPED"
       - name: Require every job to succeed or be skipped
         env:
           NEEDS: ${{ toJSON(needs) }}

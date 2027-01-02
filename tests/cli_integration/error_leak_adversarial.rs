@@ -47,10 +47,10 @@ fn corrupt_state_store_failure_leaks_no_low_level_vocabulary() {
     let sentinel = "SENTINEL_CORRUPT_STATE_STORE_c3f9a11d";
     std::fs::write(&state_db, sentinel).unwrap();
 
-    let out = gat(dir, &["status"]);
+    let out = gat(dir, &["sync"]);
     assert!(
         !out.status.success(),
-        "status against a corrupt state store must fail"
+        "sync against a corrupt state store must fail"
     );
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
@@ -60,14 +60,12 @@ fn corrupt_state_store_failure_leaks_no_low_level_vocabulary() {
 fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     let tmp = init_repo();
     let secret_token = "SECRET_TOKEN_a8f42e97";
-    let unreachable = tempfile::tempdir().unwrap();
-    let blocking_file = unreachable.path().join("not_a_directory");
-    std::fs::write(&blocking_file, b"blocker").unwrap();
-    let bogus_root = blocking_file.join("remote_root");
-    let mut configured = url::Url::parse(&file_remote_url(&bogus_root)).unwrap();
+    let storage = tempfile::tempdir().unwrap();
+    let mut configured = url::Url::parse(&file_remote_url(storage.path())).unwrap();
     configured
         .query_pairs_mut()
-        .append_pair("root", bogus_root.join(secret_token).to_str().unwrap());
+        .append_pair("root", storage.path().join(secret_token).to_str().unwrap())
+        .append_pair("dir_sync", "invalid");
 
     let out = gat(
         tmp.path(),
@@ -75,7 +73,7 @@ fn remote_add_failure_never_leaks_a_credential_bearing_remote_url() {
     );
     assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
     assert!(
-        stderr(&out).contains("The remote failed for an unexpected reason"),
+        stderr(&out).contains("Invalid remote option"),
         "{}",
         stderr(&out)
     );
@@ -149,6 +147,100 @@ fn corrupt_lock_file_failure_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[sentinel]);
 }
 
+/// A user can only repair the lock by the file and line at fault, and must not
+/// restore a lock that a newer Gat wrote.
+#[test]
+fn an_invalid_lock_names_its_fault_and_the_fix() {
+    let row = |path: &str| format!("{}\t{path}\n", "a".repeat(64));
+    let version = "version https://getgat.dev/spec/lock-v";
+    for file in ["gat.lock", "gat.lock/ab.tsv"] {
+        let sharded = file != "gat.lock";
+        let line = if sharded {
+            "Line 2 of gat.lock/ab.tsv: "
+        } else {
+            "Line 2: "
+        };
+        for (content, expected) in [
+            (
+                format!("{version}2\n"),
+                [
+                    "Unsupported gat.lock format",
+                    "found https://getgat.dev/spec/lock-v2",
+                    "upgrade gat",
+                ],
+            ),
+            (
+                format!("{version}1\n{}", row("../escape")),
+                ["invalid path", line, "../escape"],
+            ),
+            (
+                format!("{version}1\nnot a row\n"),
+                ["gat.lock is malformed", line, "restore it"],
+            ),
+        ] {
+            let repo = init_repo();
+            repo.write(file, content);
+            let out = gat(repo.path(), &["status"]);
+            assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+            // The rendered text wraps.
+            let message = stderr(&out)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
+            for part in expected {
+                assert!(
+                    message.contains(part.trim()),
+                    "{file}: {part:?} in {message}"
+                );
+            }
+            assert!(message.contains(file), "{message}");
+        }
+    }
+}
+
+#[test]
+fn mount_rejects_a_corrupt_source_before_publication() {
+    let source = init_repo();
+    let destination = init_repo();
+    let config = "{}\n";
+    destination.write("gat.yaml", config);
+    let sentinel = "SENTINEL_INVALID_MOUNT_ROW";
+    source.write(
+        "gat.lock",
+        format!(
+            "version https://getgat.dev/spec/lock-v1\n{}\tselected.bin\n{sentinel}\n",
+            "a".repeat(64)
+        ),
+    );
+    commit_all(source.path(), "broken source");
+
+    let out = gat(
+        destination.path(),
+        &[
+            "mount",
+            "add",
+            "models",
+            source.path().to_str().unwrap(),
+            "vendor",
+            "--path",
+            "selected.bin",
+            "--no-setup",
+        ],
+    );
+
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    let message = stderr(&out);
+    assert!(message.contains("gat.lock is corrupted"), "{message}");
+    assert!(message.contains("mount source"), "{message}");
+    assert!(message.contains("--rev"), "{message}");
+    assert!(message.contains("source commit"), "{message}");
+    assert!(!message.contains("Restore gat.lock"), "{message}");
+    assert_no_low_level_error_leak(&out, &[sentinel, "available space"]);
+    assert!(out.stdout.is_empty());
+    assert_eq!(destination.read("gat.yaml"), config);
+    assert!(!destination.path().join("gat.lock").exists());
+}
+
 /// When a corrupt cache object cannot be fetched again because the remote
 /// object is missing, `sync --repair` must report the repair failure without
 /// exposing low-level backend vocabulary.
@@ -207,7 +299,10 @@ fn gc_repository_clone_failure_redacts_secrets() {
     let combined = format!("{}{}", stdout(&out), stderr(&out));
     // Long temporary paths can wrap the authored explanation on macOS.
     let words = combined.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(words.contains("could not be cloned"), "{combined}");
+    assert!(
+        words.contains("could not be opened or cloned"),
+        "{combined}"
+    );
     assert!(combined.contains("REDACTED"), "{combined}");
     assert_no_secret_leak(&out, &["SUPER-SECRET-VALUE"]);
     assert_no_low_level_error_leak(&out, &[]);
@@ -268,7 +363,7 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
         "expected the usual fail-closed refusal wording, got: {combined}"
     );
     assert!(
-        combined.contains("could not be cloned"),
+        combined.contains("could not be opened or cloned"),
         "expected the authored repository problem phrase, got: {combined}"
     );
     assert_no_low_level_error_leak(&out, &[]);
@@ -278,10 +373,8 @@ fn gc_fails_closed_and_leaks_nothing_when_an_explicit_peer_is_missing() {
 #[test]
 fn gc_repository_invalid_location_is_redacted() {
     let repo = init_repo();
-    // hygiene-ok: synthetic malformed URL; never dialed.
     let out = gat(
         repo.path(),
-        // hygiene-ok: malformed parser input, never dialed.
         &["gc", "--repository", "https://SENTINEL bogus host/repo.git"],
     );
     assert_eq!(out.status.code(), Some(1));
@@ -440,6 +533,51 @@ fn adding_git_infrastructure_path_leaks_no_low_level_vocabulary() {
     assert_no_low_level_error_leak(&out, &[]);
 }
 
+/// A collector can hold the lock while a writer can write objects but
+/// cannot open the lock.
+#[cfg(unix)]
+#[test]
+fn add_cannot_bypass_an_unreadable_cache_lock() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+
+    let tmp = init_repo();
+    let dir = tmp.path();
+    std::fs::write(dir.join("input"), b"payload").unwrap();
+    let shared = tempfile::tempdir().unwrap();
+    let cache = gat_io::CacheRoot::for_test(shared.path());
+    let claim = cache.claim().unwrap().unwrap();
+    let lock = shared.path().join("cache.lock");
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let out = gat_with_cache(dir, &["add", "input"], shared.path());
+    std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+    assert_eq!(out.status.code(), Some(1), "{}", stderr(&out));
+    common::assert_stderr_contains(dir, &["add", "input"], &out, "Permission denied.");
+    assert_no_low_level_error_leak(&out, &["cache.lock"]);
+    assert!(!dir.join("gat.lock").exists());
+    assert!(!shared.path().join(gat_io::OBJECT_HASH_NAMESPACE).exists());
+
+    // Shared locking needs only read access once a lock file exists.
+    drop(claim);
+    assert_ok(
+        &gat_with_cache(dir, &["add", "input"], shared.path()),
+        "gat add with a readable lock",
+    );
+
+    // Sync can also take a shared lease to reuse a read-only cache.
+    std::fs::remove_file(dir.join("input")).unwrap();
+    let writable = std::fs::metadata(shared.path()).unwrap().permissions();
+    std::fs::set_permissions(shared.path(), std::fs::Permissions::from_mode(0o500)).unwrap();
+    let out = gat_with_cache(dir, &["sync"], shared.path());
+    std::fs::set_permissions(shared.path(), writable).unwrap();
+    assert_ok(&out, "gat sync with a read-only cache");
+    assert_eq!(std::fs::read(dir.join("input")).unwrap(), b"payload");
+}
+
 /// A local cache directory that denies write access must fail cleanly
 /// with only Gat product wording -- no raw filesystem/`os error`
 /// vocabulary -- and, like every application failure, exit `1`
@@ -480,7 +618,7 @@ fn permission_denied_cache_directory_fails_cleanly_and_exits_one() {
 }
 
 /// `gat remote add`/`gat remote update`'s *success* confirmation must
-/// route the configured URL through `RedactedUrl`/`UserLine::redacted_url`
+/// route the configured URL through `UserLine::remote_template`
 /// rather than a generic string conversion. Unlike the
 /// adversarial tests above, which only exercise *failure* paths, this
 /// proves the happy-path wiring: a credential-bearing URL survives all
@@ -494,7 +632,6 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
 
     let remote_root = tempfile::tempdir().unwrap();
     let base_url = file_remote_url(remote_root.path());
-    // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token = "s3cr3t-token-b91cf2";
     let mut configured = url::Url::parse(&base_url).unwrap();
     configured.query_pairs_mut().append_pair(
@@ -529,7 +666,6 @@ fn remote_add_and_update_success_message_never_leaks_the_configured_credential()
 
     let other_root = tempfile::tempdir().unwrap();
     let other_base_url = file_remote_url(other_root.path());
-    // hygiene-ok: synthetic never-dialed test secret in a query string.
     let secret_token_2 = "h4x0r-token-7ad310";
     let mut configured = url::Url::parse(&other_base_url).unwrap();
     configured.query_pairs_mut().append_pair(

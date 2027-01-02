@@ -1,7 +1,8 @@
 //! Named configuration resources (selections, remotes, mounts, routes): lists,
 //! detail blocks, and change confirmations sharing one report shape.
 
-use super::count_line;
+use super::{resource_heading, scope_line};
+use crate::output::layout::DetailMode;
 use crate::output::list::{render_full_rows, render_selected_rows};
 use crate::output::rows;
 use crate::output::rows::RowDetail;
@@ -11,14 +12,6 @@ use crate::presentation::UserLine;
 use gat_core::config::ConfigScope;
 use gat_engine::DefaultAction;
 use unicode_width::UnicodeWidthStr;
-
-pub(super) fn resource_heading(
-    output: &mut Output<'_>,
-    label: &'static str,
-    value: UserLine,
-) -> Result<(), WriteFailure> {
-    ui::success_heading(output, Stream::Stdout, &UserLine::authored(label), &value)
-}
 
 fn resource_details(
     output: &mut Output<'_>,
@@ -138,7 +131,7 @@ fn resource_list<T>(
     let summary = if configured == 0 {
         UserLine::authored("none configured")
     } else {
-        count_line(configured, " configured").secondary()
+        UserLine::counted_state(configured, "configured").secondary()
     };
     match &advice {
         ListAdvice::WhenEmpty(_) => resource_heading(output, label, summary)?,
@@ -155,7 +148,7 @@ fn resource_list<T>(
         output.section(Stream::Stdout);
         let layout = output.layout(Stream::Stdout);
         let project = |record: &T| identify(record).row(detail(record), layout.columns());
-        if layout.columns().is_none() {
+        if layout.detail_mode() == DetailMode::Full {
             let widths = fallback
                 .as_ref()
                 .map(|row| ui::label_width(row.path()))
@@ -275,10 +268,6 @@ fn confirm_default<Name: AsRef<str>>(
         )?;
     }
     Ok(())
-}
-
-pub(super) fn scope_line(scope: ConfigScope) -> UserLine {
-    UserLine::authored(scope.as_str())
 }
 
 /// Every confirmation names the scope it wrote, as in `Saved project
@@ -415,7 +404,7 @@ pub(super) fn render_selection(
             records,
             undefined_default,
         } => {
-            let full = output.layout(Stream::Stdout).columns().is_none();
+            let full = output.layout(Stream::Stdout).detail_mode() == DetailMode::Full;
             resource_list(
                 output,
                 "Selections",
@@ -514,7 +503,7 @@ fn remote_change_line(
         scoped(verb, scope, " remote "),
         UserLine::quoted(name.as_str()),
         UserLine::authored(": "),
-        UserLine::redacted_url(&crate::redaction::render_remote_template(url)),
+        UserLine::remote_template(url),
     ])
 }
 
@@ -564,9 +553,8 @@ pub(super) fn render_remote(
             )?;
         }
         gat_command::RemoteOutcome::Show { record, scope } => {
-            let url = crate::redaction::render_remote_template(&record.url);
             let fields = [
-                ("URL".into(), UserLine::redacted_url(&url)),
+                ("URL".into(), UserLine::remote_template(&record.url)),
                 (
                     "Default".into(),
                     UserLine::authored(if record.is_default { "yes" } else { "no" }),
@@ -590,10 +578,7 @@ pub(super) fn render_remote(
                 "Remotes",
                 records,
                 |record| ResourceLabel::selectable(record.name.as_str(), record.is_default),
-                |record| {
-                    let display_url = crate::redaction::render_remote_template(&record.url);
-                    UserLine::redacted_url(&display_url)
-                },
+                |record| UserLine::remote_template(&record.url),
                 None,
                 default_advice(
                     undefined_default.as_ref(),
@@ -648,9 +633,7 @@ pub(super) fn render_mount(
                 let mut parts = vec![
                     UserLine::gat_path(&record.target),
                     UserLine::authored(" ← "),
-                    UserLine::redacted_url(&crate::redaction::RedactedUrl::render(
-                        record.location.as_location_str(),
-                    )),
+                    UserLine::git_location(&record.location),
                 ];
                 if let Some(rev) = &record.revision {
                     parts.push(UserLine::authored(" "));
@@ -843,12 +826,7 @@ fn render_mount_details(
         None => default_destination(details.default_remote.as_ref()),
     };
     let mut fields: Vec<(UserLine, UserLine)> = vec![
-        (
-            "URL".into(),
-            UserLine::redacted_url(&crate::redaction::RedactedUrl::render(
-                details.location.as_location_str(),
-            )),
-        ),
+        ("URL".into(), UserLine::git_location(&details.location)),
         ("Path".into(), UserLine::gat_subpath(&details.path)),
         ("Target".into(), UserLine::gat_path(&details.target)),
         (

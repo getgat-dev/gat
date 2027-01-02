@@ -1,6 +1,6 @@
 //! Directory inspection and lazy initialization of self-ignoring local storage.
 
-use std::io::{Read, Write};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +17,42 @@ pub(crate) fn read_directory_if_present(path: &Path) -> std::io::Result<Option<s
             "expected a directory, not a symlink or file",
         )),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether anything, including a dangling symlink, exists at `path`.
+pub(crate) fn entry_exists(path: &Path) -> std::io::Result<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove the file or link at `path`, never following it. Returns whether
+/// this call removed it. Another process may have been first.
+pub(crate) fn remove_file_if_present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Remove `dir` unless it has entries. Returns whether this call removed it.
+/// Another process may have been first or stored something in it.
+pub(crate) fn remove_dir_if_empty(dir: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(true),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(false)
+        }
         Err(error) => Err(error),
     }
 }
@@ -132,21 +168,14 @@ fn ensure_directory(path: &Path) -> std::io::Result<()> {
 
 fn ensure_ignore(directory: &Path, ignore: &Path) -> std::io::Result<()> {
     if !valid_ignore(ignore)? {
-        // Publish complete bytes without replacing another initializer's
-        // file. A failed write cannot leave an empty .gitignore behind.
-        let mut tmp = tempfile::Builder::new()
-            .prefix(".gitignore-")
-            .tempfile_in(directory)?;
-        tmp.write_all(b"*\n")?;
-        tmp.as_file().sync_all()?;
-        match tmp.persist_noclobber(ignore) {
-            Ok(_) => crate::atomic::sync_dir(directory),
-            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
-                if !valid_ignore(ignore)? {
-                    return Err(std::io::ErrorKind::NotFound.into());
-                }
-            }
-            Err(error) => return Err(error.error),
+        let created = crate::atomic::write_atomic_if_absent(ignore, "*\n").map_err(|error| {
+            let kind = error.io_kind().unwrap_or(std::io::ErrorKind::Other);
+            std::io::Error::new(kind, error)
+        })?;
+        if created {
+            crate::atomic::sync_dir(directory);
+        } else if !valid_ignore(ignore)? {
+            return Err(std::io::ErrorKind::NotFound.into());
         }
     }
     Ok(())
@@ -161,18 +190,10 @@ fn valid_ignore(path: &Path) -> std::io::Result<bool> {
         }
         Ok(_) => {}
     }
-    let mut bytes = [0; 4];
-    let mut file = std::fs::File::open(path)?;
-    let mut len = 0;
-    while len < bytes.len() {
-        match file.read(&mut bytes[len..]) {
-            Ok(0) => break,
-            Ok(count) => len += count,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
-        }
-    }
-    if !matches!(&bytes[..len], b"*" | b"*\n" | b"*\r\n") {
+    // One byte more than the longest accepted content.
+    let mut bytes = Vec::with_capacity(4);
+    std::fs::File::open(path)?.take(4).read_to_end(&mut bytes)?;
+    if !matches!(&bytes[..], b"*" | b"*\n" | b"*\r\n") {
         // This file is the storage invariant, not a user-editable ignore list.
         // Refuse conflicting contents rather than silently overwriting them.
         return Err(std::io::ErrorKind::InvalidData.into());

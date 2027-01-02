@@ -1,13 +1,12 @@
-use gat_command::{
-    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
-    ConfigSource,
-};
+use gat_command::{ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigSource};
 use gat_core::config::{ConfigScope, IngestStrategy, MaterializationMode};
 use gat_core::config_keys::{ConfigResource, SettingKey};
 use gat_core::lifecycle::Surface;
 use gat_core::lock::LockShardLevels;
+use gat_core::settings::{SettingAssignment, SettingChange, SettingError, SettingValueError};
 use gat_engine::Repository;
 
+/// Configuration does not need a Git repository.
 fn repository() -> (tempfile::TempDir, Repository) {
     let temp = tempfile::tempdir().unwrap();
     let repo = gat_engine::test_support::repository(temp.path());
@@ -28,6 +27,12 @@ const fn scoped_request(
     scope: ConfigScope,
 ) -> ConfigRequest {
     ConfigRequest::new(key, action, scope)
+}
+
+/// `key` set to `values`, as its typed domain reads them.
+fn assignment(key: SettingKey, values: &[&str]) -> SettingAssignment {
+    key.parse_values(&values.iter().map(ToString::to_string).collect::<Vec<_>>())
+        .unwrap()
 }
 
 #[test]
@@ -54,10 +59,10 @@ fn raw_keys_and_action_cardinality_follow_the_typed_registry() {
             &repo,
             request(SettingKey::CacheLocation, ConfigAction::Set(Vec::new()))
         ),
-        Err(ConfigError::WrongValueCount {
+        Err(ConfigError::Setting(SettingError::InvalidValue {
             key: SettingKey::CacheLocation,
-            got: 0
-        })
+            reason: SettingValueError::ScalarRequired { got: 0 },
+        }))
     ));
     assert!(matches!(
         config(
@@ -66,15 +71,6 @@ fn raw_keys_and_action_cardinality_follow_the_typed_registry() {
         ),
         Err(ConfigError::ClearNotSupportedForScalar {
             key: SettingKey::CacheLocation
-        })
-    ));
-    assert!(matches!(
-        config(
-            &repo,
-            request(SettingKey::GitIgnorePatterns, ConfigAction::Set(Vec::new()))
-        ),
-        Err(ConfigError::EmptyListNotAllowed {
-            key: SettingKey::GitIgnorePatterns
         })
     ));
 }
@@ -145,14 +141,10 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
         set,
         ConfigOutcome::Changed {
             scope: ConfigScope::Project,
-            change: ConfigChange::SetList {
-                key: SettingKey::CacheMaterializationStrategy,
-                values: vec![
-                    "reflink".to_string(),
-                    "hardlink".to_string(),
-                    "copy".to_string()
-                ],
-            },
+            change: SettingChange::Set(assignment(
+                SettingKey::CacheMaterializationStrategy,
+                &["reflink", "hardlink", "copy"]
+            )),
             masked_by: None,
         }
     );
@@ -180,9 +172,10 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
                 ConfigAction::Set(vec!["teleport".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidLinkMode { .. }
-        ))
+        Err(ConfigError::Setting(SettingError::InvalidValue {
+            reason: SettingValueError::InvalidValue,
+            ..
+        }))
     ));
     assert!(matches!(
         config(
@@ -192,9 +185,10 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
                 ConfigAction::Set(vec!["copy".to_string(), "copy".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::DuplicateLinkMode { .. }
-        ))
+        Err(ConfigError::Setting(SettingError::InvalidValue {
+            reason: SettingValueError::DuplicateElement,
+            ..
+        }))
     ));
     assert!(matches!(
         config(
@@ -225,9 +219,8 @@ fn materialization_strategy_preserves_order_and_rejected_changes_do_not_write() 
             request(SettingKey::CacheMaterializationStrategy, ConfigAction::Get)
         )
         .unwrap(),
-        ConfigOutcome::Values {
-            key: SettingKey::CacheMaterializationStrategy,
-            values: vec!["copy".to_string()],
+        ConfigOutcome::Value {
+            value: assignment(SettingKey::CacheMaterializationStrategy, &["copy"]),
             source: ConfigSource::Default
         }
     );
@@ -254,8 +247,7 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
     assert_eq!(
         outcome,
         ConfigOutcome::Value {
-            key: SettingKey::CacheIngestStrategy,
-            value: ConfigScalarValue::IngestStrategy(IngestStrategy::Safe),
+            value: SettingAssignment::CacheIngestStrategy(IngestStrategy::Safe),
             source: ConfigSource::Default
         }
     );
@@ -279,10 +271,7 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
             .unwrap(),
             ConfigOutcome::Changed {
                 scope: ConfigScope::Project,
-                change: ConfigChange::Set {
-                    key: SettingKey::CacheIngestStrategy,
-                    value: ConfigScalarValue::IngestStrategy(expected),
-                },
+                change: SettingChange::Set(SettingAssignment::CacheIngestStrategy(expected)),
                 masked_by: None,
             }
         );
@@ -295,9 +284,10 @@ fn ingest_strategy_is_typed_and_lifecycle_reads_reuse_the_config_snapshot() {
                 ConfigAction::Set(vec!["teleport".to_string()])
             )
         ),
-        Err(ConfigError::Config(
-            gat_core::config::ConfigError::InvalidIngestStrategy { .. }
-        ))
+        Err(ConfigError::Setting(SettingError::InvalidValue {
+            reason: SettingValueError::InvalidValue,
+            ..
+        }))
     ));
 }
 
@@ -316,10 +306,7 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
         outcome,
         ConfigOutcome::Changed {
             scope: ConfigScope::Project,
-            change: ConfigChange::Set {
-                key: SettingKey::CacheLocation,
-                value: ConfigScalarValue::CacheLocation(ref value),
-            },
+            change: SettingChange::Set(SettingAssignment::CacheLocation(ref value)),
             masked_by: None,
         } if value.as_path() == std::path::Path::new("shared-cache")
     ));
@@ -327,14 +314,13 @@ fn cache_location_stays_typed_and_get_loads_config_once() {
     let before_loads = gat_engine::test_support::config_loads();
     let outcome = config(&repo, request(SettingKey::CacheLocation, ConfigAction::Get)).unwrap();
     assert_eq!(gat_engine::test_support::config_loads() - before_loads, 1);
-    assert_eq!(
+    assert!(matches!(
         outcome,
         ConfigOutcome::Value {
-            key: SettingKey::CacheLocation,
-            value: ConfigScalarValue::Path(temp.path().join("shared-cache")),
+            value: SettingAssignment::CacheLocation(ref value),
             source: ConfigSource::Scope(ConfigScope::Project)
-        }
-    );
+        } if value.as_path() == temp.path().join("shared-cache")
+    ));
 }
 
 #[test]
@@ -348,8 +334,7 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
         assert_eq!(
             config(&repo, request(key, ConfigAction::Get)).unwrap(),
             ConfigOutcome::Value {
-                key,
-                value: ConfigScalarValue::Boolean(false),
+                value: assignment(key, &["false"]),
                 source: ConfigSource::Default
             }
         );
@@ -361,10 +346,7 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
             .unwrap(),
             ConfigOutcome::Changed {
                 scope: ConfigScope::Project,
-                change: ConfigChange::Set {
-                    key,
-                    value: ConfigScalarValue::Boolean(true),
-                },
+                change: SettingChange::Set(assignment(key, &["true"])),
                 masked_by: None,
             }
         );
@@ -373,12 +355,10 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
                 &repo,
                 request(key, ConfigAction::Set(vec!["nope".to_string()]))
             ),
-            Err(ConfigError::Config(
-                gat_core::config::ConfigError::InvalidSettingValue {
-                    reason: gat_core::settings::SettingValueError::InvalidBoolean,
-                    ..
-                }
-            ))
+            Err(ConfigError::Setting(SettingError::InvalidValue {
+                reason: SettingValueError::InvalidBoolean,
+                ..
+            }))
         ));
         config(
             &repo,
@@ -392,8 +372,7 @@ fn boolean_settings_are_typed_and_local_false_overrides_project_true() {
         assert_eq!(
             config(&repo, request(key, ConfigAction::Get)).unwrap(),
             ConfigOutcome::Value {
-                key,
-                value: ConfigScalarValue::Boolean(false),
+                value: assignment(key, &["false"]),
                 source: ConfigSource::Scope(ConfigScope::Local)
             }
         );
@@ -410,8 +389,7 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
         )
         .unwrap(),
         ConfigOutcome::Value {
-            key: SettingKey::LockShardLevels,
-            value: ConfigScalarValue::ShardLevels(LockShardLevels::new(0).unwrap()),
+            value: SettingAssignment::LockShardLevels(LockShardLevels::new(0).unwrap()),
             source: ConfigSource::Default
         }
     );
@@ -433,7 +411,7 @@ fn shard_levels_are_typed_and_invalid_values_do_not_replace_the_saved_value() {
                     ConfigAction::Set(vec![invalid.to_string()])
                 )
             ),
-            Err(ConfigError::Config(_))
+            Err(ConfigError::Setting(_))
         ));
     }
     assert_eq!(std::fs::read(temp.path().join("gat.yaml")).unwrap(), before);
@@ -452,34 +430,31 @@ fn list_edits_report_the_written_change_and_any_higher_priority_source() {
         (
             ConfigScope::Local,
             ConfigAction::Clear,
-            ConfigChange::Cleared { key },
+            SettingChange::Set(assignment(key, &[])),
             None,
         ),
         (
             ConfigScope::Project,
             ConfigAction::Set(vec!["*.bin".into()]),
-            ConfigChange::SetList {
-                key,
-                values: vec!["*.bin".into()],
-            },
+            SettingChange::Set(assignment(key, &["*.bin"])),
             local,
         ),
         (
             ConfigScope::Project,
             ConfigAction::Clear,
-            ConfigChange::Cleared { key },
+            SettingChange::Set(assignment(key, &[])),
             local,
         ),
         (
             ConfigScope::Project,
             ConfigAction::Unset,
-            ConfigChange::Unset { key },
+            SettingChange::Unset(key),
             local,
         ),
         (
             ConfigScope::Local,
             ConfigAction::Unset,
-            ConfigChange::Unset { key },
+            SettingChange::Unset(key),
             None,
         ),
     ] {
@@ -497,15 +472,13 @@ fn list_edits_report_the_written_change_and_any_higher_priority_source() {
 #[test]
 fn ignore_patterns_preserve_commas() {
     let (temp, repo) = repository();
-    let values = vec![
-        "*.safetensors".to_string(),
-        "/artifacts,legacy/**/*.bin".to_string(),
-    ];
+    let values = ["*.safetensors", "/artifacts,legacy/**/*.bin"];
+    let patterns = assignment(SettingKey::GitIgnorePatterns, &values);
     let outcome = config(
         &repo,
         request(
             SettingKey::GitIgnorePatterns,
-            ConfigAction::Set(values.clone()),
+            ConfigAction::Set(values.map(String::from).into()),
         ),
     )
     .unwrap();
@@ -513,10 +486,7 @@ fn ignore_patterns_preserve_commas() {
         outcome,
         ConfigOutcome::Changed {
             scope: ConfigScope::Project,
-            change: ConfigChange::SetList {
-                key: SettingKey::GitIgnorePatterns,
-                values: values.clone(),
-            },
+            change: SettingChange::Set(patterns.clone()),
             masked_by: None,
         }
     );
@@ -526,9 +496,8 @@ fn ignore_patterns_preserve_commas() {
             request(SettingKey::GitIgnorePatterns, ConfigAction::Get)
         )
         .unwrap(),
-        ConfigOutcome::Values {
-            key: SettingKey::GitIgnorePatterns,
-            values: values.clone(),
+        ConfigOutcome::Value {
+            value: patterns.clone(),
             source: ConfigSource::Scope(ConfigScope::Project)
         }
     );
@@ -550,9 +519,8 @@ fn ignore_patterns_preserve_commas() {
             request(SettingKey::GitIgnorePatterns, ConfigAction::Get)
         )
         .unwrap(),
-        ConfigOutcome::Values {
-            key: SettingKey::GitIgnorePatterns,
-            values: Vec::new(),
+        ConfigOutcome::Value {
+            value: assignment(SettingKey::GitIgnorePatterns, &[]),
             source: ConfigSource::Scope(ConfigScope::Local)
         }
     );
@@ -571,9 +539,8 @@ fn ignore_patterns_preserve_commas() {
             request(SettingKey::GitIgnorePatterns, ConfigAction::Get)
         )
         .unwrap(),
-        ConfigOutcome::Values {
-            key: SettingKey::GitIgnorePatterns,
-            values,
+        ConfigOutcome::Value {
+            value: patterns,
             source: ConfigSource::Scope(ConfigScope::Project)
         }
     );
@@ -581,12 +548,16 @@ fn ignore_patterns_preserve_commas() {
 
 #[test]
 fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions() {
-    use gat_command::{SelectionOutcome, SelectionRequest, named_selection, saved_selection};
+    use gat_command::{SelectionOutcome, SelectionRequest, saved_selection};
     use gat_core::config::SelectionConfig;
     use gat_core::globs::GatGlobPattern;
     use gat_core::lexical_path::GatSubpath;
 
     let (temp, repo) = repository();
+    let resolve = |name: &str| {
+        let definition = repo.load_config().unwrap().selections.by_name[name].clone();
+        gat_core::selection::Selection::from(definition)
+    };
     for (name, definition, matches_future) in [
         (
             "future",
@@ -621,14 +592,12 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
                 ..
             }
         ));
-        let selection = named_selection(&repo, &name.into()).unwrap();
+        let selection = resolve(name);
         assert!(!selection.matches_str("root.bin"));
         assert_eq!(
             selection.matches_str("future-assets/model.bin"),
             matches_future
         );
-        // Resolving consumes only the in-memory configuration, not the saved definition.
-        assert!(named_selection(&repo, &name.into()).is_ok());
     }
     assert!(!temp.path().join("gat.lock").exists());
     assert!(!temp.path().join("future-assets").exists());
@@ -637,7 +606,7 @@ fn saved_selections_resolve_without_worktree_or_lock_and_keep_sparse_definitions
         "selections:\n  all: {}\n  default: all\n",
     )
     .unwrap();
-    let selection = named_selection(&repo, &"all".into()).unwrap();
+    let selection = resolve("all");
     assert!(selection.is_unrestricted());
     assert!(selection.matches_str("root.bin"));
     assert!(selection.matches_str("future-assets/model.bin"));
@@ -676,7 +645,6 @@ fn default_mutations_report_candidate_provenance_from_one_config_snapshot() {
             config.remotes.by_name.insert(
                 name.into(),
                 RemoteConfig {
-                    // hygiene-ok: configuration-only fixture; no remote is opened.
                     url: RemoteUrlTemplate::from_string("file:///unused".into()),
                 },
             );

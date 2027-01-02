@@ -24,15 +24,14 @@ use std::fmt;
 /// A Git repository location, exactly as written in `gat.yaml`/passed to
 /// `gat mount add`/`gat gc --repository` -- unvalidated, and
 /// potentially credential-bearing. See the module documentation.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
 pub struct GitLocationSpec(String);
 
 impl GitLocationSpec {
     /// Wraps an owned location `String`, moving its existing allocation
     /// rather than copying it -- e.g. a `gat mount add`/`update` CLI
-    /// argument, a `gat gc --repository` value, or a
-    /// `MountConfigInput`/`RemotesConfigInput` value straight off
-    /// deserialization.
+    /// argument or a `gat gc --repository` value.
     #[must_use]
     pub const fn from_string(value: String) -> Self {
         Self(value)
@@ -72,28 +71,6 @@ impl fmt::Debug for GitLocationSpec {
     }
 }
 
-/// Serializes as the unchanged location text.
-impl serde::Serialize for GitLocationSpec {
-    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        serializer.serialize_str(&self.0)
-    }
-}
-
-/// Deserializes via [`GitLocationSpec::from_string`], retaining the
-/// deserialized `String`'s own allocation -- no Git-location grammar
-/// validation is performed here (see the type's own doc comment).
-impl<'de> serde::Deserialize<'de> for GitLocationSpec {
-    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        String::deserialize(deserializer).map(Self::from_string)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -106,7 +83,6 @@ mod tests {
 
     #[test]
     fn debug_redacts_embedded_userinfo() {
-        // hygiene-ok: synthetic URL string used only to exercise redaction logic; never dialed.
         let spec = GitLocationSpec::from_string("https://user:hunter2@host/repo.git".to_string());
         let rendered = format!("{spec:?}");
         assert!(!rendered.contains("hunter2"), "rendered = {rendered}");

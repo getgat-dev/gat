@@ -6,7 +6,7 @@ pub use route::{RouteError, RouteOutcome, RouteRecord, RouteRequest, route};
 mod saved_selection;
 pub use saved_selection::{
     SavedSelectionError, SelectionDefault, SelectionOutcome, SelectionRecord, SelectionRequest,
-    named_selection, saved_selection,
+    saved_selection,
 };
 mod mount;
 pub use mount::{
@@ -14,6 +14,7 @@ pub use mount::{
     MountRouteBootstrap, MountUpdateRequest, mount,
 };
 mod resource;
+pub(crate) use resource::defining_scope;
 pub use resource::{ResourceKind, ResourceScopeError};
 
 /// An exclusive action on a named-resource default.

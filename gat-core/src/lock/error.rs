@@ -11,35 +11,21 @@ use crate::lexical_path::LexicalPathError;
 
 /// This module's own `Result` alias, used throughout `gat_core::lock`'s
 /// pure codec/merge implementation.
-pub type Result<T> = std::result::Result<T, LockError>;
-
-/// Every way `gat-core`'s pure lock codec can fail: a structural lock-
-/// format/domain failure ([`LockDomainError`]) or a malformed lexical path.
-#[derive(Debug, thiserror::Error)]
-pub enum LockError {
-    /// A pure lock-format/domain failure -- see [`LockDomainError`].
-    #[error(transparent)]
-    Domain(#[from] LockDomainError),
-
-    /// A malformed path was supplied to a codec operation without a
-    /// persisted row/line number of its own.
-    #[error(transparent)]
-    LexicalPath(#[from] LexicalPathError),
-}
+pub type Result<T> = std::result::Result<T, LockDomainError>;
 
 /// Every pure lock-format/domain failure: a structural fact about
 /// `gat.lock` row syntax, path canonicality, OID format, or a
 /// cross-row/cross-shard path invariant, that never depends on
 /// filesystem or on-disk state.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum LockDomainError {
     /// A lock file/shard has no content at all -- not even a version
     /// header.
     #[error("lock file is empty")]
     Empty,
 
-    /// The version header of a lock file/shard is missing or does not
-    /// match the version this build writes.
+    /// The version header of a lock file/shard names another version than
+    /// this build writes.
     #[error("unrecognised lock-file version: expected {expected:?}, got {got:?}")]
     UnsupportedVersion { expected: String, got: String },
 
@@ -64,22 +50,13 @@ pub enum LockDomainError {
     #[error("line {line}: path {path:?} is not written in its canonical form")]
     NonCanonicalPath { line: usize, path: String },
 
-    /// A row's OID field is malformed (wrong length, not
-    /// hex, ...).
-    #[error("line {line}: {reason}")]
-    InvalidOid {
-        line: usize,
-        path: String,
-        reason: InvalidOidReason,
-    },
+    /// A row's OID field is not 64 lowercase hexadecimal digits.
+    #[error("line {line}: oid is not a valid 64-character lower-case hex blake3 hash")]
+    InvalidOid { line: usize, path: String },
 
     /// The same path is tracked by more than one row.
     #[error("path {path:?} is tracked more than once")]
     DuplicatePath { path: String, line: Option<usize> },
-
-    /// The same path is tracked by more than one shard file.
-    #[error("path {path:?} is tracked by more than one shard")]
-    PathInMultipleShards { path: String },
 
     /// One tracked path is also a directory-prefix ancestor of another
     /// tracked path.
@@ -103,20 +80,14 @@ pub enum LockDomainError {
 
 /// Why [`LockDomainError::MalformedRow`] was raised: a framing or ordering
 /// violation, never a preformatted parser message.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum MalformedRowReason {
+    #[error("the first line is not a version header")]
+    MissingVersion,
     #[error("expected a TAB after exactly 64 hexadecimal bytes")]
     InvalidSeparator,
     #[error("record must end with a newline (LF or CRLF)")]
     MissingLineFeed,
     #[error("path {path:?} is not in strictly increasing order")]
     UnorderedPath { path: String },
-}
-
-/// Why [`LockDomainError::InvalidOid`] was raised: a structural fact about
-/// the row's oid field, never a preformatted parser message.
-#[derive(Debug, thiserror::Error)]
-pub enum InvalidOidReason {
-    #[error("oid is not a valid 64-character lower-case hex blake3 hash")]
-    NotHexBlake3,
 }

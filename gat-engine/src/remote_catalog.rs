@@ -1,6 +1,6 @@
 //! Compiled, operation-scoped remote catalog.
 //!
-//! [`RemoteCatalog`] is compiled once per `super::snapshot::Snapshot`
+//! [`RemoteCatalog`] is compiled once per `super::operation_config::OperationConfig`
 //! from the effective `remotes` config: every configured remote is assigned
 //! a compact, stable [`RemoteId`] for the lifetime of the operation. Route/default
 //! resolution ([`crate::path_policy::EffectivePathPolicy`]) and
@@ -9,66 +9,21 @@
 //! [`RemotesConfig`] or repeatedly allocating/cloning remote-name
 //! `String`s for every selected row.
 
+use crate::remote_open::RemoteOpenError;
 use gat_core::config::RemotesConfig;
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::name::RemoteName;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// Every way validating a configured remote URL can fail.
-#[derive(Debug)]
-pub struct RemoteUrlValidationError {
-    source: Box<crate::remote_open::RemoteOpenError>,
-}
-
-impl RemoteUrlValidationError {
-    /// Original endpoint template, retained without environment expansion.
-    #[must_use]
-    pub fn template(&self) -> &gat_core::endpoint::RemoteUrlTemplate {
-        self.source.template()
-    }
-
-    #[must_use]
-    pub fn kind(&self) -> &crate::remote_open::RemoteOpenFailureKind {
-        self.source.kind()
-    }
-
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_io(template: &RemoteUrlTemplate, source: gat_io::OpenRemoteError) -> Self {
-        Self {
-            source: Box::new(crate::remote_open::RemoteOpenError::from_io(
-                template, source,
-            )),
-        }
-    }
-}
-
-impl std::fmt::Display for RemoteUrlValidationError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("configured remote URL is invalid")
-    }
-}
-
-impl std::error::Error for RemoteUrlValidationError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.source.as_ref())
-    }
-}
-
 /// Validates an endpoint template before configuration persistence without
 /// exposing the I/O implementation to command orchestration.
 pub(crate) fn validate_remote_url(
     template: &RemoteUrlTemplate,
     resolver: &gat_io::TemplateResolver,
-) -> std::result::Result<(), RemoteUrlValidationError> {
-    gat_io::RemoteClient::validate(template.as_template_str(), resolver).map_err(|source| {
-        RemoteUrlValidationError {
-            source: Box::new(crate::remote_open::RemoteOpenError::from_io(
-                template, source,
-            )),
-        }
-    })?;
-    Ok(())
+) -> std::result::Result<(), RemoteOpenError> {
+    gat_io::RemoteClient::validate(template.as_template_str(), resolver)
+        .map_err(|source| RemoteOpenError::from_io(template, source))
 }
 
 /// This module's own `Result` alias.
@@ -77,8 +32,6 @@ type Result<T> = std::result::Result<T, RemoteCatalogError>;
 /// Every way compiling or resolving against a [`RemoteCatalog`] can fail.
 #[derive(Debug, thiserror::Error)]
 pub enum RemoteCatalogError {
-    #[error(transparent)]
-    Identity(#[from] RemoteIdentityError),
     /// `remotes.default` names a remote absent from `remotes.by_name`.
     #[error("remotes.default `{name}` is not a configured remote")]
     UnknownDefault { name: String },
@@ -94,15 +47,6 @@ pub enum RemoteCatalogError {
     UnknownOverride(#[from] crate::path_policy::UnknownRemoteOverrideError),
 }
 
-/// Failure to use a remote or route identity within its owning snapshot.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RemoteIdentityError {
-    #[error("identity belongs to another operation")]
-    ForeignOwner,
-    #[error("operation identity space exhausted")]
-    Exhausted,
-}
-
 /// Disjoint, never-reused identity ranges keep keys pointer-sized and Copy.
 /// Allocation occurs once per catalog/policy, never per selected row.
 #[derive(Debug)]
@@ -112,31 +56,33 @@ pub(crate) struct IdentityRange {
 }
 
 impl IdentityRange {
-    pub(crate) fn allocate(len: usize) -> std::result::Result<Self, RemoteIdentityError> {
+    pub(crate) fn allocate(len: usize) -> Self {
         use std::sync::atomic::{AtomicUsize, Ordering};
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        // The replacement, try_update, requires Rust 1.95; our MSRV is 1.91.
-        #[allow(deprecated)]
-        let start = NEXT
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |next| {
-                next.checked_add(len.max(1))
-            })
-            .map_err(|_| RemoteIdentityError::Exhausted)?;
-        Ok(Self { start, len })
+        Self {
+            start: NEXT.fetch_add(len, Ordering::Relaxed),
+            len,
+        }
     }
     pub(crate) const fn id(&self, index: usize) -> usize {
         self.start + index
     }
-    pub(crate) fn index(&self, id: usize) -> std::result::Result<usize, RemoteIdentityError> {
+    /// The index that [`Self::id`] mapped to `id`.
+    ///
+    /// # Panics
+    /// If `id` is from another range. Its owner is the only one to resolve an
+    /// identity, so this is a bug in the caller, and any index would name the
+    /// wrong remote or route.
+    pub(crate) fn index(&self, id: usize) -> usize {
         id.checked_sub(self.start)
             .filter(|index| *index < self.len)
-            .ok_or(RemoteIdentityError::ForeignOwner)
+            .expect("the identity belongs to another catalog or policy")
     }
 }
 
 /// A compact, `Copy`, operation-local identity for one configured remote --
 /// stable for the lifetime of one [`RemoteCatalog`] (and so one
-/// `super::snapshot::Snapshot`/operation), never
+/// `super::operation_config::OperationConfig`/operation), never
 /// persisted or compared across operations. Cheap to store in obligation/
 /// job structs instead of cloning a remote-name `String` per selected row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -214,7 +160,7 @@ impl RemoteCatalog {
                 url: remote.url.clone(),
             })
             .collect();
-        let identities = IdentityRange::allocate(specs.len())?;
+        let identities = IdentityRange::allocate(specs.len());
         let by_name: HashMap<Arc<str>, RemoteId> = specs
             .iter()
             .enumerate()
@@ -249,35 +195,46 @@ impl RemoteCatalog {
         self.by_name.get(name.as_str()).copied()
     }
 
+    /// The remote `remotes.default` names, if any.
+    #[must_use]
+    pub(crate) const fn default_id(&self) -> Option<RemoteId> {
+        self.default
+    }
+
+    /// The remote an explicit `--remote` names.
+    pub(crate) fn override_id(
+        &self,
+        name: &RemoteName,
+    ) -> std::result::Result<RemoteId, crate::path_policy::UnknownRemoteOverrideError> {
+        self.id_of(name)
+            .ok_or_else(|| crate::path_policy::UnknownRemoteOverrideError {
+                name: name.to_string(),
+            })
+    }
+
     /// The interned name for `id` -- a cheap `Arc<str>` clone, never a
     /// fresh heap allocation, since every configured remote's name was
     /// interned exactly once at catalog compilation time.
     #[must_use]
     pub(crate) fn name(&self, id: RemoteId) -> Arc<str> {
-        Arc::clone(
-            &self.specs[self
-                .identities
-                .index(id.0)
-                .expect("remote identity checked before use")]
-            .name,
-        )
+        Arc::clone(&self.spec(id).name)
     }
 
     /// Reconstructs the semantic remote name for a command result or
     /// diagnostic boundary. Runtime routing, transfer obligations, and
     /// remote sessions retain [`RemoteId`] or an engine-internal interned
     /// name instead of allocating one typed name per selected object.
-    /// Rejects identities minted by any other catalog, including an earlier snapshot.
-    pub fn remote_name(
-        &self,
-        id: RemoteId,
-    ) -> std::result::Result<RemoteName, RemoteIdentityError> {
-        let index = self.identities.index(id.0)?;
-        Ok(RemoteName::from(self.specs[index].name.as_ref()))
+    ///
+    /// # Panics
+    /// If another catalog assigned `id`, even one compiled from the same
+    /// configuration. An operation keeps the catalog it was acquired with.
+    #[must_use]
+    pub fn remote_name(&self, id: RemoteId) -> RemoteName {
+        RemoteName::from(self.spec(id).name.as_ref())
     }
 
-    pub(crate) fn validate_id(&self, id: RemoteId) -> std::result::Result<(), RemoteIdentityError> {
-        self.identities.index(id.0).map(|_| ())
+    fn spec(&self, id: RemoteId) -> &RemoteSpec {
+        &self.specs[self.identities.index(id.0)]
     }
 
     /// The raw configured URL for `id` (not yet `$ENV`-interpolated --
@@ -289,24 +246,14 @@ impl RemoteCatalog {
     /// boundary itself.
     #[must_use]
     pub(crate) fn url(&self, id: RemoteId) -> &RemoteUrlTemplate {
-        &self.specs[self
-            .identities
-            .index(id.0)
-            .expect("remote identity checked before use")]
-        .url
+        &self.spec(id).url
     }
 
     /// Resolves `explicit` (an optional `--remote` override) to a
     /// [`RemoteId`], falling back to the repository default.
     pub fn resolve(&self, explicit: Option<&gat_core::name::RemoteName>) -> Result<RemoteId> {
         match explicit {
-            Some(name) => self.id_of(name).ok_or_else(|| {
-                RemoteCatalogError::UnknownOverride(
-                    crate::path_policy::UnknownRemoteOverrideError {
-                        name: name.to_string(),
-                    },
-                )
-            }),
+            Some(name) => Ok(self.override_id(name)?),
             None => self.default.ok_or(RemoteCatalogError::NoRemoteConfigured),
         }
     }
@@ -340,27 +287,16 @@ mod tests {
         }
     }
 
+    /// Identities are never reused, so not even an identical catalog compiled
+    /// after the owner is gone mistakes one for its own.
     #[test]
-    fn foreign_ids_never_resolve_even_after_the_owner_is_dropped() {
+    #[should_panic(expected = "belongs to another catalog")]
+    fn an_id_from_a_dropped_catalog_never_resolves_in_its_replacement() {
         let owner = RemoteCatalog::from_config(&remotes(&["a"], None)).unwrap();
         let id = owner.id_of(&rn("a")).unwrap();
-        for names in [&["a"][..], &["b"][..], &[][..]] {
-            let foreign = RemoteCatalog::from_config(&remotes(names, None)).unwrap();
-            assert_eq!(
-                foreign.remote_name(id),
-                Err(RemoteIdentityError::ForeignOwner)
-            );
-        }
         drop(owner);
         let replacement = RemoteCatalog::from_config(&remotes(&["a"], None)).unwrap();
-        assert_eq!(
-            replacement.remote_name(id),
-            Err(RemoteIdentityError::ForeignOwner)
-        );
-        assert_eq!(
-            std::mem::size_of::<RemoteId>(),
-            std::mem::size_of::<usize>()
-        );
+        let _ = replacement.remote_name(id);
     }
 
     #[test]
@@ -376,7 +312,7 @@ mod tests {
         assert_eq!(&*catalog.name(a), "a");
         assert_eq!(&*catalog.name(b), "b");
         assert_eq!(&*catalog.name(c), "c");
-        assert_eq!(catalog.remote_name(b).unwrap(), rn("b"));
+        assert_eq!(catalog.remote_name(b), rn("b"));
     }
 
     /// The catalog carries each remote's

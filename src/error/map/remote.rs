@@ -1,9 +1,9 @@
-//! `Failure` mapping helpers for engine-owned remote-open errors.
+//! `Failure` mapping for engine-owned remote-open errors.
 
-use super::super::{Diagnostic, ErrorCode};
+use super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_core::endpoint::{RemoteScheme, RemoteUrlTemplate, TemplateScheme};
-use gat_engine::{InvalidFileRemoteReason, RemoteOpenFailureKind};
+use gat_engine::{InvalidFileRemoteReason, RemoteErrorClass, RemoteOpenFailureKind};
 
 const READINESS_TIMEOUT_HINT: &str = "Credential discovery or the remote endpoint may be \
      unreachable. Check the configured credential provider and network access.";
@@ -17,6 +17,26 @@ const REMOTE_NOT_FOUND_HINT: &str = "Check the bucket or container name, the pre
      region or endpoint in the remote URL.";
 const TRANSIENT_HINT: &str = "Check network access to the remote endpoint; this may be \
      transient, and retrying later may succeed.";
+
+/// `diagnostic`, whose summary names an operation on an open remote, with the
+/// cause of the failure and what to do about it.
+pub(super) fn with_remote_cause(diagnostic: Diagnostic, class: RemoteErrorClass) -> Diagnostic {
+    match class {
+        RemoteErrorClass::PermissionDenied => diagnostic
+            .with_detail("The remote denied access.")
+            .with_hint(
+                "Check that the remote's credentials permit this operation. For a `file://` \
+                 remote, check the permissions of its directory.",
+            ),
+        RemoteErrorClass::NotFound => diagnostic
+            .with_detail("The remote bucket, container, or path was not found.")
+            .with_hint(REMOTE_NOT_FOUND_HINT),
+        RemoteErrorClass::Unavailable => diagnostic
+            .with_detail("The remote could not be reached or did not respond in time.")
+            .with_hint(TRANSIENT_HINT),
+        RemoteErrorClass::Failed => diagnostic,
+    }
+}
 
 /// Where the standard credentials come from for the provider the
 /// template's configured scheme names (configuration text, not error text);
@@ -63,16 +83,20 @@ fn supported_schemes_hint() -> UserLine {
     ])
 }
 
+impl From<gat_engine::RemoteOpenError> for Failure {
+    fn from(err: gat_engine::RemoteOpenError) -> Self {
+        Self::new(remote_open_diagnostic(err.kind(), err.template()))
+    }
+}
+
 /// The diagnostic for a remote that could not be opened. The endpoint is
-/// named only in redacted form, as the subject. Each arm states its own error
-/// code, so a variant's classification has exactly one source.
+/// named only in redacted form, as the subject.
 pub(super) fn remote_open_diagnostic(
     kind: &RemoteOpenFailureKind,
     template: &RemoteUrlTemplate,
 ) -> Diagnostic {
-    let subject = UserLine::redacted_url(&crate::redaction::render_remote_template(template));
-    let remote =
-        |code: ErrorCode, summary: UserLine| Diagnostic::new(code, summary).with_subject(subject);
+    let subject = UserLine::remote_template(template);
+    let remote = |summary: UserLine| Diagnostic::new(summary).with_subject(subject);
     match kind {
         RemoteOpenFailureKind::NonUnicodeVariable { name } => {
             non_unicode_variable_diagnostic(name.as_str())
@@ -83,94 +107,84 @@ pub(super) fn remote_open_diagnostic(
         RemoteOpenFailureKind::MissingVariable { name } => {
             super::interpolate::missing_variable_diagnostic(name.as_str())
         }
-        RemoteOpenFailureKind::MalformedUrl => remote(
-            ErrorCode::RemoteInvalid,
-            "Invalid remote configuration".into(),
-        )
-        .with_hint(
-            "Check the URL scheme, host, and any `?query=params` (such as the region) \
+        RemoteOpenFailureKind::AmbiguousVariable { name } => {
+            super::interpolate::ambiguous_variable_diagnostic(name)
+        }
+        RemoteOpenFailureKind::MalformedUrl => remote("Invalid remote configuration".into())
+            .with_hint(
+                "Check the URL scheme, host, and any `?query=params` (such as the region) \
              against the backend's documented options.",
-        )
-        .with_hint(PROVIDERS_REFERENCE_HINT),
-        RemoteOpenFailureKind::UnsupportedBackend => remote(
-            ErrorCode::RemoteInvalid,
-            "The remote backend does not support a requested operation or option".into(),
-        )
-        .with_hint("Check the URL's `?query=params` against the backend's documented options.")
-        .with_hint(PROVIDERS_REFERENCE_HINT),
+            )
+            .with_hint(PROVIDERS_REFERENCE_HINT),
+        RemoteOpenFailureKind::UnsupportedBackend => {
+            remote("The remote backend does not support a requested operation or option".into())
+                .with_hint(
+                    "Check the URL's `?query=params` against the backend's documented options.",
+                )
+                .with_hint(PROVIDERS_REFERENCE_HINT)
+        }
         RemoteOpenFailureKind::InvalidFileRemote { reason } => {
             let (summary, hint) = invalid_file_remote_wording(*reason);
-            remote(ErrorCode::RemoteInvalid, summary.into()).with_hint(hint)
+            remote(summary.into()).with_hint(hint)
         }
-        RemoteOpenFailureKind::FileOnlyOption => {
-            remote(ErrorCode::RemoteInvalid, "Unsupported remote option".into())
-                .with_hint("`dir_sync` applies only to `file://` remotes.")
+        RemoteOpenFailureKind::MissingFileRoot => {
+            remote("The file remote's directory does not exist".into())
+                .with_hint("Mount its storage, or create the directory if this remote is new.")
+        }
+        RemoteOpenFailureKind::FileOnlyOption => remote("Unsupported remote option".into())
+            .with_hint("`dir_sync` applies only to `file://` remotes."),
+        RemoteOpenFailureKind::UnexpectedFragment => {
+            remote("The remote URL contains an unencoded `#`".into())
+                .with_hint("Write a `#` that is part of a name or value as `%23`.")
         }
         RemoteOpenFailureKind::DisallowedScheme => {
-            remote(ErrorCode::RemoteInvalid, "Unsupported remote scheme".into())
-                .with_hint(supported_schemes_hint())
+            remote("Unsupported remote scheme".into()).with_hint(supported_schemes_hint())
         }
-        RemoteOpenFailureKind::UnsupportedCapability => remote(
-            ErrorCode::RemoteInvalid,
-            "Remote does not support a required operation".into(),
-        )
-        .with_hint(
-            "Gat requires stat/read/write/list/delete for every remote, plus multipart \
+        RemoteOpenFailureKind::UnsupportedCapability => {
+            remote("Remote does not support a required operation".into()).with_hint(
+                "Gat requires stat/read/write/list/delete for every remote, plus multipart \
              writes for non-file remotes; check this backend's own OpenDAL capability docs.",
-        ),
-        RemoteOpenFailureKind::CredentialsUnavailable => remote(
-            ErrorCode::RemotePermissionDenied,
-            "No usable credentials were found for the remote".into(),
-        )
-        .with_hint(credentials_hint(template))
-        .with_hint(PROVIDERS_REFERENCE_HINT),
+            )
+        }
+        RemoteOpenFailureKind::CredentialsUnavailable => {
+            remote("No usable credentials were found for the remote".into())
+                .with_hint(credentials_hint(template))
+                .with_hint(PROVIDERS_REFERENCE_HINT)
+        }
         RemoteOpenFailureKind::PermissionDenied
             if matches!(
                 template.scheme(),
                 TemplateScheme::Supported(RemoteScheme::File)
             ) =>
         {
-            remote(
-                ErrorCode::RemotePermissionDenied,
-                "Permission denied for the file remote's directory".into(),
-            )
-            .with_hint(FILE_REMOTE_PERMISSION_HINT)
+            remote("Permission denied for the file remote's directory".into())
+                .with_hint(FILE_REMOTE_PERMISSION_HINT)
         }
-        RemoteOpenFailureKind::PermissionDenied => remote(
-            ErrorCode::RemotePermissionDenied,
-            "The remote denied access with the resolved credentials".into(),
-        )
-        .with_hint(LISTING_PERMISSION_HINT)
-        .with_hint(PROVIDERS_REFERENCE_HINT),
-        RemoteOpenFailureKind::NotFound => remote(
-            ErrorCode::ObjectMissing,
-            "The remote bucket, container, or path was not found".into(),
-        )
-        .with_hint(REMOTE_NOT_FOUND_HINT),
-        RemoteOpenFailureKind::RateLimited => remote(
-            ErrorCode::RemoteUnavailable,
-            "The remote is rate-limiting requests".into(),
-        )
-        .with_hint("Wait and retry, or lower `network.request_concurrency`."),
-        RemoteOpenFailureKind::ReadinessTimedOut { budget } => remote(
-            ErrorCode::RemoteUnavailable,
-            UserLine::compose([
-                UserLine::authored("Remote did not become ready within "),
-                seconds(*budget),
-            ]),
-        )
+        RemoteOpenFailureKind::PermissionDenied => {
+            remote("The remote denied access with the resolved credentials".into())
+                .with_hint(LISTING_PERMISSION_HINT)
+                .with_hint(PROVIDERS_REFERENCE_HINT)
+        }
+        RemoteOpenFailureKind::NotFound => {
+            remote("The remote bucket, container, or path was not found".into())
+                .with_hint(REMOTE_NOT_FOUND_HINT)
+        }
+        RemoteOpenFailureKind::RateLimited => remote("The remote is rate-limiting requests".into())
+            .with_hint("Wait and retry, or lower `network.request_concurrency`."),
+        RemoteOpenFailureKind::ReadinessTimedOut { budget } => remote(UserLine::compose([
+            UserLine::authored("Remote did not become ready within "),
+            seconds(*budget),
+        ]))
         .with_hint(READINESS_TIMEOUT_HINT),
-        RemoteOpenFailureKind::Unavailable => remote(
-            ErrorCode::RemoteUnavailable,
-            "The remote could not be reached or did not respond in time".into(),
-        )
-        .with_hint(TRANSIENT_HINT),
-        RemoteOpenFailureKind::OperationFailed => remote(
-            ErrorCode::RemoteOperationFailed,
-            "The remote failed for an unexpected reason".into(),
-        )
-        .with_hint("Check the remote URL, credentials, and network access, then retry.")
-        .with_hint(PROVIDERS_REFERENCE_HINT),
+        RemoteOpenFailureKind::Unavailable => {
+            remote("The remote could not be reached or did not respond in time".into())
+                .with_hint(TRANSIENT_HINT)
+        }
+        RemoteOpenFailureKind::OperationFailed => {
+            remote("The remote failed for an unexpected reason".into())
+                .with_hint("Check the remote URL, credentials, and network access, then retry.")
+                .with_hint(PROVIDERS_REFERENCE_HINT)
+        }
     }
 }
 
@@ -210,11 +224,7 @@ const fn invalid_file_remote_wording(
 }
 
 fn non_unicode_variable_diagnostic(name: &str) -> Diagnostic {
-    Diagnostic::new(
-        ErrorCode::InvalidArgumentValue,
-        "Template variable is not Unicode",
-    )
-    .with_subject(UserLine::identifier(name))
+    Diagnostic::new("Template variable is not Unicode").with_subject(UserLine::identifier(name))
 }
 
 /// `N seconds` for a readiness budget.
@@ -223,44 +233,6 @@ fn seconds(budget: std::time::Duration) -> UserLine {
         UserLine::count(budget.as_secs()),
         UserLine::authored(" seconds"),
     ])
-}
-
-/// The lowercase clause for the same failure inside a non-fatal finding
-/// (a repair row), where a full diagnostic has no place. Kinds that are
-/// configuration mistakes rather than remote conditions share one clause.
-pub(super) const fn remote_open_clause(kind: Option<&RemoteOpenFailureKind>) -> &'static str {
-    match kind {
-        Some(RemoteOpenFailureKind::ReadinessTimedOut { .. }) => {
-            "the remote readiness check timed out; check the credential provider and network \
-             access"
-        }
-        Some(RemoteOpenFailureKind::PermissionDenied) => {
-            "the remote denied access with the resolved credentials"
-        }
-        Some(RemoteOpenFailureKind::CredentialsUnavailable) => {
-            "no usable credentials were found for the remote"
-        }
-        Some(RemoteOpenFailureKind::NotFound) => {
-            "the remote bucket, container, or path was not found"
-        }
-        Some(RemoteOpenFailureKind::RateLimited) => "the remote is rate-limiting requests",
-        Some(RemoteOpenFailureKind::Unavailable) => {
-            "the remote could not be reached or did not respond in time"
-        }
-        Some(
-            RemoteOpenFailureKind::NonUnicodeVariable { .. }
-            | RemoteOpenFailureKind::InvalidInterpolation
-            | RemoteOpenFailureKind::MissingVariable { .. }
-            | RemoteOpenFailureKind::MalformedUrl
-            | RemoteOpenFailureKind::UnsupportedBackend
-            | RemoteOpenFailureKind::InvalidFileRemote { .. }
-            | RemoteOpenFailureKind::FileOnlyOption
-            | RemoteOpenFailureKind::DisallowedScheme
-            | RemoteOpenFailureKind::UnsupportedCapability
-            | RemoteOpenFailureKind::OperationFailed,
-        )
-        | None => "the remote could not be opened",
-    }
 }
 
 #[cfg(test)]
@@ -274,7 +246,10 @@ mod tests {
         };
         let template = RemoteUrlTemplate::from("s3://bucket/prefix");
         let diagnostic = remote_open_diagnostic(&kind, &template);
-        assert_eq!(diagnostic.code(), ErrorCode::RemoteUnavailable);
+        assert_eq!(
+            diagnostic.summary(),
+            "Remote did not become ready within 10 seconds"
+        );
         assert!(diagnostic.summary().contains("10 seconds"));
         assert!(
             diagnostic
@@ -285,27 +260,6 @@ mod tests {
         assert!(!diagnostic.hints().join(" ").contains("missing credentials"));
     }
 
-    /// A remote condition reads the same as a diagnostic summary and as a
-    /// repair-row clause, apart from the leading capital.
-    #[test]
-    fn remote_conditions_share_wording_between_diagnostic_and_clause() {
-        let template = RemoteUrlTemplate::from("s3://bucket/prefix");
-        for kind in [
-            RemoteOpenFailureKind::PermissionDenied,
-            RemoteOpenFailureKind::CredentialsUnavailable,
-            RemoteOpenFailureKind::NotFound,
-            RemoteOpenFailureKind::RateLimited,
-            RemoteOpenFailureKind::Unavailable,
-        ] {
-            let summary = remote_open_diagnostic(&kind, &template)
-                .summary()
-                .to_string();
-            let clause = remote_open_clause(Some(&kind));
-            assert_eq!(summary[1..], clause[1..], "{kind:?}");
-            assert!(summary[..1].eq_ignore_ascii_case(&clause[..1]), "{kind:?}");
-        }
-    }
-
     #[test]
     fn file_only_option_on_a_network_remote_is_an_invalid_remote() {
         let template = gat_core::endpoint::RemoteUrlTemplate::from_string(
@@ -313,9 +267,18 @@ mod tests {
         );
         let kind = gat_engine::RemoteOpenFailureKind::FileOnlyOption;
         let diagnostic = remote_open_diagnostic(&kind, &template);
-        assert_eq!(diagnostic.code(), ErrorCode::RemoteInvalid);
         assert_eq!(diagnostic.summary(), "Unsupported remote option");
         assert!(diagnostic.hints().join(" ").contains("dir_sync"));
+        assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
+    }
+
+    #[test]
+    fn an_unencoded_hash_is_explained_without_repeating_the_fragment() {
+        let template = RemoteUrlTemplate::from("s3://bucket/team#SYNTHETIC-SECRET");
+        let diagnostic =
+            remote_open_diagnostic(&RemoteOpenFailureKind::UnexpectedFragment, &template);
+        assert!(diagnostic.hints().join(" ").contains("%23"));
+        assert!(!diagnostic.summary().contains("SYNTHETIC-SECRET"));
         assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
     }
 
@@ -358,11 +321,26 @@ mod tests {
         ] {
             let kind = RemoteOpenFailureKind::InvalidFileRemote { reason };
             let diagnostic = remote_open_diagnostic(&kind, &template);
-            assert_eq!(diagnostic.code(), ErrorCode::RemoteInvalid, "{reason:?}");
             assert_eq!(diagnostic.summary(), summary, "{reason:?}");
             assert!(diagnostic.hints().join(" ").contains(hint), "{reason:?}");
             assert!(!diagnostic.subject().unwrap().contains("SYNTHETIC-SECRET"));
         }
+    }
+
+    #[test]
+    fn open_failure_hides_the_secret() {
+        const SECRET: &str = "SENTINEL-remote-open-secret";
+        let failure = Failure::from(gat_engine::test_support::remote_open_error_for_test(
+            &format!("unsupported://host/path?token={SECRET}"),
+        ));
+        assert_eq!(failure.diagnostic().summary(), "Unsupported remote scheme");
+        assert!(
+            failure
+                .diagnostic()
+                .subject()
+                .is_some_and(|subject| subject.contains("token="))
+        );
+        crate::error::map::assert_sentinel_hidden(&failure, SECRET);
     }
 
     /// Every remote-level cause has its own summary and at least one hint,
@@ -374,45 +352,41 @@ mod tests {
         let template = gat_core::endpoint::RemoteUrlTemplate::from_string(format!(
             "s3://bucket/root?access_key_id={SECRET}&region=eu-west-1&secret_access_key={SECRET}"
         ));
-        for (kind, code, summary) in [
+        for (kind, summary) in [
             (
                 RemoteOpenFailureKind::CredentialsUnavailable,
-                ErrorCode::RemotePermissionDenied,
                 "No usable credentials were found for the remote",
             ),
             (
                 RemoteOpenFailureKind::PermissionDenied,
-                ErrorCode::RemotePermissionDenied,
                 "The remote denied access with the resolved credentials",
             ),
             (
                 RemoteOpenFailureKind::NotFound,
-                ErrorCode::ObjectMissing,
                 "The remote bucket, container, or path was not found",
             ),
             (
+                RemoteOpenFailureKind::MissingFileRoot,
+                "The file remote's directory does not exist",
+            ),
+            (
                 RemoteOpenFailureKind::Unavailable,
-                ErrorCode::RemoteUnavailable,
                 "The remote could not be reached or did not respond in time",
             ),
             (
                 RemoteOpenFailureKind::RateLimited,
-                ErrorCode::RemoteUnavailable,
                 "The remote is rate-limiting requests",
             ),
             (
                 RemoteOpenFailureKind::MalformedUrl,
-                ErrorCode::RemoteInvalid,
                 "Invalid remote configuration",
             ),
             (
                 RemoteOpenFailureKind::OperationFailed,
-                ErrorCode::RemoteOperationFailed,
                 "The remote failed for an unexpected reason",
             ),
         ] {
             let diagnostic = remote_open_diagnostic(&kind, &template);
-            assert_eq!(diagnostic.code(), code, "{kind:?}");
             assert_eq!(diagnostic.summary(), summary, "{kind:?}");
             assert!(!diagnostic.hints().is_empty(), "{kind:?}");
             assert_eq!(

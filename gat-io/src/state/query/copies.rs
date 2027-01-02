@@ -3,12 +3,14 @@
 //! The selection and the caller's ownership policy still decide eligibility.
 
 use super::{
-    DESIRED_PATHS_FROM, DESIRED_RANGE_SQL, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
+    DESIRED_PATHS_FROM, DESIRED_RANGE, DesiredQuery, DesiredWalk, ExcludedRanges, LexicalRange,
     descendant_range,
 };
-use crate::state::{Result, StateStore, decode_path, materialized::prior_identity, text_column};
+use crate::state::{
+    Result, StateStore, decode_path, decode_path_ref, materialized::prior_identity, text_column,
+};
 use crate::worktree::FileIdentity;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatPathRef};
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use std::cell::OnceCell;
@@ -32,13 +34,15 @@ pub(crate) struct PreferredCopy {
 
 const CANDIDATES: &str = "SELECT path, desired_oid, materialized_oid, materialized_proof
     FROM state WHERE substr(desired_oid,1,6) = substr(?1,1,6)
-    AND path >= ?2 AND path <> ?3 AND desired_oid = ?1 ORDER BY path";
+    AND path >= ?2 AND path <> ?3 AND desired_oid = ?1
+    AND (?4 = 0 OR dirty = 1) ORDER BY path";
 
 pub(crate) struct CopyQuery<'a> {
     store: &'a StateStore,
     selection: &'a Selection,
     ranges: Vec<LexicalRange>,
     unique: OnceCell<bool>,
+    dirty_only: bool,
 }
 
 impl<'a> CopyQuery<'a> {
@@ -47,9 +51,17 @@ impl<'a> CopyQuery<'a> {
             store,
             selection,
             unique: OnceCell::new(),
+            dirty_only: false,
             ranges: ExcludedRanges::new(selection)
                 .included(DesiredQuery::for_selection(selection).span.into_ranges()),
         }
+    }
+
+    /// Match the trusted checkout cursor before decoding any stat proofs.
+    #[must_use]
+    pub(crate) const fn dirty_only(mut self, enabled: bool) -> Self {
+        self.dirty_only = enabled;
+        self
     }
 
     pub(crate) fn has_dirty(&self) -> Result<bool> {
@@ -91,7 +103,7 @@ impl<'a> CopyQuery<'a> {
                 let Some(step) = absent(&path) else {
                     return Ok(false);
                 };
-                if let Some(parent) = step.skipped_ancestor(&path) {
+                if let Some(parent) = step.skipped_ancestor(path.as_borrowed()) {
                     lower = descendant_range(parent.as_str()).1;
                     continue;
                 }
@@ -113,21 +125,28 @@ impl<'a> CopyQuery<'a> {
     }
 
     fn unique_in_span(&self) -> Result<bool> {
-        const MAX_ROWS: i64 = 1024;
+        const MAX_ROWS: usize = 1024;
         let (Some(first), Some(last)) = (self.ranges.first(), self.ranges.last()) else {
             return Ok(true);
         };
         // The extra row distinguishes a complete span from a truncated
         // one. Unselected rows in gaps can only force the indexed search.
+        let (unbounded, bounded) = DESIRED_RANGE;
+        let rows = if last.upper.is_some() {
+            bounded
+        } else {
+            unbounded
+        };
         let sql = format!(
-            "SELECT count(*) < ?3 AND count(*) = count(DISTINCT desired_oid)
-             FROM ({DESIRED_RANGE_SQL})"
+            "SELECT count(*) <= {MAX_ROWS} AND count(*) = count(DISTINCT desired_oid)
+             FROM ({rows} LIMIT {MAX_ROWS} + 1)"
         );
+        let bounds = std::iter::once(&first.lower).chain(&last.upper);
         Ok(self
             .store
             .conn
-            .prepare_cached(&sql)?
-            .query_row((&first.lower, &last.upper, MAX_ROWS + 1), |row| row.get(0))?)
+            .prepare(&sql)?
+            .query_row(rusqlite::params_from_iter(bounds), |row| row.get(0))?)
     }
 
     /// Match the preferred path within the selection. The replacement
@@ -175,13 +194,18 @@ impl<'a> CopyQuery<'a> {
         after: Option<&GatPath>,
         mut visit: impl FnMut(&str, &rusqlite::Row<'_>) -> Result<bool>,
     ) -> Result<()> {
+        let resume = after.map_or_else(String::new, |path| format!("{path}\0"));
+        let Some(mut range) = self.range_from(&resume) else {
+            return Ok(());
+        };
+        let mut lower = resume.as_str().max(&range.lower);
         let mut stmt = self.store.conn.prepare_cached(CANDIDATES)?;
-        let mut lower = after.map_or_else(String::new, |path| format!("{path}\0"));
-        while let Some(range) = self.range_from(&lower) {
+        loop {
             let mut rows = stmt.query((
                 oid.as_bytes(),
-                lower.as_str().max(&range.lower),
+                lower,
                 preferred.map_or("", GatPath::as_str),
+                self.dirty_only,
             ))?;
             loop {
                 let Some(row) = rows.next()? else {
@@ -191,19 +215,25 @@ impl<'a> CopyQuery<'a> {
                 if let Some(end) = &range.upper
                     && name >= end.as_str()
                 {
-                    // This is the next copy of this OID. Intervening
-                    // include ranges cannot contain any other candidates.
-                    name.clone_into(&mut lower);
-                    break;
+                    // This is the next copy of this OID. Keep the current
+                    // row if it belongs to a later range. Only a gap needs
+                    // another seek.
+                    let Some(next) = self.range_from(name) else {
+                        return Ok(());
+                    };
+                    range = next;
+                    if name < range.lower.as_str() {
+                        lower = &range.lower;
+                        break;
+                    }
                 }
                 #[cfg(any(test, feature = "test-support"))]
-                super::test_support::record_candidate_row_visited();
+                crate::state::test_support::record_candidate_row_visited();
                 if self.selection.matches_str(name) && !visit(name, row)? {
                     return Ok(());
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -248,14 +278,17 @@ impl<'a> EarlierCopies<'a> {
     pub fn visit(
         &self,
         oid: Oid,
-        before: &GatPath,
-        mut visit: impl FnMut(&GatPath) -> bool,
+        before: GatPathRef<'_>,
+        mut visit: impl FnMut(GatPathRef<'_>) -> bool,
     ) -> Result<()> {
         if !self.recorded.may_contain(&oid) {
             return Ok(());
         }
         self.query.visit_rows(oid, None, None, |name, _| {
-            Ok(name < before.as_str() && visit(&decode_path(name.to_owned(), "selected copy")?))
+            if name >= before.as_str() {
+                return Ok(false);
+            }
+            Ok(visit(decode_path_ref(name, "selected copy")?))
         })
     }
 }
@@ -346,7 +379,7 @@ mod tests {
                 .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
                 .unwrap();
             let count = explain.parameter_count();
-            let params: &[&dyn rusqlite::ToSql] = &[&[0u8; 32], &"", &""];
+            let params: &[&dyn rusqlite::ToSql] = &[&[0u8; 32], &"", &"", &true];
             let plan = explain
                 .query_map(&params[..count], |row| row.get::<_, String>(3))
                 .unwrap()
@@ -468,18 +501,22 @@ mod tests {
         let mut earlier = EarlierCopies::new(&store, &selection);
         earlier.remember(&oid);
         assert!(earlier.recorded.may_contain(&other));
-        let before = crate::state::test_support::snapshot().3;
+        let before = crate::state::test_support::snapshot().candidate_rows;
         let mut found = Vec::new();
         for id in [oid, other] {
             earlier
-                .visit(id, &path(if id == oid { "z" } else { "y" }), |name| {
-                    found.push(name.clone());
-                    true
-                })
+                .visit(
+                    id,
+                    path(if id == oid { "z" } else { "y" }).as_borrowed(),
+                    |name| {
+                        found.push(name.to_owned());
+                        true
+                    },
+                )
                 .unwrap();
         }
         assert_eq!(found, [path("skip0")]);
-        assert!(crate::state::test_support::snapshot().3 - before <= 3);
+        assert!(crate::state::test_support::snapshot().candidate_rows - before <= 3);
     }
 
     #[test]
@@ -510,7 +547,7 @@ mod tests {
             ("m", Some(path("m/b")), vec![path("m/z")]),
             ("m.bin", Some(path("m.bin")), Vec::new()),
         ] {
-            let before = crate::state::test_support::snapshot().3;
+            let before = crate::state::test_support::snapshot().candidate_rows;
             let mut paths = Vec::new();
             CopyQuery::new(&store, &selection(scope))
                 .visit(oid, None, after.as_ref(), |p, _| {
@@ -520,7 +557,7 @@ mod tests {
                 .unwrap();
             assert_eq!(paths, expected);
             assert_eq!(
-                crate::state::test_support::snapshot().3 - before,
+                crate::state::test_support::snapshot().candidate_rows - before,
                 paths.len()
             );
         }
@@ -541,22 +578,20 @@ mod tests {
     }
 
     #[test]
-    fn a_distant_copy_skips_empty_include_ranges_in_one_seek() {
+    fn distant_copies_skip_empty_include_ranges_in_one_seek() {
         use gat_core::globs::GatGlobPattern;
         use gat_core::lexical_path::GatSubpath;
 
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
         let mut store = StateStore::open(&repo).unwrap();
-        let entry = Entry {
-            path: GatPath::parse_canonical("dir/255").unwrap(),
-            oid: Oid::from_bytes([7; 32]),
-        };
+        let oid = Oid::from_bytes([7; 32]);
+        let copies = ["dir/002", "dir/128", "dir/255"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
         store
-            .upsert_desired_for_test(
-                std::slice::from_ref(&entry),
-                crate::lock::LockShardLevels::FLAT,
-            )
+            .upsert_desired_for_test(&copies, crate::lock::LockShardLevels::FLAT)
             .unwrap();
         let selection = Selection::from_scope_patterns(
             GatSubpath::Root,
@@ -567,14 +602,14 @@ mod tests {
         );
         let mut found = Vec::new();
         CopyQuery::new(&store, &selection)
-            .visit(entry.oid, None, None, |path, _| {
+            .visit(oid, None, None, |path, _| {
                 found.push(path);
                 true
             })
             .unwrap();
-        assert_eq!(found, [entry.path]);
+        assert_eq!(found, copies.map(|entry| entry.path));
         let stmt = store.conn.prepare_cached(CANDIDATES).unwrap();
-        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 2);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 1);
     }
 
     #[test]
@@ -620,7 +655,7 @@ mod tests {
                 Vec::new(),
             );
             let query = CopyQuery::new(&store, &selection);
-            let before = crate::state::test_support::snapshot().3;
+            let before = crate::state::test_support::snapshot().candidate_rows;
             let mut found = Vec::new();
             loop {
                 let mut next = None;
@@ -641,7 +676,7 @@ mod tests {
                     .map(|&i: &usize| entries[i].path.clone())
                     .collect::<Vec<_>>()
             );
-            let visited = crate::state::test_support::snapshot().3 - before;
+            let visited = crate::state::test_support::snapshot().candidate_rows - before;
             // All pages reuse the same restricted scan. No row in the
             // gaps between the includes should enter the lookup.
             assert_eq!(visited, expected.len());

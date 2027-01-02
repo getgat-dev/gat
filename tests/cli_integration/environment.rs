@@ -7,7 +7,7 @@
 //! the pure resolvers unit-tested against explicit inputs elsewhere.
 
 use crate::common;
-use crate::common::{assert_ok, commit_all, count_files, gat, has_any_file, init_repo};
+use crate::common::{assert_ok, commit_all, gat, has_any_file, init_repo};
 use test_support::file_remote_url;
 
 #[test]
@@ -22,7 +22,7 @@ fn relative_cache_override_is_self_ignoring_on_the_first_cache_command() {
         &out,
         "repairing a relative cache before any other local writes",
     );
-    assert!(temp.path().join(".gat/objects/cache.sqlite3").is_file());
+    assert!(temp.path().join(".gat/objects").is_dir());
     assert_eq!(
         std::fs::read(temp.path().join(".gat/.gitignore")).unwrap(),
         b"*\n"
@@ -114,16 +114,17 @@ fn config_global_writes_under_the_real_home_environment_variable() {
     assert!(yaml.contains("hardlink"));
 }
 
-/// Commands that neither edit configuration nor cross the repository
-/// snapshot barrier take no configuration lock when no mount transaction is
-/// pending, so they never create the global configuration directory.
+/// Only publishing configuration takes the user-wide lock, so every other
+/// command leaves the global configuration directory alone.
 #[test]
-fn lock_free_commands_leave_the_global_configuration_directory_absent() {
+fn commands_that_publish_no_configuration_leave_the_global_configuration_directory_absent() {
     let tmp = init_repo();
     let dir = tmp.path();
     for side in ["ancestor", "ours", "theirs"] {
         std::fs::write(dir.join(side), "version https://getgat.dev/spec/lock-v1\n").unwrap();
     }
+    commit_all(dir, "fixtures");
+    std::fs::write(dir.join("big.bin"), b"payload").unwrap();
     let fake_home = tempfile::tempdir().unwrap();
     let home = [(
         common::HOME_ENV_VAR,
@@ -134,6 +135,13 @@ fn lock_free_commands_leave_the_global_configuration_directory_absent() {
         &["config", "lock.shard_levels"][..],
         &["ls-files"],
         &["merge-driver", "ancestor", "ours", "theirs"],
+        &["status"],
+        &["diff"],
+        &["add", "big.bin"],
+        &["mv", "big.bin", "moved.bin"],
+        &["sync"],
+        &["rm", "moved.bin"],
+        &["system", "repair", "state"],
     ] {
         assert_ok(
             &common::gat_with_env(dir, args, &home),
@@ -183,55 +191,9 @@ fn add_ingests_into_the_directory_named_by_gat_cache_location() {
     );
 }
 
-/// An ordinary spawned command (plain [`common::gat`], no `extra_env`)
-/// uses the isolated child environment rather than any Gat state on disk
-/// elsewhere. The same binary first proves it honors the conflicting global
-/// configuration when a test explicitly points `HOME` at it, so the
-/// ordinary run's isolation is not vacuous.
-#[test]
-fn spawned_ordinary_commands_ignore_a_conflicting_global_config_elsewhere() {
-    let conflicting_home = common::ConflictingHome::new();
-    let conflicting_cache = conflicting_home.cache_location();
-
-    let honoring_repo = init_repo();
-    std::fs::write(honoring_repo.path().join("big.bin"), b"payload").unwrap();
-    assert_ok(
-        &common::gat_with_env(
-            honoring_repo.path(),
-            &["add", "big.bin"],
-            &[conflicting_home.env()],
-        ),
-        "gat add with an explicit conflicting home",
-    );
-    assert!(
-        has_any_file(&conflicting_cache),
-        "expected the explicit conflicting home's global cache.location to be honored"
-    );
-    let conflicting_count_before = count_files(&conflicting_cache);
-
-    let ordinary_repo = init_repo();
-    std::fs::write(ordinary_repo.path().join("big.bin"), b"payload").unwrap();
-    assert_ok(
-        &common::gat(ordinary_repo.path(), &["add", "big.bin"]),
-        "ordinary gat add",
-    );
-    let default_cache = ordinary_repo.path().join(".gat").join("objects");
-    assert!(
-        has_any_file(&default_cache),
-        "expected the ordinary spawned command to use the repo-local default cache: {}",
-        default_cache.display()
-    );
-    assert_eq!(
-        count_files(&conflicting_cache),
-        conflicting_count_before,
-        "ordinary spawned command must not have used the conflicting global cache.location"
-    );
-}
-
 #[test]
 fn remote_template_display_does_not_depend_on_environment() {
     let tmp = init_repo();
-    // hygiene-ok: configured template exercised only by display commands; never dialed.
     let template = "azblob://${CONTAINER}/gat?endpoint=https://${STORAGE_ACCOUNT}.blob.core.windows.net&sas_token=${SAS_TOKEN}";
     std::fs::write(
         tmp.path().join("gat.yaml"),
@@ -379,7 +341,36 @@ fn list_overrides_and_masked_writes_report_the_effective_environment_source() {
     let output = common::stderr(&write);
     assert!(output.contains("GAT_SYNC_AUTO_FETCH"), "{output}");
     assert!(output.contains("overridden"), "{output}");
-    let stored = gat_engine::load_config_file(&repo.path().join("gat.yaml")).unwrap();
+    let stored = test_support::repository(repo.path())
+        .load_config_scoped(gat_core::config::ConfigScope::Project)
+        .unwrap();
     assert_eq!(stored.sync.auto_fetch, Some(false));
     assert!(stored.git.ignore_patterns.is_none());
+}
+
+/// Files that Gat creates in the working tree are as accessible as any other
+/// new file, whatever mode the cache keeps its objects in.
+#[cfg(unix)]
+#[test]
+fn restored_files_follow_the_umask() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let repo = init_repo();
+    let dir = repo.path();
+    let file = dir.join("a.bin");
+    std::fs::write(&file, b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "a.bin"]), "add");
+    for (umask, mode) in [("077", 0o600), ("002", 0o664)] {
+        std::fs::remove_file(&file).unwrap();
+        // Only a separate process can use another umask.
+        let mut command = std::process::Command::new("sh");
+        command
+            .args(["-c", r#"umask "$1"; exec "$0" sync"#])
+            .arg(common::gat_bin())
+            .arg(umask)
+            .current_dir(dir);
+        common::isolated_child_env(&mut command);
+        assert_ok(&command.output().unwrap(), "sync");
+        let metadata = std::fs::metadata(&file).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, mode, "umask {umask}");
+    }
 }

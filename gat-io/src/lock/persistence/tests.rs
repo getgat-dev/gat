@@ -1,43 +1,78 @@
+use super::publish::{HashingWriter, ShardPublishPolicy, render_rows, stage_rendered_shard};
 use super::*;
+use crate::file_state::read_test_hooks;
+use crate::lock::LockDomainError;
+use gat_core::lock::EntryBuffer;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// [`save_with_publication`] for tests that only inspect the files.
+/// Replace the live lock files, in whatever shape they are, with `lock`.
 pub(super) fn save(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
-    save_with_publication(lock.ordered_entries(), root, shard_levels).map(drop)
+    if on_disk_shape(root)?.is_some_and(|levels| levels != shard_levels) {
+        let path = root.join("gat.lock");
+        if path.is_dir() {
+            std::fs::remove_dir_all(path).unwrap();
+        } else {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+    publish::save(lock.ordered_entries(), root, shard_levels).map(drop)
+}
+
+/// The live lock in path order rather than shard order.
+fn load_sorted(root: &Path) -> Lock {
+    let mut lock = load(root).unwrap();
+    lock.entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    lock
+}
+
+fn render_entries(entries: &[Entry]) -> String {
+    let mut out = String::new();
+    render_rows(
+        OrderedEntries::new(entries).rows().map(Entry::as_borrowed),
+        &mut out,
+    );
+    out
+}
+
+fn publish_flat(repo: &crate::RepositoryLayout, entries: &[Entry]) -> Result<SparseShardPublish> {
+    publish_flat_streaming(repo, |emit| {
+        entries.iter().map(Entry::as_borrowed).try_for_each(emit)
+    })
+}
+
+/// Stage and publish `rendered` at `path`, skipping an unchanged file.
+fn publish_unless_unchanged(
+    path: &Path,
+    rendered: &str,
+    prior: Option<(
+        super::super::ShardContentIdentity,
+        crate::file_state::StatProof,
+    )>,
+) -> Result<ShardEvidence> {
+    stage_rendered_shard(
+        path.parent().unwrap(),
+        path,
+        LockShardId::flat(),
+        rendered,
+        ShardPublishPolicy::SkipIfUnchanged { prior },
+    )?
+    .publish(path)
+}
+
+/// Count the content reads of the lock file at `path`.
+fn count_reads(path: &Path) -> (Arc<AtomicUsize>, read_test_hooks::HookGuard) {
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    let guard = read_test_hooks::install(path.to_path_buf(), move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    });
+    (reads, guard)
 }
 
 fn layout(root: &std::path::Path) -> crate::RepositoryLayout {
     crate::RepositoryLayout::at(root.to_path_buf())
-}
-
-/// Publish `lock` in whatever shape is already on disk, using
-/// `shard_levels` only when nothing is tracked yet.
-fn save_matching_disk_shape(lock: &Lock, root: &Path, shard_levels: LockShardLevels) -> Result<()> {
-    match on_disk_shape(root)? {
-        None => save(lock, root, shard_levels),
-        Some(shape) => {
-            save_for_shape_with_publication(lock.ordered_entries(), root, shape).map(drop)
-        }
-    }
-}
-
-#[test]
-fn load_file_distinguishes_missing_files_from_read_errors() {
-    let temp = tempfile::tempdir().unwrap();
-    assert_eq!(
-        load_file(&temp.path().join("missing")).unwrap(),
-        Lock::default()
-    );
-    assert!(matches!(load_file(temp.path()), Err(LockError::Io { .. })));
-    // Unix reports ENOTDIR here; Windows may report a missing path.
-    #[cfg(unix)]
-    {
-        let blocker = temp.path().join("blocker");
-        std::fs::write(&blocker, b"regular file").unwrap();
-        assert!(matches!(
-            load_file(&blocker.join("gat.lock")),
-            Err(LockError::Io { .. })
-        ));
-    }
 }
 
 fn gp(s: &str) -> gat_core::lexical_path::GatPath {
@@ -56,25 +91,175 @@ fn insert(lock: &mut Lock, path: &str, oid_hex: impl AsRef<str>) {
     lock.upsert(entry.path, entry.oid);
 }
 
-/// Holds [`race_test_hooks::GATE`], serializing every test that uses the
-/// single process-wide hook slot, and clears the hook on drop (including
-/// on panic) so it never leaks into a later test.
-struct RaceHookGuard {
-    _gate: std::sync::MutexGuard<'static, ()>,
+/// Publish one group. A touched shard without rows is removed.
+fn save_sparse_shards(
+    layout: &crate::RepositoryLayout,
+    touched: &BTreeSet<LockShardId>,
+    rows_by_shard: &BTreeMap<LockShardId, Vec<Entry>>,
+    priors: &BTreeMap<
+        LockShardId,
+        (
+            crate::lock::ShardContentIdentity,
+            crate::file_state::StatProof,
+        ),
+    >,
+) -> Result<SparseShardPublish> {
+    let rows = touched
+        .iter()
+        .map(|id| {
+            let rows = rows_by_shard.get(id).map_or(&[][..], Vec::as_slice);
+            let ordered = OrderedEntries::new(rows);
+            (*id, ordered.rows().map(Entry::as_borrowed).collect())
+        })
+        .collect();
+    let mut publication = SparsePublication::begin(layout)?;
+    publication.stage(&rows, priors)?;
+    publication.publish()
 }
 
-impl RaceHookGuard {
-    fn acquire() -> Self {
-        Self {
-            _gate: race_test_hooks::GATE.lock().unwrap(),
-        }
+/// A moved row can leave its source shard in one group and enter its
+/// destination in a later one.
+#[test]
+fn a_failed_group_leaves_the_whole_lock_unchanged() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = layout(tmp.path());
+    let levels = LockShardLevels::new(1).unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "source.bin", "a".repeat(64));
+    publish_complete_with_evidence(&repo, lock.ordered_entries(), levels).unwrap();
+    let source = LockShardId::for_path(&gp("source.bin"), levels);
+    let moved = entry("moved.bin", &"a".repeat(64));
+    let destination = LockShardId::for_path(&moved.path, levels);
+
+    let rows = || std::iter::once(moved.as_borrowed()).collect();
+    let mut publication = SparsePublication::begin(&repo).unwrap();
+    publication
+        .stage(
+            &BTreeMap::from([(source, EntryBuffer::new()), (destination, rows())]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    // No sharded publication accepts the flat shard.
+    let rejected = BTreeMap::from([(LockShardId::flat(), rows())]);
+    assert!(publication.stage(&rejected, &BTreeMap::new()).is_err());
+    drop(publication);
+
+    assert_eq!(load(tmp.path()).unwrap(), lock);
+    assert!(!tmp.path().join(".gat/lock-staging").exists());
+}
+
+#[test]
+fn an_emptied_shard_outlives_a_failure_to_sync_the_destination() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = layout(tmp.path());
+    let levels = LockShardLevels::new(1).unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "source.bin", "a".repeat(64));
+    publish_complete_with_evidence(&repo, lock.ordered_entries(), levels).unwrap();
+    let source = LockShardId::for_path(&gp("source.bin"), levels);
+    let moved = entry("moved.bin", &"a".repeat(64));
+    let destination = LockShardId::for_path(&moved.path, levels);
+    assert_ne!(source, destination);
+    let rows = BTreeMap::from([(destination, vec![moved])]);
+
+    let _fault = gat_core::fault::armed("syncing gat.lock");
+    let touched = BTreeSet::from([source, destination]);
+    assert!(save_sparse_shards(&repo, &touched, &rows, &BTreeMap::new()).is_err());
+    let exists = |shard: LockShardId| tmp.path().join(shard.canonical().as_str()).exists();
+    assert!(exists(source) && exists(destination));
+
+    save_sparse_shards(&repo, &touched, &rows, &BTreeMap::new()).unwrap();
+    assert!(!exists(source) && exists(destination));
+}
+
+#[test]
+fn a_damaged_shard_of_the_same_length_is_replaced() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    let rendered = render_entries(&[entry("a.bin", &"a".repeat(64))]);
+    std::fs::write(&path, vec![0xff; rendered.len()]).unwrap();
+    publish_unless_unchanged(&path, &rendered, None).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), rendered);
+}
+
+/// `.gat` can be a volume of its own, for example in a container.
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_stages_on_the_filesystem_of_the_lock() {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let device = |path: &Path| std::fs::metadata(path).unwrap().dev();
+    if device(other.path()) == device(tmp.path()) {
+        return;
+    }
+    std::os::unix::fs::symlink(other.path(), tmp.path().join(".gat")).unwrap();
+    assert_publishes_beside_a_separate_private_directory(tmp.path());
+}
+
+/// Two mounts of one filesystem have the same device but refuse renames.
+#[cfg(target_os = "linux")]
+#[test]
+fn publication_stages_on_the_mount_of_the_lock() {
+    const ROOT: &str = "GAT_TEST_SEPARATE_MOUNT_ROOT";
+    const MOUNT_AND_RUN: &str = r#"mount --bind "$1" "$2" || exit 1; exec "$3" --exact "$4""#;
+    if let Some(root) = std::env::var_os(ROOT) {
+        return assert_publishes_beside_a_separate_private_directory(Path::new(&root));
+    }
+    let volume = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let private = tmp.path().join(".gat");
+    std::fs::create_dir(&private).unwrap();
+    let Ok(output) = std::process::Command::new("unshare")
+        .args(["-rm", "sh", "-c", MOUNT_AND_RUN, "sh"])
+        .args([volume.path(), &private])
+        .arg(std::env::current_exe().unwrap())
+        .arg("lock::persistence::tests::publication_stages_on_the_mount_of_the_lock")
+        .env(ROOT, tmp.path())
+        .output()
+    else {
+        return;
+    };
+    // Any other failure means that this system denies private mounts.
+    let failed_test = 101;
+    assert_ne!(output.status.code(), Some(failed_test), "{output:?}");
+    if output.status.success() {
+        assert!(
+            tmp.path().join("gat.lock").is_file(),
+            "the test did not run"
+        );
     }
 }
 
-impl Drop for RaceHookGuard {
-    fn drop(&mut self) {
-        race_test_hooks::clear();
-    }
+#[cfg(target_os = "linux")]
+fn assert_publishes_beside_a_separate_private_directory(root: &Path) {
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    let notes = root.join(".gat-lock-staging/notes.txt");
+    std::fs::create_dir(notes.parent().unwrap()).unwrap();
+    std::fs::write(&notes, b"worktree notes").unwrap();
+
+    save(&lock, root, LockShardLevels::FLAT).unwrap();
+    assert_eq!(std::fs::read(&notes).unwrap(), b"worktree notes");
+    let reshaped = reshape_transactional(
+        root,
+        &lock.ordered_entries(),
+        LockShardLevels::FLAT,
+        LockShardLevels::new(1).unwrap(),
+    );
+
+    assert!(matches!(
+        reshaped,
+        Err(LockError::Persistence(
+            PersistenceError::ReshapeAcrossMounts
+        ))
+    ));
+    assert_eq!(load(root).unwrap(), lock);
+    assert!(root.join("gat.lock").is_file());
+    assert_eq!(std::fs::read(&notes).unwrap(), b"worktree notes");
+    assert_eq!(std::fs::read_dir(root).unwrap().count(), 3);
 }
 
 fn save_sparse_shards_with_threads(
@@ -98,15 +283,15 @@ fn save_sparse_shards_with_threads(
 }
 
 /// The identity
-/// [`publish_flat_shard_streaming`] returns must equal
+/// [`publish_flat_streaming`] returns must equal
 /// `hash_shard_bytes` of the exact bytes it published, even though it
 /// never rereads the completed temp file to compute that identity --
 /// proving the single-pass incremental hasher agrees with the
 /// in-memory canonical primitive over the same final bytes.
 #[test]
-fn publish_flat_shard_streaming_identity_matches_hash_shard_bytes_of_the_published_file() {
+fn publish_flat_streaming_identity_matches_hash_shard_bytes_of_the_published_file() {
     let tmp = tempfile::tempdir().unwrap();
-    let entries = vec![
+    let entries = [
         entry(
             "a.bin",
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -120,13 +305,15 @@ fn publish_flat_shard_streaming_identity_matches_hash_shard_bytes_of_the_publish
             "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
         ),
     ];
-    let mut rows = entries.into_iter();
-    let published = publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
+    let published = publish_flat(&layout(tmp.path()), &entries)
         .unwrap()
-        .unwrap();
+        .published;
 
     let on_disk = std::fs::read(tmp.path().join("gat.lock")).unwrap();
-    assert_eq!(published.identity, crate::lock::hash_shard_bytes(&on_disk));
+    assert_eq!(
+        published[0].identity,
+        crate::lock::hash_shard_bytes(&on_disk)
+    );
 }
 
 #[test]
@@ -143,17 +330,17 @@ fn streaming_publication_matches_canonical_bytes_across_blocks() {
             oid: gat_core::oid::Oid::from_bytes([u8::try_from(i % 256).unwrap(); 32]),
         });
     }
-    let expected = Lock {
-        entries: entries.clone(),
-    }
-    .to_string();
-    let mut rows = entries.into_iter();
-    let receipt = publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
+    let lock = Lock { entries };
+    let expected = lock.to_string();
+    let published = publish_flat(&layout(tmp.path()), &lock.entries)
         .unwrap()
-        .unwrap();
+        .published;
     let actual = std::fs::read(tmp.path().join("gat.lock")).unwrap();
     assert_eq!(actual, expected.as_bytes());
-    assert_eq!(receipt.identity, crate::lock::hash_shard_bytes(&actual));
+    assert_eq!(
+        published[0].identity,
+        crate::lock::hash_shard_bytes(&actual)
+    );
 }
 
 #[test]
@@ -161,26 +348,15 @@ fn streaming_source_failure_preserves_existing_file_and_removes_staging_file() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("gat.lock");
     std::fs::write(&path, b"existing lock").unwrap();
-    let mut first = Some(entry("a", &"ab".repeat(32)));
-    let result = publish_flat_shard_streaming(&layout(tmp.path()), || {
-        first.take().map_or_else(
-            || {
-                Err(LockError::RowSource(Box::new(std::io::Error::other(
-                    "source failed",
-                ))))
-            },
-            |entry| Ok(Some(entry)),
-        )
+    let result = publish_flat_streaming(&layout(tmp.path()), |emit| {
+        emit(entry("a", &"ab".repeat(32)).as_borrowed())?;
+        Err(LockError::RowSource(Box::new(std::io::Error::other(
+            "source failed",
+        ))))
     });
     assert!(matches!(result, Err(LockError::RowSource(_))));
     assert_eq!(std::fs::read(path).unwrap(), b"existing lock");
-    assert!(!std::fs::read_dir(tmp.path()).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".tmp-")
-    }));
+    assert!(!tmp.path().join(".gat/lock-staging").exists());
 }
 
 #[test]
@@ -216,7 +392,7 @@ fn buffered_hashing_handles_partial_writes_and_propagates_failures() {
                     limit,
                     fail_flush,
                 },
-                hasher: Some(blake3::Hasher::new()),
+                hasher: blake3::Hasher::new(),
             };
             let input = vec![b'x'; 4097];
             let result = {
@@ -224,10 +400,7 @@ fn buffered_hashing_handles_partial_writes_and_propagates_failures() {
                 buffered.write_all(&input).and_then(|()| buffered.flush())
             };
             assert_eq!(result.is_ok(), limit == usize::MAX && !fail_flush);
-            assert_eq!(
-                sink.hasher.unwrap().finalize(),
-                blake3::hash(&sink.writer.bytes)
-            );
+            assert_eq!(sink.hasher.finalize(), blake3::hash(&sink.writer.bytes));
             if result.is_ok() {
                 assert_eq!(sink.writer.bytes, input);
             }
@@ -236,53 +409,98 @@ fn buffered_hashing_handles_partial_writes_and_propagates_failures() {
 }
 
 #[test]
-fn empty_flat_publication_removes_either_prior_shape() {
-    for streaming in [false, true] {
-        for prior in [
-            None,
-            Some(LockShardLevels::FLAT),
-            Some(LockShardLevels::new(2).unwrap()),
-        ] {
-            let tmp = tempfile::tempdir().unwrap();
-            if let Some(levels) = prior {
-                save(
-                    &Lock {
-                        entries: vec![entry("data/a.bin", &"ab".repeat(32))],
-                    },
-                    tmp.path(),
-                    levels,
-                )
-                .unwrap();
-            }
-            let evidence = if streaming {
-                publish_flat_shard_streaming(&layout(tmp.path()), || Ok(None)).unwrap()
-            } else {
-                publish_flat_shard(&layout(tmp.path()), &[], None).unwrap()
-            };
-            assert!(evidence.is_none());
-            assert!(!tmp.path().join("gat.lock").exists());
+fn empty_flat_publication_removes_a_flat_lock_or_an_empty_shard_tree() {
+    for prior in [None, Some("file"), Some("tree")] {
+        let tmp = tempfile::tempdir().unwrap();
+        let live = tmp.path().join("gat.lock");
+        match prior {
+            Some("file") => std::fs::write(&live, Lock::default().to_string()).unwrap(),
+            Some(_) => std::fs::create_dir_all(live.join("aa/bb")).unwrap(),
+            None => {}
         }
+        let SparseShardPublish { published, removed } =
+            publish_flat(&layout(tmp.path()), &[]).unwrap();
+        assert!(published.is_empty());
+        assert_eq!(removed, [LockShardId::flat()]);
+        assert!(!live.exists());
     }
+}
+
+#[test]
+fn flat_publication_never_removes_a_populated_shard_tree() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lock = Lock {
+        entries: vec![entry("data/a.bin", &"ab".repeat(32))],
+    };
+    save(&lock, tmp.path(), LockShardLevels::new(2).unwrap()).unwrap();
+    let repo = layout(tmp.path());
+    assert!(publish_flat(&repo, &lock.entries).is_err());
+    assert!(publish_flat(&repo, &[]).is_err());
+    assert!(publish::save(lock.ordered_entries(), tmp.path(), LockShardLevels::FLAT).is_err());
+    assert_eq!(load(tmp.path()).unwrap(), lock);
+}
+
+#[test]
+fn last_row_removal_after_reshape_recovery_retires_the_completed_record() {
+    use ReshapeRecoveryChoice::{PromoteStaged, RestoreBackup};
+
+    fn check(
+        choice: ReshapeRecoveryChoice,
+        remove: impl Fn(&crate::RepositoryLayout, LockShardLevels) -> Result<()>,
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let repo = layout(root);
+        let levels = LockShardLevels::new(1).unwrap();
+        let lock = Lock {
+            entries: vec![entry("only.bin", &"ab".repeat(32))],
+        };
+        save(&lock, root, LockShardLevels::FLAT).unwrap();
+        simulate_crash_after_first_rename(root, &lock, levels).unwrap();
+        let (report, _) = crate::LockStore::inspect_repository(&repo).unwrap();
+        let id = &report.transactions[0].id;
+        crate::LockStore::recover_repository_reshape(&repo, id, choice).unwrap();
+
+        // Repair leaves the completed record for a later clean. A malformed
+        // record must stop deletion while the live lock is still intact.
+        let txn = crate::lock::reshape_record::reshape_root(root).join(id);
+        let path = txn.join("txn.json");
+        let record = std::fs::read(&path).unwrap();
+        std::fs::write(&path, "invalid").unwrap();
+        assert!(remove(&repo, levels).is_err());
+        assert_eq!(load(root).unwrap(), lock);
+        std::fs::write(&path, record).unwrap();
+
+        remove(&repo, levels).unwrap();
+        assert!(load(root).unwrap().entries.is_empty());
+        let (report, view) = crate::LockStore::inspect_repository(&repo).unwrap();
+        assert!(report.transactions.is_empty());
+        assert!(view.unwrap().is_empty());
+    }
+
+    check(RestoreBackup, |repo, _| {
+        publish_flat_streaming(repo, |_| Ok(())).map(drop)
+    });
+    check(PromoteStaged, |repo, levels| {
+        let touched = BTreeSet::from([LockShardId::for_path(&gp("only.bin"), levels)]);
+        save_sparse_shards(repo, &touched, &BTreeMap::new(), &BTreeMap::new()).map(drop)
+    });
+    check(PromoteStaged, |repo, levels| {
+        publish_complete_with_evidence(repo, Lock::default().ordered_entries(), levels).map(drop)
+    });
 }
 
 #[cfg(unix)]
 #[test]
 fn empty_flat_publication_rejects_symlinks_without_removing_the_target() {
-    for streaming in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let target = tmp.path().join("target");
-        std::fs::write(&target, "preserve").unwrap();
-        let link = tmp.path().join("gat.lock");
-        std::os::unix::fs::symlink(&target, &link).unwrap();
-        let result = if streaming {
-            publish_flat_shard_streaming(&layout(tmp.path()), || Ok(None))
-        } else {
-            publish_flat_shard(&layout(tmp.path()), &[], None)
-        };
-        assert!(result.is_err());
-        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve");
-    }
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::write(&target, "preserve").unwrap();
+    let link = tmp.path().join("gat.lock");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    assert!(publish_flat(&layout(tmp.path()), &[]).is_err());
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "preserve");
 }
 
 #[test]
@@ -298,14 +516,14 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
                 .collect(),
         };
         save(&lock, tmp.path(), levels).unwrap();
-        let exact = lock.entries[25].path.as_str();
+        let exact = lock.entries[25].path.as_borrowed();
         let mut rows = Vec::new();
         visit_lock_rows_validated(
             tmp.path(),
             Some(exact),
             |_| true,
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -314,10 +532,10 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
         rows.clear();
         visit_lock_rows_validated(
             tmp.path(),
-            Some("data"),
+            Some(gp("data").as_borrowed()),
             |path| path.starts_with("data/"),
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -336,7 +554,11 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             .unwrap()
             .write_all(b"\n")
             .unwrap();
-        assert!(visit_oids(tmp.path(), |_| panic!("OID emitted before validation")).is_err());
+        assert!(
+            LiveLockOids::at(tmp.path())
+                .visit(|_| panic!("OID emitted before validation"))
+                .is_err()
+        );
         assert!(
             visit_lock_rows_validated(
                 tmp.path(),
@@ -346,6 +568,27 @@ fn exact_sharded_lookup_preserves_directory_fallback_and_full_validation() {
             )
             .is_err()
         );
+    }
+}
+
+#[test]
+fn observed_shards_check_siblings_and_new_parents_for_git_names() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("gat.lock");
+    let version = super::super::VERSION;
+    let oid = "a".repeat(64);
+    for forbidden in [
+        "data/.GiT",
+        "data/GIT~1",
+        "data/sub/.g\u{200c}it/config",
+        "git~1/config",
+    ] {
+        let text = format!("{version}\n{oid}\tdata/-a\n{oid}\tdata/-b\n{oid}\t{forbidden}\n");
+        std::fs::write(&file, text).unwrap();
+        assert!(matches!(
+            observe_shards(tmp.path(), |_| None),
+            Err(LockError::GitDirectoryPath { path }) if path == forbidden
+        ));
     }
 }
 
@@ -365,7 +608,7 @@ fn single_file_visits_validate_before_callbacks() {
             None,
             |_| true,
             |row| {
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -379,6 +622,11 @@ fn single_file_visits_validate_before_callbacks() {
             .write_all(b"invalid row\n")
             .unwrap();
         assert!(
+            LiveLockOids::at(tmp.path())
+                .visit(|_| panic!("OID before validation"))
+                .is_err()
+        );
+        assert!(
             visit_lock_rows_validated(
                 tmp.path(),
                 None,
@@ -388,6 +636,188 @@ fn single_file_visits_validate_before_callbacks() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn oid_visit_rejects_a_shard_that_vanishes_after_discovery() {
+    use crate::file_state::FileStateError;
+
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    insert(&mut lock, "b.bin", "b".repeat(64));
+    for levels in [LockShardLevels::FLAT, LockShardLevels::new(1).unwrap()] {
+        let tmp = tempfile::tempdir().unwrap();
+        save(&lock, tmp.path(), levels).unwrap();
+        let files = list_shard_files(tmp.path()).unwrap();
+        assert_eq!(files.len(), if levels.is_flat() { 1 } else { 2 });
+        let last = &files.last().unwrap().full_path;
+        let _guard = crate::file_state::read_test_hooks::install(last.clone(), |path| {
+            std::fs::remove_file(path).unwrap();
+        });
+
+        let error = LiveLockOids::at(tmp.path())
+            .visit(|_| panic!("incomplete keep set"))
+            .unwrap_err();
+        assert!(
+            matches!(error, LockError::FileState(FileStateError::Observed { path })
+            if path == tmp.path().join("gat.lock"))
+        );
+
+        // A disappearance before the initial stat retains its coherence error.
+        assert!(matches!(read_files(&files),
+            Err(LockError::FileState(FileStateError::NotRegularFile { path })) if &path == last));
+    }
+}
+
+#[test]
+fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    let prefix = format!("{}\n{}\t", super::super::VERSION, "a".repeat(64));
+    let long = format!("{}é", "a".repeat(FLAT_BLOCK_BYTES - prefix.len() - 1));
+    let text = format!("{prefix}{long}\r\n{}\tz\\x09last\n", "b".repeat(64));
+    std::fs::write(&path, &text).unwrap();
+    let before = crate::lock::test_support::file_validation_parses();
+    let view = read(tmp.path()).unwrap();
+    assert_eq!(
+        crate::lock::test_support::file_validation_parses() - before,
+        1
+    );
+    assert!(
+        view.ordered_entries(None)
+            .map(|row| (row.path.as_str(), row.oid))
+            .eq([
+                (long.as_str(), Oid::from_bytes([0xaa; 32])),
+                ("z\tlast", Oid::from_bytes([0xbb; 32]))
+            ])
+    );
+
+    // The mirror must hash the original framing and escapes, including
+    // the bytes read past each block boundary, in the same single read.
+    let (reads, guard) = count_reads(&path);
+    let (evidence, imported) = observe_shards(tmp.path(), |_| None).unwrap().into_lock();
+    drop(guard);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    let identity = crate::lock::ShardContentIdentity::hash(text.as_bytes());
+    assert_eq!(evidence[0].identity(), identity);
+    assert_eq!(
+        Some(evidence[0].proof()),
+        crate::file_state::observe_regular_file_no_follow(&path)
+    );
+    assert!(imported.entries().eq(view.entries()));
+
+    // A prior identity still allows an unchanged file to skip decoding.
+    let before = crate::lock::test_support::file_validation_parses();
+    let refreshed = observe_shards(tmp.path(), |_| Some((identity, None))).unwrap();
+    assert_eq!(refreshed.stat_only.len(), 1);
+    assert_eq!(crate::lock::test_support::file_validation_parses(), before);
+
+    let tail = gat_core::selection::Selection::from_scope_patterns(
+        gat_core::lexical_path::GatSubpath::parse_canonical("z\tlast").unwrap(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let selected = || read_listing(tmp.path(), &tail, Some(1), || false);
+    let Some(LockListing::Selected { total, batches }) = selected().unwrap() else {
+        panic!("a flat selection should release the unselected blocks");
+    };
+    assert_eq!(total, 1);
+    assert!(
+        batches
+            .iter()
+            .flat_map(gat_core::lock::EntryBuffer::entries)
+            .eq(view.entries().skip(1))
+    );
+
+    std::fs::write(&path, text.trim_end()).unwrap();
+    // Interrupt before decoding the malformed second block, even when
+    // enough matches for the preview were already available.
+    let checks = std::cell::Cell::new(0);
+    let interrupted = read_listing(
+        tmp.path(),
+        &gat_core::selection::Selection::root(),
+        Some(1),
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        },
+    )
+    .unwrap();
+    assert!(interrupted.is_none());
+    assert_eq!(checks.get(), 2);
+    let observed = || observe_shards(tmp.path(), |_| None).map(|shards| shards.into_lock().1);
+    let all_reads = || {
+        [
+            read(tmp.path()).map(drop),
+            observed().map(drop),
+            selected().map(drop),
+        ]
+    };
+    for result in all_reads() {
+        assert!(matches!(
+            result,
+            Err(LockError::InvalidShard {
+                source: LockDomainError::MalformedRow { line: 3, .. },
+                ..
+            })
+        ));
+    }
+    let mut invalid = text.into_bytes();
+    // A syntax error early in the file must not hide a later UTF-8 error.
+    invalid[0] = b'?';
+    let offset = invalid.len();
+    invalid.push(0xff);
+    std::fs::write(&path, invalid).unwrap();
+    for result in all_reads() {
+        let Err(LockError::CorruptShard { source, .. }) = result else {
+            panic!("expected invalid UTF-8 to take precedence");
+        };
+        assert_eq!(
+            source.to_string(),
+            format!("invalid UTF-8 at byte {offset}")
+        );
+    }
+
+    let _guard = read_test_hooks::install(path, |path| {
+        std::fs::write(path, format!("{}\n", super::super::VERSION)).unwrap();
+    });
+    assert!(matches!(
+        observed(),
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
+    ));
+}
+
+#[test]
+fn retrying_a_flat_listing_discards_the_complete_failed_attempt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    std::fs::write(&path, render_entries(&[entry("initial", &"ab".repeat(32))])).unwrap();
+    let mut changes = ["transient", "final"].into_iter();
+    let _guard = read_test_hooks::install(path, move |path| {
+        if let Some(name) = changes.next() {
+            std::fs::write(path, render_entries(&[entry(name, &"cd".repeat(32))])).unwrap();
+        }
+    });
+    let result = read_listing(
+        tmp.path(),
+        &gat_core::selection::Selection::root(),
+        Some(1),
+        || false,
+    )
+    .unwrap();
+    let Some(LockListing::Selected { total, batches }) = result else {
+        panic!("expected a bounded flat listing");
+    };
+    assert_eq!(total, 1);
+    assert!(
+        batches
+            .iter()
+            .flat_map(gat_core::lock::EntryBuffer::entries)
+            .map(|r| r.path.as_str())
+            .eq(["final"])
+    );
 }
 
 #[test]
@@ -413,7 +843,7 @@ fn validated_visits_consume_the_certified_generation_once() {
                         std::fs::remove_file(&file.full_path).unwrap();
                     }
                 }
-                rows.push(row.clone());
+                rows.push(Entry::from(row));
                 Ok(())
             },
         )
@@ -423,6 +853,40 @@ fn validated_visits_consume_the_certified_generation_once() {
             super::super::test_support::full_shard_text_reads() - before,
             files.len()
         );
+    }
+}
+
+fn resident_shard(path: &str) -> ResidentShard {
+    let text = format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32));
+    let view = ValidatedLockFile::from_owned(text).unwrap();
+    ResidentShard::from_decoded((LockShardId::flat(), view), ()).unwrap()
+}
+
+#[test]
+fn directory_length_collisions_require_an_exact_merge() {
+    let levels = LockShardLevels::new(2).unwrap();
+    let shard = |path: &str| {
+        let id = LockShardId::for_path(&gp(path), levels);
+        ResidentShard::from_decoded((id, resident_shard(path).view), ()).unwrap()
+    };
+    for len in [2, 63, 64, 65, 127, 128, 129] {
+        let name = format!("é{}", "a".repeat(len - 2));
+        let child = format!("{name}/sub/file");
+        // Keep the middle and final bytes equal while adding exactly
+        // one full turn to the length mask, including for two-byte é.
+        let pad = if len == 2 {
+            "é".repeat(16)
+        } else {
+            "a".repeat(32)
+        };
+        let unrelated = format!("{pad}{name}{pad}");
+        for (file, conflict) in [(&name, true), (&unrelated, false)] {
+            let mut shards = [shard(file), shard(&child)];
+            shards.sort_unstable_by_key(|s| s.id);
+            assert_ne!(shards[0].id, shards[1].id);
+            assert!(!summaries_disjoint(&shards));
+            assert_eq!(certify_shards(&shards).is_err(), conflict);
+        }
     }
 }
 
@@ -451,26 +915,68 @@ fn resident_merge_prefix_validation_agrees_with_pairwise_reference() {
                             || y.strip_prefix(x).is_some_and(|s| s.starts_with('/'))
                     })
                 });
-                let mut shards =
-                    selected
-                        .into_iter()
-                        .map(|path| ResidentShard {
-                            view: gat_core::lock::validated::ValidatedLockFile::from_owned(
-                                format!("{}\n{}\t{path}\n", super::super::VERSION, "ab".repeat(32)),
-                            )
-                            .unwrap(),
-                            evidence: None,
-                            placement_error: None,
-                        })
-                        .collect::<Vec<_>>();
+                let shards = selected.map(resident_shard);
                 assert_eq!(
-                    certify_resident_shards(&mut shards).is_err(),
+                    certify_merged_paths(&shards).is_err(),
                     invalid,
                     "{selected:?}"
                 );
             }
         }
     }
+}
+
+#[test]
+fn the_first_misplaced_row_in_shard_order_is_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("gat.lock");
+    std::fs::create_dir(&dir).unwrap();
+    // The second and third shards repeat a path and conflict with the first.
+    for (name, path) in [("00.tsv", "z"), ("01.tsv", "z/b"), ("02.tsv", "z/b")] {
+        let lock = Lock {
+            entries: vec![entry(path, &"ab".repeat(32))],
+        };
+        std::fs::write(dir.join(name), lock.to_string()).unwrap();
+    }
+    assert!(matches!(
+        load(tmp.path()),
+        Err(LockError::Domain(LockDomainError::MisplacedShardRow { path, actual, .. }))
+            if path == "z" && actual == "gat.lock/00.tsv"
+    ));
+}
+
+#[test]
+fn merged_paths_follow_row_order_across_empty_and_exhausted_shards() {
+    let shards: &[&[(&str, u8)]] = &[
+        &[("b", 1), ("d", 2)],
+        &[],
+        &[("a", 3), ("b", 4)],
+        &[("c", 5)],
+    ];
+    let rows = || {
+        shards.iter().map(|shard| {
+            shard.iter().map(|&(name, tag)| {
+                (
+                    GatPathRef::parse_canonical(name).unwrap(),
+                    Oid::from_bytes([tag; 32]),
+                )
+            })
+        })
+    };
+    // Both "b" rows survive the merge in shard order, with their own OIDs.
+    let expected = [
+        ("a", 3, 2),
+        ("b", 1, 0),
+        ("b", 4, 2),
+        ("c", 5, 3),
+        ("d", 2, 0),
+    ];
+    let actual = merged_rows(rows())
+        .map(|(path, oid, owner)| (path.as_str(), oid.as_bytes()[0], owner))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+    let paths = merged_paths(rows()).map(GatPathRef::as_str);
+    assert!(paths.eq(expected.map(|(path, _, _)| path)));
 }
 
 #[test]
@@ -490,8 +996,8 @@ fn large_flat_and_sharded_writes_stream_canonical_bytes_and_borrow_rows() {
             std::fs::read_to_string(&files[0].full_path).unwrap(),
             canonical,
         );
-        let result = save_with_publication(lock.ordered_entries(), tmp.path(), levels).unwrap();
-        let shard = result.into_shards().pop().unwrap();
+        let mut result = publish::save(lock.ordered_entries(), tmp.path(), levels).unwrap();
+        let shard = result.pop().unwrap();
         let bytes = std::fs::read(&files[0].full_path).unwrap();
         assert_eq!(bytes, canonical.as_bytes());
         assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
@@ -510,9 +1016,9 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
     let lock = Lock {
         entries: vec![entry("z", &"ab".repeat(32)), entry("a", &"cd".repeat(32))],
     };
-    let evidence =
-        save_with_publication(lock.ordered_entries(), root.path(), LockShardLevels::FLAT).unwrap();
-    let shard = evidence.into_shards().pop().unwrap();
+    let mut evidence =
+        publish::save(lock.ordered_entries(), root.path(), LockShardLevels::FLAT).unwrap();
+    let shard = evidence.pop().unwrap();
     let mut rows = shard.entries.rows();
     for entry in lock.entries.iter().rev() {
         let (path, oid) = rows.next().unwrap();
@@ -527,28 +1033,202 @@ fn flat_publication_orders_borrowed_rows_from_an_unordered_lock() {
 }
 
 #[test]
-fn coherent_shard_disappearance_preserves_the_shape_retry_boundary() {
-    use crate::file_state::FileStateError;
+fn a_file_that_keeps_changing_is_never_read() {
     let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("missing.tsv");
-    assert!(
-        preserve_missing_shard_error(FileStateError::NotRegularFile { path: path.clone() }.into())
-            .is_not_found_race()
-    );
-    std::fs::write(&path, b"changed").unwrap();
+    let path = tmp.path().join("gat.lock");
+    let original = Lock {
+        entries: vec![entry("a.bin", &"ab".repeat(32))],
+    };
+    std::fs::write(&path, original.to_string()).unwrap();
+
+    // Both documents are valid, but every observation straddles a change.
+    let mut next = [Lock::default(), original].into_iter().cycle();
+    let _guard = read_test_hooks::install(path, move |path| {
+        std::fs::write(path, next.next().unwrap().to_string()).unwrap();
+    });
     assert!(matches!(
-        preserve_missing_shard_error(FileStateError::Observed { path }.into()),
-        LockError::FileState(FileStateError::Observed { .. })
+        read(tmp.path()),
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
+    ));
+}
+
+/// Another process moves a row between two shards after the destination was
+/// read and before the source is, so the files read hold the row nowhere.
+#[test]
+fn a_row_moved_between_shards_during_a_read_is_never_lost() {
+    let levels = LockShardLevels::new(1).unwrap();
+    let shard = |row: &Entry| LockShardId::for_path(&row.path, levels);
+    let mut rows: Vec<_> = (0..64)
+        .map(|i| entry(&format!("row-{i}.bin"), &"cd".repeat(32)))
+        .collect();
+    rows.sort_by_key(shard);
+    rows.dedup_by_key(|row| shard(row));
+    // Every shard keeps a row, so the move only rewrites files.
+    let [first, between, .., last] = rows.as_slice() else {
+        panic!("fixture needs three shards");
+    };
+    let moved_into = |id: LockShardId| {
+        (0..4096)
+            .map(|i| entry(&format!("moved-{i}.bin"), &"ab".repeat(32)))
+            .find(|row| shard(row) == id)
+            .unwrap()
+    };
+    let (source, destination) = (moved_into(shard(last)), moved_into(shard(first)));
+    let with = |row: &Entry| Lock {
+        entries: vec![first.clone(), between.clone(), last.clone(), row.clone()],
+    };
+    let interrupted = || {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let staged = root.join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        save(&with(&source), &root, levels).unwrap();
+        save(&with(&destination), &staged, levels).unwrap();
+        let mut rewritten = vec![shard(first).to_string(), shard(last).to_string()];
+        let hook = read_test_hooks::install(root.join(shard(between).to_string()), move |_| {
+            for file in std::mem::take(&mut rewritten) {
+                std::fs::rename(staged.join(&file), root.join(&file)).unwrap();
+            }
+        });
+        (tmp, hook)
+    };
+    // One worker reads the shards in order.
+    let one_worker = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap();
+
+    let (tmp, _hook) = interrupted();
+    let lock = one_worker.install(|| load_sorted(tmp.path()));
+    let mut expected = with(&destination);
+    expected
+        .entries
+        .sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    assert_eq!(lock, expected);
+
+    // Garbage collection fails instead of trying again.
+    let (tmp, _hook) = interrupted();
+    let result = one_worker.install(|| {
+        LiveLockOids::at(tmp.path()).visit(|_| panic!("visited an object of a torn read"))
+    });
+    assert!(matches!(
+        result,
+        Err(LockError::FileState(
+            crate::file_state::FileStateError::Observed { .. }
+        ))
+    ));
+}
+
+#[test]
+fn an_unchanged_lock_lends_its_objects_once() {
+    for levels in [0, 1] {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut lock = Lock::default();
+        let mut live = LiveLockOids::at(tmp.path());
+        let mut visited = || {
+            let mut count = 0;
+            live.visit(|_| count += 1).unwrap();
+            count
+        };
+        assert_eq!(visited(), 0);
+        for (path, rows) in [("a.bin", 1), ("b.bin", 2)] {
+            insert(&mut lock, path, "a".repeat(64));
+            save(&lock, tmp.path(), LockShardLevels::new(levels).unwrap()).unwrap();
+            assert_eq!((visited(), visited()), (rows, 0));
+        }
+    }
+}
+
+#[test]
+fn inspection_retries_a_reshape_with_the_new_depth_and_rows() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    save(&lock, root, LockShardLevels::new(1).unwrap()).unwrap();
+    let original = list_shard_files(root).unwrap().pop().unwrap();
+
+    let staged = root.join("staged");
+    std::fs::create_dir(&staged).unwrap();
+    let depth = LockShardLevels::new(2).unwrap();
+    insert(&mut lock, "b.bin", "b".repeat(64));
+    save(&lock, &staged, depth).unwrap();
+
+    // Replace the entire tree after discovery, before reading its only shard.
+    let live = root.join("gat.lock");
+    let backup = root.join("backup");
+    let _guard = crate::file_state::read_test_hooks::install(original.full_path, move |_| {
+        std::fs::rename(&live, &backup).unwrap();
+        std::fs::rename(staged.join("gat.lock"), &live).unwrap();
+    });
+    let (state, view) = crate::LockStore::inspect_repository(&layout(root)).unwrap();
+    assert!(matches!(
+        state.live,
+        crate::LiveLockState::Valid { shard_levels, entries: 2 } if shard_levels == depth
     ));
     assert!(
-        !preserve_missing_shard_error(
-            FileStateError::NotRegularFile {
-                path: tmp.path().to_path_buf()
-            }
-            .into()
-        )
-        .is_not_found_race()
+        view.unwrap()
+            .ordered_entries(None)
+            .eq(lock.entries.iter().map(Entry::as_borrowed))
     );
+}
+
+#[test]
+fn reads_follow_a_reshape_that_changes_the_lock_between_file_and_directory() {
+    let levels = LockShardLevels::new(1).unwrap();
+    for (from, to) in [
+        (LockShardLevels::FLAT, levels),
+        (levels, LockShardLevels::FLAT),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let lock = Lock {
+            entries: vec![
+                entry("a.bin", &"ab".repeat(32)),
+                entry("b.bin", &"cd".repeat(32)),
+            ],
+        };
+        save(&lock, root, from).unwrap();
+        let staged = root.join("staged");
+        std::fs::create_dir(&staged).unwrap();
+        save(&lock, &staged, to).unwrap();
+        let first = list_shard_files(root).unwrap().swap_remove(0).full_path;
+        let live = root.join("gat.lock");
+        let backup = root.join("backup");
+        let _guard = read_test_hooks::install(first, move |_| {
+            std::fs::rename(&live, &backup).unwrap();
+            std::fs::rename(staged.join("gat.lock"), &live).unwrap();
+        });
+        let view = read(root).unwrap();
+        assert_eq!(view.shard_levels(), Some(to));
+        assert_eq!(view.len(), lock.entries.len());
+        assert_eq!(load_sorted(root), lock);
+    }
+}
+
+#[test]
+fn only_a_moved_file_repeats_discovery() {
+    use crate::file_state::FileStateError::{NotRegularFile, Observed};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"changed").unwrap();
+    let below_a_file = file.join("aa.tsv");
+    for path in [tmp.path().join("missing"), below_a_file, tmp.path().into()] {
+        assert!(discovered_file_moved(
+            &NotRegularFile { path: path.clone() }.into()
+        ));
+        assert!(discovered_file_moved(&Observed { path }.into()));
+    }
+    assert!(!discovered_file_moved(
+        &Observed { path: file.clone() }.into()
+    ));
+    let denied = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+    assert!(!discovered_file_moved(&LockError::io(
+        "reading", file, denied
+    )));
 }
 
 #[test]
@@ -558,7 +1238,7 @@ fn load_returns_empty_lock_when_file_missing() {
 }
 
 #[test]
-fn flat_visit_certifies_the_file_once() {
+fn flat_visit_certifies_the_file_once_and_borrows_the_selected_rows() {
     // Core parse probes are thread-local; this pool cannot share counters
     // with other tests or split validation across workers.
     rayon::ThreadPoolBuilder::new()
@@ -579,13 +1259,14 @@ fn flat_visit_certifies_the_file_once() {
             .unwrap();
 
             let before = crate::lock::test_support::file_validation_parses();
+            let owned = gat_core::lock::test_probes::owned_entries();
             let mut kept = Vec::new();
             visit_lock_rows_validated(
                 tmp.path(),
                 None,
                 |path| path.starts_with("data/"),
                 |entry| {
-                    kept.push(entry.path.clone());
+                    kept.push(entry.path.to_owned());
                     Ok(())
                 },
             )
@@ -595,6 +1276,7 @@ fn flat_visit_certifies_the_file_once() {
                 1,
                 "a flat lock must be certified exactly once"
             );
+            assert_eq!(gat_core::lock::test_probes::owned_entries(), owned);
             assert_eq!(kept, vec!["data/b.bin", "data/c.bin"]);
         });
 }
@@ -617,7 +1299,7 @@ fn exact_flat_lookup_preserves_selection_and_validation_timing() {
         let mut rows = Vec::new();
         visit_lock_rows_validated(
             tmp.path(),
-            Some(exact),
+            Some(gp(exact).as_borrowed()),
             |path| {
                 calls.set(calls.get() + 1);
                 accept && path.starts_with(exact)
@@ -636,7 +1318,7 @@ fn exact_flat_lookup_preserves_selection_and_validation_timing() {
     let calls = Cell::new(0);
     let result = visit_lock_rows_validated(
         tmp.path(),
-        Some("data/a.bin"),
+        Some(gp("data/a.bin").as_borrowed()),
         |_| {
             calls.set(calls.get() + 1);
             true
@@ -679,7 +1361,7 @@ fn multi_shard_selection_certifies_each_source_once() {
                 None,
                 |path| path == "data/f007.bin",
                 |entry| {
-                    kept.push(entry.path.clone());
+                    kept.push(entry.path.to_owned());
                     Ok(())
                 },
             )
@@ -710,7 +1392,7 @@ fn visit_lock_rows_validated_rejects_a_mixed_depth_completed_tree() {
     let deep = LockShardId::for_path(&gp("shared.bin"), LockShardLevels::new(2).unwrap());
     assert_ne!(shallow, deep);
     for (shard_id, oid) in [(&shallow, &oid_a), (&deep, &oid_b)] {
-        let canonical = shard_id.to_canonical_string();
+        let canonical = shard_id.to_string();
         let rel = canonical.strip_prefix("gat.lock/").unwrap();
         let path = dir.join(rel);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -782,7 +1464,7 @@ fn visit_lock_rows_validated_accepts_a_crlf_flat_lock() {
         None,
         |_| true,
         |entry| {
-            kept.push(entry.path.clone());
+            kept.push(entry.path.to_owned());
             Ok(())
         },
     )
@@ -819,7 +1501,7 @@ fn visit_lock_rows_validated_accepts_crlf_across_multiple_shards() {
         None,
         |_| true,
         |entry| {
-            kept.push(entry.path.clone());
+            kept.push(entry.path.to_owned());
             Ok(())
         },
     )
@@ -985,9 +1667,71 @@ fn save_leaves_no_leftover_temp_files() {
     let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
         .unwrap()
         .filter_map(std::result::Result::ok)
-        .filter(|e| e.file_name() != "gat.lock")
+        .filter(|e| e.file_name() != "gat.lock" && e.file_name() != ".gat")
         .collect();
     assert!(leftovers.is_empty(), "leftover entries: {leftovers:?}");
+    assert!(!tmp.path().join(".gat/lock-staging").exists());
+}
+
+#[test]
+fn publication_cleanup_preserves_unexpected_entries_in_private_staging() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = layout(tmp.path());
+    let notes = tmp.path().join(".gat/lock-staging/notes.txt");
+    let row = entry("a", &"ab".repeat(32));
+    publish_flat_streaming(&repo, |emit| {
+        emit(row.as_borrowed())?;
+        std::fs::write(&notes, b"notes").unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(std::fs::read(&notes).unwrap(), b"notes");
+
+    // A later publication must not mistake the notes for crash leftovers.
+    assert!(publish_flat(&repo, &[row]).is_err());
+    assert_eq!(std::fs::read(&notes).unwrap(), b"notes");
+}
+
+#[test]
+fn staged_shards_stay_outside_the_lock_and_crash_leftovers_are_swept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let levels = LockShardLevels::new(1).unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "a.bin", "a".repeat(64));
+    insert(&mut lock, "b.bin", "b".repeat(64));
+    save(&lock, tmp.path(), levels).unwrap();
+    let staging = tmp.path().join(".gat/lock-staging");
+    std::fs::create_dir_all(&staging).unwrap();
+    std::fs::write(staging.join(".tmp-crashed"), b"partial").unwrap();
+    assert_eq!(load_sorted(tmp.path()), lock);
+
+    let files = list_shard_files(tmp.path()).unwrap();
+    assert_eq!(files.len(), 2);
+    for entry in &mut lock.entries {
+        entry.oid = gat_core::oid::Oid::from_bytes([7; 32]);
+    }
+    // One worker stages the first shard before it compares the second, so
+    // the hook observes a publication with a staged file.
+    let root = tmp.path().to_path_buf();
+    let expected = files.clone();
+    let staged = staging.clone();
+    let observed = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&observed);
+    let guard = read_test_hooks::install(files[1].full_path.clone(), move |_| {
+        assert_eq!(std::fs::read_dir(&staged).unwrap().count(), 1);
+        assert_eq!(list_shard_files(&root).unwrap(), expected);
+        calls.fetch_add(1, Ordering::SeqCst);
+    });
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| save(&lock, tmp.path(), levels))
+        .unwrap();
+    drop(guard);
+    assert_eq!(observed.load(Ordering::SeqCst), 1);
+    assert_eq!(load_sorted(tmp.path()), lock);
+    assert!(!staging.exists());
 }
 
 #[test]
@@ -1006,9 +1750,10 @@ fn save_from_concurrent_threads_never_leaves_a_corrupted_or_partial_lock_file() 
         .collect();
     std::thread::scope(|s| {
         for lock in &candidates {
-            let root = tmp.path();
+            let repo = layout(tmp.path());
             s.spawn(move || {
-                save(lock, root, crate::lock::LockShardLevels::new(0).unwrap()).unwrap();
+                let levels = LockShardLevels::FLAT;
+                publish_complete_with_evidence(&repo, lock.ordered_entries(), levels).unwrap();
             });
         }
     });
@@ -1057,7 +1802,6 @@ fn flat_save_writes_the_canonical_lock_file() {
     assert_eq!(
         std::fs::read_to_string(tmp.path().join("gat.lock")).unwrap(),
         format!(
-            // hygiene-ok: fixed, human-readable spec-URL header compared byte-for-byte; never dereferenced as a network address.
             "version https://getgat.dev/spec/lock-v1\n{0}\ta.bin\n",
             "d".repeat(64)
         )
@@ -1234,7 +1978,10 @@ fn on_disk_shape_detects_flat_and_sharded_depth() {
         crate::lock::LockShardLevels::new(0).unwrap(),
     )
     .unwrap();
-    assert_eq!(on_disk_shape(tmp.path()).unwrap(), Some(OnDiskShape::Flat));
+    assert_eq!(
+        on_disk_shape(tmp.path()).unwrap(),
+        Some(LockShardLevels::FLAT)
+    );
 
     save(
         &lock,
@@ -1244,9 +1991,7 @@ fn on_disk_shape_detects_flat_and_sharded_depth() {
     .unwrap();
     assert_eq!(
         on_disk_shape(tmp.path()).unwrap(),
-        Some(OnDiskShape::Sharded(
-            crate::lock::LockShardLevels::new(2).unwrap()
-        ))
+        Some(crate::lock::LockShardLevels::new(2).unwrap())
     );
 }
 
@@ -1451,9 +2196,7 @@ fn on_disk_shape_detects_depth_via_early_exit_in_a_multi_shard_tree() {
 
     assert_eq!(
         on_disk_shape(tmp.path()).unwrap(),
-        Some(OnDiskShape::Sharded(
-            crate::lock::LockShardLevels::new(3).unwrap()
-        ))
+        Some(crate::lock::LockShardLevels::new(3).unwrap())
     );
 }
 
@@ -1495,38 +2238,8 @@ fn shard_first_file_is_none_for_an_empty_directory() {
 }
 
 #[test]
-fn save_matching_disk_shape_uses_shard_levels_only_for_the_first_write() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    // Nothing on disk yet: the passed shard_levels is honored.
-    save_matching_disk_shape(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(2).unwrap(),
-    )
-    .unwrap();
-    assert!(tmp.path().join("gat.lock").is_dir());
-
-    // Something's already sharded on disk: a *different* shard_levels
-    // argument is ignored, and the existing shape is preserved.
-    insert(&mut lock, "b.bin", "b".repeat(64));
-    save_matching_disk_shape(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    assert!(
-        tmp.path().join("gat.lock").is_dir(),
-        "save_matching_disk_shape must never reshape"
-    );
-    assert_eq!(load(tmp.path()).unwrap().entries.len(), 2);
-}
-
-#[test]
 #[cfg(unix)]
-fn save_matching_disk_shape_only_rewrites_the_shard_file_whose_entries_changed() {
+fn complete_save_only_rewrites_the_shard_file_whose_entries_changed() {
     use std::collections::HashSet;
     use std::os::unix::fs::MetadataExt;
 
@@ -1555,7 +2268,7 @@ fn save_matching_disk_shape_only_rewrites_the_shard_file_whose_entries_changed()
 
     // Update just one entry and save through the incremental path.
     insert(&mut lock, "file-0.bin", "b".repeat(64));
-    save_matching_disk_shape(
+    save(
         &lock,
         tmp.path(),
         crate::lock::LockShardLevels::new(2).unwrap(),
@@ -1674,7 +2387,7 @@ fn save_sparse_shards_only_rewrites_the_removed_shard_during_an_rm_like_update()
                 .replace(std::path::MAIN_SEPARATOR, "/")
         );
         let ino_after = std::fs::metadata(&file).unwrap().ino();
-        if rel == removed_shard.to_canonical_string() {
+        if rel == removed_shard.to_string() {
             assert_ne!(inodes_before[&rel], ino_after);
         } else {
             assert_eq!(inodes_before[&rel], ino_after);
@@ -1782,9 +2495,9 @@ fn save_sparse_shards_only_rewrites_the_old_and_new_shards_during_an_mv_like_upd
                 .replace(std::path::MAIN_SEPARATOR, "/")
         );
         let ino_after = std::fs::metadata(&file).unwrap().ino();
-        if rel == src_shard.to_canonical_string() && src_still_has_rows {
+        if rel == src_shard.to_string() && src_still_has_rows {
             assert_ne!(inodes_before[&rel], ino_after);
-        } else if rel == dst_shard.to_canonical_string() {
+        } else if rel == dst_shard.to_string() {
             assert!(
                 inodes_before.get(&rel).is_none_or(|ino| *ino != ino_after),
                 "destination shard should be new or rewritten"
@@ -1794,7 +2507,7 @@ fn save_sparse_shards_only_rewrites_the_old_and_new_shards_during_an_mv_like_upd
         }
     }
     if !src_still_has_rows {
-        assert!(!tmp.path().join(src_shard.to_canonical_string()).exists());
+        assert!(!tmp.path().join(src_shard.to_string()).exists());
     }
 }
 
@@ -1837,7 +2550,7 @@ fn save_sparse_shards_returns_the_exact_rendered_bytes_it_published() {
     assert!(removed.is_empty());
     assert_eq!(published.len(), 1);
     let published = &published[0];
-    let on_disk = std::fs::read_to_string(tmp.path().join(shard_id.to_canonical_string())).unwrap();
+    let on_disk = std::fs::read_to_string(tmp.path().join(shard_id.to_string())).unwrap();
     assert_eq!(on_disk, render_entries(&shard_entries));
     assert_eq!(
         published.identity,
@@ -1876,7 +2589,7 @@ fn save_sparse_shards_skips_an_unchanged_rewrite_but_still_reports_identity_and_
     )]);
     let touched = BTreeSet::from([shard_id]);
 
-    let file_path = tmp.path().join(shard_id.to_canonical_string());
+    let file_path = tmp.path().join(shard_id.to_string());
     let inode_before = std::fs::metadata(&file_path).unwrap().ino();
     let SparseShardPublish { published, removed } = save_sparse_shards(
         &layout(tmp.path()),
@@ -1950,7 +2663,7 @@ fn save_sparse_shards_prunes_empty_parent_directories_when_a_shard_becomes_empty
         &gp("only-entry-in-its-shard.bin"),
         LockShardLevels::new(4).unwrap(),
     );
-    let canonical = shard_id.to_canonical_string();
+    let canonical = shard_id.to_string();
     let rel = Path::new(&canonical).strip_prefix("gat.lock").unwrap();
     let parent = tmp
         .path()
@@ -2073,15 +2786,15 @@ fn save_sparse_shards_matches_single_threaded_follow_up_publication() {
     assert_eq!(default_summary, single_summary);
     for shard in default_published {
         assert_eq!(
-            std::fs::read_to_string(tmp.path().join(shard.shard_id.to_canonical_string())).unwrap(),
+            std::fs::read_to_string(tmp.path().join(shard.shard_id.to_string())).unwrap(),
             render_entries(&rows_by_shard[&shard.shard_id])
         );
     }
 }
 
-/// `save_sharded` always assigns each path to exactly one shard (by
+/// Publication always assigns each path to exactly one shard (by
 /// hash), so this can only happen with hand-edited/corrupted shard
-/// files -- but `load_sharded` must still fail closed instead of
+/// files -- but loading must still fail closed instead of
 /// silently keeping whichever shard's row for the duplicated path it
 /// happened to concatenate first (or last).
 #[test]
@@ -2108,16 +2821,17 @@ fn load_sharded_rejects_a_path_tracked_by_two_different_shards() {
     )
     .unwrap();
 
+    // A path belongs in one shard, so at least one of its rows is misplaced.
     let err = load(tmp.path()).unwrap_err();
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("shared.bin") && msg.contains("more than one shard"),
-        "expected a duplicate-path error, got: {msg}"
+        msg.contains("shared.bin") && msg.contains("belongs in"),
+        "expected a shard-placement error, got: {msg}"
     );
 }
 
-/// `save_sharded` always writes a path's row into the shard
-/// `LockShardId::for_path` predicts for it -- but `load_sharded` must
+/// Publication always writes a path's row into the shard
+/// `LockShardId::for_path` predicts for it -- but loading must
 /// still fail closed on a hand-edited/corrupted tree where a row
 /// physically lives in the wrong shard file, rather than silently
 /// trusting shard placement it never re-derives.
@@ -2130,7 +2844,7 @@ fn load_sharded_rejects_a_row_stored_in_the_wrong_shard() {
     // shard it actually hashes to, "00.tsv" is not it (checked below).
     let path = "misplaced.bin";
     let actual_shard = LockShardId::for_path(&gp(path), LockShardLevels::new(1).unwrap());
-    assert_ne!(actual_shard, "gat.lock/00.tsv");
+    assert_ne!(actual_shard.to_string(), "gat.lock/00.tsv");
     std::fs::write(
         dir.join("00.tsv"),
         format!("{0}\n{1}\t{path}\n", super::super::VERSION, "a".repeat(64)),
@@ -2145,310 +2859,157 @@ fn load_sharded_rejects_a_row_stored_in_the_wrong_shard() {
     );
 }
 
-/// A hand-edited/corrupted sharded tree can spread a directory-prefix
-/// conflict across two different shard files (unlike a single-shard
-/// conflict, which `Lock::parse` already rejects per shard);
-/// `load_sharded` must still catch it once all shards are aggregated.
 #[test]
-fn load_sharded_rejects_a_directory_prefix_conflict_spread_across_shards() {
+fn separated_path_lengths_skip_the_merge() {
+    use crate::lock::test_support::merge_head_comparisons;
+
     let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("gat.lock");
-    std::fs::create_dir_all(&dir).unwrap();
-    let oid = "a".repeat(64);
-    let foo_shard = LockShardId::for_path(&gp("foo"), LockShardLevels::new(1).unwrap())
-        .to_canonical_string()
-        .strip_prefix("gat.lock/")
-        .unwrap()
-        .to_string();
-    let foo_bar_shard = LockShardId::for_path(&gp("foo/bar"), LockShardLevels::new(1).unwrap())
-        .to_canonical_string()
-        .strip_prefix("gat.lock/")
-        .unwrap()
-        .to_string();
-    assert_ne!(
-        foo_shard, foo_bar_shard,
-        "test needs paths that land in different shards"
-    );
-    std::fs::write(
-        dir.join(&foo_shard),
-        format!("{0}\n{oid}\tfoo\n", super::super::VERSION),
-    )
-    .unwrap();
-    std::fs::write(
-        dir.join(&foo_bar_shard),
-        format!("{0}\n{oid}\tfoo/bar\n", super::super::VERSION),
-    )
-    .unwrap();
+    let lock = Lock {
+        entries: vec![
+            entry("a/file", &"ab".repeat(32)),
+            entry("bb/é\tlonger", &"cd".repeat(32)),
+        ],
+    };
+    save(&lock, tmp.path(), LockShardLevels::new(1).unwrap()).unwrap();
+    let files = list_shard_files(tmp.path()).unwrap();
+    assert_eq!(files.len(), 2);
 
-    let err = load(tmp.path()).unwrap_err();
-    let msg = format!("{err:#}");
-    assert!(
-        msg.contains("foo"),
-        "expected the directory-prefix conflict named, got: {msg}"
-    );
-}
-
-#[test]
-fn publish_flat_shard_writes_a_single_file_never_a_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let entries = vec![entry(
-        "a.bin",
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-    )];
-
-    let published = publish_flat_shard(&layout(tmp.path()), &entries, None)
-        .unwrap()
+    let before = merge_head_comparisons();
+    let mut ids = Vec::new();
+    LiveLockOids::at(tmp.path())
+        .visit(|oid| ids.push(oid))
         .unwrap();
-
-    assert_eq!(published.shard_id, "gat.lock");
-    assert!(tmp.path().join("gat.lock").is_file());
-    assert_eq!(
-        load(tmp.path()).unwrap().entries,
-        vec![entry(
-            "a.bin",
-            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-        )]
-    );
+    ids.sort_unstable();
+    assert_eq!(ids, [lock.entries[0].oid, lock.entries[1].oid]);
+    assert_eq!(merge_head_comparisons(), before);
 }
 
+/// A prior record that matches the target identity and the file's stat needs
+/// neither a read nor a write.
 #[test]
-fn publish_flat_shard_with_no_entries_removes_the_file_and_returns_none() {
+fn matching_prior_reuses_its_proof_without_reading() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    assert!(tmp.path().join("gat.lock").is_file());
-
-    let published = publish_flat_shard(&layout(tmp.path()), &[], None).unwrap();
-
-    assert!(published.is_none());
-    assert!(!tmp.path().join("gat.lock").exists());
-}
-
-#[test]
-#[cfg(unix)]
-fn publish_flat_shard_skips_an_unchanged_rewrite() {
-    use std::os::unix::fs::MetadataExt;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    let path = tmp.path().join("gat.lock");
-    let inode_before = std::fs::metadata(&path).unwrap().ino();
-
-    let _published = publish_flat_shard(&layout(tmp.path()), &lock.entries, None)
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
-}
-
-/// `publish_rendered_shard`'s tier 1 (matching prior identity
-/// *and* proof) is a pure stat -- zero content reads, zero writes.
-#[test]
-#[cfg(unix)]
-fn publish_rendered_shard_tier1_matching_prior_identity_reuses_the_proof_with_no_io() {
-    use std::os::unix::fs::MetadataExt;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    let path = tmp.path().join("gat.lock");
-    let inode_before = std::fs::metadata(&path).unwrap().ino();
-    let rendered = render_entries(&lock.entries);
-    let identity = crate::lock::hash_shard_bytes(rendered.as_bytes());
+    let path = tmp.path().join("shard");
+    std::fs::write(&path, b"same").unwrap();
+    let identity = crate::lock::hash_shard_bytes(b"same");
     let proof = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
 
-    let read_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = read_count.clone();
-    let watched = path.clone();
-    let _guard = RaceHookGuard::acquire();
-    race_test_hooks::set(move |p: &Path| {
-        if p == watched {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
+    let (reads, _guard) = count_reads(&path);
+    let published = publish_unless_unchanged(&path, "same", Some((identity, proof))).unwrap();
 
-    let published = publish_flat_shard(&layout(tmp.path()), &lock.entries, Some((identity, proof)))
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(published.identity, identity);
     assert_eq!(published.proof, proof);
 }
 
-/// A matching prior proof whose identity is already known
-/// to differ from the target content publishes directly (the proof
-/// already establishes exactly what the current bytes are, so
-/// re-reading them first would gain nothing) -- one stat, zero
-/// content reads, one write.
+/// A matching proof with another identity already establishes that the
+/// content differs, so a same-size replacement is written without a read.
 #[test]
-fn publish_rendered_shard_tier1_stale_identity_with_matching_proof_writes_without_reading() {
+fn matching_proof_of_other_content_writes_without_reading() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    let path = tmp.path().join("gat.lock");
-    let stale_proof = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
-    let stale_identity = crate::lock::hash_shard_bytes(render_entries(&lock.entries).as_bytes());
+    let path = tmp.path().join("shard");
+    std::fs::write(&path, b"old!").unwrap();
+    let identity = crate::lock::hash_shard_bytes(b"old!");
+    let proof = crate::file_state::observe_regular_file_no_follow(&path).unwrap();
 
-    insert(&mut lock, "b.bin", "b".repeat(64));
+    let (reads, _guard) = count_reads(&path);
+    publish_unless_unchanged(&path, "new!", Some((identity, proof))).unwrap();
 
-    let read_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = read_count.clone();
-    let watched = path;
-    let _guard = RaceHookGuard::acquire();
-    race_test_hooks::set(move |p: &Path| {
-        if p == watched {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-
-    let published = publish_flat_shard(
-        &layout(tmp.path()),
-        &lock.entries,
-        Some((stale_identity, stale_proof)),
-    )
-    .unwrap()
-    .unwrap();
-
-    assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(
-        load(tmp.path()).unwrap().entries,
-        lock.entries,
-        "the new content must actually have been published"
-    );
-    assert_ne!(published.proof, stale_proof);
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"new!");
 }
 
-/// A proof miss where the existing file's
-/// bytes already coherently match what would be published performs
-/// exactly one content read and zero writes, returning a proof paired
-/// with the exact bytes just compared.
+/// Without a usable prior, equal content is confirmed by one read and kept.
 #[test]
 #[cfg(unix)]
-fn publish_rendered_shard_proof_miss_with_unchanged_content_reads_once_and_skips_the_write() {
+fn unchanged_content_without_a_prior_is_read_once_and_kept() {
     use std::os::unix::fs::MetadataExt;
 
     let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    let path = tmp.path().join("gat.lock");
-    let inode_before = std::fs::metadata(&path).unwrap().ino();
+    let path = tmp.path().join("shard");
+    std::fs::write(&path, b"same").unwrap();
+    let inode = std::fs::metadata(&path).unwrap().ino();
 
-    let read_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = read_count.clone();
-    let watched = path.clone();
-    let _guard = RaceHookGuard::acquire();
-    race_test_hooks::set(move |p: &Path| {
-        if p == watched {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
+    let (reads, _guard) = count_reads(&path);
+    let published = publish_unless_unchanged(&path, "same", None).unwrap();
 
-    // No prior at all: a proof miss.
-    let published = publish_flat_shard(&layout(tmp.path()), &lock.entries, None)
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode_before);
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+    assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
     assert_eq!(
-        published.proof,
-        crate::file_state::observe_regular_file_no_follow(&path).unwrap()
+        Some(published.proof),
+        crate::file_state::observe_regular_file_no_follow(&path)
     );
 }
 
-/// A size mismatch against the existing file is a definitive
-/// zero-content-read inequality shortcut -- falls straight through to
-/// an atomic write without ever opening the file.
+/// A different size or a missing file proves inequality without a read.
 #[test]
-fn publish_rendered_shard_size_mismatch_skips_the_read_and_writes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(0).unwrap(),
-    )
-    .unwrap();
-    let path = tmp.path().join("gat.lock");
-
-    insert(&mut lock, "b.bin", "b".repeat(64));
-
-    let read_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = read_count.clone();
-    let watched = path;
-    let _guard = RaceHookGuard::acquire();
-    race_test_hooks::set(move |p: &Path| {
-        if p == watched {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+fn size_mismatch_or_missing_file_writes_without_reading() {
+    for existing in [None, Some(&b"short"[..])] {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("shard");
+        if let Some(bytes) = existing {
+            std::fs::write(&path, bytes).unwrap();
         }
-    });
-
-    publish_flat_shard(&layout(tmp.path()), &lock.entries, None)
-        .unwrap()
-        .unwrap();
-
-    assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert_eq!(load(tmp.path()).unwrap().entries, lock.entries);
+        let (reads, _guard) = count_reads(&path);
+        publish_unless_unchanged(&path, "a longer replacement", None).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        assert_eq!(std::fs::read(&path).unwrap(), b"a longer replacement");
+    }
 }
 
-/// A missing destination path performs zero old-content
-/// reads (there is nothing to read) and one write.
-#[test]
-fn publish_rendered_shard_missing_path_reads_nothing_and_writes() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    let path = tmp.path().join("gat.lock");
-
-    let read_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let counter = read_count.clone();
-    let watched = path;
-    let _guard = RaceHookGuard::acquire();
-    race_test_hooks::set(move |p: &Path| {
-        if p == watched {
-            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-    });
-
-    publish_flat_shard(&layout(tmp.path()), &lock.entries, None)
-        .unwrap()
+/// Two paths in different shards, with the ids and complete rows of a sparse
+/// publication that moves the first path to the second. The source shard comes
+/// first in publication order.
+fn cross_shard_move(
+    levels: LockShardLevels,
+) -> (Lock, [LockShardId; 2], BTreeMap<LockShardId, Vec<Entry>>) {
+    let source = entry("source.bin", &"ab".repeat(32));
+    let from = LockShardId::for_path(&source.path, levels);
+    let (destination, to) = (0..4096)
+        .map(|i| entry(&format!("destination-{i}.bin"), &"ab".repeat(32)))
+        .map(|row| (LockShardId::for_path(&row.path, levels), row))
+        .find(|(id, _)| *id > from)
+        .map(|(id, row)| (row, id))
         .unwrap();
+    let lock = Lock {
+        entries: vec![source],
+    };
+    (lock, [from, to], BTreeMap::from([(to, vec![destination])]))
+}
 
-    assert_eq!(read_count.load(std::sync::atomic::Ordering::SeqCst), 0);
-    assert!(tmp.path().join("gat.lock").is_file());
+#[test]
+fn failed_sparse_publication_keeps_the_source_of_a_moved_row() {
+    let levels = LockShardLevels::new(1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (lock, [from, to], rows) = cross_shard_move(levels);
+    save(&lock, tmp.path(), levels).unwrap();
+    std::fs::create_dir(tmp.path().join(to.to_string())).unwrap();
+
+    let touched = BTreeSet::from([from, to]);
+    let repo = layout(tmp.path());
+    assert!(save_sparse_shards(&repo, &touched, &rows, &BTreeMap::new()).is_err());
+    assert_eq!(load(tmp.path()).unwrap(), lock);
+}
+
+/// Staging every shard before publishing any keeps a source shard that still
+/// holds other rows intact as well.
+#[test]
+fn failed_staging_leaves_every_touched_shard_unchanged() {
+    let levels = LockShardLevels::new(1).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let (mut lock, [from, to], mut rows) = cross_shard_move(levels);
+    let sibling = (0..4096)
+        .map(|i| entry(&format!("sibling-{i}.bin"), &"cd".repeat(32)))
+        .find(|row| LockShardId::for_path(&row.path, levels) == from)
+        .unwrap();
+    lock.entries.push(sibling.clone());
+    save(&lock, tmp.path(), levels).unwrap();
+    rows.insert(from, vec![sibling]);
+    std::fs::create_dir(tmp.path().join(to.to_string())).unwrap();
+
+    let touched = BTreeSet::from([from, to]);
+    assert!(save_sparse_shards_with_threads(tmp.path(), &touched, &rows, 1).is_err());
+    assert_eq!(load_sorted(tmp.path()).entries.len(), 2);
 }
 
 #[test]
@@ -2473,75 +3034,13 @@ fn complete_reshape_with_evidence_observes_the_published_flat_destination() {
         super::super::test_support::render_entries_calls() - renders,
         1
     );
-    let [shard] = <[_; 1]>::try_from(evidence.into_shards()).ok().unwrap();
+    let [shard] = <[_; 1]>::try_from(evidence).ok().unwrap();
     let bytes = std::fs::read(temp.path().join("gat.lock")).unwrap();
     assert_eq!(shard.shard_id(), LockShardId::flat());
     assert_eq!(shard.identity(), super::super::hash_shard_bytes(&bytes));
     let rows: Vec<_> = shard.entries.rows().collect();
     let entry = &replacement.entries[0];
     assert_eq!(rows, [(entry.path.as_borrowed(), entry.oid)]);
-}
-
-/// The unproven writers used by the merge driver and reshape staging must
-/// never compute a [`super::super::ShardContentIdentity`] BLAKE3 hash or
-/// mint a [`crate::file_state::StatProof`] merely to discard it -- both the
-/// flat and sharded shapes.
-#[test]
-fn unproven_saves_never_compute_identity_or_proof_values() {
-    use crate::lock::identity_test_support;
-
-    // Flat shape: `save_file_atomic` runs on the calling thread, so a
-    // plain before/after snapshot on this thread is enough.
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    for i in 0..8 {
-        insert(&mut lock, &format!("file-{i}.bin"), "a".repeat(64));
-    }
-    let hash_before = identity_test_support::hash_shard_bytes_call_count();
-    let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
-    save_file_atomic(&lock.ordered_entries(), &tmp.path().join("gat.lock")).unwrap();
-    assert_eq!(
-        identity_test_support::hash_shard_bytes_call_count(),
-        hash_before,
-        "flat save must not compute a ShardContentIdentity it discards"
-    );
-    assert_eq!(
-        crate::file_state::test_support::stat_proof_from_metadata_call_count(),
-        proof_before,
-        "flat save must not mint a StatProof it discards"
-    );
-
-    // Sharded shape: `save_sharded`'s bucket writes run in parallel via
-    // Rayon, so run the whole save on a single-threaded pool and take
-    // the snapshot from inside `install` (the same thread the writes
-    // actually run on).
-    let sharded_tmp = tempfile::tempdir().unwrap();
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap();
-    let (hash_delta, proof_delta) = pool.install(|| {
-        let hash_before = identity_test_support::hash_shard_bytes_call_count();
-        let proof_before = crate::file_state::test_support::stat_proof_from_metadata_call_count();
-        save_sharded(
-            &lock.ordered_entries(),
-            &sharded_tmp.path().join("gat.lock"),
-            crate::lock::LockShardLevels::new(4).unwrap(),
-        )
-        .unwrap();
-        (
-            identity_test_support::hash_shard_bytes_call_count() - hash_before,
-            crate::file_state::test_support::stat_proof_from_metadata_call_count() - proof_before,
-        )
-    });
-    assert_eq!(
-        hash_delta, 0,
-        "sharded save must not compute a ShardContentIdentity it discards"
-    );
-    assert_eq!(
-        proof_delta, 0,
-        "sharded save must not mint a StatProof it discards"
-    );
 }
 
 /// [`observe_full_lock_with_evidence`] reads every live shard file exactly
@@ -2584,7 +3083,7 @@ fn observe_full_lock_with_evidence_reads_every_shard_exactly_once_and_writes_not
 
     assert_eq!(
         read_delta,
-        evidence.shards.len(),
+        evidence.len(),
         "must read each live shard file exactly once, no re-reads"
     );
 
@@ -2620,11 +3119,11 @@ fn publication_and_resolve_shard_identity_agree_on_the_same_stat_only_hit() {
 
     // Read side: resolve_shard_identity must report a stat-only hit
     // reusing the prior identity, with no content read.
+    let (reads, guard) = count_reads(&path);
     let resolution =
-        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof))), || {
-            panic!("resolve_shard_identity must not read the shard on a stat-only hit")
-        })
-        .unwrap();
+        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof)))).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    drop(guard);
     match resolution {
         crate::lock::ShardIdentityResolution::StatOnly {
             identity: resolved_identity,
@@ -2634,12 +3133,11 @@ fn publication_and_resolve_shard_identity_agree_on_the_same_stat_only_hit() {
         }
     }
 
-    // Write side: publish_rendered_shard (via publish_flat_shard) must
-    // agree -- the same prior is a tier-1 hit reusing the exact same
-    // proof, with no content read and no rewrite.
-    let published = publish_flat_shard(&layout(tmp.path()), &lock.entries, Some((identity, proof)))
-        .unwrap()
-        .unwrap();
+    // Write side: the same prior must reuse the same proof without a read
+    // or a rewrite.
+    let (reads, _guard) = count_reads(&path);
+    let published = publish_unless_unchanged(&path, &rendered, Some((identity, proof))).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
     assert_eq!(published.identity, identity);
     assert_eq!(published.proof, proof);
 }
@@ -2650,7 +3148,7 @@ fn publication_and_resolve_shard_identity_agree_on_the_same_stat_only_hit() {
 /// bytes are rewritten in a way that happens to preserve the exact
 /// persisted `(size, mtime_secs, mtime_nanos)`, both
 /// [`super::resolve_shard_identity`] (read side) and
-/// [`publish_rendered_shard`] (write side, via
+/// [`stage_rendered_shard`] (write side, via
 /// [`ShardPublishPolicy::SkipIfUnchanged`]'s tier 1) trust the stale
 /// prior identity without reading the actual (changed) bytes -- this
 /// test documents that consistency, not a stronger guarantee either
@@ -2684,11 +3182,11 @@ fn metadata_preserving_rewrite_is_trusted_identically_by_both_publication_and_re
 
     // Read side: trusts the stale `identity` (for "aaaa"), never
     // reading the actual current "bbbb" bytes.
+    let (reads, guard) = count_reads(&path);
     let resolution =
-        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof))), || {
-            panic!("a stat-only hit must never read the shard's actual bytes")
-        })
-        .unwrap();
+        crate::lock::resolve_shard_identity(&path, Some((identity, Some(proof)))).unwrap();
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    drop(guard);
     assert!(matches!(
         resolution,
         crate::lock::ShardIdentityResolution::StatOnly {
@@ -2701,16 +3199,7 @@ fn metadata_preserving_rewrite_is_trusted_identically_by_both_publication_and_re
     // == target identity`) -- it also trusts the stale proof and
     // returns immediately, never verifying that the file's actual
     // bytes ("bbbb") still match.
-    let evidence = publish_rendered_shard(
-        &path,
-        LockShardId::flat(),
-        "aaaa",
-        identity,
-        ShardPublishPolicy::SkipIfUnchanged {
-            prior: Some((identity, proof)),
-        },
-    )
-    .unwrap();
+    let evidence = publish_unless_unchanged(&path, "aaaa", Some((identity, proof))).unwrap();
     assert_eq!(evidence.proof, proof);
     assert_eq!(
         std::fs::read(&path).unwrap(),
@@ -2727,7 +3216,7 @@ fn metadata_preserving_rewrite_is_trusted_identically_by_both_publication_and_re
 /// the correct target content, exactly as if no prior had been
 /// supplied at all.
 #[test]
-fn publish_rendered_shard_falls_back_to_the_filesystem_when_the_prior_proof_is_genuinely_stale() {
+fn publication_falls_back_to_the_filesystem_when_the_prior_proof_is_genuinely_stale() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("shard");
     std::fs::write(&path, b"aaaa").unwrap();
@@ -2738,14 +3227,10 @@ fn publish_rendered_shard_falls_back_to_the_filesystem_when_the_prior_proof_is_g
     // stale proof can never match regardless of mtime resolution.
     std::fs::write(&path, b"a different length of content entirely").unwrap();
 
-    let evidence = publish_rendered_shard(
+    let evidence = publish_unless_unchanged(
         &path,
-        LockShardId::flat(),
         "brand new target content",
-        crate::lock::hash_shard_bytes(b"brand new target content"),
-        ShardPublishPolicy::SkipIfUnchanged {
-            prior: Some((stale_identity, stale_proof)),
-        },
+        Some((stale_identity, stale_proof)),
     )
     .unwrap();
 
@@ -2767,25 +3252,6 @@ fn publish_rendered_shard_falls_back_to_the_filesystem_when_the_prior_proof_is_g
     );
 }
 
-#[test]
-fn publish_flat_shard_replaces_a_stale_sharded_directory() {
-    let tmp = tempfile::tempdir().unwrap();
-    let mut lock = Lock::default();
-    insert(&mut lock, "a.bin", "a".repeat(64));
-    save(
-        &lock,
-        tmp.path(),
-        crate::lock::LockShardLevels::new(2).unwrap(),
-    )
-    .unwrap();
-    assert!(tmp.path().join("gat.lock").is_dir());
-
-    publish_flat_shard(&layout(tmp.path()), &lock.entries, None).unwrap();
-
-    assert!(tmp.path().join("gat.lock").is_file());
-    assert_eq!(load(tmp.path()).unwrap().entries, lock.entries);
-}
-
 #[cfg(unix)]
 #[test]
 fn sharded_save_never_follows_a_symlinked_directory_while_pruning_stale_shards() {
@@ -2799,24 +3265,8 @@ fn sharded_save_never_follows_a_symlinked_directory_while_pruning_stale_shards()
     save(&lock, tmp.path(), levels).unwrap();
     std::os::unix::fs::symlink(external.path(), tmp.path().join("gat.lock/zz")).unwrap();
 
-    for result in [
-        save_for_shape_with_publication(
-            lock.ordered_entries(),
-            tmp.path(),
-            OnDiskShape::Sharded(levels),
-        )
-        .map(drop),
-        save(&lock, tmp.path(), levels),
-    ] {
-        assert!(matches!(
-            result,
-            Err(LockError::UnsupportedOnDiskKind {
-                kind: OnDiskKind::Symlink,
-                ..
-            })
-        ));
-        assert_eq!(std::fs::read(&victim).unwrap(), b"outside the repository");
-    }
+    assert_symlink_rejected(save(&lock, tmp.path(), levels));
+    assert_eq!(std::fs::read(&victim).unwrap(), b"outside the repository");
 }
 
 /// A depth-2 tree holding `kept.bin`, plus a path `victim` whose fan-out
@@ -2873,29 +3323,18 @@ fn assert_symlink_rejected<T>(result: Result<T>) {
 #[test]
 fn sharded_save_never_writes_through_a_symlinked_fan_out_directory() {
     let levels = LockShardLevels::new(2).unwrap();
-    for incremental in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let external = tempfile::tempdir().unwrap();
-        let (victim, _, kept_shard) =
-            depth_two_tree_with_symlinked_fan_out(tmp.path(), external.path());
-        let kept_before = std::fs::read(&kept_shard).unwrap();
-        let mut lock = Lock::default();
-        insert(&mut lock, "kept.bin", "b".repeat(64));
-        insert(&mut lock, &victim, "c".repeat(64));
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let (victim, _, kept_shard) =
+        depth_two_tree_with_symlinked_fan_out(tmp.path(), external.path());
+    let kept_before = std::fs::read(&kept_shard).unwrap();
+    let mut lock = Lock::default();
+    insert(&mut lock, "kept.bin", "b".repeat(64));
+    insert(&mut lock, &victim, "c".repeat(64));
 
-        assert_symlink_rejected(if incremental {
-            save_for_shape_with_publication(
-                lock.ordered_entries(),
-                tmp.path(),
-                OnDiskShape::Sharded(levels),
-            )
-            .map(drop)
-        } else {
-            save(&lock, tmp.path(), levels)
-        });
-        assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
-        assert_eq!(std::fs::read(&kept_shard).unwrap(), kept_before);
-    }
+    assert_symlink_rejected(save(&lock, tmp.path(), levels));
+    assert_eq!(std::fs::read_dir(external.path()).unwrap().count(), 0);
+    assert_eq!(std::fs::read(&kept_shard).unwrap(), kept_before);
 }
 
 #[cfg(unix)]
@@ -2971,27 +3410,14 @@ fn sparse_save_never_writes_through_a_symlinked_lock_directory() {
 #[cfg(unix)]
 #[test]
 fn flat_publication_rejects_a_symlinked_shard_directory_without_removing_it() {
-    for streaming in [false, true] {
-        let tmp = tempfile::tempdir().unwrap();
-        let external = tempfile::tempdir().unwrap();
-        let link = tmp.path().join("gat.lock");
-        std::os::unix::fs::symlink(external.path(), &link).unwrap();
-        let mut rows = vec![entry("a.bin", &"a".repeat(64))].into_iter();
-        let result = if streaming {
-            publish_flat_shard_streaming(&layout(tmp.path()), || Ok(rows.next()))
-        } else {
-            publish_flat_shard(&layout(tmp.path()), &rows.collect::<Vec<_>>(), None)
-        };
-        assert!(matches!(
-            result,
-            Err(LockError::UnsupportedOnDiskKind {
-                kind: OnDiskKind::Symlink,
-                ..
-            })
-        ));
-        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
-        assert!(external.path().is_dir());
-    }
+    let tmp = tempfile::tempdir().unwrap();
+    let external = tempfile::tempdir().unwrap();
+    let link = tmp.path().join("gat.lock");
+    std::os::unix::fs::symlink(external.path(), &link).unwrap();
+    let rows = [entry("a.bin", &"a".repeat(64))];
+    assert_symlink_rejected(publish_flat(&layout(tmp.path()), &rows));
+    assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+    assert!(external.path().is_dir());
 }
 
 #[test]
@@ -3009,4 +3435,57 @@ fn list_shard_files_reports_shards_in_shard_id_order() {
         .collect();
     assert!(ids.len() > 1);
     assert!(ids.is_sorted());
+}
+
+#[test]
+fn mount_selection_merges_only_matching_rows_and_lends_relative_names() {
+    use gat_core::globs::GatGlobPattern;
+    use gat_core::lexical_path::{GatSubpath, GatSubpathRef};
+    use gat_core::selection::Selection;
+
+    let lock = Lock {
+        entries: [
+            "data.bin",
+            "data/a.bin",
+            "data/b.txt",
+            "data/sub/é\t.bin",
+            "data/z.bin",
+            "data0/other.bin",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, name)| entry(name, &format!("{i:064x}")))
+        .collect(),
+    };
+    let directory = Selection::from_scope_patterns(
+        GatSubpath::parse_canonical("data").unwrap(),
+        vec![GatGlobPattern::parse("**/*.bin").unwrap()],
+        vec![GatGlobPattern::parse("z.bin").unwrap()],
+    );
+    let file = Selection::from_scope_patterns(
+        GatSubpath::parse_canonical("data/a.bin").unwrap(),
+        Vec::new(),
+        Vec::new(),
+    );
+    for depth in [0, 1, 2] {
+        let tmp = tempfile::tempdir().unwrap();
+        save(&lock, tmp.path(), LockShardLevels::new(depth).unwrap()).unwrap();
+        let view = read(tmp.path()).unwrap();
+        let before = gat_core::lock::test_probes::owned_entries();
+        let relative = |name| GatSubpathRef::Path(GatPathRef::parse_canonical(name).unwrap());
+        assert!(view.relative_entries(&directory).eq([
+            (relative("a.bin"), lock.entries[1].oid),
+            (relative("sub/é\t.bin"), lock.entries[3].oid)
+        ]));
+        let comparisons = crate::lock::test_support::merge_head_comparisons();
+        assert!(
+            view.relative_entries(&file)
+                .eq([(GatSubpathRef::Root, lock.entries[1].oid)])
+        );
+        assert_eq!(
+            crate::lock::test_support::merge_head_comparisons(),
+            comparisons
+        );
+        assert_eq!(gat_core::lock::test_probes::owned_entries(), before);
+    }
 }

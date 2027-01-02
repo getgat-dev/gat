@@ -1,22 +1,23 @@
 //! Local status and tracked-file listing orchestration.
 
-use super::selection::{self, ResolvedSelection};
+use super::ComparisonError;
+use super::selection::{self, RequestedSelection, ResolvedSelection};
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit, with_progress,
 };
-use gat_core::selection::Selection;
-use gat_engine::{ChangedRow, CompareError, Repository, RowChange, Unchanged};
+use gat_engine::{ChangedRow, Repository, RowChange, Unchanged};
 use rayon::prelude::*;
 
 /// Probe each distinct object once and report all paths sharing it together.
 /// Removed rows complete first. Their result slots are ignored.
-fn probe_cache<P: FnMut(&Oid) -> bool>(
+/// An error from `checked` stops the remaining probes.
+fn probe_cache<P: FnMut(&Oid) -> bool, E: Send>(
     rows: &[ChangedRow],
     checker: impl Fn() -> P + Send + Sync,
-    checked: impl Fn(u64) + Sync,
-) -> Vec<CachePresence> {
+    checked: impl Fn(u64) -> Result<(), E> + Sync,
+) -> Result<Vec<CachePresence>, E> {
     // Sort references to disjoint result slots alongside the OIDs. This keeps
     // probes in cache directory order while writing directly in path order.
     let mut results = vec![CachePresence::Missing; rows.len()];
@@ -32,12 +33,12 @@ fn probe_cache<P: FnMut(&Oid) -> bool>(
         .collect();
     let removed = rows.len() - probes.len();
     if removed != 0 {
-        checked(removed as u64);
+        checked(removed as u64)?;
     }
     probes.par_sort_unstable_by_key(|(oid, _)| *oid);
     probes
         .par_chunk_by_mut(|left, right| left.0 == right.0)
-        .for_each_init(checker, |contains, group| {
+        .try_for_each_init(checker, |contains, group| {
             let presence = if contains(group[0].0) {
                 CachePresence::Present
             } else {
@@ -46,15 +47,9 @@ fn probe_cache<P: FnMut(&Oid) -> bool>(
             for (_, slot) in &mut *group {
                 **slot = presence;
             }
-            checked(group.len() as u64);
-        });
-    results
-}
-
-#[derive(Clone, Debug)]
-pub struct StatusRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
+            checked(group.len() as u64)
+        })?;
+    Ok(results)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -95,11 +90,60 @@ impl StatusChange {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct StatusRow {
-    pub path: GatPath,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusRow<'a> {
+    pub path: &'a GatPath,
     pub change: StatusChange,
-    pub mount: Option<gat_core::name::MountName>,
+}
+
+/// A comparison in path order, with one byte of cache evidence per row.
+/// Lend paths and mount names from this snapshot instead of allocating a
+/// second inventory for the report.
+#[derive(Clone, Debug)]
+pub struct StatusRows {
+    changes: Vec<ChangedRow>,
+    presence: Vec<CachePresence>,
+    ownership: gat_engine::MountOwnership,
+}
+
+// Unrelated mount declarations are not part of a status report.
+impl PartialEq for StatusRows {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries().eq(other.entries())
+            && self
+                .changes
+                .iter()
+                .all(|row| self.mount_for_path(&row.path) == other.mount_for_path(&row.path))
+    }
+}
+
+impl Eq for StatusRows {}
+
+impl StatusRows {
+    /// Resolve ownership from the observed configuration only for paths
+    /// the caller will show. Counting changes needs no mount lookups.
+    #[must_use]
+    pub fn mount_for_path(&self, path: &GatPath) -> Option<&gat_core::name::MountName> {
+        self.ownership.owner_for_path(path).map(|owner| owner.name)
+    }
+
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = StatusRow<'_>> + Clone {
+        self.changes
+            .iter()
+            .zip(&self.presence)
+            .map(|(row, &cache)| {
+                let change = match row.change {
+                    RowChange::Added { oid } => StatusChange::Added { oid, cache },
+                    RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
+                    RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
+                    RowChange::Removed => StatusChange::Removed,
+                };
+                StatusRow {
+                    path: &row.path,
+                    change,
+                }
+            })
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -110,40 +154,41 @@ pub enum StatusOutcome {
     },
     WorkingTree {
         scope: super::SelectionScope,
-        rows: Vec<StatusRow>,
+        rows: StatusRows,
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum StatusError {
-    #[error(transparent)]
-    Policy(#[from] gat_engine::PathPolicyError),
-    #[error(transparent)]
-    Snapshot(#[from] gat_engine::RepoSnapshotError),
-    #[error(transparent)]
-    Repository(#[from] gat_engine::RepositoryError),
-    #[error(transparent)]
-    Compare(#[from] CompareError),
-}
-
+/// Compare the working lock with the Git index.
 pub fn status(
     repo: &Repository,
-    request: StatusRequest,
+    selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
-) -> Result<StatusOutcome, StatusError> {
-    let current = repo.comparisons().current(progress)?;
+) -> Result<StatusOutcome, ComparisonError> {
+    super::retry_changed(
+        || status_once(repo, selection, progress),
+        ComparisonError::is_changed,
+    )
+}
+
+fn status_once(
+    repo: &Repository,
+    selection: &RequestedSelection,
+    progress: &dyn ProgressReporter,
+) -> Result<StatusOutcome, ComparisonError> {
+    let current = repo.compare_current(progress)?;
     let config = current.config();
-    let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), config)?;
+    let ResolvedSelection { selection, scope } = selection::resolve(selection, config)?;
     // Snapshot validation, comparison, and result preparation all scale with
     // tracked entries even when the desired-state mirror was already current.
     let changes = with_progress(
         progress,
         ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-        |_| -> Result<_, StatusError> {
+        |_| -> Result<_, ComparisonError> {
+            repo.check_cancelled()?;
             Ok(current.staged_with_current(&selection, Unchanged::Keep)?)
         },
     )?;
+    repo.check_cancelled()?;
 
     if changes.is_empty() {
         return Ok(if scope == super::SelectionScope::Unrestricted {
@@ -155,45 +200,39 @@ pub fn status(
 
     let ownership = gat_engine::MountOwnership::new(&config.mounts)?;
     let cache = current.cache_presence();
-    let rows = with_progress(
+    // The comparison owns its rows. Release the pinned ledger or decoded
+    // lock before building the cache probe list.
+    drop(current);
+    let presence = with_progress(
         progress,
         ProgressSpec::items(
             ProgressOperation::InspectingCache,
             ProgressUnit::Entries,
             Some(changes.len() as u64),
         ),
-        |inspect| -> Result<Vec<StatusRow>, StatusError> {
+        |inspect| {
             let inspect = inspect.handle();
-            let probes = probe_cache(&changes, || cache.checker(), |count| inspect.inc(count));
-            Ok(changes
-                .into_par_iter()
-                .zip(probes)
-                .map(|(ChangedRow { path, change }, cache)| {
-                    let change = match change {
-                        RowChange::Added { oid } => StatusChange::Added { oid, cache },
-                        RowChange::Modified { oid } => StatusChange::Modified { oid, cache },
-                        RowChange::Unchanged { oid } => StatusChange::Unchanged { oid, cache },
-                        RowChange::Removed => StatusChange::Removed,
-                    };
-                    StatusRow {
-                        mount: ownership
-                            .owner_for_path(&path)
-                            .map(|owner| owner.name.clone()),
-                        path,
-                        change,
-                    }
-                })
-                .collect())
+            let checked = |count| {
+                inspect.inc(count);
+                repo.check_cancelled()
+            };
+            // A fresh clone has no object namespace. Skip sorting and
+            // probing every distinct OID when one observation suffices.
+            if changes.len() > 1 && cache.object_namespace_missing() {
+                checked(changes.len() as u64)?;
+                Ok(vec![CachePresence::Missing; changes.len()])
+            } else {
+                probe_cache(&changes, || cache.checker(), checked)
+            }
         },
     )?;
-
+    debug_assert_eq!(changes.len(), presence.len());
+    let rows = StatusRows {
+        changes,
+        presence,
+        ownership,
+    };
     Ok(StatusOutcome::WorkingTree { scope, rows })
-}
-
-#[derive(Clone, Debug)]
-pub struct LsFilesRequest {
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -201,36 +240,43 @@ pub enum LsFilesError {
     #[error(transparent)]
     Repository(#[from] gat_engine::RepositoryError),
     #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
+    Snapshot(#[from] gat_engine::RepoSnapshotError),
 }
 
-/// Visit selected tracked entries in repository order.
-pub fn visit_ls_files(
+/// List the first `limit` selected entries, counting all matches. With no
+/// limit every selected entry is retained.
+pub fn ls_files(
     repo: &Repository,
-    request: LsFilesRequest,
+    selection: &RequestedSelection,
     progress: &dyn ProgressReporter,
-    mut visit: impl FnMut(gat_core::lock::Entry),
-) -> Result<super::SelectionScope, LsFilesError> {
-    let ResolvedSelection { selection, scope } =
-        selection::resolve_for_read(request.selection.as_ref(), repo)?;
-    with_progress(
+    limit: Option<usize>,
+) -> Result<(super::SelectionScope, gat_engine::TrackedEntries), LsFilesError> {
+    // An inline selection needs no configuration, not even a valid one.
+    let config = match selection {
+        RequestedSelection::Inline(_) => None,
+        RequestedSelection::Named(_) | RequestedSelection::Configured => {
+            Some(repo.observe_config()?)
+        }
+    };
+    let defaults = gat_core::config::Config::default();
+    let ResolvedSelection { selection, scope } = selection::resolve(
+        selection,
+        config
+            .as_ref()
+            .map_or(&defaults, gat_engine::PinnedConfig::config),
+    )?;
+    let entries = with_progress(
         progress,
         ProgressSpec::items(ProgressOperation::LoadingState, ProgressUnit::Entries, None),
-        |task| -> Result<(), LsFilesError> {
-            let handle = task.handle();
-            repo.visit_current_desired_entries(&selection, |entry| {
-                visit(entry);
-                handle.inc(1);
-            })?;
-            Ok(())
-        },
+        |task| repo.current_entries(&selection, config.as_ref(), limit, &task.handle()),
     )?;
-    Ok(scope)
+    Ok((scope, entries))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::convert::Infallible;
 
     #[test]
     fn cache_presence_probes_shared_content_once_and_skips_removals() {
@@ -266,8 +312,10 @@ mod tests {
             },
             |count| {
                 checked.fetch_add(count, std::sync::atomic::Ordering::Relaxed);
+                Ok::<_, Infallible>(())
             },
-        );
+        )
+        .unwrap();
         assert_eq!(probes.into_inner(), 1);
         assert_eq!(result[..2], [CachePresence::Missing; 2]);
         assert_eq!(checked.into_inner(), rows.len() as u64);
@@ -300,8 +348,10 @@ mod tests {
             },
             |count| {
                 checked.fetch_add(count, Ordering::Relaxed);
+                Ok::<_, Infallible>(())
             },
-        );
+        )
+        .unwrap();
         assert_eq!(calls.into_inner(), 2);
         assert_eq!(checked.into_inner(), 5);
         assert_eq!(result[0], CachePresence::Present);
@@ -350,8 +400,10 @@ mod tests {
                     |count| {
                         assert_eq!(count, 1);
                         finished.send(()).unwrap();
+                        Ok::<_, Infallible>(())
                     },
-                );
+                )
+                .unwrap();
             });
     }
 }

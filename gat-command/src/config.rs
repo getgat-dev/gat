@@ -1,12 +1,10 @@
 //! `gat config` orchestration over semantic configuration values.
 
-use gat_core::cache_location::CacheLocation;
-use gat_core::config::{ConfigScope, IngestStrategy};
+use gat_core::config::ConfigScope;
 use gat_core::config_keys::{ConfigResource, SettingKey, ValueCardinality};
 use gat_core::lifecycle::Surface;
-use gat_core::lock::LockShardLevels;
+use gat_core::settings::{SettingAssignment, SettingChange, SettingError};
 use gat_engine::{Repository, RepositoryError};
-use std::path::PathBuf;
 
 type Result<T> = std::result::Result<T, ConfigError>;
 
@@ -63,16 +61,6 @@ impl ConfigRequest {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigScalarValue {
-    CacheLocation(CacheLocation),
-    Path(PathBuf),
-    IngestStrategy(IngestStrategy),
-    Boolean(bool),
-    ShardLevels(LockShardLevels),
-    Unsigned(u32),
-}
-
 pub use gat_core::settings::SettingSource as ConfigSource;
 
 /// Reads describe the effective value. A write reports the submitted change
@@ -80,39 +68,15 @@ pub use gat_core::settings::SettingSource as ConfigSource;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfigOutcome {
     Value {
-        key: SettingKey,
-        value: ConfigScalarValue,
-        source: ConfigSource,
-    },
-    Values {
-        key: SettingKey,
-        values: Vec<String>,
+        value: SettingAssignment,
         source: ConfigSource,
     },
     Changed {
         /// Scope the change was written to.
         scope: ConfigScope,
-        change: ConfigChange,
+        /// [`ConfigAction::Clear`] sets an empty list.
+        change: SettingChange,
         masked_by: Option<ConfigSource>,
-    },
-}
-
-/// One confirmed edit to a single configuration scope.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ConfigChange {
-    Set {
-        key: SettingKey,
-        value: ConfigScalarValue,
-    },
-    SetList {
-        key: SettingKey,
-        values: Vec<String>,
-    },
-    Cleared {
-        key: SettingKey,
-    },
-    Unset {
-        key: SettingKey,
     },
 }
 
@@ -128,24 +92,18 @@ pub enum ConfigError {
     #[error("unknown config key `{key}`")]
     UnknownKey { key: String },
 
-    #[error("`{key}` takes exactly one value (got {got})")]
-    WrongValueCount { key: SettingKey, got: usize },
-
     #[error("`--clear` isn't supported for scalar key `{key}`")]
     ClearNotSupportedForScalar { key: SettingKey },
-
-    #[error("`{key}` takes one or more values")]
-    EmptyListNotAllowed { key: SettingKey },
 
     #[error("`{key}` cannot be cleared to an empty list")]
     ClearAlwaysInvalid {
         key: SettingKey,
         #[source]
-        source: gat_core::config::ConfigError,
+        source: SettingError,
     },
 
     #[error(transparent)]
-    Config(#[from] gat_core::config::ConfigError),
+    Setting(#[from] SettingError),
 
     #[error(transparent)]
     Repository(Box<RepositoryError>),
@@ -162,55 +120,36 @@ pub fn config(
     request: ConfigRequest,
     observe: &dyn Fn(Surface<'_>),
 ) -> Result<ConfigOutcome> {
-    use gat_core::settings::SettingChange;
     let ConfigRequest { key, action, scope } = request;
     observe(Surface::SettingKey(key.as_str()));
-    validate_action(key, &action)?;
-    let observe_value = |value: &SettingPresentation| {
-        if let SettingPresentation::Scalar(ConfigScalarValue::IngestStrategy(strategy)) = value {
+    let observe_value = |value: &SettingAssignment| {
+        if let SettingAssignment::CacheIngestStrategy(strategy) = value {
             observe(Surface::ConfigValue {
                 key: key.as_str(),
                 value: strategy.as_str(),
             });
         }
     };
-    let (change, source) = match action {
+    let change = match action {
         ConfigAction::Get => {
             let (value, source) = repo.read_setting(key)?;
-            let presentation = present_assignment(&value, true);
-            observe_value(&presentation);
-            return Ok(match presentation {
-                SettingPresentation::Scalar(value) => ConfigOutcome::Value { key, value, source },
-                SettingPresentation::List(values) => ConfigOutcome::Values {
-                    key,
-                    values,
-                    source,
-                },
-            });
+            observe_value(&value);
+            return Ok(ConfigOutcome::Value { value, source });
         }
-        ConfigAction::Set(values) => {
-            let value = key.parse_values(&values)?;
-            let presentation = present_assignment(&value, false);
-            let source = repo.change_setting(scope, SettingChange::Set(value))?;
-            observe_value(&presentation);
-            let change = match presentation {
-                SettingPresentation::Scalar(value) => ConfigChange::Set { key, value },
-                SettingPresentation::List(values) => ConfigChange::SetList { key, values },
-            };
-            (change, source)
+        ConfigAction::Set(values) => SettingChange::Set(key.parse_values(&values)?),
+        ConfigAction::Clear if key.cardinality() == ValueCardinality::Scalar => {
+            return Err(ConfigError::ClearNotSupportedForScalar { key });
         }
-        ConfigAction::Clear => {
-            let value = key
-                .parse_values(&[])
-                .map_err(|source| ConfigError::ClearAlwaysInvalid { key, source })?;
-            let source = repo.change_setting(scope, SettingChange::Set(value))?;
-            (ConfigChange::Cleared { key }, source)
-        }
-        ConfigAction::Unset => {
-            let source = repo.change_setting(scope, SettingChange::Unset(key))?;
-            (ConfigChange::Unset { key }, source)
-        }
+        ConfigAction::Clear => SettingChange::Set(
+            key.parse_values(&[])
+                .map_err(|source| ConfigError::ClearAlwaysInvalid { key, source })?,
+        ),
+        ConfigAction::Unset => SettingChange::Unset(key),
     };
+    let source = repo.change_setting(scope, change.clone())?;
+    if let SettingChange::Set(value) = &change {
+        observe_value(value);
+    }
     let masked = match source {
         ConfigSource::Environment(_) => true,
         ConfigSource::Scope(active) => active.precedence() > scope.precedence(),
@@ -221,56 +160,6 @@ pub fn config(
         change,
         masked_by: masked.then_some(source),
     })
-}
-
-enum SettingPresentation {
-    Scalar(ConfigScalarValue),
-    List(Vec<String>),
-}
-fn present_assignment(
-    value: &gat_core::settings::SettingAssignment,
-    resolved: bool,
-) -> SettingPresentation {
-    use SettingPresentation::{List, Scalar};
-    use gat_core::settings::SettingAssignment as A;
-    match value {
-        A::CacheLocation(value) if resolved => {
-            Scalar(ConfigScalarValue::Path(value.as_path().to_path_buf()))
-        }
-        A::CacheLocation(value) => Scalar(ConfigScalarValue::CacheLocation(value.clone())),
-        A::CacheMaterializationStrategy(value) => {
-            List(value.modes().iter().map(ToString::to_string).collect())
-        }
-        A::CacheIngestStrategy(value) => Scalar(ConfigScalarValue::IngestStrategy(*value)),
-        A::SyncTrustState(value)
-        | A::SyncAutoFetch(value)
-        | A::SyncAutoRepair(value)
-        | A::GitManageGitignore(value) => Scalar(ConfigScalarValue::Boolean(*value)),
-        A::LockShardLevels(value) => Scalar(ConfigScalarValue::ShardLevels(*value)),
-        A::GitIgnorePatterns(value) => List(value.iter().map(|v| v.as_str().to_owned()).collect()),
-        A::NetworkReadinessTimeout(value)
-        | A::NetworkOperationTimeout(value)
-        | A::NetworkIoTimeout(value) => Scalar(ConfigScalarValue::Unsigned(value.get())),
-        A::NetworkRequestConcurrency(value) => Scalar(ConfigScalarValue::Unsigned(value.get())),
-    }
-}
-
-const fn validate_action(key: SettingKey, action: &ConfigAction) -> Result<()> {
-    match (action, key.cardinality()) {
-        (ConfigAction::Set(values), ValueCardinality::Scalar) if values.len() != 1 => {
-            Err(ConfigError::WrongValueCount {
-                key,
-                got: values.len(),
-            })
-        }
-        (ConfigAction::Clear, ValueCardinality::Scalar) => {
-            Err(ConfigError::ClearNotSupportedForScalar { key })
-        }
-        (ConfigAction::Set(values), ValueCardinality::List) if values.is_empty() => {
-            Err(ConfigError::EmptyListNotAllowed { key })
-        }
-        _ => Ok(()),
-    }
 }
 
 #[cfg(test)]
@@ -299,7 +188,7 @@ mod tests {
         assert!(matches!(
             outcome,
             ConfigOutcome::Value {
-                value: ConfigScalarValue::Path(_),
+                value: SettingAssignment::CacheLocation(_),
                 ..
             }
         ));

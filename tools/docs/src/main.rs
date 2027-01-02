@@ -16,8 +16,8 @@ use command_docs::{COMMAND_DOCS, CommandDoc, CommandExample};
 use gat::cli;
 use gat::lifecycle;
 use gat_core::config::{
-    self, CacheConfig, Config, GitConfig, LockConfig, MountConfig, MountsConfig, RemotesConfig,
-    SyncConfig,
+    self, CacheConfig, Config, ConfigScope, GitConfig, LockConfig, MountConfig, MountsConfig,
+    RemotesConfig, SyncConfig,
 };
 use gat_core::config_keys::{
     ConfigDefault, ConfigDocValue, ConfigElementSpec, ConfigFieldSpec, ConfigPath, ConfigSection,
@@ -27,6 +27,7 @@ use gat_core::config_keys::{
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git_location::GitLocationSpec;
 use gat_core::name::{MountName, RemoteName, RouteName};
+use gat_io::{ConfigStore, RepositoryLayout};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -47,7 +48,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git ignore rules | {{command:config}} |
+| Cache, sync, network, lock layout, and Git ignore rules | {{command:config}} |
 | Named storage locations and the default remote | {{command:remote}} |
 | Path-to-remote mappings | {{command:route}} |
 | Imported snapshots | {{command:mount}} |
@@ -58,10 +59,13 @@ use their own commands for inspection and changes.
 "#;
 
 #[derive(Parser)]
+#[group(required = true, multiple = false)]
 struct Options {
-    #[arg(long, conflicts_with = "check")]
+    /// Regenerate the documentation in place.
+    #[arg(long)]
     write: bool,
-    #[arg(long, conflicts_with = "write")]
+    /// Fail if the generated documentation is out of date.
+    #[arg(long)]
     check: bool,
 }
 
@@ -184,7 +188,7 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
             ConfigDocValue::String(_),
         ) => Ok(()),
         (ConfigValueSpec::Unsigned { min, max }, ConfigDocValue::Unsigned(value))
-            if min.is_none_or(|min| value >= min) && max.is_none_or(|max| value <= max) =>
+            if (min..=max).contains(&value) =>
         {
             Ok(())
         }
@@ -214,7 +218,6 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
                 bail!("{} example contains duplicates", spec.path.canonical());
             }
             match element {
-                ConfigElementSpec::String => {}
                 ConfigElementSpec::Glob => {
                     for value in values {
                         gat_core::globs::GatGlobPattern::parse(value)
@@ -222,10 +225,10 @@ fn validate_config_value(spec: &ConfigFieldSpec, value: ConfigDocValue) -> Resul
                     }
                 }
                 ConfigElementSpec::GitIgnorePattern => {
-                    config::validate_ignore_patterns(
-                        values.iter().map(|value| (*value).to_string()).collect(),
-                    )
-                    .context("invalid Git-ignore example")?;
+                    for value in values {
+                        gat_core::git_ignore::GitIgnorePattern::parse(*value)
+                            .context("invalid Git-ignore example")?;
+                    }
                 }
                 ConfigElementSpec::MaterializationMode => {
                     config::MaterializationStrategy::from_values(values)
@@ -703,10 +706,13 @@ fn typical_config() -> Config {
 
 fn validated_yaml(config: &Config) -> Result<String> {
     let temp = tempfile::tempdir().context("create temporary config directory")?;
-    let path = temp.path().join("gat.yaml");
-    gat_engine::save_config_file(&path, config).context("serialize example config")?;
-    let yaml = fs::read_to_string(&path).context("read serialized example config")?;
-    let parsed = gat_engine::load_config_file(&path).context("parse serialized example config")?;
+    let layout = RepositoryLayout::at(temp.path().to_path_buf());
+    let scope = ConfigScope::Project;
+    ConfigStore::save_scope(&layout, scope, None, config).context("serialize example config")?;
+    let yaml = fs::read_to_string(temp.path().join("gat.yaml"))
+        .context("read serialized example config")?;
+    let (parsed, _) = ConfigStore::capture_scope(&layout, scope, None)
+        .context("parse serialized example config")?;
     if parsed != *config {
         bail!("configuration example did not round-trip");
     }
@@ -744,16 +750,7 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
         ConfigValueSpec::GitLocation => ("Git location", Vec::new()),
         ConfigValueSpec::RemoteUrl => ("remote URL", Vec::new()),
         ConfigValueSpec::Unsigned { min, max } => {
-            let range = match (min, max) {
-                (Some(min), Some(max)) => format!("Range: `{min}`-`{max}`"),
-                (Some(min), None) => format!("Minimum: `{min}`"),
-                (None, Some(max)) => format!("Maximum: `{max}`"),
-                (None, None) => String::new(),
-            };
-            (
-                "integer",
-                (!range.is_empty()).then_some(range).into_iter().collect(),
-            )
+            ("integer", vec![format!("Range: `{min}`-`{max}`")])
         }
         ConfigValueSpec::Enum { values } => ("enum", vec![values_constraint(values)]),
         ConfigValueSpec::List {
@@ -763,7 +760,6 @@ fn render_value_type(value: ConfigValueSpec) -> (&'static str, Vec<String>) {
             unique,
         } => {
             let element_name = match element {
-                ConfigElementSpec::String => "string",
                 ConfigElementSpec::Glob => "glob",
                 ConfigElementSpec::GitIgnorePattern => "Git-ignore pattern",
                 ConfigElementSpec::MaterializationMode => "materialization mode",
@@ -864,17 +860,12 @@ fn render_named_schema(section: ConfigSection, out: &mut String) {
     let specs = config_fields()
         .filter(|spec| spec.section == section)
         .collect::<Vec<_>>();
-    if !specs
-        .iter()
-        .any(|spec| matches!(spec.path, ConfigPath::ResourceField(_)))
-    {
+    // Resource keys are spelled `<section>.<name>.<field>`.
+    let Some(section_name) = specs.iter().find_map(|spec| match spec.path {
+        ConfigPath::ResourceField(field) => field.canonical().split('.').next(),
+        ConfigPath::Setting(_) | ConfigPath::ResourceDefault(_) => None,
+    }) else {
         return;
-    }
-    let section_name = match section {
-        ConfigSection::Remotes => "remotes",
-        ConfigSection::Mounts => "mounts",
-        ConfigSection::Routes => "routes",
-        _ => return,
     };
     out.push_str("```yaml\n");
     out.push_str(section_name);
@@ -923,7 +914,7 @@ fn lifecycle_badge(status: lifecycle::Status) -> String {
     let color = match status {
         lifecycle::Status::Stable => "green",
         lifecycle::Status::Experimental => "yellow",
-        lifecycle::Status::Deprecated => "orange",
+        lifecycle::Status::Deprecated { .. } => "orange",
     };
     format!(
         r#"<Badge color="{color}" size="sm">{}</Badge>"#,
@@ -1396,6 +1387,31 @@ mod tests {
         assert!(mdx.contains(r#"<Badge color="orange" size="sm">Deprecated</Badge>"#));
         assert!(mdx.contains(r#"<ResponseField name="lock.shard_levels" type="integer">"#));
         assert!(!mdx.contains("#### `"));
+    }
+
+    #[test]
+    fn every_section_with_named_resources_renders_its_schema() {
+        for (section, name) in [
+            (ConfigSection::Remotes, Some("remotes")),
+            (ConfigSection::Cache, None),
+            (ConfigSection::Sync, None),
+            (ConfigSection::Selection, Some("selections")),
+            (ConfigSection::Lock, None),
+            (ConfigSection::Mounts, Some("mounts")),
+            (ConfigSection::Routes, Some("routes")),
+            (ConfigSection::GitIntegration, None),
+            (ConfigSection::Network, None),
+        ] {
+            let mut out = String::new();
+            render_named_schema(section, &mut out);
+            match name {
+                Some(name) => {
+                    assert!(out.starts_with(&format!("```yaml\n{name}:\n")), "{out}");
+                    assert!(out.contains("  <name>:\n"), "{out}");
+                }
+                None => assert!(out.is_empty(), "{out}"),
+            }
+        }
     }
 
     #[test]

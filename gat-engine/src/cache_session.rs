@@ -7,9 +7,9 @@ use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
 use gat_io::{
     CacheClient, CacheError, CachePublication, CacheRoot, CacheVerificationFailure,
-    CompletedCacheVerification, DesiredStateSession, IngestStrategy,
+    CompletedCacheVerification, DesiredStateSession, FreshVerification, IngestStrategy,
     MaterializationPreparationError, ObjectVerification, PreparedCacheVerification,
-    PreparedMaterialization,
+    PreparedFreshVerification, PreparedMaterialization,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -41,12 +41,24 @@ pub struct CacheSession {
     /// `&mut Option<..>`) its own.
     cache: Option<CacheClient>,
     evidence: gat_io::RecoveryEvidence,
+    /// Held from before the first write until the operation ends.
+    lease: Option<gat_io::CacheLease>,
 }
 
 impl CacheSession {
     /// Open the proof client lazily and reuse it across all operation phases.
     fn cache(&mut self, cache_root: &CacheRoot) -> &CacheClient {
         self.cache.get_or_insert_with(|| cache_root.open_client())
+    }
+
+    /// Protect the objects this operation stores or relies on from garbage
+    /// collection until the session ends. Call before taking the repository
+    /// lock; see [`gat_io::CacheRoot::lease`]. Read-only operations need none.
+    pub(crate) fn hold(&mut self, cache_root: &CacheRoot) -> Result<(), CacheError> {
+        if self.lease.is_none() {
+            self.lease = Some(cache_root.lease()?);
+        }
+        Ok(())
     }
 
     /// Reconciliation needs scoped access to the shared proof client while
@@ -79,24 +91,24 @@ impl CacheSession {
             .map_err(Into::into)
     }
 
-    /// Verifies callers' already globally deduplicated `oids` without
-    /// memoization -- an explicit, named unmemoized verification operation
-    /// instead of every such caller reaching for the private cache escape
-    /// hatch itself. Statuses align with `oids`.
-    /// Append the ordered, successfully verified prefix. On error the
-    /// first object without a status is the one that failed.
-    pub(crate) fn verify_unmemoized(
+    /// Prepare owned verification of objects the caller already deduplicated,
+    /// bypassing the memo.
+    pub(crate) fn prepare_fresh_verification(
         &mut self,
         cache_root: &CacheRoot,
-        oids: &[Oid],
-        on_hit: impl Fn(usize) + Sync,
-        statuses: &mut Vec<ObjectVerification>,
-    ) -> Result<(), CacheError> {
-        self.cache(cache_root)
-            .verify_windows_with_hits(oids, on_hit, |_, window| {
-                statuses.extend_from_slice(window);
-                Ok(())
-            })
+        oids: Vec<Oid>,
+    ) -> PreparedFreshVerification {
+        self.cache(cache_root).prepare_fresh_verification(oids)
+    }
+
+    /// Persist a finished batch. Returns the statuses of its verified prefix,
+    /// and any failure of the object right after it.
+    pub(crate) fn commit_fresh_verification(
+        &mut self,
+        cache_root: &CacheRoot,
+        completed: FreshVerification,
+    ) -> (Vec<ObjectVerification>, Result<(), CacheError>) {
+        self.cache(cache_root).commit_fresh_verification(completed)
     }
 
     pub(crate) fn record_publications(
@@ -136,13 +148,14 @@ impl CacheSession {
         cache_root: &CacheRoot,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, MaterializationPreparationError> {
         state.prepare_materializations(
-            self.cache
-                .get_or_insert_with(|| cache_root.deferred_client()),
+            self.cache(cache_root),
             files,
             strategy,
+            is_cancelled,
             progress,
         )
     }
@@ -151,18 +164,6 @@ impl CacheSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Constructing a session (which owns a default `CacheSession`) must
-    /// not create any remote operator.
-    #[test]
-    fn default_performs_no_side_effects() {
-        let remote_opens_before = crate::remote_session::test_support::remote_opens();
-        let _session = CacheSession::default();
-        let _unrelated = crate::session::Session::for_test();
-        let remote_opens_after = crate::remote_session::test_support::remote_opens();
-
-        assert_eq!(remote_opens_after, remote_opens_before);
-    }
 
     /// Cache access across phases opens the proof database at most once.
     #[test]
@@ -181,16 +182,17 @@ mod tests {
         let mut session = CacheSession::default();
         let before = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
 
-        for _ in 0..5 {
-            session.cache(&cache_root);
-        }
+        let opens = || gat_io::cache_proof_test_support::snapshot().cache_db_opens - before;
+        let absent = Oid::from_bytes([1; 32]);
+        drop(session.prepare_verification(&cache_root, &[absent]));
+        assert_eq!(opens(), 0, "a lookup must not create the database");
 
-        let after = gat_io::cache_proof_test_support::snapshot().cache_db_opens;
-        assert_eq!(
-            after - before,
-            1,
-            "one session must open cache.sqlite3 exactly once regardless of how many phases use it"
-        );
+        for content in [&b"first"[..], b"second"] {
+            let (_, receipt) = cache_root.writer().ingest(content).unwrap();
+            session.record_publications(&cache_root, &mut vec![receipt]);
+        }
+        drop(session.prepare_verification(&cache_root, &[absent]));
+        assert_eq!(opens(), 1);
     }
 }
 

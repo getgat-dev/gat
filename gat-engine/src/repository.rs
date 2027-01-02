@@ -1,13 +1,11 @@
 //! Git repository discovery and semantic repository configuration access.
 
 use gat_core::config::{Config, ConfigScope};
-use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
-use gat_io::{AtomicError, RepoLock};
+use gat_io::{AtomicError, ConfigurationLock, RepoLock};
 use gat_io::{
-    ConfigError, ConfigStore, ConfigWriteError, LockError, LockStore, ScopedConfigError,
-    ScopedConfigWriteError,
+    ConfigError, ConfigStore, ConfigWriteError, ScopedConfigError, ScopedConfigWriteError,
 };
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// Typed failures from repository discovery and repo-local/global
 /// `gat.yaml` path resolution and loading. `Config`'s own parsing/version
@@ -20,6 +18,10 @@ pub enum RepositoryError {
     Cancelled,
     #[error("could not recover pending mount changes before editing configuration")]
     PendingMountRecovery(#[source] Box<crate::MountWorkflowError>),
+    /// Reported by commands that must not wait for the repository lock, so
+    /// cannot recover: read-only ones and garbage collection. Others recover.
+    #[error("a mount change is unfinished")]
+    PendingMount,
     #[error("configuration changed since it was read")]
     ConfigurationChanged { scope: ConfigScope },
     #[error("could not lock settings")]
@@ -47,32 +49,24 @@ pub enum RepositoryError {
     ConfigLoad {
         scope: ConfigScope,
         #[source]
-        source: ConfigError,
+        source: Box<ConfigError>,
     },
 
     /// The effective (merged) mount configuration is invalid.
     #[error("invalid effective mount configuration")]
-    InvalidEffectiveMounts(#[source] gat_core::config::ConfigError),
+    InvalidEffectiveMounts(#[source] gat_core::config::MountTargetOverlap),
 
     #[error("persisted configuration references an undefined remote")]
     UndefinedResourceRemote { name: gat_core::name::RemoteName },
 
     /// The effective (merged) route configuration is invalid.
     #[error("invalid effective route configuration")]
-    InvalidEffectiveRoutes(#[source] gat_core::config::ConfigError),
+    InvalidEffectiveRoutes(#[source] gat_core::config::RouteConflict),
     #[error("invalid effective selections")]
-    InvalidEffectiveSelections(#[source] gat_core::config::ConfigError),
-
-    /// Reading/parsing a single scope's `gat.yaml` failed (`gat config`/
-    /// `gat remote`/`gat mount`'s scoped read-before-write, via
-    /// [`Repository::load_config_scoped`]) -- distinct from [`Self::ConfigLoad`],
-    /// which is the *merged, effective* read every other command uses.
-    #[error("failed to load the {scope} gat.yaml")]
-    ConfigLoadScoped {
-        scope: ConfigScope,
-        #[source]
-        source: ConfigError,
-    },
+    InvalidEffectiveSelections(#[source] gat_core::config::UnknownDefaultSelection),
+    /// The invocation names a selection the effective configuration lacks.
+    #[error("unknown selection")]
+    UnknownSelection { name: gat_core::name::SelectionName },
 
     /// The parent directory of a scope's `gat.yaml` (`~/.gat/` or
     /// `<repo_root>/.gat/`) could not be created before writing.
@@ -161,7 +155,6 @@ impl RepositoryError {
         match self {
             Self::ConfigurationChanged { scope }
             | Self::ConfigLoad { scope, .. }
-            | Self::ConfigLoadScoped { scope, .. }
             | Self::ConfigDirectoryCreate { scope, .. }
             | Self::ConfigSerialize { scope, .. }
             | Self::ConfigWrite { scope, .. } => Some(*scope),
@@ -169,11 +162,13 @@ impl RepositoryError {
             | Self::SettingLock { .. }
             | Self::CurrentDirectory(_)
             | Self::PendingMountRecovery(_)
+            | Self::PendingMount
             | Self::NotRepository
             | Self::ConfigPathUnavailable
             | Self::UndefinedResourceRemote { .. }
             | Self::InvalidEffectiveMounts(_)
             | Self::InvalidEffectiveSelections(_)
+            | Self::UnknownSelection { .. }
             | Self::InvalidEffectiveRoutes(_) => None,
         }
     }
@@ -182,7 +177,7 @@ impl RepositoryError {
     pub fn config_failure_kind(&self) -> ConfigAccessFailureKind {
         use crate::repository_access::classify_atomic_filesystem;
         match self {
-            Self::ConfigLoad { source, .. } | Self::ConfigLoadScoped { source, .. } => {
+            Self::ConfigLoad { source, .. } => {
                 ConfigAccessFailureKind::Load(Box::new(ConfigLoadFailure::classify(source)))
             }
             Self::ConfigDirectoryCreate {
@@ -192,40 +187,6 @@ impl RepositoryError {
             Self::ConfigWrite { kind, .. } => ConfigAccessFailureKind::Filesystem(*kind),
             _ => ConfigAccessFailureKind::Invalid,
         }
-    }
-}
-
-/// Every way an operation reading/writing `gat.lock` through [`Repository`] can
-/// fail: loading the effective config it needs first (e.g. to resolve
-/// `lock.shard_levels`), acquiring the repo-wide lock guarding the write,
-/// or the write/reshape/parse itself.
-#[derive(Debug, thiserror::Error)]
-pub enum RepoError {
-    #[error(transparent)]
-    Config(#[from] Box<RepositoryError>),
-    #[error(transparent)]
-    Access(crate::repository_access::RepositoryAccessError),
-    #[error(transparent)]
-    RemoteConfig(#[from] gat_core::config::ConfigError),
-}
-
-impl From<RepositoryError> for RepoError {
-    fn from(err: RepositoryError) -> Self {
-        Self::Config(Box::new(err))
-    }
-}
-
-impl From<LockError> for RepoError {
-    fn from(source: LockError) -> Self {
-        Self::Access(crate::repository_access::RepositoryAccessError::from_lock(
-            source,
-        ))
-    }
-}
-
-impl From<AtomicError> for RepoError {
-    fn from(source: AtomicError) -> Self {
-        Self::Access(crate::repository_access::RepositoryAccessError::from_atomic(source))
     }
 }
 
@@ -255,24 +216,25 @@ pub struct Repository {
 /// It can only be created after pending mount recovery has completed.
 pub(crate) struct ConfigurationEdit<'repo> {
     repo: &'repo Repository,
-    _guard: RepoLock,
+    pub(crate) scope: ConfigScope,
+    lock: ConfigurationLock,
 }
 
 impl ConfigurationEdit<'_> {
-    /// Validates `candidate` and writes it unless it equals the scope's loaded
-    /// configuration. Returns whether the configuration changed.
+    /// Validates `candidate` and writes it to the edited scope unless it equals
+    /// the loaded configuration. Returns whether the configuration changed.
     pub(crate) fn commit(
         &self,
         layers: &ConfigLayers,
         candidate: &Config,
-        scope: ConfigScope,
     ) -> Result<bool, RepositoryError> {
+        let scope = self.scope;
         self.repo
             .validate_config_candidate(layers, candidate, scope)?;
         self.repo.check_cancelled()?;
         let changed = candidate != layers.scoped(scope);
         if changed {
-            self.repo.save_config_scoped(candidate, scope)?;
+            self.repo.save_config_scoped(&self.lock, candidate, scope)?;
         }
         Ok(changed)
     }
@@ -284,7 +246,7 @@ impl ConfigurationEdit<'_> {
 /// while holding repository mutation authority. Keeping the three decoded
 /// layers together avoids re-reading the same files for each check.
 #[derive(Clone, Debug)]
-pub struct ConfigLayers {
+pub(crate) struct ConfigLayers {
     layers: [CapturedConfig; 3],
     overrides: gat_core::settings::SettingsLayer,
 }
@@ -294,6 +256,64 @@ pub struct ConfigLayers {
 struct CapturedConfig {
     config: Config,
     revision: Option<gat_io::ConfigRevision>,
+}
+
+/// Effective policy plus the scope documents that established it. A mutation
+/// decides ownership from this, then checks it again right before publishing:
+/// `gat add` releases the repository lock while it ingests, and the global
+/// scope can change at any time.
+pub struct PinnedConfig {
+    pub(crate) effective: Config,
+    pub(crate) revisions: ConfigRevisions,
+}
+
+/// The scope documents that established an effective configuration.
+pub(crate) struct ConfigRevisions([Option<gat_io::ConfigRevision>; 3]);
+
+impl ConfigRevisions {
+    pub(crate) fn require_current(&self, repo: &Repository) -> Result<(), RepositoryError> {
+        repo.check_config_revisions(self.0.each_ref().map(Option::as_ref))
+    }
+}
+
+/// Proof that a [`PinnedConfig`] was still current once the repository was
+/// locked. Every change that a mutation makes requires it.
+#[derive(Debug)]
+#[must_use = "confirm the configuration right before the first change"]
+pub struct Confirmed(());
+
+impl PinnedConfig {
+    #[must_use]
+    pub const fn config(&self) -> &Config {
+        &self.effective
+    }
+
+    /// Confirm the policy that a mutation was prepared under. The caller must
+    /// hold the repository lock and publish next.
+    ///
+    /// # Errors
+    /// Returns [`crate::RepositoryMutationError::Stale`] if a scope document
+    /// changed, the failure to read one, or a cancellation of the invocation,
+    /// for which this is the last point that has changed nothing.
+    pub fn confirm<E>(&self, repo: &Repository) -> Result<Confirmed, E>
+    where
+        E: From<crate::RepoSnapshotError> + From<crate::RepositoryMutationError>,
+    {
+        match repo
+            .check_cancelled()
+            .and_then(|()| self.require_current(repo))
+        {
+            Ok(()) => Ok(Confirmed(())),
+            Err(RepositoryError::ConfigurationChanged { .. }) => {
+                Err(crate::RepositoryMutationError::Stale.into())
+            }
+            Err(error) => Err(crate::RepoSnapshotError::from(error).into()),
+        }
+    }
+
+    pub(crate) fn require_current(&self, repo: &Repository) -> Result<(), RepositoryError> {
+        self.revisions.require_current(repo)
+    }
 }
 
 impl ConfigLayers {
@@ -306,7 +326,7 @@ impl ConfigLayers {
     }
 
     #[must_use]
-    pub const fn scoped(&self, scope: ConfigScope) -> &Config {
+    pub(crate) const fn scoped(&self, scope: ConfigScope) -> &Config {
         &self.layers[Self::index(scope)].config
     }
 
@@ -320,10 +340,6 @@ impl ConfigLayers {
         Config::merge_layers(self.layers.iter().map(|layer| layer.config.clone()))
     }
 
-    pub fn effective(&self) -> std::result::Result<Config, RepositoryError> {
-        validate_effective(self.unvalidated_effective())
-    }
-
     // Ordinary reads no longer need provenance after merging; move their decoded
     // layers instead of cloning every definition and compiled pattern.
     fn into_effective(self) -> std::result::Result<Config, RepositoryError> {
@@ -332,7 +348,15 @@ impl ConfigLayers {
         validate_effective(config)
     }
 
-    pub fn candidate_effective(
+    pub(crate) fn into_pinned(mut self) -> Result<PinnedConfig, RepositoryError> {
+        let revisions = self.layers.each_mut().map(|layer| layer.revision.take());
+        Ok(PinnedConfig {
+            effective: self.into_effective()?,
+            revisions: ConfigRevisions(revisions),
+        })
+    }
+
+    pub(crate) fn candidate_effective(
         &self,
         scope: ConfigScope,
         scoped: &Config,
@@ -353,7 +377,10 @@ impl ConfigLayers {
 fn config_load_error(scope: ConfigScope, error: ScopedConfigError) -> RepositoryError {
     match error {
         ScopedConfigError::Layout(source) => source.into(),
-        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad { scope, source },
+        ScopedConfigError::Read(source) => RepositoryError::ConfigLoad {
+            scope,
+            source: Box::new(source),
+        },
     }
 }
 
@@ -373,96 +400,24 @@ fn validate_effective(effective: Config) -> std::result::Result<Config, Reposito
     Ok(effective)
 }
 
-/// Origin selected when resolving the effective cache directory.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CacheLocationOrigin {
-    Configuration,
-    Environment,
-}
-
-/// Engine-private proof that repository mutation admission acquired the
-/// physical lock and revalidated the expected desired revision.
-pub(crate) struct RepositoryMutationAccess {
-    _lock: RepoLock,
-}
-
 impl Repository {
-    /// Observes the current canonical desired revision from the Git-visible
-    /// `gat.lock` representation.
-    ///
-    /// An existing materialized-state mirror is consulted only as a stat-cache
-    /// accelerator whose hits are re-verified against live metadata; a
-    /// missing, unreadable, or stale mirror costs a read/hash of the affected
-    /// shards, never a wrong answer. The mirror is never created, so this is
-    /// safe in read-only contexts such as `--dry-run`. A rewrite that exactly
-    /// reproduces the recorded stat proof is outside what this can detect.
-    ///
-    /// A shard-layout-only reshape changes the revision, so a reshape that
-    /// lands between capture and mutation is rejected like any other
-    /// concurrent desired-state change.
-    ///
-    /// # Errors
-    /// Returns [`crate::DesiredRevisionError`] when `gat.lock` cannot be read
-    /// or its shards change while being observed.
-    pub fn current_desired_revision(
-        &self,
-    ) -> std::result::Result<
-        crate::repository_state::DesiredRevision,
-        crate::repository_state::DesiredRevisionError,
-    > {
-        crate::repository_state::observe_desired_revision(self)
-    }
-
-    /// Revalidate `expected` while holding repository mutation authority,
-    /// without exposing the physical lock token.
-    pub fn revalidate_desired_revision(
-        &self,
-        expected: &crate::repository_state::DesiredRevision,
-    ) -> std::result::Result<(), crate::repository_state::DesiredRevisionError> {
-        let _access = self.acquire_mutation_access(expected)?;
-        Ok(())
-    }
-
-    /// Acquire mutation authority and transfer its lock lifetime as one
-    /// opaque engine capability. Validation and token construction happen
-    /// in the same critical section, so there is no release/reacquire race.
-    pub(crate) fn acquire_mutation_access(
-        &self,
-        expected: &crate::repository_state::DesiredRevision,
-    ) -> std::result::Result<RepositoryMutationAccess, crate::repository_state::DesiredRevisionError>
-    {
-        let lock = self.acquire_configuration_lock()?;
-        self.require_desired_revision(expected)?;
-        Ok(RepositoryMutationAccess { _lock: lock })
-    }
-
-    fn require_desired_revision(
-        &self,
-        expected: &crate::repository_state::DesiredRevision,
-    ) -> Result<(), crate::repository_state::DesiredRevisionError> {
-        if self.current_desired_revision()? != *expected {
-            return Err(crate::repository_state::StaleDesiredRevisionError.into());
-        }
-        Ok(())
-    }
-
     /// A coherent read disproves an exact (path, object, stat) tuple across
     /// revisions. Retire only that tuple, even if a transfer's selection has
     /// gone stale. Cache repair has no pinned selection to revalidate.
     pub(crate) fn invalidate_recovery_proofs(
         &self,
         rows: &[gat_io::MaterializedRow],
-        selected: Option<&crate::repository_state::DesiredRevision>,
+        selected: Option<gat_core::lock::CanonicalDesiredIdentity>,
     ) -> Result<(), crate::SyncError> {
         if rows.is_empty() && selected.is_none() {
             return Ok(());
         }
-        let _lock = self.acquire_configuration_lock()?;
+        let _lock = self.acquire_repository_lock()?;
         if !rows.is_empty() {
             gat_io::StateStore::open(self.layout())?.invalidate_proofs(rows)?;
         }
         if let Some(expected) = selected {
-            self.require_desired_revision(expected)?;
+            self.require_desired_identity(expected)?;
         }
         Ok(())
     }
@@ -508,17 +463,17 @@ impl Repository {
         }
     }
 
-    /// Acquire one lock-stable repository mutation service for remove/move
-    /// workflows. Physical lock shape and state persistence remain below the
-    /// returned semantic session.
-    pub fn desired_mutation<'repo, 'config>(
-        &'repo self,
-        config: &'config Config,
-    ) -> std::result::Result<
-        crate::repository_mutation::DesiredMutation<'repo, 'config>,
-        crate::repository_mutation::RepositoryMutationError,
-    > {
-        crate::repository_mutation::DesiredMutation::acquire(self, config)
+    /// Another worktree, observed by the same invocation.
+    pub(crate) fn at_worktree(&self, root: PathBuf) -> Self {
+        Self::from_layout(
+            gat_io::RepositoryLayout::at(root.clone()),
+            gat_core::pathspec::PathspecBase::in_directory(
+                root,
+                gat_core::lexical_path::GatSubpath::Root,
+            ),
+            std::sync::Arc::clone(&self.inputs),
+            self.cancellation.clone(),
+        )
     }
 
     /// Repository-bound mount recovery and state-transition service.
@@ -530,46 +485,16 @@ impl Repository {
         crate::mount::MountService::new(self)
     }
 
-    /// Repository-bound semantic desired-state comparisons.
-    #[must_use]
-    pub const fn comparisons(&self) -> crate::compare::ComparisonService<'_> {
-        crate::compare::ComparisonService::new(self)
+    pub(crate) fn acquire_repository_lock(&self) -> Result<RepoLock, AtomicError> {
+        RepoLock::acquire_repository(self.layout())
     }
 
-    /// Presence-only cache inspection without exposing physical cache paths
-    /// or opening the cache proof database.
-    pub fn cache_presence(&self) -> Result<crate::CachePresenceSession, RepositoryError> {
-        crate::CachePresenceSession::new(self)
+    pub(crate) fn acquire_configuration_lock(&self) -> Result<ConfigurationLock, AtomicError> {
+        ConfigurationLock::acquire(self.layout(), self.global_config_dir().as_deref())
     }
 
-    /// Stream the current selected desired entries after one state open and
-    /// refresh, without exposing state-store errors or cursor types.
-    pub fn visit_current_desired_entries(
-        &self,
-        selection: &gat_core::selection::Selection,
-        visit: impl FnMut(gat_core::lock::Entry),
-    ) -> Result<(), crate::RepositoryStateError> {
-        crate::desired_view::visit_current_desired_entries(self, selection, visit)
-    }
-
-    /// Report the potentially blocking acquisition separately from recovery,
-    /// which may open its own progress tasks once authority is held.
-    pub(crate) fn acquire_configuration_lock_with_progress(
-        &self,
-        progress: &dyn ProgressReporter,
-    ) -> Result<RepoLock, gat_io::AtomicError> {
-        with_progress(
-            progress,
-            ProgressSpec::indeterminate(ProgressOperation::WaitingForRepository),
-            |_| self.acquire_configuration_lock(),
-        )
-    }
-
-    pub(crate) fn acquire_configuration_lock(&self) -> Result<RepoLock, gat_io::AtomicError> {
-        RepoLock::acquire_configuration(self.layout(), self.global_config_dir().as_deref())
-    }
-
-    pub(crate) fn check_cancelled(&self) -> Result<(), RepositoryError> {
+    /// Fails once the invocation is cancelled.
+    pub fn check_cancelled(&self) -> Result<(), RepositoryError> {
         if self.cancellation.is_cancelled() {
             Err(RepositoryError::Cancelled)
         } else {
@@ -579,17 +504,20 @@ impl Repository {
 
     pub(crate) fn begin_configuration_edit(
         &self,
+        scope: ConfigScope,
     ) -> Result<ConfigurationEdit<'_>, RepositoryError> {
-        let guard = self
+        let lock = self
             .acquire_configuration_lock()
+            .and_then(|lock| lock.for_scope(scope))
             .map_err(|source| RepositoryError::SettingLock { source })?;
-        self.mounts()
-            .recover_pending_locked(&guard, &gat_core::progress::NoopProgress)
-            .map_err(|source| RepositoryError::PendingMountRecovery(Box::new(source)))?;
+        let lock =
+            crate::mount::recover_pending_locked(self, lock, &gat_core::progress::NoopProgress)
+                .map_err(|source| RepositoryError::PendingMountRecovery(Box::new(source)))?;
         self.check_cancelled()?;
         Ok(ConfigurationEdit {
             repo: self,
-            _guard: guard,
+            scope,
+            lock,
         })
     }
 
@@ -608,34 +536,25 @@ impl Repository {
             .resolve_cache_root(config.cache.location.as_ref())
     }
 
+    /// The cache directory that `config` selects, for display.
+    #[allow(
+        clippy::missing_panics_doc,
+        reason = "Resolved cache paths are nonempty"
+    )]
     #[must_use]
-    pub fn resolve_cache_location(
+    pub fn resolved_cache_location(
         &self,
         config: &Config,
-    ) -> (
-        crate::initialization::ResolvedCacheLocation,
-        CacheLocationOrigin,
-    ) {
+    ) -> gat_core::cache_location::CacheLocation {
         let root = self.resolved_cache_root_from(config);
-        let origin = if self
-            .inputs
-            .settings()
-            .contains(gat_core::settings::SettingKey::CacheLocation)
-        {
-            CacheLocationOrigin::Environment
-        } else {
-            CacheLocationOrigin::Configuration
-        };
-        (
-            crate::initialization::ResolvedCacheLocation::new(root.display_path().to_path_buf()),
-            origin,
-        )
+        gat_core::cache_location::CacheLocation::try_from_path(root.display_path().to_path_buf())
+            .expect("nonempty cache location")
     }
 
     pub fn validate_remote_url(
         &self,
         template: &gat_core::endpoint::RemoteUrlTemplate,
-    ) -> Result<(), crate::RemoteUrlValidationError> {
+    ) -> Result<(), crate::RemoteOpenError> {
         crate::remote_catalog::validate_remote_url(template, &self.inputs.templates())
     }
 
@@ -657,7 +576,7 @@ impl Repository {
     }
 
     /// Reads every configuration layer once for operation-scoped policy.
-    pub fn load_config_layers(&self) -> std::result::Result<ConfigLayers, RepositoryError> {
+    pub(crate) fn load_config_layers(&self) -> std::result::Result<ConfigLayers, RepositoryError> {
         #[cfg(any(test, feature = "test-support"))]
         crate::test_support::record_config_load();
         self.load_config_layers_with_global_dir(self.global_config_dir())
@@ -699,51 +618,16 @@ impl Repository {
         })
     }
 
-    /// Reads only the `gat.yaml` at `scope`, without merging in the other
-    /// two locations -- what `gat config`/`gat remote`/`gat mount` read
-    /// before mutating and writing back to that same scope, so a
-    /// `--global` write only ever contains what was already in the global
-    /// file (plus the one field just changed), never values merged in
-    /// from project/local.
-    pub fn load_config_scoped(
-        &self,
-        scope: ConfigScope,
-    ) -> std::result::Result<Config, RepositoryError> {
-        #[cfg(any(test, feature = "test-support"))]
-        crate::test_support::record_scoped_config_load();
-        self.load_config_scoped_with_global_dir(scope, self.global_config_dir().as_deref())
-    }
-
-    fn load_config_scoped_with_global_dir(
-        &self,
-        scope: ConfigScope,
-        global_config_dir: Option<&Path>,
-    ) -> std::result::Result<Config, RepositoryError> {
-        ConfigStore::load_scope(self.layout(), scope, global_config_dir).map_err(
-            |error| match error {
-                ScopedConfigError::Layout(source) => source.into(),
-                ScopedConfigError::Read(source) => {
-                    RepositoryError::ConfigLoadScoped { scope, source }
-                }
-            },
-        )
-    }
-
-    /// Loads only this repository's project `gat.yaml`.
-    ///
-    /// This is the source-repository config acquisition used by mount
-    /// planning; decoding remains owned by [`gat_io::ConfigStore`].
-    pub fn load_project_config(&self) -> std::result::Result<Config, RepositoryError> {
-        self.load_config_scoped(ConfigScope::Project)
-    }
-
+    /// Checks that `candidate` can replace `scope` and that every layer is still
+    /// the one read. Returns the configuration this would put into effect for
+    /// the invocation.
     pub(crate) fn validate_config_candidate(
         &self,
         layers: &ConfigLayers,
         candidate: &Config,
         scope: ConfigScope,
-    ) -> Result<(), RepositoryError> {
-        let effective = layers.candidate_effective(scope, candidate)?;
+    ) -> Result<Config, RepositoryError> {
+        let mut effective = layers.candidate_effective(scope, candidate)?;
         for name in effective
             .remotes
             .default
@@ -754,9 +638,28 @@ impl Repository {
                 return Err(RepositoryError::UndefinedResourceRemote { name: name.clone() });
             }
         }
+        self.check_config_revisions(
+            layers
+                .layers
+                .each_ref()
+                .map(|layer| layer.revision.as_ref()),
+        )?;
+        layers.overrides.apply_to(&mut effective);
+        Ok(effective)
+    }
+
+    /// See [`ConfigStore::files`].
+    pub(crate) fn config_files(&self) -> gat_io::ConfigFiles {
+        ConfigStore::files(self.layout(), self.global_config_dir().as_deref())
+    }
+
+    fn check_config_revisions(
+        &self,
+        revisions: [Option<&gat_io::ConfigRevision>; 3],
+    ) -> Result<(), RepositoryError> {
         let global_config_dir = self.global_config_dir();
         for check_scope in ConfigScope::ALL {
-            if let Some(revision) = &layers.layers[ConfigLayers::index(check_scope)].revision {
+            if let Some(revision) = revisions[ConfigLayers::index(check_scope)] {
                 let current = revision
                     .is_current(self.layout(), check_scope, global_config_dir.as_deref())
                     .map_err(|error| config_load_error(check_scope, error))?;
@@ -768,30 +671,43 @@ impl Repository {
         Ok(())
     }
 
-    #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn save_config(&self, cfg: &Config) -> std::result::Result<(), RepositoryError> {
-        self.save_config_scoped(cfg, ConfigScope::Project)
-    }
-
     /// Writes `cfg` to `scope`'s `gat.yaml`, creating its parent directory
     /// (`~/.gat/` or `<repo_root>/.gat/`) first if needed -- unlike the
     /// project location, the global and local directories aren't
     /// guaranteed to exist yet.
     pub(crate) fn save_config_scoped(
         &self,
+        _lock: &ConfigurationLock,
         cfg: &Config,
         scope: ConfigScope,
-    ) -> std::result::Result<(), RepositoryError> {
+    ) -> Result<(), RepositoryError> {
+        self.write_config_scoped(cfg, scope)
+    }
+
+    fn write_config_scoped(&self, cfg: &Config, scope: ConfigScope) -> Result<(), RepositoryError> {
         ConfigStore::save_scope(
             self.layout(),
             scope,
             self.global_config_dir().as_deref(),
             cfg,
         )
-        .map_err(|error| match error {
+        .map_err(|error| Self::map_scoped_write_error(scope, error))
+    }
+
+    /// Makes the last published configuration of `scope` survive a power loss.
+    pub(crate) fn sync_config_scoped(&self, scope: ConfigScope) -> Result<(), RepositoryError> {
+        ConfigStore::sync_scope(self.layout(), scope, self.global_config_dir().as_deref())
+            .map_err(|error| Self::map_scoped_write_error(scope, error))
+    }
+
+    fn map_scoped_write_error(
+        scope: ConfigScope,
+        error: ScopedConfigWriteError,
+    ) -> RepositoryError {
+        match error {
             ScopedConfigWriteError::Layout(source) => source.into(),
             ScopedConfigWriteError::Write(source) => Self::map_config_write_error(scope, source),
-        })
+        }
     }
 
     /// Maps I/O-owned scoped write failures onto semantic repository errors
@@ -811,45 +727,11 @@ impl Repository {
             },
         }
     }
-
-    /// The effective `lock.shard_levels` (flat, the default, when unset) --
-    /// how many `gat.lock` this repo's `gat.yaml` currently asks
-    /// [`gat_core::lock::Lock`] publisher to write with the
-    /// *next time it reshapes* (see [`Self::reshape_lock`]). Not
-    /// necessarily what's on disk right now.
-    pub fn lock_shard_levels(
-        &self,
-    ) -> std::result::Result<gat_core::lock::LockShardLevels, RepoError> {
-        Ok(self.load_config()?.lock.shard_levels())
-    }
-
-    /// Reshape `gat.lock` on disk into whatever shape `lock.shard_levels`
-    /// currently calls for, if it isn't already in that shape -- a no-op,
-    /// without touching disk at all, when the on-disk shape already
-    /// matches (including when nothing's been written yet, since the
-    /// first `add`/`rm`/`mv` will pick up `lock.shard_levels` itself).
-    /// Returns the new `shard_levels` if a reshape
-    /// actually happened, `None` otherwise, so callers can report it.
-    ///
-    /// Complete lock publication applies the configured shape itself.
-    /// This explicit operation is used by `gat sync` (including
-    /// hook-triggered syncs and `gat pull`) when no lock-entry publication
-    /// would otherwise occur.
-    pub fn reshape_lock(
-        &self,
-    ) -> std::result::Result<Option<gat_core::lock::LockShardLevels>, RepoError> {
-        let target = self.lock_shard_levels()?;
-        let Some(reshape) = LockStore::begin_repository_reshape(self.layout(), target)? else {
-            return Ok(None);
-        };
-        let _completed = reshape.apply()?;
-        Ok(Some(target))
-    }
 }
 
 impl ConfigLayers {
     #[must_use]
-    pub fn setting(
+    pub(crate) fn setting(
         &self,
         key: gat_core::settings::SettingKey,
     ) -> (
@@ -889,10 +771,7 @@ impl ConfigLayers {
 }
 
 impl Repository {
-    #[allow(
-        clippy::missing_panics_doc,
-        reason = "Catalog defaults are exhaustive and resolved cache paths are nonempty"
-    )]
+    #[allow(clippy::missing_panics_doc, reason = "Catalog defaults are exhaustive")]
     pub fn read_setting(
         &self,
         key: gat_core::settings::SettingKey,
@@ -911,12 +790,7 @@ impl Repository {
                 value.apply(&mut config);
             }
             gat_core::settings::SettingAssignment::CacheLocation(
-                gat_core::cache_location::CacheLocation::try_from_path(
-                    self.resolved_cache_root_from(&config)
-                        .display_path()
-                        .to_path_buf(),
-                )
-                .expect("nonempty cache location"),
+                self.resolved_cache_location(&config),
             )
         } else {
             value.expect("every scalar/list setting has a default")
@@ -929,7 +803,7 @@ impl Repository {
         scope: ConfigScope,
         change: gat_core::settings::SettingChange,
     ) -> Result<gat_core::settings::SettingSource, RepositoryError> {
-        let edit = self.begin_configuration_edit()?;
+        let edit = self.begin_configuration_edit(scope)?;
         let layers = self.load_config_layers()?;
         let key = match &change {
             gat_core::settings::SettingChange::Set(value) => value.key(),
@@ -940,7 +814,7 @@ impl Repository {
             gat_core::settings::SettingChange::Set(assignment) => assignment.apply(&mut candidate),
             gat_core::settings::SettingChange::Unset(key) => key.unset(&mut candidate),
         }
-        edit.commit(&layers, &candidate, scope)?;
+        edit.commit(&layers, &candidate)?;
         Ok(layers.setting_source(key, Some((scope, &candidate))))
     }
 }
@@ -949,14 +823,30 @@ impl Repository {
 impl Repository {
     /// Fixture-only raw document publication; production uses semantic workflows.
     pub fn write_config_fixture(&self, config: &Config) -> Result<(), RepositoryError> {
-        self.save_config(config)
+        self.write_config_scoped(config, ConfigScope::Project)
     }
     pub fn write_scoped_config_fixture(
         &self,
         config: &Config,
         scope: ConfigScope,
     ) -> Result<(), RepositoryError> {
-        self.save_config_scoped(config, scope)
+        self.write_config_scoped(config, scope)
+    }
+
+    /// One scope's `gat.yaml` alone, without the layers merged over it.
+    pub fn load_config_scoped(&self, scope: ConfigScope) -> Result<Config, RepositoryError> {
+        ConfigStore::load_scope(self.layout(), scope, self.global_config_dir().as_deref())
+            .map_err(|error| config_load_error(scope, error))
+    }
+
+    /// The live lock, even between two halves of a mount change.
+    ///
+    /// # Errors
+    /// Returns an error if the lock cannot be read or is invalid.
+    pub fn load_lock_fixture(
+        &self,
+    ) -> Result<gat_core::lock::Lock, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(gat_io::LockStore::load_repository(self.layout())?)
     }
 
     /// Fixture-only complete lock publication at the configured shard depth.
@@ -974,7 +864,7 @@ impl Repository {
         gat_io::StateStore::publish_repository_for_test(
             self.layout(),
             lock,
-            self.lock_shard_levels()?,
+            self.load_config()?.lock.shard_levels(),
         )?;
         Ok(())
     }
@@ -982,11 +872,7 @@ impl Repository {
 
 #[cfg(test)]
 mod tests {
-    use super::Repository as Repo;
     use super::*;
-    use gat_core::lexical_path::GatPath;
-    use gat_core::lock::Lock;
-    use gat_core::oid::Oid;
 
     #[test]
     fn candidate_config_replaces_one_layer_without_changing_the_snapshot() {
@@ -1011,7 +897,7 @@ mod tests {
                 revision: None,
             }),
         };
-        let baseline = layers.effective().unwrap();
+        let baseline = layers.clone().into_effective().unwrap();
         let candidate = definition("replacement");
         for (scope, removed) in [
             (ConfigScope::Global, "global"),
@@ -1034,7 +920,7 @@ mod tests {
                     .into()
                 )
             );
-            assert_eq!(layers.effective().unwrap(), baseline);
+            assert_eq!(layers.clone().into_effective().unwrap(), baseline);
         }
         let mut invalid = candidate;
         invalid.selections.default = Some("missing".into());
@@ -1042,27 +928,13 @@ mod tests {
             layers.candidate_effective(ConfigScope::Local, &invalid),
             Err(RepositoryError::InvalidEffectiveSelections(_))
         ));
-        assert_eq!(layers.effective().unwrap(), baseline);
-    }
-
-    fn gp(path: &str) -> GatPath {
-        GatPath::parse_canonical(path).unwrap()
-    }
-
-    fn oid(digit: char) -> Oid {
-        Oid::from_hex(&digit.to_string().repeat(64)).unwrap()
+        assert_eq!(layers.into_effective().unwrap(), baseline);
     }
 
     fn test_repo() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(tmp.path().join(".git")).unwrap();
         tmp
-    }
-
-    fn set_shard_levels(repo: &Repo, levels: u8) {
-        let mut cfg = repo.load_config_scoped(ConfigScope::Project).unwrap();
-        cfg.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(levels).unwrap());
-        repo.save_config_scoped(&cfg, ConfigScope::Project).unwrap();
     }
 
     #[test]
@@ -1115,9 +987,7 @@ mod tests {
     fn global_scoped_load_reports_config_path_unavailable_without_a_home_directory() {
         let tmp = test_repo();
         let repo = crate::test_harness::repository(tmp.path());
-        let err = repo
-            .load_config_scoped_with_global_dir(ConfigScope::Global, None)
-            .unwrap_err();
+        let err = repo.load_config_scoped(ConfigScope::Global).unwrap_err();
         assert!(matches!(err, RepositoryError::ConfigPathUnavailable));
     }
 
@@ -1148,7 +1018,7 @@ mod tests {
         let ConfigError::Invalid {
             source: Some(gat_io::ConfigDecodeError::Yaml(yaml_source)),
             ..
-        } = &source
+        } = &*source
         else {
             panic!("expected an invalid YAML document, got {source:?}");
         };
@@ -1168,7 +1038,7 @@ mod tests {
             gat_core::cache_location::CacheLocation::try_from_path("configured-cache".into())
                 .expect("nonempty cache location"),
         );
-        repo.save_config(&config).unwrap();
+        repo.write_config_fixture(&config).unwrap();
         assert_eq!(
             repo.resolved_cache_root().unwrap().display_path(),
             override_path
@@ -1200,89 +1070,6 @@ mod tests {
             panic!("expected RepositoryError::InvalidEffectiveMounts, got {err:?}");
         };
         assert!(format!("{source}").contains("overlaps"));
-    }
-
-    #[test]
-    fn reshape_lock_is_a_no_op_when_nothing_is_on_disk_yet() {
-        let tmp = test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let loads_before = gat_io::lock_test_support::reshape_full_loads();
-        let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
-        let result = gat_io::atomic_test_support::with_acquire_attempt_hook(
-            std::thread::current().id(),
-            attempted_tx,
-            || repo.reshape_lock(),
-        );
-        assert_eq!(result.unwrap(), None);
-        assert!(attempted_rx.try_recv().is_err());
-        assert_eq!(
-            gat_io::lock_test_support::reshape_full_loads(),
-            loads_before
-        );
-        assert!(!tmp.path().join("gat.lock").exists());
-    }
-
-    #[test]
-    fn reshape_lock_is_a_no_op_when_on_disk_shape_already_matches_config() {
-        let tmp = test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-
-        let mut lock = Lock::default();
-        lock.upsert(gp("a.bin"), oid('a'));
-        repo.publish_lock_fixture(&lock).unwrap();
-        assert!(tmp.path().join("gat.lock").is_file());
-
-        // Default `lock.shard_levels` is `0` (flat), matching what's on
-        // disk, so there's nothing to reshape. The no-op path must neither
-        // acquire the repository lock nor load the complete logical lock.
-        let loads_before = gat_io::lock_test_support::reshape_full_loads();
-        let (attempted_tx, attempted_rx) = std::sync::mpsc::channel();
-        let result = gat_io::atomic_test_support::with_acquire_attempt_hook(
-            std::thread::current().id(),
-            attempted_tx,
-            || repo.reshape_lock(),
-        );
-        assert_eq!(result.unwrap(), None);
-        assert!(attempted_rx.try_recv().is_err());
-        assert_eq!(
-            gat_io::lock_test_support::reshape_full_loads(),
-            loads_before
-        );
-        assert!(tmp.path().join("gat.lock").is_file());
-    }
-
-    #[test]
-    fn reshape_lock_converts_flat_to_sharded_and_reports_the_new_depth() {
-        let tmp = test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-
-        let mut lock = Lock::default();
-        lock.upsert(gp("a.bin"), oid('a'));
-        repo.publish_lock_fixture(&lock).unwrap();
-        assert!(tmp.path().join("gat.lock").is_file());
-
-        set_shard_levels(&repo, 2);
-        let loads_before = gat_io::lock_test_support::reshape_full_loads();
-        assert_eq!(
-            repo.reshape_lock().unwrap(),
-            Some(gat_core::lock::LockShardLevels::new(2).unwrap())
-        );
-        assert_eq!(
-            gat_io::lock_test_support::reshape_full_loads(),
-            loads_before + 1,
-            "a genuine reshape must load the logical lock exactly once"
-        );
-        assert!(tmp.path().join("gat.lock").is_dir());
-        assert_eq!(
-            gat_io::LockStore::load_repository(repo.layout())
-                .unwrap()
-                .entries
-                .len(),
-            1
-        );
-
-        // Reshaping again with the same target config is now a no-op.
-        assert_eq!(repo.reshape_lock().unwrap(), None);
     }
 
     /// Injects a fake home directory through [`crate::Invocation::from_pairs`]
@@ -1320,7 +1107,7 @@ mod tests {
             gat_core::cache_location::CacheLocation::try_from_path("project-cache".into())
                 .expect("nonempty cache location"),
         );
-        repo.save_config_scoped(&project_cfg, ConfigScope::Project)
+        repo.write_scoped_config_fixture(&project_cfg, ConfigScope::Project)
             .unwrap();
 
         let mut local_cfg = gat_core::config::Config::default();
@@ -1330,7 +1117,7 @@ mod tests {
             .entry("runtime".into())
             .or_default()
             .include = vec![gat_core::globs::GatGlobPattern::parse("local-target").unwrap()];
-        repo.save_config_scoped(&local_cfg, ConfigScope::Local)
+        repo.write_scoped_config_fixture(&local_cfg, ConfigScope::Local)
             .unwrap();
 
         let repo = crate::test_harness::repository_with_home(tmp.path(), fake_home.path());
@@ -1361,7 +1148,7 @@ mod tests {
             gat_core::cache_location::CacheLocation::try_from_path("project-cache".into())
                 .expect("nonempty cache location"),
         );
-        repo.save_config_scoped(&project_cfg, ConfigScope::Project)
+        repo.write_scoped_config_fixture(&project_cfg, ConfigScope::Project)
             .unwrap();
 
         let mut local_cfg = gat_core::config::Config::default();
@@ -1369,7 +1156,7 @@ mod tests {
             gat_core::cache_location::CacheLocation::try_from_path("local-cache".into())
                 .expect("nonempty cache location"),
         );
-        repo.save_config_scoped(&local_cfg, ConfigScope::Local)
+        repo.write_scoped_config_fixture(&local_cfg, ConfigScope::Local)
             .unwrap();
 
         assert_eq!(
@@ -1414,7 +1201,7 @@ mod tests {
 
         let cfg = gat_core::config::Config::default();
         let err = repo
-            .save_config_scoped(&cfg, ConfigScope::Local)
+            .write_scoped_config_fixture(&cfg, ConfigScope::Local)
             .unwrap_err();
         assert!(
             matches!(
@@ -1440,7 +1227,7 @@ mod tests {
 
         let cfg = gat_core::config::Config::default();
         let err = repo
-            .save_config_scoped(&cfg, ConfigScope::Project)
+            .write_scoped_config_fixture(&cfg, ConfigScope::Project)
             .unwrap_err();
         assert!(
             matches!(
@@ -1469,15 +1256,17 @@ mod revision_tests {
         let layers = repo.load_config_layers().unwrap();
         let mut candidate = Config::default();
         candidate.sync.auto_fetch = Some(true);
-        let foreign_edit = foreign.begin_configuration_edit().unwrap();
+        let foreign_edit = foreign
+            .begin_configuration_edit(ConfigScope::Project)
+            .unwrap();
         assert!(matches!(
-            foreign_edit.commit(&layers, &candidate, ConfigScope::Project),
+            foreign_edit.commit(&layers, &candidate),
             Err(RepositoryError::ConfigurationChanged { .. })
         ));
-        repo.save_config(&candidate).unwrap();
-        let edit = repo.begin_configuration_edit().unwrap();
+        repo.write_config_fixture(&candidate).unwrap();
+        let edit = repo.begin_configuration_edit(ConfigScope::Project).unwrap();
         assert!(matches!(
-            edit.commit(&layers, &Config::default(), ConfigScope::Project),
+            edit.commit(&layers, &Config::default()),
             Err(RepositoryError::ConfigurationChanged {
                 scope: ConfigScope::Project
             })
@@ -1495,32 +1284,21 @@ mod revision_tests {
     fn an_unchanged_candidate_leaves_the_document_as_the_user_wrote_it() {
         let directory = tempfile::tempdir().unwrap();
         let repo = crate::test_harness::repository(directory.path());
-        let edit = repo.begin_configuration_edit().unwrap();
+        let edit = repo.begin_configuration_edit(ConfigScope::Project).unwrap();
         let path = directory.path().join("gat.yaml");
         let layers = repo.load_config_layers().unwrap();
         let candidate = Config::default();
-        assert!(
-            !edit
-                .commit(&layers, &candidate, ConfigScope::Project)
-                .unwrap()
-        );
+        assert!(!edit.commit(&layers, &candidate).unwrap());
         assert!(!path.exists());
 
         let text = "# keep this comment\nsync:\n  auto_fetch: true\n";
         std::fs::write(&path, text).unwrap();
         let layers = repo.load_config_layers().unwrap();
         let mut candidate = layers.scoped(ConfigScope::Project).clone();
-        assert!(
-            !edit
-                .commit(&layers, &candidate, ConfigScope::Project)
-                .unwrap()
-        );
+        assert!(!edit.commit(&layers, &candidate).unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
         candidate.sync.auto_fetch = Some(false);
-        assert!(
-            edit.commit(&layers, &candidate, ConfigScope::Project)
-                .unwrap()
-        );
+        assert!(edit.commit(&layers, &candidate).unwrap());
         assert_ne!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
@@ -1529,14 +1307,14 @@ mod revision_tests {
         let home = tempfile::tempdir().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let repo = crate::test_harness::repository_with_home(directory.path(), home.path());
-        let edit = repo.begin_configuration_edit().unwrap();
+        let edit = repo.begin_configuration_edit(ConfigScope::Project).unwrap();
         let layers = repo.load_config_layers().unwrap();
         let mut global = Config::default();
         global.sync.auto_fetch = Some(true);
-        repo.save_config_scoped(&global, ConfigScope::Global)
+        repo.write_scoped_config_fixture(&global, ConfigScope::Global)
             .unwrap();
         assert!(matches!(
-            edit.commit(&layers, &Config::default(), ConfigScope::Project),
+            edit.commit(&layers, &Config::default()),
             Err(RepositoryError::ConfigurationChanged {
                 scope: ConfigScope::Global
             })

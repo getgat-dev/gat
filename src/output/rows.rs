@@ -1,7 +1,6 @@
 //! Presentation rows built by `output` from typed command outcomes.
 
 use super::layout::DetailMode;
-use crate::error::UserProblem;
 use crate::presentation::UserLine;
 
 /// Semantic status for one list row. Each marker must be legible without color.
@@ -28,8 +27,7 @@ pub enum ListStatus {
 }
 
 /// Approved row detail with an optional compact annotation. Problem summaries
-/// keep their prose and identity boundaries through composition; a problem's
-/// private technical source is never part of the detail.
+/// keep their prose and identity boundaries through composition.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RowDetail {
     rendered: UserLine,
@@ -75,20 +73,14 @@ impl RowDetail {
     /// boundaries for narrow displays.
     pub(crate) fn composed(
         prefix: impl Into<UserLine>,
-        problem: UserProblem,
+        problem: UserLine,
         suffix: &'static str,
     ) -> Self {
         Self::message(UserLine::compose([
             prefix.into(),
-            problem.into_summary_line(),
+            problem,
             UserLine::authored(suffix),
         ]))
-    }
-}
-
-impl From<UserProblem> for RowDetail {
-    fn from(problem: UserProblem) -> Self {
-        Self::message(problem.into_summary_line())
     }
 }
 
@@ -148,39 +140,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn list_row_constructors_require_approved_presentation_types() {
-        let _ = ListRow::new(ListStatus::Success, UserLine::identifier("path"));
-        let _ = ListRow::with_metadata(
-            ListStatus::Success,
-            UserLine::identifier("path"),
-            RowDetail::authored("detail"),
-        );
-    }
-
-    #[derive(Debug)]
-    struct DistinctiveTechnicalError(&'static str);
-
-    impl std::fmt::Display for DistinctiveTechnicalError {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "{}", self.0)
-        }
-    }
-
-    impl std::error::Error for DistinctiveTechnicalError {}
-
-    const SENTINEL: &str = "sqlite: disk I/O error at offset 0x4f2c (os error 13)";
-
-    #[test]
     fn problem_details_preserve_prose_breaks_and_protected_identity_spaces() {
-        let problem = crate::error::map::problem::with_source_for_test(
-            UserLine::compose([
-                UserLine::authored("cannot read "),
-                UserLine::identifier("a folder/file"),
-                UserLine::authored("; retry later"),
-            ]),
-            DistinctiveTechnicalError(SENTINEL),
-        );
-        let direct = RowDetail::from(problem.clone());
+        let problem = UserLine::compose([
+            UserLine::authored("cannot read "),
+            UserLine::identifier("a folder/file"),
+            UserLine::authored("; retry later"),
+        ]);
+        let direct = RowDetail::message(problem.clone());
         let composed = RowDetail::composed("repair: ", problem, ".");
         assert_eq!(
             direct.line().wrapping_words().collect::<Vec<_>>(),
@@ -197,17 +163,11 @@ mod tests {
                 "later."
             ]
         );
-        for detail in [direct, composed] {
-            assert!(!detail.line().as_str().contains(SENTINEL));
-        }
     }
 
     #[test]
     fn row_detail_keeps_both_display_variants_after_cloning() {
-        let problem = crate::error::map::problem::with_source_for_test(
-            "disk unreadable",
-            DistinctiveTechnicalError(SENTINEL),
-        );
+        let problem = UserLine::authored("disk unreadable");
         let detail = RowDetail::composed("desired (", problem, ")").with_annotation("unreadable");
         let cloned = detail.clone();
         for detail in [detail, cloned] {
@@ -223,22 +183,8 @@ mod tests {
     }
 
     #[test]
-    fn row_detail_rendering_never_exposes_the_problem_technical_source() {
-        let problem = crate::error::map::problem::with_source_for_test(
-            "disk unreadable",
-            DistinctiveTechnicalError(SENTINEL),
-        );
-        let detail = RowDetail::composed("desired (", problem, ")");
-        assert!(!detail.line().as_str().contains(SENTINEL));
-        assert_eq!(detail.line().as_str(), "desired (disk unreadable)");
-    }
-
-    #[test]
     fn row_detail_composed_with_a_dynamic_prefix_sanitizes_the_prefix() {
-        let problem = crate::error::map::problem::with_source_for_test(
-            "object corrupt",
-            DistinctiveTechnicalError(SENTINEL),
-        );
+        let problem = UserLine::authored("object corrupt");
         let prefix = UserLine::compose([
             UserLine::authored("repair of object "),
             UserLine::identifier("abc123 failed: \x1b[31minjected\x1b[0m"),
@@ -246,7 +192,6 @@ mod tests {
         ]);
         let detail = RowDetail::composed(prefix, problem, "");
         assert!(!detail.line().as_str().contains('\x1b'));
-        assert!(!detail.line().as_str().contains(SENTINEL));
         assert_eq!(
             detail.line().as_str(),
             r#"repair of object "abc123 failed: \u{1b}[31minjected\u{1b}[0m": object corrupt"#

@@ -7,7 +7,7 @@
 //! around and might mistakenly query.
 //!
 //! Constructed only from the coherent snapshot/desired acquisition barrier
-//! ([`super::repo_snapshot::recover_and_open_coherent_snapshot`]): every
+//! ([`super::repo_snapshot::recover_and_pin_state`]): every
 //! `DesiredOperation` therefore carries a desired-state mirror refreshed in
 //! the same repository-synchronization barrier that captured its
 //! `Operation`'s config/policy, so the two can never observe different
@@ -57,10 +57,14 @@ pub struct DesiredOperation<'repo> {
 /// `DesiredOperation::finish_selection` to release its desired-state mirror.
 ///
 /// ```compile_fail
-/// use gat_engine::{DesiredOperation, SyncOptions, sync_from_snapshot};
+/// use gat_core::progress::ProgressHandle;
+/// use gat_engine::{DesiredOperation, SyncOptions, SyncPass, SyncTransfers};
 /// fn mutate(desired: &mut DesiredOperation<'_>) {
 ///     let (mut transfers, view) = desired.split_for_selection();
-///     sync_from_snapshot(&mut transfers, &SyncOptions::default(), None);
+///     let files = ProgressHandle::default();
+///     let _ = SyncPass::begin(
+///         &mut transfers, SyncOptions::default(), SyncTransfers::default(), &files,
+///     );
 ///     std::hint::black_box(view);
 /// }
 /// ```
@@ -83,24 +87,27 @@ impl<'repo> SelectionOperation<'_, 'repo> {
         self.operation
     }
     /// Starts the operation's streaming publication pipeline.
+    ///
+    /// # Errors
+    /// Returns an error if the cache lease cannot be acquired.
     pub fn publisher(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
-    ) -> crate::Publisher<'_> {
-        self.operation.publisher(progress)
-    }
-    /// Starts the operation's streaming remote-presence check.
-    pub fn presence_check(
-        &mut self,
-        progress: gat_core::progress::ProgressHandle,
-    ) -> crate::PresenceCheck<'_> {
-        self.operation.presence_check(progress)
+    ) -> std::result::Result<crate::Publisher<'_>, crate::SyncError> {
+        self.operation.hold_cache()?;
+        Ok(crate::Publisher::new(
+            self.operation.transfer_services(),
+            progress,
+        ))
     }
     /// Starts the operation's streaming download pipeline.
+    ///
+    /// # Errors
+    /// Returns an error if the cache lease cannot be acquired.
     pub fn downloader(
         &mut self,
         progress: gat_core::progress::ProgressHandle,
-    ) -> crate::Downloader<'_> {
+    ) -> std::result::Result<crate::Downloader<'_>, crate::SyncError> {
         self.operation.downloader(progress)
     }
 }
@@ -139,12 +146,7 @@ impl<'repo> DesiredOperation<'repo> {
         limits: crate::limits::ExecutionLimits,
     ) -> Result<Self> {
         Self::acquire_with_session(repo, progress, |config| {
-            crate::session::Session::configured(
-                limits,
-                repo.inputs.templates(),
-                config.network.resolve(),
-                repo.cancellation.clone(),
-            )
+            crate::session::Session::for_repository(repo, config, limits)
         })
     }
 
@@ -155,11 +157,13 @@ impl<'repo> DesiredOperation<'repo> {
         progress: &dyn ProgressReporter,
         session: impl FnOnce(&gat_core::config::Config) -> crate::session::Session,
     ) -> Result<Self> {
-        let (snapshot, desired) =
-            crate::repo_snapshot::recover_and_open_coherent_snapshot(repo, progress)?;
-        let session = session(snapshot.config());
-        let operation = Operation::new(repo, snapshot, session);
-        Ok(Self::new(operation, desired))
+        let (config, pinned) = crate::repo_snapshot::recover_and_pin_state(repo, progress)?;
+        let desired = pinned.refresh().identity();
+        let config = crate::operation_config::OperationConfig::compile(repo, config)
+            .map_err(RepoSnapshotError::from)?;
+        let session = session(config.config());
+        let operation = Operation::new(repo, config, desired, session);
+        Ok(Self::new(operation, pinned.into_store()))
     }
 
     /// Borrows the base [`Operation`] without consuming this
@@ -210,10 +214,11 @@ impl<'repo> DesiredOperation<'repo> {
     /// Returns an error if the repository changed or the ledger cannot be updated.
     pub fn finish_recovery(self) -> std::result::Result<Operation<'repo>, crate::SyncError> {
         let mut operation = self.finish_selection();
-        let (repo, snapshot, session) = operation.split_for_sync();
-        let evidence = session.cache_session_mut().take_recovery_evidence();
+        let desired = operation.desired_identity();
+        let (repo, _, session) = operation.split_for_sync();
+        let evidence = session.cache.take_recovery_evidence();
         if !evidence.is_empty() {
-            repo.invalidate_recovery_proofs(evidence.pending(), Some(snapshot.desired_revision()))?;
+            repo.invalidate_recovery_proofs(evidence.pending(), desired)?;
         }
         Ok(operation)
     }
@@ -222,35 +227,6 @@ impl<'repo> DesiredOperation<'repo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Constructing a `DesiredOperation` from already-captured
-    /// operation/desired values must not perform any additional resource
-    /// initialization: no remote operator, no
-    /// second `state.sqlite3`/`cache.sqlite3` open.
-    #[test]
-    fn construction_performs_no_additional_side_effects() {
-        let tmp = crate::test_harness::test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-
-        let remote_opens_before = crate::remote_session::test_support::remote_opens();
-        let (snapshot, desired) = super::super::repo_snapshot::recover_and_open_coherent_snapshot(
-            &repo,
-            &gat_core::progress::NoopProgress,
-        )
-        .unwrap();
-        let session = crate::session::Session::for_test();
-        let operation = Operation::new(&repo, snapshot, session);
-        let remote_opens_after_operation = crate::remote_session::test_support::remote_opens();
-
-        let desired_op = DesiredOperation::new(operation, desired);
-        let remote_opens_after = crate::remote_session::test_support::remote_opens();
-
-        assert_eq!(remote_opens_after, remote_opens_after_operation);
-        assert_eq!(remote_opens_after, remote_opens_before);
-
-        assert!(std::ptr::eq(desired_op.operation().repo(), &raw const repo));
-        let _ = desired_op.desired_view();
-    }
 
     /// [`DesiredOperation::desired_view`] must
     /// observe the same rows as the underlying store -- it is a narrowing
@@ -274,20 +250,15 @@ mod tests {
             )
             .unwrap();
 
-        let (snapshot, _) = super::super::repo_snapshot::recover_and_open_coherent_snapshot(
-            &repo,
-            &gat_core::progress::NoopProgress,
-        )
-        .unwrap();
-        let session = crate::session::Session::for_test();
-        let operation = Operation::new(&repo, snapshot, session);
-        let desired_op = DesiredOperation::new(operation, store);
+        let mut desired_op =
+            DesiredOperation::acquire(&repo, &gat_core::progress::NoopProgress).unwrap();
+        desired_op.desired = store;
 
         let mut seen = Vec::new();
         desired_op
             .desired_view()
             .visit_entries(&gat_core::selection::Selection::default(), |row| {
-                seen.push(row.path.to_string());
+                seen.push(row.as_borrowed().path.to_string());
                 Ok::<(), crate::RepositoryStateError>(())
             })
             .unwrap();
@@ -319,14 +290,8 @@ mod tests {
 
         // Acquire a `DesiredOperation` exactly as push/fetch/pull do: this
         // is the pinned-reader connection under test.
-        let (snapshot, desired) = super::super::repo_snapshot::recover_and_open_coherent_snapshot(
-            &repo,
-            &gat_core::progress::NoopProgress,
-        )
-        .unwrap();
-        let session = crate::session::Session::for_test();
-        let operation = Operation::new(&repo, snapshot, session);
-        let desired_op = DesiredOperation::new(operation, desired);
+        let desired_op =
+            DesiredOperation::acquire(&repo, &gat_core::progress::NoopProgress).unwrap();
 
         // Simulate concurrent desired-state writers (a second process
         // running `gat add`/`gat mv`) landing commits while selection is
@@ -388,7 +353,7 @@ mod tests {
 
             let mut config = repo.load_config_scoped(scope).unwrap();
             config.sync.trust_state = Some(true);
-            repo.save_config_scoped(&config, scope).unwrap();
+            repo.write_scoped_config_fixture(&config, scope).unwrap();
 
             assert_eq!(
                 desired_op.operation().config().sync.trust_state,

@@ -1,7 +1,8 @@
 use crate::{gp, layout, matching_lock_shape};
 use ::test_support::add;
 #[cfg(unix)]
-use gat_core::lock::{Lock, LockShardId, LockShardLevels};
+use gat_core::lock::Lock;
+use gat_core::lock::{LockShardId, LockShardLevels};
 use gat_core::progress::NoopProgress;
 use gat_engine::Repository as Repo;
 use std::path::{Path, PathBuf};
@@ -125,6 +126,87 @@ fn mv_gitignore_failure_reports_completed_move_and_retry_cannot_resume() {
         Err(MoveError::SourceNotTracked { .. })
     ));
     assert!(gitignore.is_dir());
+}
+
+fn tracked(root: &Path) -> Vec<String> {
+    let lock = gat_io::LockStore::load_repository(&layout(root)).unwrap();
+    let mut paths: Vec<_> = lock
+        .entries
+        .iter()
+        .map(|entry| entry.path.to_string())
+        .collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// The source shard already lost its row when the destination shard fails.
+#[test]
+fn mv_that_fails_between_two_shards_leaves_the_lock_and_the_file_at_the_source() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let levels = LockShardLevels::new(1).unwrap();
+    let mut config = repo.load_config().unwrap();
+    config.lock.shard_levels = Some(levels);
+    repo.write_config_fixture(&config).unwrap();
+    let shard = |path: &str| LockShardId::for_path(&gp(path), levels);
+    let other = |prefix: &str, fits: &dyn Fn(LockShardId) -> bool| {
+        (0..1000)
+            .map(|n| format!("{prefix}{n}.bin"))
+            .find(|path| fits(shard(path)))
+            .unwrap()
+    };
+    let source = shard("a.bin");
+    let kept = other("kept", &|id| id == source);
+    let dst = other("moved", &|id| id > source);
+    for path in ["a.bin", &kept] {
+        std::fs::write(tmp.path().join(path), path).unwrap();
+        add(&repo, &[PathBuf::from(path)], &NoopProgress).unwrap();
+    }
+
+    // One worker renames the shards in order on the thread of the fault.
+    let error = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .unwrap()
+        .install(|| {
+            let _fault = gat_core::fault::armed(&format!("publishing {}", shard(&dst)));
+            mv(&repo, Path::new("a.bin"), Path::new(&dst), false).unwrap_err()
+        });
+    assert!(matches!(error, MoveError::RolledBack { .. }), "{error:?}");
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"a.bin");
+    assert!(!tmp.path().join(&dst).exists());
+    assert_eq!(tracked(tmp.path()), ["a.bin", &kept]);
+
+    mv(&repo, Path::new("a.bin"), Path::new(&dst), false).unwrap();
+    assert_eq!(tracked(tmp.path()), [kept, dst]);
+}
+
+#[test]
+fn mv_whose_state_commit_fails_leaves_the_lock_and_the_file_at_the_destination() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.bin"), b"payload").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    // Deferred constraints are checked by the commit.
+    let state = rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
+    state
+        .execute_batch(
+            "CREATE TABLE parent (id INTEGER PRIMARY KEY);
+             CREATE TABLE child (id REFERENCES parent DEFERRABLE INITIALLY DEFERRED);
+             CREATE TRIGGER reject_commit AFTER DELETE ON state
+             BEGIN INSERT INTO child VALUES (1); END;",
+        )
+        .unwrap();
+
+    let error = mv(&repo, Path::new("a.bin"), Path::new("b.bin"), false).unwrap_err();
+    assert!(
+        matches!(&error, MoveError::Published { source, .. }
+            if source.lock_outcome() == gat_engine::LockOutcome::Published),
+        "{error:?}"
+    );
+    assert!(!tmp.path().join("a.bin").exists());
+    assert_eq!(std::fs::read(tmp.path().join("b.bin")).unwrap(), b"payload");
+    assert_eq!(tracked(tmp.path()), ["b.bin"]);
 }
 
 #[test]
@@ -275,14 +357,10 @@ fn mv_without_force_refuses_to_replace_an_existing_untracked_destination() {
     std::fs::write(tmp.path().join("b.bin"), b"destination").unwrap();
 
     let err = mv(&repo, Path::new("a.bin"), Path::new("b.bin"), false).unwrap_err();
-    let msg = format!("{err:#}");
     assert!(
-        msg.contains("already exists") && msg.contains("--force"),
-        "expected an actionable already-exists/--force error, got: {msg}"
-    );
-    assert!(
-        matches!(err, MoveError::DestinationExists { .. }),
-        "expected MoveError::DestinationExists, got: {err:?}"
+        matches!(&err, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationExists { .. })),
+        "expected WorktreeMoveError::DestinationExists, got: {err:?}"
     );
 
     assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"source");
@@ -442,12 +520,14 @@ fn mv_refuses_an_existing_directory_destination_even_with_force() {
     let err_no_force = mv(&repo, Path::new("a.bin"), Path::new("dir"), false).unwrap_err();
     let err_force = mv(&repo, Path::new("a.bin"), Path::new("dir"), true).unwrap_err();
     assert!(
-        matches!(err_no_force, MoveError::DestinationIsDirectory { .. }),
-        "expected MoveError::DestinationIsDirectory, got: {err_no_force:?}"
+        matches!(&err_no_force, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationIsDirectory { .. })),
+        "expected WorktreeMoveError::DestinationIsDirectory, got: {err_no_force:?}"
     );
     assert!(
-        matches!(err_force, MoveError::DestinationIsDirectory { .. }),
-        "expected MoveError::DestinationIsDirectory even with --force, got: {err_force:?}"
+        matches!(&err_force, MoveError::Worktree(error)
+            if matches!(**error, gat_engine::WorktreeMoveError::DestinationIsDirectory { .. })),
+        "expected WorktreeMoveError::DestinationIsDirectory even with --force, got: {err_force:?}"
     );
     assert!(tmp.path().join("a.bin").exists());
     assert!(tmp.path().join("dir").is_dir());

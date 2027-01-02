@@ -95,24 +95,21 @@ fn stale_accelerator_falls_back_to_authoritative_lock_bytes() {
     assert_eq!(observed, flat_identity(temp.path()));
 }
 
+/// The observed identity of a flat lock, with the reads and hashes it took.
 #[cfg(feature = "test-support")]
-fn observation_counts(layout: &RepositoryLayout) -> (CanonicalDesiredIdentity, usize, usize) {
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .unwrap()
-        .install(|| {
-            let reads_before =
-                gat_io::lock_identity_test_support::current_identity_content_read_call_count();
-            let hashes_before = gat_io::lock_identity_test_support::hash_shard_bytes_call_count();
-            let identity = StateStore::observe_canonical_identity(layout).unwrap();
-            (
-                identity,
-                gat_io::lock_identity_test_support::current_identity_content_read_call_count()
-                    - reads_before,
-                gat_io::lock_identity_test_support::hash_shard_bytes_call_count() - hashes_before,
-            )
-        })
+fn observation_counts(root: &std::path::Path) -> (CanonicalDesiredIdentity, usize, usize) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let reads = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = std::sync::Arc::clone(&reads);
+    let _hook = gat_io::lock_race_test_hooks::install(root.join("gat.lock"), move |_| {
+        counter.fetch_add(1, Ordering::Relaxed);
+    });
+    let hashes = gat_io::lock_identity_test_support::hash_shard_bytes_call_count;
+    let before = hashes();
+    let layout = RepositoryLayout::at(root.to_path_buf());
+    let identity = StateStore::observe_canonical_identity(&layout).unwrap();
+    (identity, reads.load(Ordering::Relaxed), hashes() - before)
 }
 
 #[cfg(feature = "test-support")]
@@ -124,7 +121,7 @@ fn warm_accelerator_reuses_the_stat_proof_without_content_work() {
     let mut store = StateStore::open(&layout).unwrap();
     let refreshed = store.refresh_desired_state(&layout).unwrap();
 
-    let (observed, reads, hashes) = observation_counts(&layout);
+    let (observed, reads, hashes) = observation_counts(temp.path());
 
     assert_eq!(observed, refreshed.identity());
     assert_eq!(reads, 0);
@@ -144,7 +141,7 @@ fn stale_or_absent_prior_rows_cost_one_read_and_hash_per_affected_shard() {
         vec![entry("a.bin", 1), entry("changed.bin", 2)],
     );
 
-    let (changed, changed_reads, changed_hashes) = observation_counts(&layout);
+    let (changed, changed_reads, changed_hashes) = observation_counts(temp.path());
     assert_eq!(changed, flat_identity(temp.path()));
     assert_eq!(changed_reads, 1);
     assert_eq!(changed_hashes, 1);
@@ -154,7 +151,7 @@ fn stale_or_absent_prior_rows_cost_one_read_and_hash_per_affected_shard() {
     let _empty_catalog = StateStore::open(&fresh_layout).unwrap();
     checkout_flat(fresh_temp.path(), vec![entry("new.bin", 3)]);
 
-    let (absent, absent_reads, absent_hashes) = observation_counts(&fresh_layout);
+    let (absent, absent_reads, absent_hashes) = observation_counts(fresh_temp.path());
     assert_eq!(absent, flat_identity(fresh_temp.path()));
     assert_eq!(absent_reads, 1);
     assert_eq!(absent_hashes, 1);
@@ -174,7 +171,7 @@ fn malformed_prior_proof_is_a_cache_miss_not_a_correctness_failure() {
         .execute("UPDATE lock_shards SET proof = X'00'", [])
         .unwrap();
 
-    let (observed, reads, hashes) = observation_counts(&layout);
+    let (observed, reads, hashes) = observation_counts(temp.path());
 
     assert_eq!(observed, flat_identity(temp.path()));
     assert_eq!(reads, 1);
@@ -209,17 +206,14 @@ fn refresh_removes_missing_shards_from_rows_catalog_and_identity() {
     assert_eq!(store.load_desired_as_lock().unwrap(), retained);
     assert_eq!(after_ids.len(), 1);
     assert!(after_ids.iter().all(|id| before_ids.contains(id)));
-    assert_eq!(
-        store.desired_fingerprint().unwrap(),
-        *refreshed.identity().as_bytes()
-    );
+    assert_eq!(store.desired_identity().unwrap(), refreshed.identity());
 }
 
 #[test]
 fn refresh_flat_lock_across_sql_chunks_preserves_insert_update_and_removal() {
     let temp = tempfile::tempdir().unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
-    // Exceed the 30,000-bind budget, exercising a full chunk and a tail.
+    // Exceed the bind budget of one statement, with a partial last chunk.
     let mut entries: Vec<_> = (0..15_003)
         .map(|i| entry(&format!("file-{i:05}.bin"), u8::try_from(i % 251).unwrap()))
         .collect();

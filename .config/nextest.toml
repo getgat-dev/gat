@@ -27,7 +27,6 @@ leak-timeout = { period = "1s", result = "fail" }
 period = "60s"
 
 [profile.ci]
-retries = 0
 # One failure must never hide other, independent failures: CI always
 # finishes the whole run and reports everything that failed.
 fail-fast = false

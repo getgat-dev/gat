@@ -17,7 +17,7 @@ task test
 `task setup` installs the pinned Rust toolchain and
 [`cargo-nextest`](https://nexte.st). If `task` is unavailable, use
 [Taskfile.yml](Taskfile.yml) as the command reference. Without `cargo-nextest`,
-`task test` falls back to the slower `cargo test --all-features --locked` and
+`task test` falls back to the slower `cargo test --workspace --all-features --locked` and
 `task test:stress` cannot run.
 
 Common commands:
@@ -46,7 +46,7 @@ task docs:validate  # verify generated docs and the docs site
 ### Checks for each change
 
 `task check` is the complete local gate. It runs formatting, clippy, the
-repository policy checker and its tests, the test suite, doctests, and the
+repository policy checker, the test suite, doctests, and the
 installer and release fixture tests concurrently. Without `task`, run the
 commands in [AGENTS.md](AGENTS.md) and, on Unix,
 `bash tools/check/test-bump-version.sh`. In addition:
@@ -79,6 +79,19 @@ them.
 For changes limited to `.md` files and the `docs/` site, the CI workflow runs
 only path detection, documentation checks, and the required `ci` job. Changes
 to `docs/install.sh` or `docs/install.ps1` run full CI, including installer tests.
+
+To temporarily skip operating systems in the test, build, and installer jobs, set
+the Actions repository variable `CI_SKIP_OS` to any of `linux`, `macos`, and
+`windows`, separated by spaces or commas:
+
+```sh
+gh variable set CI_SKIP_OS --body "macos windows"
+gh variable delete CI_SKIP_OS  # restore full coverage
+```
+
+The `ci` job still passes without the skipped jobs and shows a warning naming the
+skipped systems, so changes can merge untested on them. Other Linux jobs and the
+release packaging matrix ignore the variable.
 
 ### Dependabot merge automation setup
 
@@ -171,14 +184,15 @@ The boundary policy also requires that engine code avoid buffered file I/O
 and ambient environment lookup, remote clients be opened by the
 operation-scoped session, and command code avoid physical filesystem work.
 These boundaries also cover async filesystem APIs and process spawning.
-Keep production output free of `dbg!` calls.
+Clippy rejects `dbg!` everywhere and `eprintln!` in the root crate.
 
 ## Errors and user-visible output
 
 Subsystems return typed errors with structured fields. Only
 `src/error/map/**` converts them into fatal `Failure`/`Diagnostic` values or
-non-fatal `UserProblem` values. Lower layers must not import or construct
-those presentation types.
+the wording of a non-fatal problem. The technical error ends there: a
+`Failure` keeps no source. Lower layers must not import or construct those
+presentation types.
 
 `gat-command` owns no user-facing wording. Error wording belongs in
 `error::map`, while success, progress, partial-outcome, and lifecycle wording
@@ -274,8 +288,8 @@ Run `task release:bump` (requires Bash) for a patch release. For a minor or
 major release, use `task release:bump -- minor` or `task release:bump -- major`.
 Review and commit the changes to `Cargo.toml` and `Cargo.lock` together.
 
-The [release workflow](.github/workflows/release.yml) defines validation,
-packaging, and publishing. Push a `vX.Y.Z` tag matching the package version
+The [release workflow](.github/workflows/release.yml) publishes what the
+[release build](.github/workflows/release-build.yml) validates and packages. Push a `vX.Y.Z` tag matching the package version
 in `Cargo.toml` to trigger a release. Leave the release-drafter draft unpublished;
 the workflow publishes it only after validation and asset uploads succeed.
 
@@ -283,8 +297,8 @@ Local development, CI, and release builds use the exact stable Rust toolchain
 in [`rust-toolchain.toml`](rust-toolchain.toml). The MSRV job checks and tests the
 workspace on the minimum compiler declared in `Cargo.toml`. Linux packaging
 tools are pinned in [the release requirements](.github/release-toolchain/requirements.txt).
-Dependabot checks both pins weekly, and changes exercise the complete release
-packaging and acceptance matrix. Include any formatting or lint fixes with the
+Dependabot checks both pins weekly. A change to either must pass the complete
+release packaging and acceptance matrix in CI before it merges. Include any formatting or lint fixes with the
 toolchain bump. Preserve the runtime platform baselines when updating release tools.
 
 ## Issues

@@ -187,7 +187,6 @@ pub enum EmptyListPolicy {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigElementSpec {
-    String,
     Glob,
     GitIgnorePattern,
     MaterializationMode,
@@ -200,7 +199,7 @@ impl ConfigElementSpec {
     pub const fn values(self) -> Option<&'static [&'static str]> {
         match self {
             Self::MaterializationMode => Some(crate::config::MATERIALIZATION_MODES),
-            Self::String | Self::Glob | Self::GitIgnorePattern => None,
+            Self::Glob | Self::GitIgnorePattern => None,
         }
     }
 }
@@ -213,8 +212,8 @@ pub enum ConfigValueSpec {
     GitLocation,
     RemoteUrl,
     Unsigned {
-        min: Option<u64>,
-        max: Option<u64>,
+        min: u64,
+        max: u64,
     },
     Enum {
         values: &'static [&'static str],
@@ -404,7 +403,7 @@ const RESOURCE_FIELDS: &[ConfigFieldSpec] = &[
         section: ConfigSection::Mounts,
         value: ConfigValueSpec::GitLocation,
         default: UNSET,
-        description: "Git repository from which this mount imports tracked rows.",
+        description: "Git repository from which this mount imports tracked rows. Relative local paths start at the destination repository root.",
         setter: ConfigSetter::Command { path: "mount add" },
         examples: &[ConfigDocValue::String("../models")],
     },
@@ -438,7 +437,7 @@ const RESOURCE_FIELDS: &[ConfigFieldSpec] = &[
         value: ConfigValueSpec::String,
         default: ConfigDefault {
             persisted: PersistedDefault::Unset,
-            effective: EffectiveDefault::Derived("source repository default branch"),
+            effective: EffectiveDefault::Derived("source repository HEAD"),
         },
         description: "Git revision the mount tracks.",
         setter: ConfigSetter::Command { path: "mount add" },
@@ -567,8 +566,8 @@ mod tests {
         assert!(matches!(
             shards.value,
             ConfigValueSpec::Unsigned {
-                min: Some(0),
-                max: Some(max)
+                min: 0,
+                max
             } if max == u64::from(crate::config::MAX_SHARD_LEVELS)
         ));
         let ingest = config_fields()

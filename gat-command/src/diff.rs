@@ -1,17 +1,16 @@
 //! `gat diff` orchestration over semantic engine comparisons.
 
+use super::ComparisonError;
 use super::selection::{self, ResolvedSelection};
 use gat_core::git::GitRevisionSpec;
 use gat_core::progress::{ProgressOperation, ProgressReporter, ProgressSpec, with_progress};
-use gat_core::selection::Selection;
-use gat_engine::{CompareError, Repository, Unchanged};
+use gat_engine::{Repository, Unchanged};
 
 #[derive(Clone, Debug)]
 pub struct DiffRequest {
     pub from: GitRevisionSpec,
     pub to: DiffTarget,
-    /// None uses configured defaults; Some replaces them completely.
-    pub selection: Option<Selection>,
+    pub selection: super::RequestedSelection,
 }
 
 /// The right side of a lock comparison. Diff compares `gat.lock` rows, never
@@ -66,23 +65,22 @@ pub enum DiffOutcome {
     },
 }
 
-#[derive(Debug, thiserror::Error)]
-pub enum DiffError {
-    #[error(transparent)]
-    Policy(#[from] gat_engine::PathPolicyError),
-    #[error(transparent)]
-    Snapshot(#[from] gat_engine::RepoSnapshotError),
-    #[error(transparent)]
-    Repository(#[from] gat_engine::RepositoryError),
-    #[error(transparent)]
-    Compare(#[from] CompareError),
-}
-
 pub fn diff(
     repo: &Repository,
     request: DiffRequest,
     progress: &dyn ProgressReporter,
-) -> Result<DiffOutcome, DiffError> {
+) -> Result<DiffOutcome, ComparisonError> {
+    super::retry_changed(
+        || diff_once(repo, request.clone(), progress),
+        ComparisonError::is_changed,
+    )
+}
+
+fn diff_once(
+    repo: &Repository,
+    request: DiffRequest,
+    progress: &dyn ProgressReporter,
+) -> Result<DiffOutcome, ComparisonError> {
     let DiffRequest {
         from,
         to,
@@ -91,13 +89,13 @@ pub fn diff(
 
     let (scope, rows) = match &to {
         DiffTarget::WorkingLock => {
-            let current = repo.comparisons().current(progress)?;
+            let current = repo.compare_current(progress)?;
             let ResolvedSelection { selection, scope } =
-                selection::resolve(selection.as_ref(), current.config())?;
+                selection::resolve(&selection, current.config())?;
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-                |_| -> Result<_, DiffError> {
+                |_| -> Result<_, ComparisonError> {
                     let rows = current.revision_with_current(&from, &selection, Unchanged::Drop)?;
                     annotate_rows(rows, &current.config().mounts)
                 },
@@ -105,19 +103,15 @@ pub fn diff(
             (scope, rows)
         }
         DiffTarget::Revision(revision) => {
-            let config = repo.load_config()?;
-            let ResolvedSelection { selection, scope } =
-                selection::resolve(selection.as_ref(), &config)?;
+            let config = repo.observe_config()?;
+            let config = config.config();
+            let ResolvedSelection { selection, scope } = selection::resolve(&selection, config)?;
             let rows = with_progress(
                 progress,
                 ProgressSpec::indeterminate(ProgressOperation::ComparingState),
-                |_| -> Result<_, DiffError> {
-                    let rows = repo.comparisons().revisions(
-                        &from,
-                        revision,
-                        &selection,
-                        Unchanged::Drop,
-                    )?;
+                |_| -> Result<_, ComparisonError> {
+                    let rows =
+                        repo.compare_revisions(&from, revision, &selection, Unchanged::Drop)?;
                     annotate_rows(rows, &config.mounts)
                 },
             )?;
@@ -140,7 +134,7 @@ pub fn diff(
 fn annotate_rows(
     rows: Vec<gat_engine::ChangedRow>,
     mounts: &gat_core::config::MountsConfig,
-) -> Result<Vec<DiffRow>, DiffError> {
+) -> Result<Vec<DiffRow>, ComparisonError> {
     if rows.is_empty() {
         return Ok(Vec::new());
     }

@@ -9,7 +9,7 @@
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{assert_ok, commit_all, gat, gat_with_env, git, git_with_env, stdout};
+use common::{assert_ok, commit_all, gat, gat_with_env, git, git_with_env, init_repo, stdout};
 
 fn read(dir: &std::path::Path, rel: &str) -> String {
     std::fs::read_to_string(dir.join(rel)).unwrap()
@@ -17,10 +17,9 @@ fn read(dir: &std::path::Path, rel: &str) -> String {
 
 /// `gat init` on `main`, with an initial commit tracking `a.bin` and
 /// `d.bin` via gat -- the shared ancestor every scenario branches from.
-fn setup() -> tempfile::TempDir {
-    let tmp = test_support_git::empty_git_repo();
+fn setup() -> test_support::TestRepo {
+    let tmp = init_repo();
     let dir = tmp.path();
-    assert_ok(&gat(dir, &["init"]), "gat init");
     std::fs::write(dir.join("a.bin"), b"a").unwrap();
     std::fs::write(dir.join("d.bin"), b"d").unwrap();
     assert_ok(&gat(dir, &["add", "a.bin", "d.bin"]), "gat add");
@@ -200,8 +199,9 @@ fn same_path_changed_differently_on_both_sides_stays_conflicted() {
 /// only inferred from a successful merge above.
 #[test]
 fn init_installs_local_merge_config_and_attributes() {
-    let tmp = setup();
+    let tmp = test_support_git::empty_git_repo();
     let dir = tmp.path();
+    assert_ok(&gat(dir, &["init"]), "gat init");
 
     assert!(read(dir, ".git/hooks/post-checkout").contains("gat hook post-checkout"));
     let config = read(dir, ".git/config");

@@ -1,0 +1,3 @@
+[[disallowed-methods]]
+path = "std::env::set_current_dir"
+reason = "pass explicit paths or set the working directory of a child process"

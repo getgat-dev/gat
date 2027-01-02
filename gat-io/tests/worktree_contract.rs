@@ -2,12 +2,31 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_io::{
-    RecoveryMode, RepositoryLayout, WorktreeCheck, WorktreeDestinationKind, WorktreeEntryKind,
-    WorktreePathError, WorktreeStatusKind, WorktreeValidation,
+    RecoveryMode, RepositoryLayout, WorktreeCheck, WorktreeEntryKind, WorktreePathError,
+    WorktreeStatusKind, WorktreeValidation,
 };
 
 fn path(value: &str) -> GatPath {
     GatPath::parse_canonical(value).expect("canonical fixture path")
+}
+
+fn remove(layout: &RepositoryLayout, paths: &[&str]) -> Result<(), gat_io::RemovePathError> {
+    let files: Vec<_> = paths
+        .iter()
+        .map(|value| gat_io::FileRemoval::unchecked(path(value)))
+        .collect();
+    layout
+        .worktree_client()
+        .remove_and_prune(&files, &gat_core::progress::ProgressHandle::default())
+}
+
+fn single_entry_lock(entry: &Entry) -> gat_io::ValidatedLock {
+    let lock = gat_core::lock::Lock {
+        entries: vec![entry.clone()],
+    };
+    gat_core::lock::validated::ValidatedLockFile::from_owned(lock.to_string())
+        .unwrap()
+        .into()
 }
 
 const fn assert_copy<T: Copy>() {}
@@ -89,7 +108,7 @@ fn guarded_retirement_leaves_an_already_vacated_leaf_alone() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, Some(guard))
+                .retire(&entry.path, Some(guard))
                 .unwrap(),
             gat_io::WorktreeRetirement::Retired(None)
         ));
@@ -178,7 +197,7 @@ fn retirement_checks_the_exact_link_target_again_before_unlinking() {
         assert!(matches!(
             worktree
                 .checkout()
-                .retire(&client, &entry.path, Some(status.guard()))
+                .retire(&entry.path, Some(status.guard()))
                 .unwrap(),
             gat_io::WorktreeRetirement::Changed
         ));
@@ -196,9 +215,7 @@ fn recovery_observations_do_not_adopt_a_subsequently_edited_source() {
     let worktree = layout.worktree_client();
     let client = layout.resolve_cache_root(None).open_client();
     let entry = desired("a", b"desired");
-    let lock = gat_core::lock::Lock {
-        entries: vec![entry.clone()],
-    };
+    let lock = single_entry_lock(&entry);
     let selection = gat_core::selection::Selection::root();
     let checks = [WorktreeCheck::Desired {
         entry: &entry,
@@ -237,9 +254,7 @@ fn a_recovery_mismatch_expires_when_the_working_file_changes() {
         let cache = layout.resolve_cache_root(None);
         let client = cache.open_client();
         let entry = desired("a", b"desired");
-        let lock = gat_core::lock::Lock {
-            entries: vec![entry.clone()],
-        };
+        let lock = single_entry_lock(&entry);
         let selection = gat_core::selection::Selection::root();
         let mut sources =
             gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
@@ -279,9 +294,7 @@ fn preview_proofs_cannot_substitute_for_publication_in_a_later_pass() {
     let cache = layout.resolve_cache_root(None);
     let client = cache.open_client();
     let entry = desired("a", b"desired");
-    let lock = gat_core::lock::Lock {
-        entries: vec![entry.clone()],
-    };
+    let lock = single_entry_lock(&entry);
     let selection = gat_core::selection::Selection::root();
     let mut sources =
         gat_io::RecoverySources::from_lock(worktree.source(), &lock, &selection, None)
@@ -304,60 +317,6 @@ fn preview_proofs_cannot_substitute_for_publication_in_a_later_pass() {
     );
     assert!(applied.recovered.contains(&entry.oid));
     assert!(cache.presence().contains(&entry.oid));
-}
-
-#[test]
-fn a_prior_proof_cannot_authorize_another_path_with_the_same_size_and_mtime() {
-    let temp = tempfile::tempdir().unwrap();
-    let layout = RepositoryLayout::at(temp.path().to_owned());
-    let cache = layout.resolve_cache_root(None).open_client();
-    let worktree = layout.worktree_client();
-    let mut store = gat_io::StateStore::open(&layout).unwrap();
-    let a = desired("a", b"good");
-    let b = desired("b", b"good");
-    let file = temp.path().join("a");
-    std::fs::write(&file, b"good").unwrap();
-    let mut batch = validation(&cache, RecoveryMode::Publish).verify_files(
-        &worktree.source(),
-        &[WorktreeCheck::Desired {
-            entry: &a,
-            prior: None,
-        }],
-        || {},
-    );
-    let change = batch
-        .files
-        .pop()
-        .unwrap()
-        .unwrap()
-        .into_state_change()
-        .unwrap();
-    store.apply_batch(&[change]).unwrap();
-    let row = store
-        .materialized_rows_for([&a.path])
-        .unwrap()
-        .pop()
-        .unwrap();
-    let edit = temp.path().join("b");
-    std::fs::write(&edit, b"edit").unwrap();
-    std::fs::File::options()
-        .write(true)
-        .open(edit)
-        .unwrap()
-        .set_modified(std::fs::metadata(file).unwrap().modified().unwrap())
-        .unwrap();
-
-    let batch = validation(&cache, RecoveryMode::Preview).verify_files(
-        &worktree.source(),
-        &[WorktreeCheck::Desired {
-            entry: &b,
-            prior: Some(&row),
-        }],
-        || panic!("a different path cannot prove a match"),
-    );
-    let status = batch.files.into_iter().next().unwrap().unwrap();
-    assert_eq!(status.kind(), WorktreeStatusKind::Differs);
-    assert!(status.into_state_change().is_none());
 }
 
 #[test]
@@ -455,13 +414,7 @@ fn removal_finishes_file_work_and_reports_the_first_input_order_error() {
     };
     std::fs::write(temp.path().join("file"), b"remove").unwrap();
     let layout = RepositoryLayout::at(temp.path().to_path_buf());
-    let error = layout
-        .worktree_client()
-        .remove_and_prune(
-            &[path(invalid[0]), path("file"), path(invalid[1])],
-            &gat_core::progress::ProgressHandle::default(),
-        )
-        .unwrap_err();
+    let error = remove(&layout, &[invalid[0], "file", invalid[1]]).unwrap_err();
     #[cfg(windows)]
     assert!(matches!(
         error,
@@ -496,13 +449,9 @@ fn layout_creates_a_copyable_repository_bound_worktree_capability() {
         worktree.inspect(&path("source.bin")).unwrap(),
         WorktreeEntryKind::File
     );
-    assert_eq!(
-        worktree.inspect_destination(&path("nested")).unwrap(),
-        WorktreeDestinationKind::Missing
-    );
 
     worktree
-        .move_path(&path("source.bin"), &path("nested/destination.bin"))
+        .move_path(&path("source.bin"), &path("nested/destination.bin"), false)
         .unwrap()
         .commit();
     assert_eq!(
@@ -510,12 +459,7 @@ fn layout_creates_a_copyable_repository_bound_worktree_capability() {
         b"payload"
     );
 
-    worktree
-        .remove_and_prune(
-            &[path("nested/destination.bin")],
-            &gat_core::progress::ProgressHandle::default(),
-        )
-        .unwrap();
+    remove(&layout, &["nested/destination.bin"]).unwrap();
     assert!(!temp.path().join("nested").exists());
 }
 
@@ -558,11 +502,7 @@ fn batch_preflight_does_not_authorize_later_symlinked_mutations() {
         worktree.validate_mutations(&paths),
         Err(WorktreePathError::SymlinkAncestor { .. })
     ));
-    assert!(
-        worktree
-            .remove_and_prune(&paths, &gat_core::progress::ProgressHandle::default())
-            .is_err()
-    );
+    assert!(remove(&layout, &["data/a", "data/b", "other/c"]).is_err());
     assert_eq!(
         std::fs::read(outside.path().join("a")).unwrap(),
         b"untouched"

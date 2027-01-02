@@ -4,15 +4,12 @@
 //! code that needs a compact, ordered oid type without pulling in cache
 //! hashing/ingestion or remote concerns.
 //!
-//! Two related but distinct notions live in this module:
-//!
-//! - a complete **storage object key** ([`object_key_oid`]): an OID nested
-//!   under the two-level `xx/yy` directory split and the current hash
-//!   algorithm's namespace
-//!   (`blake3/xx/yy/oid`), which is what actually addresses an object on
-//!   disk (under `objects_dir`) or on a remote. [`parse_object_key`] is
-//!   the inverse: it accepts only a complete, well-formed object key and
-//!   recovers the [`Oid`] it names.
+//! A complete **storage object key** ([`object_key_oid`]) is an OID nested
+//! under the current hash algorithm's namespace and the two-level `xx/yy`
+//! directory split (`blake3/xx/yy/oid`). It addresses an object on disk
+//! (under `objects_dir`) or on a remote. [`parse_object_key`] is the inverse:
+//! it accepts only a complete, well-formed object key and recovers the
+//! [`Oid`] it names.
 //!
 //! The pure oid type -- parsing, formatting, serde, ordering, and hashing
 //! semantics -- lives in [`gat_core::oid`] and has no dependency on
@@ -21,6 +18,7 @@
 //! a storage/I/O-specific meaning (a fan-out directory layout and a
 //! complete object key).
 
+use gat_core::hex;
 pub use gat_core::oid::Oid;
 
 /// The current object-hash algorithm's storage namespace: every finalized
@@ -69,21 +67,34 @@ pub(crate) fn set_object_path(path: &mut std::path::PathBuf, root: &std::path::P
     path.push(key);
 }
 
+/// The object `path` names by the storage key at its end, whichever directory
+/// holds the objects: the inverse of [`object_path`]. A trailing separator or
+/// `/.`, which `Path` comparisons ignore, names a directory and never an object.
+pub(crate) fn object_at(path: &std::path::Path) -> Option<Oid> {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let (root, key) = bytes.split_last_chunk::<{ ObjectKey::LEN }>()?;
+    let is_separator = |byte: u8| std::path::is_separator(char::from(byte));
+    if !is_separator(*root.last()?) {
+        return None;
+    }
+    // Windows can return a link's target with its native separator.
+    let key = key.map(|byte| if is_separator(byte) { b'/' } else { byte });
+    parse_object_key(std::str::from_utf8(&key).ok()?)
+}
+
 /// Stack-owned canonical encoding shared by remote strings and local paths.
 /// The bytes are private and the constructor only emits ASCII.
-struct ObjectKey([u8; OBJECT_HASH_NAMESPACE.len() + 7 + 64]);
+struct ObjectKey([u8; Self::LEN]);
 
 impl ObjectKey {
+    const LEN: usize = OBJECT_HASH_NAMESPACE.len() + 7 + 64;
+
     fn new(oid: &Oid) -> Self {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
         let namespace = OBJECT_HASH_NAMESPACE.len();
         let start = namespace + 7;
-        let mut bytes = [b'/'; OBJECT_HASH_NAMESPACE.len() + 7 + 64];
+        let mut bytes = [b'/'; Self::LEN];
         bytes[..namespace].copy_from_slice(OBJECT_HASH_NAMESPACE.as_bytes());
-        for (i, byte) in oid.as_bytes().iter().enumerate() {
-            bytes[start + i * 2] = HEX[(byte >> 4) as usize];
-            bytes[start + i * 2 + 1] = HEX[(byte & 0xf) as usize];
-        }
+        hex::encode_into(oid.as_bytes(), &mut bytes[start..]);
         bytes.copy_within(start..start + 2, namespace + 1);
         bytes.copy_within(start + 2..start + 4, namespace + 4);
         Self(bytes)
@@ -121,29 +132,17 @@ pub fn parse_object_key(key: &str) -> Option<Oid> {
 #[derive(Clone, Copy)]
 pub(crate) struct ObjectFanout([u8; 4]);
 
-pub(crate) fn parse_fanout_segment(segment: &str) -> Option<u8> {
-    const fn digit(byte: u8) -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            _ => None,
-        }
-    }
+pub(crate) const fn parse_fanout_segment(segment: &str) -> Option<u8> {
     let [high, low] = *segment.as_bytes() else {
         return None;
     };
-    Some(digit(high)? * 16 + digit(low)?)
+    hex::decode_pair(high, low)
 }
 
 impl ObjectFanout {
     pub(crate) const fn new(first: u8, second: u8) -> Self {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        Self([
-            HEX[(first >> 4) as usize],
-            HEX[(first & 0xf) as usize],
-            HEX[(second >> 4) as usize],
-            HEX[(second & 0xf) as usize],
-        ])
+        let ([a, b], [c, d]) = (hex::encode_byte(first), hex::encode_byte(second));
+        Self([a, b, c, d])
     }
 
     pub(crate) fn from_segments(first: &str, second: &str) -> Option<Self> {
@@ -217,6 +216,24 @@ mod tests {
             format!("blake3/01/23/{}", oid.to_hex())
         );
         assert_eq!(OBJECT_HASH_NAMESPACE, "blake3");
+    }
+
+    #[test]
+    fn object_at_recovers_the_object_under_any_root() {
+        let oid = Oid::from_bytes([0xab; 32]);
+        for root in ["/repo/.gat/objects", "cache", "/"] {
+            let path = object_path(std::path::Path::new(root), &oid);
+            assert_eq!(object_at(&path), Some(oid), "{root}");
+            for directory in ["", "."] {
+                assert_eq!(object_at(&path.join(directory)), None, "{root}");
+            }
+        }
+        let key = object_key_oid(&oid);
+        let native = format!("/cache/{key}").replace('/', std::path::MAIN_SEPARATOR_STR);
+        assert_eq!(object_at(std::path::Path::new(&native)), Some(oid));
+        for other in [key.clone(), format!("/cache/x{key}"), "/data/file".into()] {
+            assert_eq!(object_at(std::path::Path::new(&other)), None, "{other}");
+        }
     }
 
     #[test]

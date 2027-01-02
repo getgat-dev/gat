@@ -2,7 +2,8 @@
 
 use std::path::{Path, PathBuf};
 
-use gat_core::lock::{Lock, LockError as CoreLockError, MergeConflict, merge_three_way};
+use gat_core::lock::validated::{ValidatedLockFile, merge_validated_files};
+use gat_core::lock::{LockDomainError, MergeConflict};
 use gat_io::LockStore;
 
 use crate::RepositoryAccessError;
@@ -27,7 +28,7 @@ pub enum MergeDriverError {
     Parse {
         stage: MergeStage,
         #[source]
-        source: CoreLockError,
+        source: LockDomainError,
     },
     #[error("gat.lock semantic merge conflict: {0}")]
     SemanticConflict(MergeConflict),
@@ -39,25 +40,29 @@ pub enum MergeDriverError {
     },
 }
 
-fn read_stage(path: &Path, stage: MergeStage) -> Result<Lock, MergeDriverError> {
-    let text = LockStore::read_file_if_present(path).map_err(|source| MergeDriverError::Read {
+fn read_stage(
+    path: &Path,
+    stage: MergeStage,
+) -> Result<Option<ValidatedLockFile<'static>>, MergeDriverError> {
+    let text = LockStore::read_document(path).map_err(|source| MergeDriverError::Read {
         stage,
         path: path.to_path_buf(),
         source: Box::new(RepositoryAccessError::from_lock(source)),
     })?;
-    let Some(text) = text else {
-        return Ok(Lock::default());
-    };
-    // Git supplies an empty stage for an absent side of an add/delete merge.
+    // Git supplies an empty file for an absent side of an add/delete merge, so
+    // a missing one is an error: taking it for an empty lock would delete every
+    // entry the other side left unchanged.
     // Whitespace-only files are present but malformed lock documents.
     if text.is_empty() {
-        return Ok(Lock::default());
+        return Ok(None);
     }
-    Lock::parse(&text).map_err(|source| MergeDriverError::Parse { stage, source })
+    ValidatedLockFile::parse_compact(&text)
+        .map(Some)
+        .map_err(|source| MergeDriverError::Parse { stage, source })
 }
 
 pub fn merge_driver(ancestor: &Path, ours: &Path, theirs: &Path) -> Result<(), MergeDriverError> {
-    let merged = merge_three_way(
+    let merged = merge_validated_files(
         read_stage(ancestor, MergeStage::Ancestor)?,
         read_stage(ours, MergeStage::Ours)?,
         read_stage(theirs, MergeStage::Theirs)?,
@@ -73,7 +78,7 @@ pub fn merge_driver(ancestor: &Path, ours: &Path, theirs: &Path) -> Result<(), M
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
-    use gat_core::lock::Entry;
+    use gat_core::lock::{Entry, Lock};
     use gat_core::oid::Oid;
 
     const OID_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -189,15 +194,16 @@ mod tests {
     }
 
     #[test]
-    fn missing_and_empty_stages_are_empty_locks() {
+    fn empty_stages_are_empty_locks() {
         let tmp = tempfile::tempdir().unwrap();
-        let missing = tmp.path().join("missing-O");
+        let ancestor = tmp.path().join("O");
         let ours = tmp.path().join("A");
         let theirs = tmp.path().join("B");
-        std::fs::write(&ours, "").unwrap();
-        std::fs::write(&theirs, "").unwrap();
+        for stage in [&ancestor, &ours, &theirs] {
+            std::fs::write(stage, "").unwrap();
+        }
 
-        merge_driver(&missing, &ours, &theirs).unwrap();
+        merge_driver(&ancestor, &ours, &theirs).unwrap();
 
         assert_eq!(
             Lock::parse(&std::fs::read_to_string(ours).unwrap())
@@ -205,6 +211,33 @@ mod tests {
                 .entries,
             []
         );
+    }
+
+    #[test]
+    fn a_missing_stage_fails_without_publication() {
+        for missing in [MergeStage::Ancestor, MergeStage::Ours, MergeStage::Theirs] {
+            let tmp = tempfile::tempdir().unwrap();
+            let paths = [
+                (MergeStage::Ancestor, tmp.path().join("O")),
+                (MergeStage::Ours, tmp.path().join("A")),
+                (MergeStage::Theirs, tmp.path().join("B")),
+            ];
+            let lock = Lock {
+                entries: vec![entry("a.bin", OID_A)],
+            };
+            for (stage, path) in &paths {
+                if *stage != missing {
+                    write(path, &lock);
+                }
+            }
+            let [(_, ancestor), (_, ours), (_, theirs)] = &paths;
+            let before = std::fs::read(ours).ok();
+
+            let error = merge_driver(ancestor, ours, theirs).unwrap_err();
+
+            assert!(matches!(error, MergeDriverError::Read { stage, .. } if stage == missing));
+            assert_eq!(std::fs::read(ours).ok(), before);
+        }
     }
 
     #[test]

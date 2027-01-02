@@ -106,11 +106,9 @@ fn release_artifact_init_configure_remote_add_push_pull_round_trip() {
     assert_eq!(content, "hello world");
 }
 
-/// Release-artifact counterpart of
-/// `environment::spawned_ordinary_commands_ignore_a_conflicting_global_config_elsewhere`:
-/// the packaged binary honors a conflicting global configuration only when
-/// a test explicitly points `HOME` at it, and an ordinary packaged
-/// `gat init`/`gat add` resolves to the repo-local default cache.
+/// The binary honors a conflicting global configuration only when a test
+/// explicitly points `HOME` at it, so an ordinary `gat init`/`gat add`
+/// resolving to the repo-local default cache proves the child is isolated.
 #[test]
 fn release_artifact_ordinary_commands_ignore_a_conflicting_global_config_elsewhere() {
     let conflicting_home = crate::common::ConflictingHome::new();

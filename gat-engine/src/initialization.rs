@@ -7,38 +7,21 @@ use gat_core::managed_block;
 use crate::repository::Repository;
 
 pub use gat_core::git::ManagedHook;
+pub use gat_io::GitIntegrationStatus;
 
-/// Whether an idempotent initialization step changed its target.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IntegrationStatus {
-    Changed,
-    Unchanged,
-}
-
-/// Hooks changed by an install or uninstall operation.
+/// What installing Gat's hooks came to.
 #[derive(Debug, PartialEq, Eq)]
-pub struct HookChanges {
-    pub changed: Vec<ManagedHook>,
-}
-
-/// A resolved cache location retained as a typed engine result.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedCacheLocation(PathBuf);
-
-impl ResolvedCacheLocation {
-    pub(crate) const fn new(path: PathBuf) -> Self {
-        Self(path)
-    }
-
-    /// The resolved host path for user-facing command output.
-    ///
-    /// Operational cache access remains inside the engine and I/O layers;
-    /// this accessor exists only because `gat init` and `gat config get
-    /// cache.location` deliberately display the resolved location.
-    #[must_use]
-    pub fn display_path(&self) -> &Path {
-        &self.0
-    }
+pub enum HookInstallation {
+    /// Every managed hook holds Gat's block and is executable; these had to
+    /// change.
+    Installed(Vec<ManagedHook>),
+    /// `core.hooksPath` makes Git run hooks from `hooks_dir` instead of the
+    /// repository's own directory. That one is typically versioned or shared
+    /// between repositories, so nothing was installed.
+    Overridden { hooks_dir: PathBuf },
+    /// The existing hook at `path` is not a UTF-8 shell script, so it cannot
+    /// hold Gat's block, and nothing was installed.
+    Foreign { path: PathBuf },
 }
 
 /// Semantic initialization failure with its required diagnostic context.
@@ -46,7 +29,6 @@ impl ResolvedCacheLocation {
 pub enum InitializationErrorKind<'a> {
     OpenRepository { path: &'a Path },
     Read,
-    NonUtf8Hook { path: &'a Path },
     Write,
     GitConfig,
     GitConfigLocked,
@@ -79,9 +61,6 @@ impl InitializationError {
                     }
                 }
                 GitIntegrationErrorKind::Read => InitializationErrorKind::Read,
-                GitIntegrationErrorKind::NonUtf8 => InitializationErrorKind::NonUtf8Hook {
-                    path: source.path(),
-                },
                 GitIntegrationErrorKind::Write => InitializationErrorKind::Write,
                 GitIntegrationErrorKind::Config => InitializationErrorKind::GitConfig,
                 GitIntegrationErrorKind::ConfigLocked => InitializationErrorKind::GitConfigLocked,
@@ -136,11 +115,6 @@ impl std::fmt::Display for InitializationError {
 impl std::error::Error for InitializationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.0 {
-            InitializationFailure::Git(source)
-                if source.kind() == gat_io::GitIntegrationErrorKind::NonUtf8 =>
-            {
-                None
-            }
             InitializationFailure::Git(source) => Some(source),
             InitializationFailure::ConfigScaffold(source) => Some(source),
             InitializationFailure::GatIgnoreScaffold(source) => Some(source),
@@ -191,17 +165,15 @@ impl InitializationService<'_> {
         Ok(())
     }
 
-    pub fn install_merge_driver(&self) -> Result<IntegrationStatus, InitializationError> {
+    pub fn install_merge_driver(&self) -> Result<GitIntegrationStatus, InitializationError> {
         self.git
             .install_merge_driver()
-            .map(map_status)
             .map_err(InitializationError::from)
     }
 
-    pub fn uninstall_merge_driver(&self) -> Result<IntegrationStatus, InitializationError> {
+    pub fn uninstall_merge_driver(&self) -> Result<GitIntegrationStatus, InitializationError> {
         self.git
             .uninstall_merge_driver()
-            .map(map_status)
             .map_err(InitializationError::from)
     }
 
@@ -209,45 +181,65 @@ impl InitializationService<'_> {
     pub fn set_merge_attributes(
         &self,
         wanted: gat_io::MergeAttributes,
-    ) -> Result<IntegrationStatus, InitializationError> {
+    ) -> Result<GitIntegrationStatus, InitializationError> {
         self.git
             .set_merge_attributes(wanted)
-            .map(map_status)
             .map_err(InitializationError::from)
     }
 
-    pub fn install_hooks(&self) -> Result<HookChanges, InitializationError> {
-        let mut changed = Vec::new();
-        for hook in ManagedHook::ALL {
-            let existing = self.git.read_hook(hook)?.unwrap_or_default();
-            let body = hook_body(hook);
-            let updated = managed_block::upsert(&existing, &body);
-            let updated = if existing.is_empty() {
-                format!("#!/bin/sh\n{updated}")
-            } else {
-                updated
-            };
-            if updated == existing {
-                continue;
-            }
-            self.git.write_hook(hook, &updated)?;
-            changed.push(hook);
+    /// Installs Gat's block in every managed hook, or in none if Git would
+    /// not run them or one of them cannot hold it.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a hook cannot be read or written.
+    pub fn install_hooks(&self) -> Result<HookInstallation, InitializationError> {
+        if let Some(hooks_dir) = self.git.overriding_hooks_dir()? {
+            return Ok(HookInstallation::Overridden { hooks_dir });
         }
-        Ok(HookChanges { changed })
+        let mut updates = Vec::new();
+        for hook in ManagedHook::ALL {
+            let existing = self.git.read_hook(hook)?;
+            // Git skips a hook that it may not execute.
+            let runs = existing.as_ref().is_none_or(|hook| hook.executable);
+            let existing = existing.map(|hook| hook.contents).unwrap_or_default();
+            // A compiled hook, for example, is not text.
+            let Some(header_len) = str::from_utf8(&existing).ok().and_then(shell_body_start) else {
+                return Ok(HookInstallation::Foreign {
+                    path: self.git.hook_path(hook),
+                });
+            };
+            let mut updated = managed_block::prepend(&existing, &hook_body(hook), header_len);
+            if existing.is_empty() {
+                updated.splice(0..0, *b"#!/bin/sh\n");
+            }
+            if !runs || updated != existing {
+                updates.push((hook, updated));
+            }
+        }
+        for (hook, updated) in &updates {
+            self.git.write_hook(*hook, updated)?;
+        }
+        Ok(HookInstallation::Installed(
+            updates.into_iter().map(|(hook, _)| hook).collect(),
+        ))
     }
 
-    pub fn uninstall_hooks(&self) -> Result<HookChanges, InitializationError> {
+    /// Removes Gat's block from every managed hook and returns the changed ones.
+    /// Any other hook stays as it is, whatever it is written in.
+    pub fn uninstall_hooks(&self) -> Result<Vec<ManagedHook>, InitializationError> {
         let mut changed = Vec::new();
         for hook in ManagedHook::ALL {
             let Some(existing) = self.git.read_hook(hook)? else {
                 continue;
             };
-            let Some(updated) = managed_block::remove(&existing) else {
+            let Some(updated) = managed_block::remove(&existing.contents) else {
                 continue;
             };
             let rest_is_empty = updated
-                .lines()
-                .all(|line| line.trim().is_empty() || line.trim() == "#!/bin/sh");
+                .split(|byte| *byte == b'\n')
+                .map(<[u8]>::trim_ascii)
+                .all(|line| line.is_empty() || line == b"#!/bin/sh");
             if rest_is_empty {
                 self.git.remove_hook(hook)?;
             } else {
@@ -255,7 +247,7 @@ impl InitializationService<'_> {
             }
             changed.push(hook);
         }
-        Ok(HookChanges { changed })
+        Ok(changed)
     }
 
     pub fn create_project_config_if_absent(
@@ -272,18 +264,36 @@ impl InitializationService<'_> {
         gat_io::GatIgnore::create_if_absent(self.repo.layout(), contents)
             .map_err(|source| InitializationError(InitializationFailure::GatIgnoreScaffold(source)))
     }
-
-    pub fn initialize_cache(&self) -> Result<ResolvedCacheLocation, crate::RepositoryError> {
-        let root = self.repo.resolved_cache_root()?;
-        Ok(ResolvedCacheLocation::new(
-            root.display_path().to_path_buf(),
-        ))
-    }
 }
 
-/// The managed block for `hook`. Git GUIs and IDEs often run hooks without
-/// the user's shell `PATH`; a missing `gat` then reports one line and leaves
-/// the Git command and any user hook code after the block unaffected.
+/// Where a shell hook's own code starts, after any shebang line, or `None`
+/// if another interpreter runs it. Git runs a hook without one through `sh`.
+fn shell_body_start(hook: &str) -> Option<usize> {
+    let Some(command) = hook.strip_prefix("#!") else {
+        return Some(0);
+    };
+    let line = command.split_inclusive('\n').next().unwrap_or_default();
+    let name = |word: &str| word.rsplit(['/', '\\']).next().map(str::to_owned);
+    let mut words = line.split_whitespace();
+    let mut interpreter = name(words.next()?)?;
+    if interpreter == "env" {
+        // `env` runs the first word that is neither an option nor a variable.
+        interpreter = name(words.find(|word| !word.starts_with('-') && !word.contains('='))?)?;
+    }
+    let interpreter = interpreter.strip_suffix(".exe").unwrap_or(&interpreter);
+    matches!(
+        interpreter,
+        "sh" | "ash" | "bash" | "dash" | "ksh" | "mksh" | "zsh"
+    )
+    .then_some("#!".len() + line.len())
+}
+
+/// The managed block for `hook`, which runs before any user code. Git GUIs and
+/// IDEs often run hooks without the user's shell `PATH`; a missing `gat` then
+/// reports one line and leaves the Git command unaffected.
+///
+/// A failing `gat` must not keep the user's code from running, even under
+/// `sh -e`, so its status is reported to Git only once the script exits.
 ///
 /// The notice is part of the persisted hook script, not gat output: it runs
 /// precisely when no gat process exists to render wording, and init's
@@ -292,7 +302,7 @@ fn hook_body(hook: ManagedHook) -> String {
     format!(
         concat!(
             "if command -v gat >/dev/null 2>&1; then\n",
-            "    gat hook {hook} \"$@\" || exit $?\n",
+            "    gat hook {hook} \"$@\" || trap \"exit $?\" EXIT\n",
             "else\n",
             "    echo 'gat: not found on PATH; skipped automatic sync. ",
             "Run \"gat sync\" once gat is available.' >&2\n",
@@ -302,27 +312,41 @@ fn hook_body(hook: ManagedHook) -> String {
     )
 }
 
-const fn map_status(status: gat_io::GitIntegrationStatus) -> IntegrationStatus {
-    match status {
-        gat_io::GitIntegrationStatus::Changed => IntegrationStatus::Changed,
-        gat_io::GitIntegrationStatus::Unchanged => IntegrationStatus::Unchanged,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn hook_body_dispatches_only_when_gat_resolves_and_never_fails_otherwise() {
-        for hook in ManagedHook::ALL {
-            let body = hook_body(hook);
-            let dispatch = format!("    gat hook {} \"$@\" || exit $?\n", hook.as_str());
-            assert_eq!(body.matches(&dispatch).count(), 1, "{body}");
-            assert_eq!(body.matches("exit").count(), 1, "{body}");
-            assert!(body.starts_with("if command -v gat >/dev/null 2>&1; then\n"));
-            assert!(body.ends_with("fi\n"));
-            assert!(body.contains("not found on PATH"));
+    fn only_shell_hooks_accept_the_block_right_after_their_shebang() {
+        for shebang in [
+            "",
+            "#!/bin/sh\n",
+            "#!/bin/sh -e\r\n",
+            "#! /usr/bin/env bash\n",
+            "#!/usr/bin/env -S LANG=C zsh -f\n",
+            "#!C:\\Git\\bin\\bash.exe\n",
+            "#!/bin/dash",
+        ] {
+            assert_eq!(
+                shell_body_start(shebang),
+                Some(shebang.len()),
+                "{shebang:?}"
+            );
+            if shebang.ends_with('\n') {
+                assert_eq!(
+                    shell_body_start(&format!("{shebang}exit 0\n")),
+                    Some(shebang.len())
+                );
+            }
+        }
+        for shebang in [
+            "#!/usr/bin/env python3\n",
+            "#!/usr/bin/node\n",
+            "#!/usr/bin/fish\n",
+            "#!/usr/bin/env\n",
+            "#!\necho no interpreter\n",
+        ] {
+            assert_eq!(shell_body_start(shebang), None, "{shebang:?}");
         }
     }
 }

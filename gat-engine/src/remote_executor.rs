@@ -21,7 +21,7 @@
 
 use super::limits::{LOCAL_TRANSFER_CONCURRENCY, RemoteConcurrency, RemoteLimits};
 use super::remote_catalog::RemoteId;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::num::NonZeroUsize;
 use std::sync::{Arc, Mutex};
@@ -46,82 +46,131 @@ pub(crate) struct PresenceLease {
 }
 pub(crate) use admission::TransferLease;
 
-/// Per-remote FIFO queues of transfer jobs addressed by input index,
-/// admitted round-robin across remotes as transfer capacity allows. Each
-/// remote's jobs must be pushed in increasing index order.
-pub(crate) struct TransferQueue<J> {
-    /// Only remotes with queued work; drained queues are retired so
-    /// admission scans pending remotes only.
-    queues: Vec<(RemoteId, std::collections::VecDeque<(usize, J)>)>,
+/// Per-remote FIFO queues of jobs addressed by input index. Remotes take
+/// turns, so one remote's backlog cannot starve another's work.
+pub(crate) struct RemoteQueues<J> {
+    /// Only remotes with queued work, in turn order.
+    queues: VecDeque<(RemoteId, VecDeque<(usize, J)>)>,
 }
 
-impl<J> Default for TransferQueue<J> {
+impl<J> Default for RemoteQueues<J> {
     fn default() -> Self {
-        Self { queues: Vec::new() }
+        Self {
+            queues: VecDeque::new(),
+        }
     }
 }
 
-impl<J> TransferQueue<J> {
+impl<J> RemoteQueues<J> {
     pub(crate) fn push(&mut self, remote: RemoteId, index: usize, job: J) {
         if let Some((_, queue)) = self.queues.iter_mut().find(|(id, _)| *id == remote) {
-            debug_assert!(queue.back().is_none_or(|(last, _)| *last < index));
             queue.push_back((index, job));
         } else {
             self.queues
-                .push((remote, std::collections::VecDeque::from([(index, job)])));
+                .push_back((remote, VecDeque::from([(index, job)])));
         }
     }
 
-    pub(crate) const fn is_empty(&self) -> bool {
+    pub(crate) fn is_empty(&self) -> bool {
         self.queues.is_empty()
     }
 
-    /// Starts queue heads round-robin until no head fits the executor's
-    /// transfer admission. A remote whose head is at or beyond `frontier`
-    /// drops its whole queue and its admission place.
-    pub(crate) fn admit(
+    /// Removes the first queue head that `acquire` grants a lease. Its remote
+    /// then waits behind every other one, while refused remotes keep their
+    /// turn.
+    pub(crate) fn admit_next<L>(
         &mut self,
-        executor: &RemoteExecutor,
-        frontier: usize,
-        bytes: impl Fn(&usize, &J) -> usize,
-        mut start: impl FnMut(usize, J, TransferLease),
-    ) {
-        loop {
-            let mut admitted = false;
-            for (id, queue) in &mut self.queues {
-                let Some((index, job)) = queue.front() else {
-                    continue;
-                };
-                if *index >= frontier {
-                    // `push` keeps every queue in increasing index order, so
-                    // the rest of this queue is past the frontier as well.
-                    queue.clear();
-                    executor.transfer.forget_waiter(*id);
-                    continue;
-                }
-                let Some(lease) = executor.transfer.try_acquire(*id, bytes(index, job)) else {
-                    continue;
-                };
-                let (index, job) = queue.pop_front().unwrap();
-                start(index, job, lease);
-                admitted = true;
+        mut acquire: impl FnMut(RemoteId, &J) -> Option<L>,
+    ) -> Option<(usize, J, L)> {
+        for position in 0..self.queues.len() {
+            let (id, queue) = &mut self.queues[position];
+            let (_, job) = queue.front().expect("only remotes with work are kept");
+            let Some(lease) = acquire(*id, job) else {
+                continue;
+            };
+            let (index, job) = queue.pop_front().unwrap();
+            let admitted = self.queues.remove(position).unwrap();
+            if !admitted.1.is_empty() {
+                self.queues.push_back(admitted);
             }
-            self.queues.retain(|(_, queue)| !queue.is_empty());
-            if !admitted {
-                break;
+            return Some((index, job, lease));
+        }
+        None
+    }
+
+    /// Drops every job at or past `frontier` and reports each remote left
+    /// without work.
+    pub(crate) fn retain_before(&mut self, frontier: usize, mut emptied: impl FnMut(RemoteId)) {
+        self.queues.retain_mut(|(id, queue)| {
+            queue.retain(|(index, _)| *index < frontier);
+            if queue.is_empty() {
+                emptied(*id);
             }
+            !queue.is_empty()
+        });
+    }
+}
+
+/// Transfer jobs waiting for admission. A refused queue head holds its
+/// remote's place in the executor's admission order; the queue releases that
+/// place once the remote has no job left, or when the queue is dropped.
+pub(crate) struct TransferQueue<J> {
+    executor: RemoteExecutor,
+    queues: RemoteQueues<J>,
+}
+
+impl<J> TransferQueue<J> {
+    pub(crate) fn new(executor: RemoteExecutor) -> Self {
+        Self {
+            executor,
+            queues: RemoteQueues::default(),
         }
     }
 
-    /// Removes every queued job, in no particular order, and releases each
-    /// remote's admission place.
-    pub(crate) fn cancel(&mut self, executor: &RemoteExecutor) -> Vec<(usize, J)> {
+    pub(crate) fn push(&mut self, remote: RemoteId, index: usize, job: J) {
+        self.queues.push(remote, index, job);
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.queues.is_empty()
+    }
+
+    /// Starts queue heads until none fits the executor's transfer admission.
+    pub(crate) fn admit(
+        &mut self,
+        bytes: impl Fn(&J) -> usize,
+        mut start: impl FnMut(usize, J, TransferLease),
+    ) {
+        while let Some((index, job, lease)) = self
+            .queues
+            .admit_next(|id, job| self.executor.try_transfer(id, bytes(job)))
+        {
+            start(index, job, lease);
+        }
+    }
+
+    /// Drops every job at or past `frontier`.
+    pub(crate) fn retain_before(&mut self, frontier: usize) {
+        let executor = &self.executor;
+        self.queues
+            .retain_before(frontier, |id| executor.forget_transfer_waiter(id));
+    }
+
+    /// Drops every job and returns their input indices, in no particular
+    /// order.
+    pub(crate) fn cancel(&mut self) -> Vec<usize> {
         let mut cancelled = Vec::new();
-        for (id, queue) in self.queues.drain(..) {
-            cancelled.extend(queue);
-            executor.transfer.forget_waiter(id);
+        for (id, queue) in self.queues.queues.drain(..) {
+            cancelled.extend(queue.into_iter().map(|(index, _)| index));
+            self.executor.forget_transfer_waiter(id);
         }
         cancelled
+    }
+}
+
+impl<J> Drop for TransferQueue<J> {
+    fn drop(&mut self) {
+        self.cancel();
     }
 }
 
@@ -261,7 +310,6 @@ impl RemoteExecutor {
         limits: RemoteLimits,
         cancellation: TransferCancellation,
     ) -> Self {
-        let operation_limit = std::cmp::max(limits.presence.global, limits.transfer.global);
         Self(Arc::new(ExecutorState {
             cancellation,
             presence: RemoteBudget::new(limits.presence),
@@ -269,10 +317,7 @@ impl RemoteExecutor {
             local: Arc::new(Semaphore::new(LOCAL_TRANSFER_CONCURRENCY.get())),
             #[cfg(test)]
             local_submissions: std::sync::atomic::AtomicUsize::new(0),
-            request_budget: gat_io::RemoteRequestBudget::new(
-                operation_limit,
-                limits.physical_requests,
-            ),
+            request_budget: gat_io::RemoteRequestBudget::new(limits.physical_requests),
         }))
     }
 
@@ -304,6 +349,13 @@ impl RemoteExecutor {
         })
         .await
         .map_err(|error| LocalTransferError::Task(resume_panic(error)))?
+    }
+
+    /// Occupies every local worker until the permit drops.
+    #[cfg(test)]
+    pub(crate) fn hold_local_workers(&self) -> tokio::sync::OwnedSemaphorePermit {
+        let workers = u32::try_from(LOCAL_TRANSFER_CONCURRENCY.get()).unwrap();
+        self.local.clone().try_acquire_many_owned(workers).unwrap()
     }
 
     #[cfg(test)]
@@ -605,31 +657,57 @@ mod tests {
         });
     }
 
+    /// Remotes alternate and keep their own order. A remote whose queue
+    /// drained starts over behind the remotes still waiting.
     #[test]
-    fn transfer_queue_drops_queues_whose_head_reaches_the_frontier() {
-        with_runtime(|| {
-            let executor = executor(8, 8);
-            let (_dir, ids) = remotes(&["a", "b"]);
-            let [a, b] = [ids[0], ids[1]];
-            let mut queue = TransferQueue::default();
-            queue.push(a, 0, ());
-            queue.push(b, 1, ());
-            queue.push(a, 2, ());
-            queue.push(b, 3, ());
-            let mut started = Vec::new();
-            queue.admit(
-                &executor,
-                2,
-                |_, ()| 1,
-                |index, (), lease| {
-                    started.push((index, lease));
-                },
-            );
-            let mut started: Vec<_> = started.into_iter().map(|(index, _)| index).collect();
-            started.sort_unstable();
-            assert_eq!(started, [0, 1], "only jobs below the frontier start");
-            assert!(queue.is_empty(), "queues past the frontier are dropped");
-        });
+    fn remote_queues_take_turns_and_keep_each_remotes_order() {
+        let (_dir, ids) = remotes(&["a", "b", "c"]);
+        let [a, b, c] = [ids[0], ids[1], ids[2]];
+        let mut queues = RemoteQueues::default();
+        for (remote, index) in [(b, 0), (b, 1), (a, 2), (c, 3), (b, 4)] {
+            queues.push(remote, index, ());
+        }
+        let mut next = |refused: Option<RemoteId>| {
+            queues
+                .admit_next(|id, ()| (Some(id) != refused).then_some(()))
+                .map(|(index, (), ())| index)
+        };
+        assert_eq!(next(None), Some(0));
+        assert_eq!(next(Some(a)), Some(3), "a refused remote is passed over");
+        assert_eq!(next(None), Some(2), "and keeps its turn");
+        assert_eq!(next(Some(b)), None);
+        queues.push(a, 5, ());
+        let rest: Vec<_> = std::iter::from_fn(|| queues.admit_next(|_, ()| Some(())))
+            .map(|(index, (), ())| index)
+            .collect();
+        assert_eq!(rest, [1, 5, 4]);
+        assert!(queues.is_empty());
+    }
+
+    /// Jobs may be queued in any index order. Only those at or past the
+    /// frontier are dropped, and a remote left without any gives up its
+    /// admission place.
+    #[test]
+    fn a_frontier_prunes_out_of_order_jobs_and_releases_emptied_remotes() {
+        let executor = executor(1, 1);
+        let (_dir, ids) = remotes(&["a", "b", "c"]);
+        let [a, b, c] = [ids[0], ids[1], ids[2]];
+        let held = executor.try_transfer(c, 1).unwrap();
+        let mut queue = TransferQueue::new(executor.clone());
+        for (remote, index) in [(b, 6), (a, 5), (a, 1), (a, 3)] {
+            queue.push(remote, index, ());
+        }
+        queue.admit(|()| 1, |_, (), _| panic!("no capacity is free"));
+        queue.retain_before(3);
+        drop(held);
+        let mut started = Vec::new();
+        queue.admit(|()| 1, |index, (), _| started.push(index));
+        assert_eq!(started, [1]);
+        assert!(queue.is_empty());
+        assert!(
+            executor.try_transfer(c, 1).is_some(),
+            "no pruned remote still waits"
+        );
     }
 
     #[test]
@@ -787,55 +865,42 @@ mod tests {
     fn transfer_queue_rotates_remotes_so_a_backlog_cannot_starve_another() {
         let executor = executor(2, 2);
         let (_dir, ids) = remotes(&["slow", "fast"]);
-        let mut queue = TransferQueue::default();
+        let mut queue = TransferQueue::new(executor);
         for index in 0..4 {
             queue.push(ids[0], index, ());
         }
         queue.push(ids[1], 4, ());
         let mut started = Vec::new();
-        queue.admit(
-            &executor,
-            usize::MAX,
-            |_, ()| 1,
-            |index, (), lease| started.push((index, lease)),
-        );
+        queue.admit(|()| 1, |index, (), lease| started.push((index, lease)));
         let mut indices: Vec<_> = started.iter().map(|(index, _)| *index).collect();
         indices.sort_unstable();
         assert_eq!(indices, [0, 4], "the fast remote starts beside the backlog");
-        drop(started);
-        drop(queue.cancel(&executor));
     }
 
-    /// Cancelling a queue that waits for capacity releases its waiting
-    /// places, so other remotes are admitted again once capacity frees.
+    /// Cancelling or dropping a queue that waits for capacity releases its
+    /// waiting places, so other remotes are admitted again once capacity frees.
     #[test]
-    fn a_cancelled_transfer_queue_releases_its_waiting_places() {
-        let executor = executor(1, 1);
-        let (_dir, ids) = remotes(&["a", "b"]);
-        let held = executor.try_transfer(ids[0], 1).unwrap();
-        let mut queue = TransferQueue::default();
-        queue.push(ids[0], 0, ());
-        queue.admit(
-            &executor,
-            usize::MAX,
-            |_, ()| 1,
-            |_, (), _| panic!("no capacity is free"),
-        );
-        drop(held);
-        assert!(
-            executor.try_transfer(ids[1], 1).is_none(),
-            "the queued head owns the next opportunity"
-        );
-        executor.forget_transfer_waiter(ids[1]);
-        assert_eq!(
-            queue
-                .cancel(&executor)
-                .into_iter()
-                .map(|(index, ())| index)
-                .collect::<Vec<_>>(),
-            [0]
-        );
-        assert!(executor.try_transfer(ids[1], 1).is_some());
+    fn an_abandoned_transfer_queue_releases_its_waiting_places() {
+        for cancel in [false, true] {
+            let executor = executor(1, 1);
+            let (_dir, ids) = remotes(&["a", "b"]);
+            let held = executor.try_transfer(ids[0], 1).unwrap();
+            let mut queue = TransferQueue::new(executor.clone());
+            queue.push(ids[0], 0, ());
+            queue.admit(|()| 1, |_, (), _| panic!("no capacity is free"));
+            drop(held);
+            assert!(
+                executor.try_transfer(ids[1], 1).is_none(),
+                "the queued head owns the next opportunity"
+            );
+            executor.forget_transfer_waiter(ids[1]);
+            if cancel {
+                assert_eq!(queue.cancel(), [0]);
+            } else {
+                drop(queue);
+            }
+            assert!(executor.try_transfer(ids[1], 1).is_some());
+        }
     }
 
     /// Presence and transfer admission draw on independent budgets with

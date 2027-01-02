@@ -1,18 +1,18 @@
 //! `Failure` mapping for `gat-engine` path-policy errors.
 
-use super::super::{Diagnostic, ErrorCode, Failure};
-use super::remote_catalog::{unknown_default_remote_diagnostic, unknown_remote_diagnostic};
+use super::super::{Diagnostic, Failure};
+use super::remote_catalog::unknown_remote_diagnostic;
 use crate::presentation::UserLine;
 use gat_engine::{PathPolicyError, UnknownRemoteOverrideError};
 
 impl From<UnknownRemoteOverrideError> for Failure {
     fn from(err: UnknownRemoteOverrideError) -> Self {
-        Self::expected(unknown_remote_diagnostic(&err.name))
+        Self::new(unknown_remote_diagnostic(&err.name))
     }
 }
 
 pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diagnostic {
-    Diagnostic::new(ErrorCode::RemoteNotFound, "Unknown remote in route")
+    Diagnostic::new("Unknown remote in route")
         .with_subject(UserLine::identifier(route))
         .with_detail(UserLine::compose([
             UserLine::authored("Unknown remote "),
@@ -34,14 +34,18 @@ pub(super) fn unknown_route_remote_diagnostic(route: &str, remote: &str) -> Diag
 impl From<PathPolicyError> for Failure {
     fn from(err: PathPolicyError) -> Self {
         match err {
-            PathPolicyError::Config(source) => source.into(),
-            PathPolicyError::Identity(source) => source.into(),
+            PathPolicyError::Mounts(overlap) => {
+                Self::new(super::config::overlapping_mounts(&overlap))
+            }
+            PathPolicyError::Routes(conflict) => {
+                Self::new(super::repository::route_conflict_diagnostic(
+                    conflict.first.as_str(),
+                    conflict.second.as_str(),
+                ))
+            }
             PathPolicyError::UnknownRouteRemote {
                 route_name, remote, ..
-            } => Self::expected(unknown_route_remote_diagnostic(&route_name, &remote)),
-            PathPolicyError::UnknownDefault { name } => {
-                Self::expected(unknown_default_remote_diagnostic(&name))
-            }
+            } => Self::new(unknown_route_remote_diagnostic(&route_name, &remote)),
         }
     }
 }
@@ -62,7 +66,7 @@ mod tests {
             remote: "backup".to_string(),
         });
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::RemoteNotFound);
+        assert_eq!(diagnostic.summary(), "Unknown remote in route");
         assert_eq!(diagnostic.subject(), Some("assets"));
         assert!(diagnostic.detail().unwrap().contains("backup"));
         assert_sentinel_hidden(&failure, SENTINEL);

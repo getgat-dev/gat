@@ -1,9 +1,10 @@
 use super::ReceiveError;
-use super::receive::{ReceiveObject, WorkerError, start_receives};
+use super::receive::{ReceiveObject, Received, WorkerError, start_receives};
 use super::spawned::Spawned;
 use crate::operation::Operation;
 use crate::remote_executor::TransferQueue;
 use gat_core::oid::Oid;
+use gat_core::progress::ProgressActivity;
 use gat_io::CachePublication;
 
 /// A terminal repair result paired with its object identity.
@@ -25,6 +26,9 @@ pub struct RepairResult {
 /// After cancellation, queued objects never start and fail as cancelled,
 /// while started ones run to completion.
 ///
+/// # Errors
+/// Returns an error if the cache lease cannot be acquired.
+///
 /// # Panics
 /// If an object is still queued once nothing runs, which would mean another
 /// coordinator holds this operation's transfer admission.
@@ -32,30 +36,21 @@ pub fn repair(
     operation: &mut Operation<'_>,
     objects: &[ReceiveObject],
     progress: &gat_core::progress::ProgressHandle,
-) -> Vec<RepairResult> {
+) -> Result<Vec<RepairResult>, crate::SyncError> {
     if objects.is_empty() {
-        return Vec::new();
+        return Ok(Vec::new());
     }
+    operation.hold_cache()?;
     let mut services = operation.transfer_services();
     let executor = services.remote_executor;
-    let mut queue = TransferQueue::default();
+    let mut queue = TransferQueue::new(executor.clone());
     // Every object resolves to a queued download or an immediate error.
     let mut results = Vec::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
         let opened = services
-            .validate_remote(&object.remote)
-            .map_err(ReceiveError::Identity)
-            .and_then(|()| {
-                services
-                    .open_remote(object.remote.id(), progress)
-                    .map_err(|source| {
-                        ReceiveError::remote_open(
-                            services.remotes_catalog,
-                            services.policy,
-                            object,
-                            source,
-                        )
-                    })
+            .open_remote(object.remote.id(), progress, &ProgressActivity::Working)
+            .map_err(|source| {
+                ReceiveError::remote_open(services.remotes_catalog, services.policy, object, source)
             });
         let result = opened.map(|client| queue.push(object.remote.id(), index, client));
         if result.is_err() {
@@ -67,7 +62,7 @@ pub fn repair(
         });
     }
 
-    progress.set_activity(gat_core::progress::ProgressActivity::Working);
+    progress.set_activity(ProgressActivity::Working);
     let cache_writer = services.cache_root.writer();
     let mut publications = Publications {
         cache_session: services.cache_session,
@@ -88,12 +83,11 @@ pub fn repair(
         }
         objects[index].entries
     };
-    let mut spawned = Spawned::default();
+    let mut spawned = Spawned::<Received>::default();
     loop {
         let cancelled = start_receives(
             &mut queue,
             executor,
-            usize::MAX,
             &cache_writer,
             |index| objects[index].oid,
             &mut spawned,
@@ -113,7 +107,7 @@ pub fn repair(
     assert!(queue.is_empty(), "an idle repair queues nothing");
     drop(publications);
 
-    results
+    Ok(results)
 }
 
 /// Collected proofs, persisted in bounded batches and whatever remains when
@@ -150,7 +144,7 @@ mod tests {
     use super::*;
     use crate::transfer::fixtures::{remote_objects, repository, resolved};
     use gat_core::lexical_path::GatPath;
-    use gat_core::progress::{ActivityBackend, NoopProgress, ProgressActivity, ProgressTask};
+    use gat_core::progress::{ActivityBackend, NoopProgress, ProgressTask};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -190,7 +184,7 @@ mod tests {
         let oids = remote_objects(remote.path(), (0..3).map(|index| format!("repair-{index}")));
         assert!(oids.len() < gat_io::VERIFY_WINDOW);
         let (_tmp, repo) =
-            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+            repository(&[("origin", test_support_git::file_remote_url(remote.path()))]);
         let mut operation =
             crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
         let path = GatPath::parse_canonical("data").unwrap();
@@ -235,7 +229,7 @@ mod tests {
         let remote = tempfile::tempdir().unwrap();
         let oids = remote_objects(remote.path(), (0..3).map(|index| format!("queued-{index}")));
         let (_tmp, repo) =
-            repository(&[("origin", gat_io::remote_file_url_for_test(remote.path()))]);
+            repository(&[("origin", test_support_git::file_remote_url(remote.path()))]);
         let mut operation =
             crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
         let path = GatPath::parse_canonical("data").unwrap();
@@ -252,7 +246,7 @@ mod tests {
         let opens = crate::remote_session::test_support::remote_opens();
         operation.transfer_cancellation().cancel();
 
-        let results = repair(&mut operation, &objects, &task.handle());
+        let results = repair(&mut operation, &objects, &task.handle()).unwrap();
 
         assert_eq!(
             results.iter().map(|result| result.oid).collect::<Vec<_>>(),

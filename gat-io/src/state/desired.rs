@@ -1,148 +1,129 @@
-use super::query::DesiredQuery;
-use super::reconciliation::{ChangedShard, apply_shard_catalog_tx, shard_identities_for_tx};
-use super::repository::PreparedMaterialization;
+use super::query::{DesiredQuery, IN_NESTED_SHARD};
+use super::reconciliation::{
+    ChangedShard, ChangedShardMeta, apply_shard_catalog_tx, shard_identities_query,
+};
+use super::repository::{DesiredPublicationError, LockOutcome, PreparedMaterialization};
 use super::schema::{BulkImport, RETIRE_DESIRED};
 use super::{
-    CanonicalShardIdBuf, Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result,
-    StateResultExt, StateStore, StateStoreError, StoredShard, decode_row_raw, decode_shard_id,
-    descendant_range, for_sql_chunks, params_from_iter, sql_chunk_size,
-    sql_chunk_size_with_shared_binds, sql_placeholders,
+    Connection, DesiredStateWrite, Entry, GatPath, Lock, RemovedShard, Result, StateResultExt,
+    StateStore, StateStoreError, StoredShard, decode_shard_id, descendant_range,
+    execute_in_subtree, for_sql_chunks, params_from_iter, sql_chunk_size, sql_placeholders,
 };
 use crate::lock::{
     LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
 };
+use gat_core::lock::EntryBuffer;
 use rusqlite::types::ValueRef;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// One semantic desired-state removal to apply before publishing the
-/// resulting touched lock shards.
-pub enum DesiredRemoval<'a> {
-    /// Clear exactly the selected paths.
-    Exact(&'a [GatPath]),
-    /// Clear the selected path and every desired row nested beneath it.
-    Prefix(&'a GatPath),
-}
+/// Rows held while rendering sharded files. A group always takes whole
+/// shards, so one shard larger than the budget is published alone.
+const PUBLISH_ROW_BUDGET: usize = 1 << 18;
+
+/// The largest add into an empty ledger that keeps the indexes in place.
+pub(super) const BULK_ADD_ROWS: usize = 7_500;
+
+/// The largest refresh that never considers rebuilding the indexes.
+const INDEXED_CHANGES: usize = 10_000;
+
+/// Reuse a short statement across ordered writes. Preparing and retaining
+/// a large VALUES list costs more than a few extra executions in the same
+/// transaction. A mixed-shard row uses the most variables.
+const UPSERT_ROWS: usize = 256;
+const _: () = assert!(UPSERT_ROWS <= sql_chunk_size(3));
 
 impl DesiredStateWrite<'_> {
-    fn incremental_shard_levels(shape_lock: &LockWriteGuard) -> LockShardLevels {
-        shape_lock
-            .shard_levels()
-            .expect("desired sparse publication requires an incremental LockWriteGuard")
-    }
-
-    fn remove_and_publish<E>(
+    /// Publish the rows staged in this transaction and record the resulting
+    /// files. Only the touched shards of a lock already in its configured
+    /// shape are rewritten. Any other lock is rewritten in that shape.
+    /// The error says what became of the lock files.
+    pub(super) fn publish(
         &self,
         layout: &crate::RepositoryLayout,
         shape_lock: &LockWriteGuard,
-        removals: &[DesiredRemoval<'_>],
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        let mut touched = BTreeSet::new();
-        for removal in removals {
-            match removal {
-                DesiredRemoval::Exact(paths) => {
-                    touched.extend(
-                        self.desired_shard_ids_for_paths(paths.iter())
-                            .map_err(E::from)?,
-                    );
-                    self.remove_paths(paths).map_err(E::from)?;
-                }
-                DesiredRemoval::Prefix(path) => {
-                    touched.extend(
-                        desired_shard_ids_for_scope_inner(&self.tx, path).map_err(E::from)?,
-                    );
-                    clear_desired_prefix_tx(&self.tx, path).map_err(E::from)?;
-                }
-            }
+        levels: LockShardLevels,
+        touched: &BTreeSet<LockShardId>,
+    ) -> std::result::Result<(), DesiredPublicationError> {
+        if !shape_lock.can_publish_incrementally() {
+            let lock = Lock {
+                entries: super::query::desired_rows_on(&self.tx, DesiredQuery::all())?,
+            };
+            let evidence = LockStore::publish_complete_with_evidence(layout, &lock, levels)
+                .map_err(|error| {
+                    // A reshape swaps the complete lock, and the shape tells
+                    // which one is live. It is missing if neither is.
+                    let outcome = match LockStore::current_repository_shard_levels(layout) {
+                        Ok(Some(live)) if live == levels => LockOutcome::Published,
+                        Ok(Some(_)) => LockOutcome::Unchanged,
+                        Ok(None) | Err(_) => LockOutcome::Uncertain,
+                    };
+                    DesiredPublicationError::new(outcome, error)
+                })?;
+            return super::reconciliation::apply_full_lock_evidence_tx(&self.tx, evidence)
+                .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error));
         }
-        if touched.is_empty() {
-            return Ok(());
-        }
-        self.publish_touched(layout, shape_lock, &touched)
-    }
-
-    fn publish_touched_windows<E>(
-        &self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        touched: BTreeSet<LockShardId>,
-        window_size: usize,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        assert!(window_size > 0);
-        let mut shards = touched.into_iter();
-        loop {
-            let group: BTreeSet<_> = shards.by_ref().take(window_size).collect();
-            if group.is_empty() {
-                return Ok(());
-            }
-            self.publish_touched::<E>(layout, shape_lock, &group)?;
+        if levels.is_flat() {
+            self.publish_flat_streaming(layout)
+        } else {
+            self.publish_shards(layout, touched, PUBLISH_ROW_BUDGET)
         }
     }
 
-    /// Publish the post-mutation contents of exactly `touched_shard_ids` and
-    /// update the desired-state shard catalog from the resulting opaque
-    /// publication receipt. Physical shape dispatch, proof adaptation, and
-    /// receipt interpretation remain entirely inside `gat-io`.
-    pub(crate) fn publish_touched<E>(
+    /// Publish the current contents of the touched shards, holding about
+    /// `row_budget` rows at a time while rendering them.
+    fn publish_shards(
         &self,
         layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        touched_shard_ids: &BTreeSet<LockShardId>,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        if touched_shard_ids.is_empty() {
-            return Ok(());
-        }
-        if shape_lock.is_flat() {
-            return self.publish_flat_streaming(layout);
-        }
-        let rows_by_shard = self
-            .desired_rows_by_shard_ids(touched_shard_ids)
-            .map_err(E::from)?;
-        let priors = self.shard_identities(touched_shard_ids).map_err(E::from)?;
+        touched: &BTreeSet<LockShardId>,
+        row_budget: usize,
+    ) -> std::result::Result<(), DesiredPublicationError> {
+        let priors = self.shard_identities(touched)?;
         let publish_priors = Self::sparse_publish_priors(&priors);
-        let SparseShardPublish { published, removed } = LockStore::publish_touched(
-            layout,
-            shape_lock,
-            touched_shard_ids,
-            &rows_by_shard,
-            &publish_priors,
-        )
-        .map_err(E::from)?;
-        self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)
+        let mut publication = LockStore::begin_sparse_publication(layout)?;
+        let mut pending = touched.iter().copied().peekable();
+        while pending.peek().is_some() {
+            let mut group = BTreeMap::new();
+            let mut retained = 0;
+            while retained < row_budget
+                && let Some(id) = pending.next()
+            {
+                let mut rows = EntryBuffer::new();
+                super::query::visit_shard_rows(&self.tx, id, |row| rows.push(row.as_borrowed()))?;
+                retained += rows.len();
+                group.insert(id, rows);
+            }
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::record_retained_publish_rows(retained);
+            publication.stage(&group, &publish_priors)?;
+        }
+        let published = publication
+            .publish()
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Uncertain, error))?;
+        self.record_published_shards(&published, &priors)
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error))
     }
 
-    /// Stream the complete post-mutation desired state into one flat
-    /// publication and update the shard catalog from its opaque receipt.
-    /// Used by bounded batched replay so destination memory stays constant.
-    pub(crate) fn publish_flat_streaming<E>(
+    /// Stream the complete desired state into one flat file, so its size
+    /// never determines how much memory a small edit needs.
+    fn publish_flat_streaming(
         &self,
         layout: &crate::RepositoryLayout,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        let touched = BTreeSet::from([LockShardId::flat()]);
-        let priors = self.shard_identities(&touched).map_err(E::from)?;
-        let SparseShardPublish { published, removed } =
-            self.with_desired_rows(DesiredQuery::all(), |mut rows| {
-                LockStore::publish_flat_streaming(layout, || match rows.next() {
-                    Ok(Some(row)) => Ok(Some(row.into_entry())),
-                    Ok(None) => Ok(None),
-                    Err(source) => Err(LockError::RowSource(Box::new(source))),
-                })
-                .map_err(E::from)
-            })?;
-        self.record_published_shards(&published, &removed, &priors)
-            .map_err(E::from)
+    ) -> std::result::Result<(), DesiredPublicationError> {
+        let priors = self.shard_identities(&BTreeSet::from([LockShardId::flat()]))?;
+        let published = self.with_desired_rows(DesiredQuery::all(), |mut rows| {
+            LockStore::publish_flat_streaming(layout, |emit| {
+                while let Some(written) = rows
+                    .map_next(|row| emit(row.as_borrowed()))
+                    .map_err(|source| LockError::RowSource(Box::new(source)))?
+                {
+                    written?;
+                }
+                Ok(())
+            })
+            .map_err(DesiredPublicationError::from)
+        })?;
+        self.record_published_shards(&published, &priors)
+            .map_err(|error| DesiredPublicationError::new(LockOutcome::Published, error))
     }
 
     fn sparse_publish_priors(
@@ -164,41 +145,33 @@ impl DesiredStateWrite<'_> {
             .collect()
     }
 
-    /// Clear the desired half of an explicit set of exact paths, the
-    /// counterpart of prefix removal for a selector that has no
-    /// lexical locality (a glob): the caller has already streamed the
-    /// desired cursor and knows exactly which rows matched, so the delete
-    /// is keyed by those paths instead of a range.
-    pub fn remove_paths(&self, paths: &[GatPath]) -> Result<()> {
-        #[cfg(any(test, feature = "test-support"))]
-        super::query::test_support::record_remove_paths_call();
-        clear_desired_exact_tx(&self.tx, paths)
-    }
-
-    /// Every distinct `desired_shard_id` currently attached to `paths` in
-    /// this transaction's view of `state`. Used before and after a scoped
-    /// mutation to identify exactly which on-disk shard files may now differ.
-    ///
-    /// Accepts any borrowed-`GatPath` iterator so callers whose paths live
-    /// inside `Entry` rows (or any other owner) never need to clone them
-    /// into a standalone `Vec<GatPath>` just to satisfy this lookup.
-    pub fn desired_shard_ids_for_paths<'a>(
+    /// Clear the desired half of the exact paths and of every row at or
+    /// below each prefix. Returns the shards that contained them.
+    pub(super) fn stage_removals(
         &self,
-        paths: impl IntoIterator<Item = &'a GatPath>,
+        exact: &[GatPath],
+        prefixes: &[GatPath],
     ) -> Result<BTreeSet<LockShardId>> {
-        desired_shard_ids_for_paths_inner(&self.tx, paths)
+        let mut touched = desired_shard_ids_for_paths(&self.tx, exact)?;
+        if !exact.is_empty() {
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::record_remove_paths_call();
+            clear_desired_exact_tx(&self.tx, exact)?;
+        }
+        for prefix in prefixes {
+            self.stage_subtree_removal(prefix, &mut touched)?;
+        }
+        Ok(touched)
     }
 
-    /// The complete current row set for each touched shard ID, from this
-    /// transaction's post-mutation `SQLite` view. Sparse sharded publication
-    /// uses this instead of ever materializing the full desired lock: only
-    /// the shard files named in `shard_ids` are re-derived, rendered, and
-    /// potentially rewritten.
-    pub(crate) fn desired_rows_by_shard_ids(
+    /// Clear one desired subtree and return how many rows it had.
+    pub(super) fn stage_subtree_removal(
         &self,
-        shard_ids: &BTreeSet<LockShardId>,
-    ) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
-        desired_rows_by_shard_ids_inner(&self.tx, shard_ids)
+        path: &GatPath,
+        touched: &mut BTreeSet<LockShardId>,
+    ) -> Result<usize> {
+        touched.append(&mut desired_shard_ids_for_scope(&self.tx, path)?);
+        clear_desired_prefix_tx(&self.tx, path)
     }
 
     /// Update the touched shard catalog (`lock_shards`) and whole-lock-set
@@ -210,7 +183,7 @@ impl DesiredStateWrite<'_> {
     /// identity update.
     ///
     /// `prior_catalog` must already be scoped to (at least) every shard
-    /// named in `changed_or_new` and `removed_shard_ids` -- callers obtain
+    /// named in `publication` -- callers obtain
     /// it via [`Self::shard_identities`] *before* publishing to disk, and
     /// reuse that exact same map both to accelerate publication's own
     /// unchanged-content fast path and here, rather than this function
@@ -219,16 +192,16 @@ impl DesiredStateWrite<'_> {
     /// never-seen shard) simply has no prior identity to XOR out.
     pub(crate) fn record_published_shards(
         &self,
-        changed_or_new: &[crate::lock::ShardEvidence],
-        removed_shard_ids: &[LockShardId],
+        publication: &SparseShardPublish,
         prior_catalog: &std::collections::HashMap<LockShardId, StoredShard>,
     ) -> Result<()> {
-        let changed_or_new: Vec<super::reconciliation::ChangedShardMeta> = changed_or_new
+        let changed_or_new: Vec<ChangedShardMeta> = publication
+            .published
             .iter()
             .map(|shard| {
                 let shard_id = shard.shard_id();
                 let prior = prior_catalog.get(&shard_id).map(|stored| stored.identity);
-                super::reconciliation::ChangedShardMeta {
+                ChangedShardMeta {
                     shard_id,
                     prior_identity: prior,
                     identity: shard.identity(),
@@ -236,7 +209,8 @@ impl DesiredStateWrite<'_> {
                 }
             })
             .collect();
-        let removed: Vec<RemovedShard> = removed_shard_ids
+        let removed: Vec<RemovedShard> = publication
+            .removed
             .iter()
             .filter_map(|shard_id| {
                 prior_catalog.get(shard_id).map(|stored| RemovedShard {
@@ -248,19 +222,17 @@ impl DesiredStateWrite<'_> {
         apply_shard_catalog_tx(&self.tx, &changed_or_new, &[], &removed)
     }
 
-    /// Fetch the `lock_shards` catalog rows for exactly `shard_ids`, in one
-    /// chunked query scoped to that set -- never the entire catalog
-    /// (proportional to the total shard count `Q`), regardless of how
-    /// large the rest of it is. Callers that both need a publish-time
-    /// prior-proof accelerator and must later record the same shards'
-    /// prior identity (e.g. [`Self::record_published_shards`]) should
-    /// call this once, before publishing to disk, and reuse the same map
-    /// for both, rather than querying twice.
+    /// Fetch the `lock_shards` catalog rows for exactly `shard_ids`.
+    /// Callers that both need a publish-time prior-proof accelerator and
+    /// must later record the same shards' prior identity (e.g.
+    /// [`Self::record_published_shards`]) should call this once, before
+    /// publishing to disk, and reuse the same map for both, rather than
+    /// querying twice.
     pub(crate) fn shard_identities(
         &self,
         shard_ids: &BTreeSet<LockShardId>,
     ) -> Result<std::collections::HashMap<LockShardId, StoredShard>> {
-        shard_identities_for_tx(&self.tx, shard_ids)
+        shard_identities_query(&self.tx, Some(shard_ids))
     }
 
     /// Add has already verified the content and the lock generation. Write
@@ -274,7 +246,7 @@ impl DesiredStateWrite<'_> {
         let write = || self.upsert_prepared(entries, levels);
         // An add can be scoped. Only an empty ledger makes it a complete
         // import, and small batches are cheaper with the indexes in place.
-        if entries.len() > sql_chunk_size(4) && BulkImport::is_empty(&self.tx)? {
+        if entries.len() > BULK_ADD_ROWS && BulkImport::is_empty(&self.tx)? {
             BulkImport::Merge.run(&self.tx, !levels.is_flat(), write)
         } else {
             write()
@@ -307,7 +279,7 @@ impl DesiredStateWrite<'_> {
                 touched.insert(shard);
                 (
                     entry,
-                    CanonicalShardIdBuf::encode(shard),
+                    shard.canonical(),
                     file.proof().map(super::encode_stat_proof),
                 )
             });
@@ -345,7 +317,7 @@ impl DesiredStateWrite<'_> {
     /// The write guard pins a layout whose paths have already passed
     /// shard validation. The old and new shard of a path are the same,
     /// so collect affected shards as we bind each desired row.
-    fn stage_entries(
+    pub(super) fn stage_entries(
         &self,
         entries: &[Entry],
         levels: LockShardLevels,
@@ -372,8 +344,8 @@ fn upsert_rows<'a>(
     tx: &rusqlite::Transaction<'_>,
     rows: impl Iterator<Item = ShardRow<'a>>,
 ) -> Result<()> {
-    let rows = rows.map(|(shard, path, oid)| (CanonicalShardIdBuf::encode(shard), path, oid));
-    for_sql_chunks(rows, sql_chunk_size(3), |chunk| {
+    let rows = rows.map(|(shard, path, oid)| (shard.canonical(), path, oid));
+    for_sql_chunks(rows, UPSERT_ROWS, |chunk| {
         let params = chunk.iter().flat_map(|(shard, path, oid)| {
             [
                 ValueRef::from(shard.as_str()),
@@ -411,48 +383,48 @@ fn upsert_desired_chunk<'a>(
     Ok(())
 }
 
-// Only non-flat shards can use the partial shard index. Keep this term
-// explicit even for equality seeks since the shard ID is a parameter.
-const fn shard_predicate(shard: LockShardId) -> &'static str {
-    if shard.is_flat() {
-        "desired_shard_id = ?1"
-    } else {
-        "desired_shard_id <> 'gat.lock' AND desired_shard_id = ?1"
-    }
-}
-
 type ShardRow<'a> = (LockShardId, &'a str, super::Oid);
 
 /// A complete lock can be compared and written in primary-key order.
-/// An incremental refresh must never retire another shard's rows.
+/// An incremental refresh must never retire another shard's rows. The flat
+/// shard is the whole lock, so its refresh is always complete.
 pub(super) enum RefreshRows<'a> {
     Complete(Vec<ChangedShard<'a>>),
     Shard(ChangedShard<'a>),
 }
 
-/// Collect at most one SQL statement of edits while finding retired paths.
-/// Above that bound, replay the original rows instead of keeping a second copy.
-#[derive(Default)]
+/// What the previous rows say about the incoming rows that sort up to the
+/// last of them.
 struct DesiredDelta<'a> {
     stale: Vec<GatPath>,
-    edits: Vec<ShardRow<'a>>,
+    /// `None` above [`Self::LIMIT`], which bounds this second list. The
+    /// source rows are replayed instead.
+    edits: Option<Vec<ShardRow<'a>>>,
     unchanged: usize,
 }
 
 impl<'a> DesiredDelta<'a> {
-    const LIMIT: usize = sql_chunk_size(3);
+    const LIMIT: usize = 1 << 16;
 
     fn record(&mut self, edit: ShardRow<'a>) {
-        if self.edits.len() < Self::LIMIT {
-            self.edits.push(edit);
+        self.edits.take_if(|edits| edits.len() == Self::LIMIT);
+        if let Some(edits) = &mut self.edits {
+            edits.push(edit);
         }
     }
 
+    /// Return `None` if enough removals justify replacing the complete
+    /// mirror. Drop the cursor and the partial delta before rebuilding.
     fn compare(
         mut previous: rusqlite::Rows<'_>,
         incoming: &mut std::iter::Peekable<impl Iterator<Item = ShardRow<'a>>>,
-    ) -> Result<Self> {
-        let mut delta = Self::default();
+        should_replace: impl Fn() -> Result<bool>,
+    ) -> Result<Option<Self>> {
+        let mut delta = Self {
+            stale: Vec::new(),
+            edits: Some(Vec::new()),
+            unchanged: 0,
+        };
         while let Some(row) = previous
             .next()
             .state_context("reading prior desired rows")?
@@ -464,18 +436,22 @@ impl<'a> DesiredDelta<'a> {
             match incoming.next_if(|&(_, next, _)| next == path) {
                 Some((shard, _, oid))
                     if super::blob_column(row, 1)? == oid.as_bytes()
-                        && super::text_column(row, 2)?
-                            == CanonicalShardIdBuf::encode(shard).as_str() =>
+                        && super::text_column(row, 2)? == shard.canonical().as_str() =>
                 {
                     delta.unchanged += 1;
                 }
                 Some(edit) => delta.record(edit),
-                None => delta
-                    .stale
-                    .push(super::decode_path(path.to_owned(), "desired-shard row")?),
+                None => {
+                    delta
+                        .stale
+                        .push(super::decode_path(path.to_owned(), "desired-shard row")?);
+                    if delta.stale.len() == BulkImport::MIN_REMOVALS && should_replace()? {
+                        return Ok(None);
+                    }
+                }
             }
         }
-        Ok(delta)
+        Ok(Some(delta))
     }
 }
 
@@ -490,14 +466,15 @@ impl RefreshRows<'_> {
     fn ordered(&self) -> impl Iterator<Item = ShardRow<'_>> {
         let shards = self.shards();
         crate::lock::merged_rows(shards.iter().map(|shard| shard.entries.rows()))
-            .map(|(path, oid, owner)| (shards[owner].shard_id, path.as_str(), oid))
+            .map(|(path, oid, owner)| (shards[owner].meta.shard_id, path.as_str(), oid))
     }
 
     fn compare<'a>(
         &self,
         tx: &rusqlite::Transaction<'_>,
+        count: usize,
         incoming: &mut std::iter::Peekable<impl Iterator<Item = ShardRow<'a>>>,
-    ) -> Result<DesiredDelta<'a>> {
+    ) -> Result<Option<DesiredDelta<'a>>> {
         match self {
             Self::Complete(_) => {
                 let source = if super::query::prefer_primary(tx)? {
@@ -509,15 +486,18 @@ impl RefreshRows<'_> {
                     "SELECT path, desired_oid, desired_shard_id FROM {source}
                      WHERE desired_oid IS NOT NULL ORDER BY path"
                 ))?;
-                DesiredDelta::compare(stmt.query([])?, incoming)
+                DesiredDelta::compare(stmt.query([])?, incoming, || {
+                    BulkImport::should_replace(tx, count)
+                })
             }
             Self::Shard(shard) => {
-                let id = CanonicalShardIdBuf::encode(shard.shard_id);
-                let predicate = shard_predicate(shard.shard_id);
+                debug_assert!(!shard.meta.shard_id.is_flat());
+                let id = shard.meta.shard_id.canonical();
                 let mut stmt = tx.prepare_cached(&format!(
-                    "SELECT path, desired_oid, desired_shard_id FROM state WHERE {predicate} ORDER BY path"
+                    "SELECT path, desired_oid, desired_shard_id FROM state
+                     WHERE {IN_NESTED_SHARD} ORDER BY path"
                 ))?;
-                DesiredDelta::compare(stmt.query([id.as_str()])?, incoming)
+                DesiredDelta::compare(stmt.query([id.as_str()])?, incoming, || Ok(false))
             }
         }
     }
@@ -527,7 +507,7 @@ impl RefreshRows<'_> {
         if let [shard] = self.shards() {
             upsert_shard_rows(
                 tx,
-                shard.shard_id,
+                shard.meta.shard_id,
                 shard.entries.rows().map(|(path, oid)| (path.as_str(), oid)),
             )
         } else {
@@ -539,30 +519,34 @@ impl RefreshRows<'_> {
         let complete = matches!(self, Self::Complete(_));
         let multiple = self.shards().len() > 1;
         let count = self.shards().iter().map(|s| s.entries.len()).sum();
-        if complete && let Some(import) = BulkImport::plan(tx, count)? {
-            return import.run(tx, multiple, || self.import(tx));
+        if complete && BulkImport::is_empty(tx)? {
+            return BulkImport::Merge.run(tx, multiple, || self.import(tx));
         }
         let mut incoming = self.ordered().peekable();
-        let delta = self.compare(tx, &mut incoming)?;
+        let Some(delta) = self.compare(tx, count, &mut incoming)? else {
+            drop(incoming);
+            return BulkImport::Replace.run(tx, multiple, || self.import(tx));
+        };
         let changes = count - delta.unchanged + delta.stale.len();
-        if changes <= DesiredDelta::LIMIT {
+        let rebuild = complete
+            && changes > INDEXED_CHANGES
+            && BulkImport::should_rebuild(tx, changes, delta.unchanged)?;
+        let DesiredDelta { stale, edits, .. } = delta;
+        if rebuild {
+            drop((edits, incoming));
+            return BulkImport::Merge.run(tx, multiple, || {
+                clear_desired_exact_tx(tx, &stale)?;
+                self.import(tx)
+            });
+        }
+        clear_desired_exact_tx(tx, &stale)?;
+        if let Some(edits) = edits {
             // The comparison ends at the last existing path. The rest of
             // the ordered input contains only new paths.
-            clear_desired_exact_tx(tx, &delta.stale)?;
-            return upsert_rows(tx, delta.edits.into_iter().chain(incoming));
+            return upsert_rows(tx, edits.into_iter().chain(incoming));
         }
         drop(incoming);
-        let stale = delta.stale;
-        let rebuild = complete && BulkImport::should_rebuild(tx, changes, delta.unchanged)?;
-        let update = || {
-            clear_desired_exact_tx(tx, &stale)?;
-            self.import(tx)
-        };
-        if rebuild {
-            BulkImport::Merge.run(tx, multiple, update)
-        } else {
-            update()
-        }
+        self.import(tx)
     }
 }
 
@@ -580,58 +564,26 @@ fn clear_desired_exact_tx(tx: &rusqlite::Transaction<'_>, paths: &[GatPath]) -> 
     )
 }
 
-/// Clear the desired half of the row at `path` and every desired row nested
-/// under it (`path/...`) within an already-open transaction, returning the
-/// paths whose desired half was actually cleared. This is the desired-side
-/// counterpart of `materialized::remove_prefix_tx`: same lexical,
-/// case-sensitive exact-or-descendant matching, same "prune the row entirely
-/// if both halves are now NULL" rule, just against `desired_*` instead of
-/// `materialized_*`.
-#[cfg(any(test, feature = "test-support"))]
-fn remove_desired_prefix_tx(
-    tx: &rusqlite::Transaction<'_>,
-    path: &GatPath,
-) -> Result<Vec<GatPath>> {
-    let path_str = path.as_str();
-    let (lower, upper) = descendant_range(path_str);
-    let removed: Vec<String> = tx
-        .prepare(
-            "SELECT path FROM state
-             WHERE desired_oid IS NOT NULL
-               AND (path = ?1 OR (path >= ?2 AND path < ?3))",
-        )
-        .state_context("preparing desired-state prefix query")?
-        .query_map((path_str, &lower, &upper), |row| row.get(0))
-        .state_context("querying desired-state rows to remove")?
-        .collect::<rusqlite::Result<_>>()
-        .state_context("reading desired-state rows to remove")?;
-    if !removed.is_empty() {
-        clear_desired_prefix_tx(tx, path)?;
-    }
-    removed
-        .into_iter()
-        .map(|s| super::decode_path(s, "removed desired-state row"))
-        .collect()
+/// Clear the desired half of a lexical subtree and return how many rows had
+/// one. Every row keeps at least one half, so a row without a materialized
+/// half counts exactly once.
+fn clear_desired_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Result<usize> {
+    let pruned = execute_in_subtree(
+        tx,
+        "DELETE FROM state WHERE materialized_oid IS NULL AND",
+        path,
+        "pruning emptied state rows",
+    )?;
+    let retired = execute_in_subtree(
+        tx,
+        &format!("{RETIRE_DESIRED} AND"),
+        path,
+        "clearing desired-state rows",
+    )?;
+    Ok(pruned + retired)
 }
 
-fn clear_desired_prefix_tx(tx: &rusqlite::Transaction<'_>, path: &GatPath) -> Result<()> {
-    let path = path.as_str();
-    let (lower, upper) = descendant_range(path);
-    tx.execute(
-        "DELETE FROM state WHERE (path = ?1 OR (path >= ?2 AND path < ?3))
-         AND materialized_oid IS NULL",
-        (path, &lower, &upper),
-    )
-    .state_context("pruning emptied state rows")?;
-    tx.execute(
-        &format!("{RETIRE_DESIRED} AND (path = ?1 OR (path >= ?2 AND path < ?3))"),
-        (path, &lower, &upper),
-    )
-    .state_context("clearing desired-state rows")?;
-    Ok(())
-}
-
-fn desired_shard_ids_for_paths_inner<'a>(
+pub(super) fn desired_shard_ids_for_paths<'a>(
     conn: &Connection,
     paths: impl IntoIterator<Item = &'a GatPath>,
 ) -> Result<BTreeSet<LockShardId>> {
@@ -654,7 +606,7 @@ fn desired_shard_ids_for_paths_inner<'a>(
 }
 
 /// Discover destination publication work without materializing displaced rows.
-pub(super) fn desired_shard_ids_for_scope_inner(
+pub(super) fn desired_shard_ids_for_scope(
     conn: &Connection,
     scope: &GatPath,
 ) -> Result<BTreeSet<LockShardId>> {
@@ -686,86 +638,22 @@ fn query_shard_ids(
     Ok(())
 }
 
-fn desired_rows_by_shard_ids_inner(
-    conn: &Connection,
-    shard_ids: &BTreeSet<LockShardId>,
-) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
-    let mut rows_by_shard: std::collections::BTreeMap<LockShardId, Vec<Entry>> =
-        std::collections::BTreeMap::new();
-    // Never materializes a textual collection proportional to the
-    // complete requested shard-ID set: `bufs` is a small, reused buffer
-    // filled directly from the caller's `BTreeSet` iterator, one bounded
-    // chunk at a time, without first collecting the whole set into a
-    // `Vec<&LockShardId>`.
-    let chunk_size = sql_chunk_size(1);
-    let mut bufs: Vec<CanonicalShardIdBuf> = Vec::with_capacity(shard_ids.len().min(chunk_size));
-    let mut ids = shard_ids.iter();
-    loop {
-        bufs.clear();
-        bufs.extend(
-            ids.by_ref()
-                .take(chunk_size)
-                .copied()
-                .map(CanonicalShardIdBuf::encode),
-        );
-        if bufs.is_empty() {
-            break;
-        }
-        let placeholders = sql_placeholders("?", bufs.len());
-        let predicate = if bufs.iter().any(|id| id.as_str() == "gat.lock") {
-            ""
-        } else {
-            "desired_shard_id <> 'gat.lock' AND "
-        };
-        let sql = format!(
-            "SELECT desired_shard_id, path, desired_oid FROM state
-             WHERE {predicate}desired_shard_id IN ({placeholders})
-             ORDER BY desired_shard_id, path"
-        );
-        let mut stmt = conn
-            .prepare_cached(&sql)
-            .state_context("preparing desired-shard row query")?;
-        let mut rows = stmt
-            .query(params_from_iter(
-                bufs.iter().map(CanonicalShardIdBuf::as_str),
-            ))
-            .state_context("querying desired-shard rows")?;
-        let mut decoder = super::ShardIdDecoder::default();
-        while let Some(row) = rows.next().state_context("reading desired-shard row")? {
-            let raw = row
-                .get_ref(0)
-                .state_context("reading desired-shard row")?
-                .as_str()
-                .map_err(rusqlite::Error::from)
-                .state_context("reading desired-shard row")?;
-            let shard_id = decoder.decode(raw)?;
-            let path: String = row.get(1).state_context("reading desired-shard row")?;
-            let oid = super::blob_column(row, 2).state_context("reading desired-shard row")?;
-            rows_by_shard
-                .entry(shard_id)
-                .or_default()
-                .push(decode_row_raw(path, oid, None)?.into_entry());
-        }
-    }
-    Ok(rows_by_shard)
-}
-
-/// Clear the desired half of every row currently attributed to
+/// Clear the desired half of every row currently attributed to the nested
 /// `shard_id` -- used when a shard file disappears entirely. Rows without a
 /// materialized half are deleted directly.
 pub(super) fn clear_shard_desired_tx(
     tx: &rusqlite::Transaction<'_>,
     shard_id: LockShardId,
 ) -> Result<()> {
-    let predicate = shard_predicate(shard_id);
-    let shard_id = CanonicalShardIdBuf::encode(shard_id);
+    debug_assert!(!shard_id.is_flat());
+    let shard_id = shard_id.canonical();
     tx.prepare_cached(&format!(
-        "DELETE FROM state WHERE {predicate} AND materialized_oid IS NULL"
+        "DELETE FROM state WHERE {IN_NESTED_SHARD} AND materialized_oid IS NULL"
     ))
     .state_context("preparing desired-shard row pruning")?
     .execute([shard_id.as_str()])
     .state_context("pruning desired-shard rows")?;
-    tx.prepare_cached(&format!("{RETIRE_DESIRED} AND {predicate}"))
+    tx.prepare_cached(&format!("{RETIRE_DESIRED} AND {IN_NESTED_SHARD}"))
         .state_context("preparing desired-shard row cleanup")?
         .execute([shard_id.as_str()])
         .state_context("clearing desired-shard rows")?;
@@ -777,8 +665,8 @@ fn upsert_shard_rows<'a>(
     shard_id: LockShardId,
     rows: impl Iterator<Item = (&'a str, super::Oid)>,
 ) -> Result<()> {
-    let shard_buf = CanonicalShardIdBuf::encode(shard_id);
-    for_sql_chunks(rows, sql_chunk_size_with_shared_binds(2, 1), |chunk| {
+    let shard_buf = shard_id.canonical();
+    for_sql_chunks(rows, UPSERT_ROWS, |chunk| {
         // Bind the shared value first. A high-numbered parameter in the first
         // tuple makes SQLite search its growing variable list for subsequent
         // lower-numbered parameters, causing quadratic statement preparation.
@@ -805,220 +693,8 @@ impl StateStore {
         self.desired_write(|write| write.upsert_entries(entries, shard_levels))
     }
 
-    /// Publish a complete logical desired state at the configured shard
-    /// depth and update this store's desired mirror from the publication
-    /// receipt under one repository lock.
-    pub fn publish_desired_complete<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        lock: &Lock,
-        shard_levels: LockShardLevels,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError> + From<crate::atomic::AtomicError>,
-    {
-        let _guard = crate::atomic::RepoLock::acquire_repository(layout).map_err(E::from)?;
-        let evidence = LockStore::publish_complete_with_evidence(layout, lock, shard_levels)
-            .map_err(E::from)?;
-        self.apply_full_lock_evidence(evidence).map_err(E::from)
-    }
-
-    /// Publish the affected shards from one window of desired entries.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn publish_desired_upsert<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        entries: &[Entry],
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        self.desired_write(|desired| {
-            let levels = DesiredStateWrite::incremental_shard_levels(shape_lock);
-            let mut touched = BTreeSet::new();
-            desired
-                .stage_entries(entries, levels, &mut touched)
-                .map_err(E::from)?;
-            desired.publish_touched(layout, shape_lock, &touched)
-        })
-    }
-
-    /// Apply exact and indexed-prefix desired removals, then publish the
-    /// affected shards once from the transaction's post-mutation view.
-    pub fn publish_desired_removals<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        removals: &[DesiredRemoval<'_>],
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        self.desired_write(|desired| desired.remove_and_publish(layout, shape_lock, removals))
-    }
-
-    /// Clear a desired subtree and publish each affected shard once, loading
-    /// at most `window_size` shards together. The caller holds the shape lock
-    /// and recovers any partially published filesystem state before retrying.
-    pub(crate) fn publish_desired_prefix_removal<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        target: &GatPath,
-        window_size: usize,
-    ) -> std::result::Result<usize, E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        self.desired_write(|desired| {
-            let (lower, upper) = descendant_range(target.as_str());
-            let removed = desired
-                .tx
-                .query_row(
-                    "SELECT COUNT(*) FROM state WHERE desired_oid IS NOT NULL
-                 AND (path = ?1 OR (path >= ?2 AND path < ?3))",
-                    (target.as_str(), lower, upper),
-                    |row| {
-                        let count = row.get::<_, i64>(0)?;
-                        usize::try_from(count)
-                            .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))
-                    },
-                )
-                .state_context("counting desired subtree removals")
-                .map_err(E::from)?;
-            let touched =
-                desired_shard_ids_for_scope_inner(&desired.tx, target).map_err(E::from)?;
-            clear_desired_prefix_tx(&desired.tx, target).map_err(E::from)?;
-            desired.publish_touched_windows::<E>(layout, shape_lock, touched, window_size)?;
-            Ok(removed)
-        })
-    }
-
-    /// Move a desired prefix and publish the union of its prior source,
-    /// overwritten destination, and resulting destination shards.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn publish_desired_move<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        src: &GatPath,
-        dst: &GatPath,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        self.desired_write(|desired| {
-            let touched = desired
-                .move_repository_rows(
-                    src,
-                    dst,
-                    DesiredStateWrite::incremental_shard_levels(shape_lock),
-                )
-                .map_err(E::from)?;
-            desired.publish_touched(layout, shape_lock, &touched)
-        })
-    }
-
-    /// Apply bounded input windows in one transaction, then publish every
-    /// affected shard once. Publication groups contain no more shard IDs than
-    /// the largest input window contains rows; only touched IDs span windows.
-    pub fn publish_desired_upsert_windows<E>(
-        &mut self,
-        layout: &crate::RepositoryLayout,
-        shape_lock: &LockWriteGuard,
-        mut next_window: impl FnMut() -> std::result::Result<Option<Vec<Entry>>, E>,
-        result: &mut super::repository::MountReplayResult,
-        mut after_commit: impl FnMut() -> std::result::Result<(), E>,
-        after_publish: impl FnOnce() -> std::result::Result<(), E>,
-    ) -> std::result::Result<(), E>
-    where
-        E: From<StateStoreError> + From<LockError>,
-    {
-        let imported_here = self.desired_write(|desired| {
-            let levels = DesiredStateWrite::incremental_shard_levels(shape_lock);
-            let mut count = 0usize;
-            let mut publication_window = 0usize;
-            let mut touched = BTreeSet::new();
-            while let Some(batch) = next_window()? {
-                if batch.is_empty() {
-                    continue;
-                }
-                publication_window = publication_window.max(batch.len());
-                desired
-                    .stage_entries(&batch, levels, &mut touched)
-                    .map_err(E::from)?;
-                count += batch.len();
-            }
-            if count == 0 {
-                return Ok::<usize, E>(0);
-            }
-            result.publication_may_have_landed = true;
-            desired.publish_touched_windows::<E>(
-                layout,
-                shape_lock,
-                touched,
-                publication_window,
-            )?;
-            after_publish()?;
-            Ok::<usize, E>(count)
-        })?;
-        result.imported += imported_here;
-        if imported_here != 0 {
-            after_commit()?;
-        }
-        Ok(())
-    }
-
-    /// Clear the desired half of the row at `path` and every desired row
-    /// nested under it (`path/...`), returning the paths whose desired half
-    /// was actually cleared. Like the materialized-side
-    /// [`Self::remove_prefix`], this is a single scoped mutation backed by one
-    /// lexical range query and one transaction, not a full desired-lock scan
-    /// followed by `Vec::retain`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn remove_desired_prefix(&mut self, path: &GatPath) -> Result<Vec<GatPath>> {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning desired-state transaction")?;
-        let removed = remove_desired_prefix_tx(&tx, path)?;
-        tx.commit()
-            .state_context("committing desired-state removal")?;
-        Ok(removed)
-    }
-
-    /// Every distinct `desired_shard_id` currently attached to `paths`,
-    /// deduplicated in `SQLite` rather than by loading and bucketing the whole
-    /// desired mirror in Rust. Sharded `gat rm`/`gat mv` use the before/after
-    /// sets from this query to know exactly which shard files might need
-    /// rewriting.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn desired_shard_ids_for_paths<'a>(
-        &self,
-        paths: impl IntoIterator<Item = &'a GatPath>,
-    ) -> Result<BTreeSet<LockShardId>> {
-        desired_shard_ids_for_paths_inner(&self.conn, paths)
-    }
-
-    /// The full current row set for each shard in `shard_ids`, grouped by
-    /// `desired_shard_id`. Sparse sharded publication asks `SQLite` for exactly
-    /// these touched shards' post-mutation contents and no others, then
-    /// renders only those shard files.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn desired_rows_by_shard_ids(
-        &self,
-        shard_ids: &BTreeSet<LockShardId>,
-    ) -> Result<std::collections::BTreeMap<LockShardId, Vec<Entry>>> {
-        desired_rows_by_shard_ids_inner(&self.conn, shard_ids)
-    }
-
     /// Run `f` inside one explicit desired-state transaction, committing only
-    /// if `f` returns `Ok`. Sharded `gat rm`/`gat mv` use this to keep the
-    /// `SQLite` desired mirror and the sparse touched-shard filesystem publish
-    /// on one failure boundary: if writing any shard file fails, the SQL
-    /// mutation rolls back instead of leaving `SQLite` claiming a desired state
-    /// the on-disk `gat.lock/` tree never actually reached.
+    /// if `f` returns `Ok`.
     pub(crate) fn desired_write<T, E>(
         &mut self,
         f: impl FnOnce(&DesiredStateWrite<'_>) -> std::result::Result<T, E>,
@@ -1026,32 +702,18 @@ impl StateStore {
     where
         E: From<StateStoreError>,
     {
-        let tx = self
-            .conn
-            .transaction()
-            .state_context("beginning desired-state transaction")
-            .map_err(E::from)?;
-        let desired = DesiredStateWrite { tx };
-        let out = f(&desired)?;
-        desired
-            .tx
-            .commit()
-            .state_context("committing desired-state mutation")
-            .map_err(E::from)?;
+        let write = self.begin_desired_write()?;
+        let out = f(&write)?;
+        write.commit()?;
         Ok(out)
     }
 
-    /// The complete desired mirror as a [`Lock`], sorted by path -- reads
-    /// straight from `SQLite` instead of reparsing/sorting `gat.lock` from
-    /// disk. The caller must first refresh the mirror from every current shard.
-    ///
-    /// **Full materialization is deliberate here and only here.** This is
-    /// the persistence/interchange representation: use it for
-    /// an operation whose actual result *is* the complete desired state
-    /// (a flat-shape full rewrite, a reshape, an explicit cross-shape
-    /// fallback). Every other reader -- selection-aware or not -- should
-    /// express its intent as a [`DesiredQuery`] and stream/collect through
-    /// [`Self::with_desired_rows`]/[`Self::desired_rows`] instead.
+    pub(super) fn begin_desired_write(&mut self) -> Result<DesiredStateWrite<'_>> {
+        self.begin_write().map(|tx| DesiredStateWrite { tx })
+    }
+
+    /// The complete desired mirror as a [`Lock`], sorted by path.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn load_desired_as_lock(&self) -> Result<Lock> {
         Ok(Lock {
             entries: self.desired_rows(DesiredQuery::all())?,
@@ -1065,11 +727,22 @@ mod tests {
 
     fn changed_shard(shard_id: LockShardId, entries: &[Entry]) -> ChangedShard<'_> {
         ChangedShard {
-            shard_id,
-            prior_identity: None,
-            identity: crate::lock::ShardContentIdentity::from_bytes([1; 32]),
-            proof: None,
+            meta: ChangedShardMeta {
+                shard_id,
+                prior_identity: None,
+                identity: crate::lock::ShardContentIdentity::from_bytes([1; 32]),
+                proof: None,
+            },
             entries: crate::lock::EvidenceRows::Shard(entries.iter().collect()),
+        }
+    }
+
+    fn refresh_rows(shard_id: LockShardId, entries: &[Entry]) -> RefreshRows<'_> {
+        let shard = changed_shard(shard_id, entries);
+        if shard_id.is_flat() {
+            RefreshRows::Complete(vec![shard])
+        } else {
+            RefreshRows::Shard(shard)
         }
     }
 
@@ -1078,7 +751,7 @@ mod tests {
         shard_id: LockShardId,
         entries: &[Entry],
     ) -> Result<()> {
-        RefreshRows::Shard(changed_shard(shard_id, entries)).apply(tx)
+        refresh_rows(shard_id, entries).apply(tx)
     }
 
     fn schema_revision(conn: &Connection) -> i64 {
@@ -1141,12 +814,54 @@ mod tests {
     }
 
     #[test]
+    fn only_a_large_complete_contraction_probes_for_replacement() {
+        let half = BulkImport::MIN_REMOVALS;
+        let original: Vec<_> = (0..2 * half)
+            .map(|index| Entry {
+                path: GatPath::parse_canonical(&format!("file-{index:06}")).unwrap(),
+                oid: gat_core::oid::Oid::from_bytes([1; 32]),
+            })
+            .collect();
+        let flat = LockShardId::flat();
+        let nested = LockShardId::parse_canonical("gat.lock/01.tsv").unwrap();
+        for (shard, retained, replace) in [
+            (flat, half + 1, false),
+            (flat, half, true),
+            (flat, 0, true),
+            (nested, half, false),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+            let mut store = StateStore::open(&layout).unwrap();
+            let tx = store.conn.transaction().unwrap();
+            apply_shard_entries_tx(&tx, shard, &original).unwrap();
+            tx.execute_batch("UPDATE state SET stored_oid = X''")
+                .unwrap();
+            let revision = schema_revision(&tx);
+            let next = &original[..retained];
+            apply_shard_entries_tx(&tx, shard, next).unwrap();
+            assert_eq!(schema_revision(&tx) > revision, replace);
+            if !replace {
+                let probe = tx
+                    .prepare_cached(
+                        "SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1",
+                    )
+                    .unwrap();
+                assert_eq!(probe.get_status(rusqlite::StatementStatus::VmStep), 0);
+            }
+            tx.commit().unwrap();
+            assert_eq!(store.load_desired_as_lock().unwrap().entries, next);
+            assert_eq!(store.load_all().unwrap().entries, original);
+        }
+    }
+
+    #[test]
     fn dense_refresh_rolls_back_the_indexes_and_preserves_every_previous_identity() {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
         let flat = LockShardId::flat();
-        let count = u32::try_from(sql_chunk_size_with_shared_binds(2, 1)).unwrap() + 1;
+        let count = u32::try_from(INDEXED_CHANGES).unwrap() + 1;
         let rows = |byte| {
             (0..count)
                 .map(|index| Entry {
@@ -1207,6 +922,82 @@ mod tests {
     }
 
     #[test]
+    fn a_refresh_applies_every_edit_whether_or_not_it_can_collect_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let shard = LockShardId::parse_canonical("gat.lock/01.tsv").unwrap();
+        let entry = |path: &str, byte| Entry {
+            path: GatPath::parse_canonical(path).unwrap(),
+            oid: gat_core::oid::Oid::from_bytes([byte; 32]),
+        };
+        let tx = store.conn.transaction().unwrap();
+        apply_shard_entries_tx(&tx, shard, &[entry("a", 1), entry("z", 1)]).unwrap();
+        tx.execute_batch(
+            "CREATE TEMP TRIGGER reject_unchanged BEFORE INSERT ON state
+             WHEN NEW.path IN ('a', 'z')
+             BEGIN SELECT RAISE(ABORT, 'unexpected resubmission'); END;",
+        )
+        .unwrap();
+        // Every edit sorts before the last existing row, so none of them is
+        // left for the appended rest of the input.
+        let rows = |edits: usize, byte| {
+            std::iter::once(entry("a", 1))
+                .chain((0..edits).map(|index| entry(&format!("m/{index:06}"), byte)))
+                .chain(std::iter::once(entry("z", 1)))
+                .collect::<Vec<_>>()
+        };
+        let collected = rows(DesiredDelta::LIMIT, 2);
+        apply_shard_entries_tx(&tx, shard, &collected).unwrap();
+        tx.execute_batch("DROP TRIGGER reject_unchanged").unwrap();
+        let replayed = rows(DesiredDelta::LIMIT + 1, 3);
+        apply_shard_entries_tx(&tx, shard, &replayed).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(store.load_desired_as_lock().unwrap().entries, replayed);
+    }
+
+    #[test]
+    fn sharded_publication_retains_whole_shards_up_to_the_row_budget() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
+        let mut store = StateStore::open(&layout).unwrap();
+        let levels = LockShardLevels::new(1).unwrap();
+        let entries: Vec<_> = (0..400)
+            .map(|index| Entry {
+                path: GatPath::parse_canonical(&format!("file-{index:03}")).unwrap(),
+                oid: gat_core::oid::Oid::from_bytes([1; 32]),
+            })
+            .collect();
+        let mut rows = BTreeMap::new();
+        for entry in &entries {
+            *rows
+                .entry(LockShardId::for_path(&entry.path, levels))
+                .or_insert(0) += 1;
+        }
+        let largest = rows.values().copied().max().unwrap();
+        let budget = 16;
+        let probe = super::super::test_support::take_max_retained_publish_rows;
+        probe();
+        let owned = gat_core::lock::test_probes::owned_entries();
+        store
+            .desired_write(|write| {
+                let mut touched = BTreeSet::new();
+                write.stage_entries(&entries, levels, &mut touched)?;
+                write.publish_shards(&layout, &touched, budget)
+            })
+            .unwrap();
+        assert!((budget..budget + largest).contains(&probe()));
+        assert_eq!(gat_core::lock::test_probes::owned_entries(), owned);
+        let mut published = LockStore::load_repository(&layout).unwrap().entries;
+        published.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(published, entries);
+        assert_eq!(
+            crate::lock::current_desired_identity(layout.root_path()).unwrap(),
+            store.desired_identity().unwrap()
+        );
+    }
+
+    #[test]
     fn shard_scope_lookup_includes_exact_and_nested_paths_but_not_prefix_siblings() {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
@@ -1231,11 +1022,9 @@ mod tests {
             .unwrap();
             tx.commit().unwrap();
         }
-        let actual = desired_shard_ids_for_scope_inner(
-            &store.conn,
-            &GatPath::parse_canonical("target").unwrap(),
-        )
-        .unwrap();
+        let actual =
+            desired_shard_ids_for_scope(&store.conn, &GatPath::parse_canonical("target").unwrap())
+                .unwrap();
         let expected = ["gat.lock/01.tsv", "gat.lock/02.tsv"]
             .into_iter()
             .map(|raw| LockShardId::parse_canonical(raw).unwrap())
@@ -1305,10 +1094,16 @@ mod tests {
                     panic!("read past the comparison range")
                 }))
                 .peekable();
-            let source = RefreshRows::Shard(changed_shard(shard, &rows));
-            let delta = source.compare(&tx, &mut incoming).unwrap();
+            let source = refresh_rows(shard, &rows);
+            let delta = source
+                .compare(&tx, rows.len(), &mut incoming)
+                .unwrap()
+                .unwrap();
             assert_eq!(delta.stale, ["a", "c"]);
-            assert_eq!(delta.edits, [(shard, "0", oid), (shard, "a-", oid)]);
+            assert_eq!(
+                delta.edits.unwrap(),
+                [(shard, "0", oid), (shard, "a-", oid)]
+            );
             assert_eq!(delta.unchanged, 3);
         }
     }
@@ -1318,21 +1113,25 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(temp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
-        let shard = LockShardId::flat();
-        let entries = (0..sql_chunk_size_with_shared_binds(2, 1) + 3)
+        let entries = (0..UPSERT_ROWS + 3)
             .map(|index| Entry {
                 path: GatPath::parse_canonical(&format!("file-{index:06}")).unwrap(),
                 oid: gat_core::oid::Oid::from_bytes(*blake3::hash(&index.to_le_bytes()).as_bytes()),
             })
             .collect::<Vec<_>>();
-        for expected in [entries.as_slice(), &entries[..3], &entries[..0]] {
-            let tx = store.conn.transaction().unwrap();
-            apply_shard_entries_tx(&tx, shard, expected).unwrap();
-            let changes = tx.total_changes();
-            apply_shard_entries_tx(&tx, shard, expected).unwrap();
-            assert_eq!(tx.total_changes(), changes);
-            tx.commit().unwrap();
-            assert_eq!(store.load_desired_as_lock().unwrap().entries, expected);
+        for shard in [
+            LockShardId::flat(),
+            LockShardId::parse_canonical("gat.lock/01.tsv").unwrap(),
+        ] {
+            for expected in [entries.as_slice(), &entries[..3], &entries[..0]] {
+                let tx = store.conn.transaction().unwrap();
+                apply_shard_entries_tx(&tx, shard, expected).unwrap();
+                let changes = tx.total_changes();
+                apply_shard_entries_tx(&tx, shard, expected).unwrap();
+                assert_eq!(tx.total_changes(), changes);
+                tx.commit().unwrap();
+                assert_eq!(store.load_desired_as_lock().unwrap().entries, expected);
+            }
         }
     }
 }

@@ -1,3 +1,6 @@
+mod common;
+
+use common::repository;
 use gat_command::{
     RemoteRequest, RouteError, RouteOutcome, RouteRecord, RouteRequest, remote, route,
 };
@@ -6,12 +9,6 @@ use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::lexical_path::GatPath;
 use gat_core::name::{RemoteName, RouteName};
 use gat_engine::Repository;
-
-fn repository() -> (tempfile::TempDir, Repository) {
-    let temp = test_support_git::empty_git_repo();
-    let repo = gat_engine::test_support::repository(temp.path());
-    (temp, repo)
-}
 
 fn route_name(name: &str) -> RouteName {
     RouteName::from_string(name.to_string())
@@ -30,7 +27,8 @@ fn add_remote(repo: &Repository, name: &str) {
         repo,
         RemoteRequest::Add {
             name: remote_name(name),
-            url: RemoteUrlTemplate::from_string(format!("file:///tmp/{name}")),
+            // Windows needs the drive, and elsewhere this is only a directory.
+            url: RemoteUrlTemplate::from_string(format!("file:///C:/remotes/{name}")),
             scope: ConfigScope::Project,
         },
     )
@@ -90,6 +88,7 @@ fn add_validates_typed_inputs_and_most_specific_route_wins() {
             .routes
             .route_for(&path("vendor/models/public/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "bulk"
@@ -99,6 +98,7 @@ fn add_validates_typed_inputs_and_most_specific_route_wins() {
             .routes
             .route_for(&path("vendor/models/private/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "secure"
@@ -383,6 +383,7 @@ fn remove_validates_the_effective_routes_before_publishing_scope_changes() {
             .routes
             .route_for(&path("vendor/models/a.bin"))
             .unwrap()
+            .1
             .remote
             .as_str(),
         "bulk"

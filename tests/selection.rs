@@ -2,9 +2,9 @@
 mod common;
 
 use gat_command::{
-    DiffOutcome, DiffRequest, DiffTarget, LsFilesRequest, SelectionScope, StatusOutcome,
-    StatusRequest, SyncRequest, TransferRequest, diff, fetch, hook, pull, push, remote_status,
-    status, sync, visit_ls_files,
+    DiffOutcome, DiffRequest, DiffTarget, RequestedSelection, SelectionScope, StatusOutcome,
+    SyncRequest, TransferRequest, diff, fetch, hook, ls_files, pull, push, remote_status, status,
+    sync,
 };
 use gat_core::config::{Config, SelectionConfig};
 use gat_core::globs::GatGlobPattern;
@@ -43,37 +43,43 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     .unwrap();
     let root = Selection::root();
     for (selection, count, scope) in [
-        (None, 1, SelectionScope::Configured),
-        (Some(root.clone()), 3, SelectionScope::Unrestricted),
+        (
+            RequestedSelection::Configured,
+            1,
+            SelectionScope::Configured,
+        ),
+        (
+            RequestedSelection::Named("runtime".into()),
+            1,
+            SelectionScope::Explicit,
+        ),
+        (root.clone().into(), 3, SelectionScope::Unrestricted),
     ] {
-        let mut listed = Vec::new();
-        let listed_scope = visit_ls_files(
-            &repo,
-            LsFilesRequest {
-                selection: selection.clone(),
-            },
-            &NoopProgress,
-            |entry| listed.push(entry.path),
-        )
-        .unwrap();
+        let (listed_scope, entries) = ls_files(&repo, &selection, &NoopProgress, None).unwrap();
+        let listed: Vec<_> = entries.entries().map(|row| row.path.to_owned()).collect();
         assert_eq!(listed.len(), count);
         assert_eq!(listed_scope, scope);
         let StatusOutcome::WorkingTree {
             rows,
             scope: status_scope,
             ..
-        } = status(&repo, StatusRequest { selection }, &NoopProgress).unwrap()
+        } = status(&repo, &selection, &NoopProgress).unwrap()
         else {
             panic!("expected rows")
         };
         assert_eq!(
-            rows.into_iter().map(|row| row.path).collect::<Vec<_>>(),
+            rows.entries()
+                .map(|row| row.path.clone())
+                .collect::<Vec<_>>(),
             listed
         );
         assert_eq!(status_scope, scope);
     }
     commit_all(temp.path(), "assets");
-    for (selection, count) in [(None, 1), (Some(root.clone()), 3)] {
+    for (selection, count) in [
+        (RequestedSelection::Configured, 1),
+        (root.clone().into(), 3),
+    ] {
         let DiffOutcome::Changes { rows, .. } = diff(
             &repo,
             DiffRequest {
@@ -92,12 +98,15 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     remote_add_with_default(
         &repo,
         "origin",
-        gat_io::remote_file_url_for_test(remote.path()),
+        test_support_git::file_remote_url(remote.path()),
     )
     .unwrap();
     let published = push(&repo, TransferRequest::default(), &NoopProgress).unwrap();
     assert_eq!(published.total, 1);
-    for (selection, checked, missing) in [(None, 1, 0), (Some(root.clone()), 3, 2)] {
+    for (selection, checked, missing) in [
+        (RequestedSelection::Configured, 1, 0),
+        (root.clone().into(), 3, 2),
+    ] {
         let presence = remote_status(
             &repo,
             TransferRequest {
@@ -113,7 +122,7 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
     let published = push(
         &repo,
         TransferRequest {
-            selection: Some(root.clone()),
+            selection: root.clone().into(),
             ..TransferRequest::default()
         },
         &NoopProgress,
@@ -143,7 +152,10 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         assert_eq!(paths.map(|path| temp.path().join(path).exists()), expected);
     };
     clear();
-    for (selection, count) in [(None, 1), (Some(root.clone()), 2)] {
+    for (selection, count) in [
+        (RequestedSelection::Configured, 1),
+        (root.clone().into(), 2),
+    ] {
         let fetched = fetch(
             &repo,
             TransferRequest {
@@ -166,16 +178,17 @@ fn selection_aware_commands_and_the_hook_share_the_default_and_explicit_root_rep
         rematerialize: false,
     };
     for (selection, expected) in [
-        (None, [true, false, false]),
-        (Some(root.clone()), [true; 3]),
+        (RequestedSelection::Configured, [true, false, false]),
+        (root.clone().into(), [true; 3]),
     ] {
         sync(&repo, sync_request(selection), &NoopProgress).unwrap();
         assert_materialized(expected);
     }
     clear();
-    for (selection, fetched, expected) in
-        [(None, 1, [true, false, false]), (Some(root), 2, [true; 3])]
-    {
+    for (selection, fetched, expected) in [
+        (RequestedSelection::Configured, 1, [true, false, false]),
+        (root.into(), 2, [true; 3]),
+    ] {
         let pulled = pull(
             &repo,
             TransferRequest {

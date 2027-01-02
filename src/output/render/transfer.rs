@@ -311,18 +311,16 @@ fn push_skip_row(skip: &PushSkip, mode: DetailMode) -> ListRow {
 
 pub(super) fn render_fetched(
     output: &mut Output<'_>,
-    scope: gat_command::SelectionScope,
-    count: usize,
-    shallow: bool,
+    outcome: &gat_command::FetchOutcome,
 ) -> Result<(), WriteFailure> {
     ui::success_heading(
         output,
         Stream::Stderr,
         &UserLine::authored("Fetch complete"),
-        &UserLine::counted(count, "object fetched", "objects fetched").secondary(),
+        &UserLine::counted(outcome.fetched, "object fetched", "objects fetched").secondary(),
     )?;
-    render_scope_note(output, Stream::Stderr, scope)?;
-    render_shallow_caution(output, shallow)
+    render_scope_note(output, Stream::Stderr, outcome.scope)?;
+    render_shallow_caution(output, outcome.shallow)
 }
 
 pub(super) fn render_remote_status(
@@ -367,6 +365,7 @@ pub(super) fn render_remote_status(
         &summary,
     )?;
     render_scope_note(output, Stream::Stdout, outcome.scope)?;
+    render_shallow_caution(output, outcome.shallow)?;
     if !outcome.missing.is_empty() {
         output.section(Stream::Stdout);
         let mode = output.layout(Stream::Stdout).detail_mode();
@@ -388,10 +387,10 @@ pub(super) fn render_remote_status(
             let metadata = destination
                 .into_iter()
                 .chain(route.into_iter().flatten())
-                .chain([UserLine::authored(" · "), object_id(&obj.object.oid, mode)]);
+                .chain([UserLine::authored(" · "), object_id(&obj.oid, mode)]);
             ListRow::with_metadata(
                 ListStatus::Warning,
-                UserLine::gat_path(&obj.object.representative_path),
+                UserLine::gat_path(&obj.representative_path),
                 RowDetail::message(UserLine::compose(metadata)),
             )
         };
@@ -399,7 +398,7 @@ pub(super) fn render_remote_status(
             output,
             outcome.missing.iter(),
             Stream::Stdout,
-            |obj| Some(ui::path_width(&obj.object.representative_path)),
+            |obj| Some(ui::path_width(&obj.representative_path)),
             project,
         )?;
         let mut hints = vec![UserLine::compose([
@@ -424,7 +423,7 @@ pub(super) fn render_remote_status(
         }
         ui::hints(output, Stream::Stdout, &hints)?;
     }
-    render_shallow_caution(output, outcome.shallow)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -578,9 +577,11 @@ mod tests {
         let mut stderr = Vec::new();
         render_fetched(
             &mut Output::new(&mut Vec::new(), &mut stderr),
-            SelectionScope::Explicit,
-            3,
-            true,
+            &gat_command::FetchOutcome {
+                scope: SelectionScope::Explicit,
+                fetched: 3,
+                shallow: true,
+            },
         )
         .unwrap();
         let styled = String::from_utf8(stderr).unwrap();
@@ -713,10 +714,8 @@ mod tests {
             checked: 1,
             missing: vec![MissingRemoteObject {
                 requires_mount_scope: true,
-                object: gat_engine::SelectedObject {
-                    oid: Oid::from_bytes([7; 32]),
-                    representative_path: GatPath::parse_canonical("data.bin").unwrap(),
-                },
+                oid: Oid::from_bytes([7; 32]),
+                representative_path: GatPath::parse_canonical("data.bin").unwrap(),
                 remote_name: "origin`one".into(),
                 route: Some("route`one".into()),
             }],
@@ -756,10 +755,8 @@ mod tests {
                 .into_iter()
                 .map(|name| MissingRemoteObject {
                     requires_mount_scope: false,
-                    object: gat_engine::SelectedObject {
-                        oid,
-                        representative_path: GatPath::parse_canonical(name).unwrap(),
-                    },
+                    oid,
+                    representative_path: GatPath::parse_canonical(name).unwrap(),
                     remote_name: name.into(),
                     route: Some("assets".into()),
                 })
@@ -836,10 +833,8 @@ mod tests {
                 .iter()
                 .map(|(path, oid)| MissingRemoteObject {
                     requires_mount_scope: false,
-                    object: gat_engine::SelectedObject {
-                        representative_path: path.clone(),
-                        oid: *oid,
-                    },
+                    representative_path: path.clone(),
+                    oid: *oid,
                     remote_name: "origin".into(),
                     route: None,
                 })
@@ -892,6 +887,48 @@ mod tests {
             assert_eq!(error.stream, stream);
             assert_eq!(gat_core::oid::test_support::take_to_hex_calls(), 1);
         }
+    }
+
+    /// Both streams of an interactive run share one terminal.
+    #[derive(Clone, Default)]
+    struct SharedScreen(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+
+    impl std::io::Write for SharedScreen {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.borrow_mut().write(bytes)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn remote_status_states_an_incomplete_selection_before_its_rows() {
+        let screen = SharedScreen::default();
+        render_remote_status(
+            &mut Output::new(&mut screen.clone(), &mut screen.clone()),
+            &RemoteStatusOutcome {
+                scope: SelectionScope::Explicit,
+                checked: 1,
+                missing: vec![MissingRemoteObject {
+                    requires_mount_scope: false,
+                    oid: Oid::from_bytes([7; 32]),
+                    representative_path: GatPath::parse_canonical("data.bin").unwrap(),
+                    remote_name: "origin".into(),
+                    route: None,
+                }],
+                shallow: true,
+            },
+        )
+        .unwrap();
+        let text = strip_ansi(&String::from_utf8(screen.0.take()).unwrap());
+        let position = |needle| text.find(needle).unwrap();
+        assert!(
+            position("selected paths only") < position("shallow clone")
+                && position("shallow clone") < position("data.bin"),
+            "{text}"
+        );
     }
 
     #[test]

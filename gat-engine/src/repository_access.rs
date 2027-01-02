@@ -1,5 +1,6 @@
 //! Semantic failures while reading or mutating repository-owned state.
 
+use gat_core::lock::{LockDomainError, LockShardId};
 use gat_io::AtomicError;
 use gat_io::LockError;
 
@@ -23,22 +24,32 @@ pub enum StateFailureKind {
 }
 
 /// Semantic `gat.lock` failure classes needed above the engine boundary.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LockFailureKind {
+    /// The rows or the header of the lock are not valid.
+    Invalid {
+        /// The file at fault, if the lock is sharded and only one is.
+        shard: Option<LockShardId>,
+        reason: Box<LockDomainError>,
+    },
     Corrupt,
-    Incompatible,
-    InvalidPath,
+    /// A repository-relative path from the lock that enters a Git directory.
+    GitDirectoryPath {
+        path: String,
+    },
     UnsupportedFileType,
     PermissionDenied,
     StorageExhausted,
     Unavailable,
     RepairRequired,
     RepositoryLocked,
-    InvalidArgument,
+    /// The lock cannot change its shard layout because `.gat` is on another
+    /// filesystem or mount.
+    ReshapeAcrossMounts,
 }
 
 /// Application-facing category for repository state access.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RepositoryAccessFailureKind {
     Lock(LockFailureKind),
     Filesystem(FilesystemFailureKind),
@@ -66,8 +77,8 @@ impl RepositoryAccessError {
     }
 
     #[must_use]
-    pub const fn kind(&self) -> RepositoryAccessFailureKind {
-        self.kind
+    pub const fn kind(&self) -> &RepositoryAccessFailureKind {
+        &self.kind
     }
 
     pub(crate) fn from_lock(source: LockError) -> Self {
@@ -106,6 +117,12 @@ impl std::error::Error for RepositoryAccessError {
     }
 }
 
+impl From<&std::io::Error> for FilesystemFailureKind {
+    fn from(source: &std::io::Error) -> Self {
+        classify_io(source)
+    }
+}
+
 pub(crate) fn classify_io(source: &std::io::Error) -> FilesystemFailureKind {
     classify_io_kind(source.kind())
 }
@@ -113,7 +130,9 @@ pub(crate) fn classify_io(source: &std::io::Error) -> FilesystemFailureKind {
 pub(crate) const fn classify_io_kind(kind: std::io::ErrorKind) -> FilesystemFailureKind {
     match kind {
         std::io::ErrorKind::PermissionDenied => FilesystemFailureKind::PermissionDenied,
-        std::io::ErrorKind::StorageFull => FilesystemFailureKind::StorageExhausted,
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            FilesystemFailureKind::StorageExhausted
+        }
         _ => FilesystemFailureKind::Unavailable,
     }
 }
@@ -159,18 +178,19 @@ pub(crate) fn classify_cache_filesystem(source: &gat_io::CacheError) -> Filesyst
         CacheError::DirectoryUnavailable { source, .. }
         | CacheError::TempFileUnavailable { source, .. }
         | CacheError::PathUnreadable { source, .. }
-        | CacheError::SourceUnreadable { source }
         | CacheError::EntryUnwritable { source, .. }
-        | CacheError::EntryUnreadable { source, .. } => classify_io(source),
+        | CacheError::EntryUnreadable { source, .. }
+        | CacheError::CopyFailed { source, .. }
+        | CacheError::LeaseUnavailable { source, .. } => classify_io(source),
         CacheError::Atomic(source) => classify_atomic_filesystem(source),
         CacheError::WorktreeState(source) => match classify_state(source) {
             StateFailureKind::PermissionDenied => FilesystemFailureKind::PermissionDenied,
             StateFailureKind::StorageExhausted => FilesystemFailureKind::StorageExhausted,
             _ => FilesystemFailureKind::Unavailable,
         },
-        CacheError::MaterializationFailed { .. } | CacheError::State(_) => {
-            FilesystemFailureKind::Unavailable
-        }
+        CacheError::InUse { .. }
+        | CacheError::MaterializationFailed { .. }
+        | CacheError::FileState(_) => FilesystemFailureKind::Unavailable,
     }
 }
 
@@ -179,16 +199,22 @@ pub(crate) fn classify_lock(source: &LockError) -> RepositoryAccessFailureKind {
 }
 
 pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
-    use gat_core::lock::LockDomainError;
     match source {
-        LockError::Domain(LockDomainError::UnsupportedVersion { .. }) => {
-            LockFailureKind::Incompatible
+        LockError::Domain(reason) => LockFailureKind::Invalid {
+            shard: None,
+            reason: Box::new(reason.clone()),
+        },
+        LockError::InvalidShard { shard, source } => LockFailureKind::Invalid {
+            shard: (!shard.is_flat()).then_some(*shard),
+            reason: Box::new(source.clone()),
+        },
+        LockError::GitDirectoryPath { path } => {
+            LockFailureKind::GitDirectoryPath { path: path.clone() }
         }
-        LockError::Domain(LockDomainError::InvalidRowPath { .. }) | LockError::LexicalPath(_) => {
-            LockFailureKind::InvalidPath
+        LockError::Persistence(gat_io::PersistenceError::ReshapeAcrossMounts) => {
+            LockFailureKind::ReshapeAcrossMounts
         }
-        LockError::Domain(_)
-        | LockError::CorruptShard { .. }
+        LockError::CorruptShard { .. }
         | LockError::MixedShardTopology { .. }
         | LockError::NonUtf8Path { .. }
         | LockError::Persistence(_) => LockFailureKind::Corrupt,
@@ -248,13 +274,24 @@ mod tests {
             path: PathBuf::from(SENTINEL),
         });
 
-        assert_eq!(error.kind(), RepositoryAccessFailureKind::RepositoryLocked);
+        assert_eq!(*error.kind(), RepositoryAccessFailureKind::RepositoryLocked);
         assert!(!error.to_string().contains(SENTINEL));
         assert!(
             std::iter::successors(Some(&error as &dyn std::error::Error), |source| source
                 .source())
             .any(|source| source.to_string().contains(SENTINEL))
         );
+    }
+
+    #[test]
+    fn a_full_volume_and_an_exhausted_quota_are_the_same_failure() {
+        use std::io::ErrorKind::{QuotaExceeded, StorageFull};
+        for kind in [StorageFull, QuotaExceeded] {
+            assert_eq!(
+                classify_io_kind(kind),
+                FilesystemFailureKind::StorageExhausted
+            );
+        }
     }
 
     #[test]
@@ -326,7 +363,7 @@ mod tests {
 
         for (source, expected) in cases {
             let error = RepositoryAccessError::from_atomic(source);
-            assert_eq!(error.kind(), expected);
+            assert_eq!(*error.kind(), expected);
             assert!(!error.to_string().contains(SCRATCH));
         }
     }
@@ -358,7 +395,7 @@ mod tests {
         });
 
         assert_eq!(
-            error.kind(),
+            *error.kind(),
             RepositoryAccessFailureKind::Lock(LockFailureKind::PermissionDenied)
         );
         assert!(!error.to_string().contains(SENTINEL));

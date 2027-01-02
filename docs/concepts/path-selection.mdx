@@ -243,9 +243,15 @@ See [gat mount](/commands/mount) for saved settings and update options.
     rather than the `/var/...` alias. Relative paths need a current directory
     inside the working tree; from inside `.git` or `.gat`, pass absolute
     paths or omit the path. Patterns are
-    relative to the selected path and reject leading `/` and `..` components.
+    relative to the selected path and reject leading `/` and `..` components, as well as empty patterns such as `.`.
     `./data/` normalizes to `data`, and backslashes normalize to `/`. Tabs and line breaks are valid path characters; Gat escapes them
     in lock files and terminal output. Filesystem restrictions still apply.
+
+    As in Git, no path may contain `.git` or a name that some filesystem
+    resolves to it, such as `git~1` or `.git.`. Gat skips such files when
+    adding a directory and refuses to sync a `gat.lock` that lists one. At the
+    repository root, the same applies to such names for `.gat`, `gat.lock`,
+    `gat.yaml`, `.gitignore`, and `.gatignore`, for example `gat~1`.
 
     Git ignore rules cannot spell a line feed. Gat writes `?` in its place, so
     the rule for such a file also hides a name that differs only there.

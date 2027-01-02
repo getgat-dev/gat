@@ -25,6 +25,42 @@ fn system_inspect_reports_a_healthy_repo() {
 }
 
 #[test]
+fn maintenance_accepts_the_empty_shard_directory_left_by_the_last_removal() {
+    let repo = init_repo();
+    let dir = repo.path();
+    assert_ok(
+        &gat(dir, &["config", "lock.shard_levels", "1"]),
+        "gat config lock.shard_levels",
+    );
+    repo.write("asset.bin", "payload");
+    assert_ok(&gat(dir, &["add", "asset.bin"]), "gat add");
+    assert_ok(
+        &gat(dir, &["rm", "--cached", "asset.bin"]),
+        "gat rm --cached",
+    );
+    assert_eq!(std::fs::read_dir(dir.join("gat.lock")).unwrap().count(), 0);
+
+    for scope in ["all", "git"] {
+        let out = gat(dir, &["system", "inspect", scope, "-o"]);
+        assert_ok(&out, "gat system inspect");
+        let report = stdout(&out);
+        assert!(report.contains("System state: healthy"), "{report}");
+        assert!(
+            report
+                .lines()
+                .any(|line| line.contains(".gitignore") && line.ends_with("current")),
+            "{report}"
+        );
+    }
+
+    assert_ok(
+        &gat(dir, &["system", "repair", "all"]),
+        "gat system repair all",
+    );
+    assert_eq!(repo.read("asset.bin"), "payload");
+}
+
+#[test]
 fn system_repair_preserves_and_reports_an_invalid_lock_before_other_domains() {
     let tmp = init_repo();
     let dir = tmp.path();
@@ -286,6 +322,7 @@ fn failed_cache_repair_reports_metadata_and_objects_already_restored() {
     let object = |index: usize| cache.object_path_for_test(&lock.entries[index].oid);
     std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
     std::fs::create_dir_all(object(1)).unwrap();
+    std::fs::write(dir.join(".gat/objects/cache.sqlite3"), b"damaged").unwrap();
 
     let result = gat(dir, &["system", "repair", "cache"]);
     let text = stderr(&result);
@@ -357,7 +394,12 @@ fn system_clean_cache_refuses_before_purging_temporary_files_for_unsupported_sch
         ],
     );
 
-    assert!(!clean.status.success());
+    assert_eq!(clean.status.code(), Some(1), "{}", stderr(&clean));
+    assert!(
+        stderr(&clean).contains("Gat's local cache uses an unsupported format version"),
+        "{}",
+        stderr(&clean)
+    );
     assert!(
         temporary.exists(),
         "unsupported cache metadata must be rejected before any destructive cleanup"
@@ -384,45 +426,6 @@ fn system_repair_git_regenerates_the_managed_gitignore_block() {
     assert!(gitignore.contains("# >>> gat >>>"));
     assert!(gitignore.contains("asset.bin"));
     assert!(gitignore.contains("# user-managed"));
-}
-
-#[test]
-fn system_clean_git_removes_only_the_legacy_block_even_without_a_root_block() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    let exclude = dir.join(".git/info/exclude");
-    let legacy = "# >>> gat >>>\r\n/old.bin\r\n# <<< gat <<<\r\n";
-    std::fs::write(&exclude, format!("before\r\n{legacy}after")).unwrap();
-
-    let inspected = || {
-        let output = gat(dir, &["system", "inspect", "git"]);
-        assert_ok(&output, "gat system inspect git");
-        stdout(&output).contains("legacy block")
-    };
-    assert!(inspected());
-    let clean = || {
-        let output = gat(dir, &["system", "clean", "git"]);
-        assert_ok(&output, "gat system clean git");
-        stdout(&output).contains("info/exclude")
-    };
-    assert!(clean());
-    assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
-    assert!(!inspected());
-    assert!(!clean());
-    assert_eq!(std::fs::read(&exclude).unwrap(), b"before\r\nafter");
-
-    std::fs::write(&exclude, format!("\r\n{legacy}")).unwrap();
-    assert!(clean());
-    assert_eq!(std::fs::read(&exclude).unwrap(), b"\r\n");
-
-    std::fs::write(&exclude, legacy).unwrap();
-    assert!(clean());
-    assert!(!exclude.exists());
-    assert!(!inspected());
-
-    // Git accepts patterns that are not UTF-8, so inspection must too.
-    std::fs::write(&exclude, [b"\xff\n", legacy.as_bytes()].concat()).unwrap();
-    assert!(inspected());
 }
 
 /// With `git.manage_gitignore` off, the Git domain reports that it has

@@ -4,28 +4,29 @@
 use std::collections::BTreeSet;
 
 use super::{
-    CanonicalShardIdBuf, Connection, DesiredStateWrite, GatPath, Oid, Result, StateResultExt,
-    decode_path, decode_shard_id, decode_stat_proof, descendant_range, encode_stat_proof,
+    CanonicalShardId, Connection, DesiredStateWrite, GatPath, Oid, Result, ShardIdDecoder,
+    StateResultExt, decode_oid, decode_path, descendant_range, encode_stat_proof,
+    execute_in_subtree, optional_blob_column, text_column,
 };
-use crate::file_state::StatProof;
 use crate::lock::{LockShardId, LockShardLevels};
+use crate::worktree::FileIdentity;
 
 struct MovedRow {
     path: GatPath,
     desired: Option<Oid>,
-    materialized: Option<Oid>,
-    proof: Option<StatProof>,
+    materialized: Option<FileIdentity>,
 }
 
 pub(super) struct RepositoryMoveRows {
-    pub(super) src: GatPath,
-    pub(super) dst: GatPath,
+    src: GatPath,
+    dst: GatPath,
     moved: Vec<MovedRow>,
     touched: BTreeSet<LockShardId>,
 }
 
 impl RepositoryMoveRows {
-    pub(super) fn read(conn: &Connection, src: &GatPath, dst: &GatPath) -> Result<Self> {
+    /// The rows at or below `src`, or none if the lock tracks nothing there.
+    pub(super) fn read(conn: &Connection, src: &GatPath, dst: &GatPath) -> Result<Option<Self>> {
         let (lower, upper) = descendant_range(src.as_str());
         let mut statement = conn
             .prepare(
@@ -33,41 +34,37 @@ impl RepositoryMoveRows {
              FROM state WHERE path = ?1 OR (path >= ?2 AND path < ?3)",
             )
             .state_context("preparing repository move")?;
-        let source = statement
-            .query_map((src.as_str(), &lower, &upper), |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, Option<[u8; 32]>>(1)?,
-                    row.get::<_, Option<[u8; 32]>>(2)?,
-                    row.get_ref(3)?
-                        .as_blob_or_null()?
-                        .and_then(decode_stat_proof),
-                    row.get::<_, Option<String>>(4)?,
-                ))
-            })
+        let mut source = statement
+            .query((src.as_str(), &lower, &upper))
             .state_context("reading repository move source")?;
         let mut moved = Vec::new();
         let mut touched = BTreeSet::new();
-        for row in source {
-            let (path, desired, materialized, proof, shard) =
-                row.state_context("reading repository move row")?;
-            if let Some(shard) = shard {
-                touched.insert(decode_shard_id(&shard, "desired_shard_id")?);
+        let mut shards = ShardIdDecoder::default();
+        while let Some(row) = source.next().state_context("reading repository move row")? {
+            let path = row
+                .get(0)
+                .state_context("reading a moved path")
+                .and_then(|path| decode_path(path, "repository move row"))?;
+            let desired = optional_blob_column(row, 1)
+                .state_context("reading a moved desired ID")?
+                .map(|oid| decode_oid(oid, path.as_borrowed(), "repository move row"))
+                .transpose()?;
+            if desired.is_some() {
+                let shard = text_column(row, 4).state_context("reading a moved shard ID")?;
+                touched.insert(shards.decode(shard)?);
             }
-            let path = decode_path(path, "repository move row")?;
             moved.push(MovedRow {
+                materialized: super::materialized::prior_identity(row, &path)?,
                 path,
-                desired: desired.map(Oid::from_bytes),
-                materialized: materialized.map(Oid::from_bytes),
-                proof,
+                desired,
             });
         }
-        Ok(Self {
+        Ok((!touched.is_empty()).then(|| Self {
             src: src.clone(),
             dst: dst.clone(),
             moved,
             touched,
-        })
+        }))
     }
 
     pub(super) fn source_paths(&self) -> impl Iterator<Item = &GatPath> {
@@ -77,57 +74,34 @@ impl RepositoryMoveRows {
             .map(|row| &row.path)
     }
 
-    pub(super) fn has_tracked_source(&self) -> bool {
-        self.source_paths().next().is_some()
-    }
-
     pub(super) fn apply(
         self,
         write: &DesiredStateWrite<'_>,
         levels: LockShardLevels,
     ) -> Result<BTreeSet<LockShardId>> {
-        if !self.has_tracked_source() {
-            return Ok(BTreeSet::new());
-        }
         let Self {
             src,
             dst,
             moved,
             mut touched,
         } = self;
-        let (lower, upper) = descendant_range(src.as_str());
-        touched.extend(super::desired::desired_shard_ids_for_scope_inner(
+        touched.extend(super::desired::desired_shard_ids_for_scope(
             &write.tx, &dst,
         )?);
-        // Disjoint exact and descendant deletes let SQLite scan each range directly.
-        write
-            .tx
-            .execute("DELETE FROM state WHERE path = ?1", [src.as_str()])
-            .state_context("removing repository move source")?;
-        write
-            .tx
-            .execute(
-                "DELETE FROM state WHERE path >= ?1 AND path < ?2",
-                (&lower, &upper),
-            )
-            .state_context("removing repository move source")?;
-        let (lower, upper) = descendant_range(dst.as_str());
+        execute_in_subtree(
+            &write.tx,
+            "DELETE FROM state WHERE",
+            &src,
+            "removing repository move source",
+        )?;
         // Replaced tracked destinations lose both halves. Materialized-only
         // destinations survive unless an incoming observation replaces them.
-        write
-            .tx
-            .execute(
-                "DELETE FROM state WHERE desired_oid IS NOT NULL AND path = ?1",
-                [dst.as_str()],
-            )
-            .state_context("clearing repository move destination")?;
-        write
-            .tx
-            .execute(
-                "DELETE FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 AND path < ?2",
-                (&lower, &upper),
-            )
-            .state_context("clearing repository move destination")?;
+        execute_in_subtree(
+            &write.tx,
+            "DELETE FROM state WHERE desired_oid IS NOT NULL AND",
+            &dst,
+            "clearing repository move destination",
+        )?;
         let mut insert = write
             .tx
             .prepare(
@@ -147,15 +121,18 @@ impl RepositoryMoveRows {
             let shard = row.desired.map(|_| {
                 let shard = LockShardId::for_path(&path, levels);
                 touched.insert(shard);
-                CanonicalShardIdBuf::encode(shard)
+                shard.canonical()
             });
-            let proof = row.proof.as_ref().map(encode_stat_proof);
+            let materialized = row.materialized.as_ref();
+            let proof = materialized
+                .and_then(|file| file.proof.as_ref())
+                .map(encode_stat_proof);
             insert
                 .execute(rusqlite::params![
                     path.as_str(),
                     row.desired.as_ref().map(Oid::as_bytes),
-                    shard.as_ref().map(CanonicalShardIdBuf::as_str),
-                    row.materialized.as_ref().map(Oid::as_bytes),
+                    shard.as_ref().map(CanonicalShardId::as_str),
+                    materialized.map(|file| file.oid.as_bytes()),
                     proof.as_ref(),
                 ])
                 .state_context("writing moved repository rows")?;
@@ -164,26 +141,30 @@ impl RepositoryMoveRows {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-impl DesiredStateWrite<'_> {
-    pub(super) fn move_repository_rows(
-        &self,
-        src: &GatPath,
-        dst: &GatPath,
-        levels: LockShardLevels,
-    ) -> Result<BTreeSet<LockShardId>> {
-        RepositoryMoveRows::read(&self.tx, src, dst)?.apply(self, levels)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file_state::StatProof;
     use crate::state::{MaterializedRow, StateStore};
     use gat_core::lock::Entry;
 
     fn path(value: &str) -> GatPath {
         GatPath::parse_canonical(value).unwrap()
+    }
+
+    /// Apply the row half of a move, without the checks and lock publication
+    /// of a mutation session.
+    fn move_rows(
+        store: &mut StateStore,
+        src: &str,
+        dst: &str,
+        levels: LockShardLevels,
+    ) -> Result<BTreeSet<LockShardId>> {
+        store.desired_write(|write| {
+            RepositoryMoveRows::read(&write.tx, &path(src), &path(dst))?
+                .expect("the source is tracked")
+                .apply(write, levels)
+        })
     }
 
     #[test]
@@ -219,9 +200,7 @@ mod tests {
              BEGIN SELECT RAISE(ABORT, 'late move failure'); END;",
             )
             .unwrap();
-        let result = store.desired_write::<_, super::super::StateStoreError>(|write| {
-            write.move_repository_rows(&path("source"), &path("target"), levels)
-        });
+        let result = move_rows(&mut store, "source", "target", levels);
         assert!(result.is_err());
         assert_eq!(store.load_desired_as_lock().unwrap().entries, entries);
         assert_eq!(store.load_all_raw().unwrap(), rows);
@@ -229,11 +208,7 @@ mod tests {
             .conn
             .execute_batch("DROP TRIGGER fail_late_move")
             .unwrap();
-        store
-            .desired_write::<_, super::super::StateStoreError>(|write| {
-                write.move_repository_rows(&path("source"), &path("target"), levels)
-            })
-            .unwrap();
+        move_rows(&mut store, "source", "target", levels).unwrap();
         for entry in &mut entries {
             entry.path = entry
                 .path
@@ -249,7 +224,7 @@ mod tests {
     }
 
     #[test]
-    fn untracked_source_observations_are_not_removed() {
+    fn an_untracked_source_has_no_rows_to_move() {
         let tmp = tempfile::tempdir().unwrap();
         let layout = crate::RepositoryLayout::at(tmp.path().to_path_buf());
         let mut store = StateStore::open(&layout).unwrap();
@@ -259,13 +234,8 @@ mod tests {
             proof: Some(StatProof::for_test(42, -7, 123)),
         }];
         store.upsert_rows(&rows).unwrap();
-        let touched = store
-            .desired_write::<_, super::super::StateStoreError>(|write| {
-                write.move_repository_rows(&path("source"), &path("target"), LockShardLevels::FLAT)
-            })
-            .unwrap();
-        assert!(touched.is_empty());
-        assert_eq!(store.load_all_raw().unwrap(), rows);
+        let read = RepositoryMoveRows::read(&store.conn, &path("source"), &path("target"));
+        assert!(read.unwrap().is_none());
     }
 
     #[test]
@@ -287,9 +257,7 @@ mod tests {
                 [Oid::from_bytes([2; 32]).as_bytes()],
             )
             .unwrap();
-        let result = store.desired_write::<_, super::super::StateStoreError>(|write| {
-            write.move_repository_rows(&path("source"), &path("target"), LockShardLevels::FLAT)
-        });
+        let result = move_rows(&mut store, "source", "target", LockShardLevels::FLAT);
         assert!(result.is_err());
         assert_eq!(store.load_desired_as_lock().unwrap().entries, entries);
         let paths = store
@@ -329,18 +297,13 @@ mod tests {
             ),
             (
                 "tree",
-                "移動\0先",
+                "移動\u{1}先",
                 vec![
                     "outside",
-                    "移動\0先/a",
-                    "移動\0先/sub/b",
-                    "移動\0先/sub/deep/c",
+                    "移動\u{1}先/a",
+                    "移動\u{1}先/sub/b",
+                    "移動\u{1}先/sub/deep/c",
                 ],
-            ),
-            (
-                "missing",
-                "tree",
-                vec!["outside", "tree/a", "tree/sub/b", "tree/sub/deep/c"],
             ),
             (
                 "tree",
@@ -367,11 +330,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             store.upsert_rows(&rows).unwrap();
-            store
-                .desired_write::<_, super::super::StateStoreError>(|write| {
-                    write.move_repository_rows(&path(src), &path(dst), levels)
-                })
-                .unwrap();
+            move_rows(&mut store, src, dst, levels).unwrap();
             let desired = store.load_desired_as_lock().unwrap();
             assert_eq!(
                 desired
@@ -394,15 +353,11 @@ mod tests {
                     .iter()
                     .all(|row| row.oid == Oid::from_bytes([2; 32]) && row.proof == Some(proof))
             );
-            let ids = store
-                .desired_shard_ids_for_paths(
-                    &desired
-                        .entries
-                        .iter()
-                        .map(|entry| entry.path.clone())
-                        .collect::<Vec<_>>(),
-                )
-                .unwrap();
+            let ids = super::super::desired::desired_shard_ids_for_paths(
+                &store.conn,
+                desired.entries.iter().map(|entry| &entry.path),
+            )
+            .unwrap();
             assert_eq!(
                 ids,
                 desired
@@ -436,11 +391,7 @@ mod tests {
                 proof: Some(proof),
             }])
             .unwrap();
-        store
-            .desired_write::<_, super::super::StateStoreError>(|write| {
-                write.move_repository_rows(&path("source"), &path("target"), LockShardLevels::FLAT)
-            })
-            .unwrap();
+        move_rows(&mut store, "source", "target", LockShardLevels::FLAT).unwrap();
         let desired = store.load_desired_as_lock().unwrap();
         assert_eq!(
             desired.entries,
@@ -486,11 +437,7 @@ mod tests {
             },
         ];
         store.upsert_rows(&materialized).unwrap();
-        store
-            .desired_write::<_, super::super::StateStoreError>(|write| {
-                write.move_repository_rows(&path("source"), &path("target"), LockShardLevels::FLAT)
-            })
-            .unwrap();
+        move_rows(&mut store, "source", "target", LockShardLevels::FLAT).unwrap();
         assert_eq!(
             store.load_desired_as_lock().unwrap().entries,
             desired.map(|entry| Entry {

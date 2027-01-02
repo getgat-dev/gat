@@ -13,68 +13,7 @@
 //!
 //! Consumers import these semantic modules directly from `gat-core`; the
 //! root application crate does not mirror them through a compatibility API.
-//!
-//! Extraction-only implementation helpers are not public contracts:
-//!
-//! ```compile_fail
-//! use gat_core::lexical_path::{
-//!     LexicalPath, normalize_lexical, normalize_relative_path, validate_canonical_str,
-//! };
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::globs::match_options;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::lock::codec::parse_row;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::progress::NoopBackend;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::lexical_path::GatPath;
-//! let path = GatPath::from_validated_canonical("data/a.bin".to_string());
-//! ```
-//!
-//! Raw path/glob dispatch is owned by command selection, not the lock codec:
-//!
-//! ```compile_fail
-//! fn remove(lock: &mut gat_core::lock::Lock) {
-//!     let _ = lock.remove_matching("data/*.bin");
-//! }
-//! ```
-//!
-//! Raw selection construction belongs to the application boundary. Domain
-//! callers provide normalized scopes and compiled patterns:
-//!
-//! ```compile_fail
-//! let _ = gat_core::selection::Selection::resolve(None, &[], &[]);
-//! ```
-//!
-//! ```compile_fail
-//! let _ = gat_core::selection::Selection::resolve_patterns(None, &[], &[]);
-//! ```
-//!
-//! ```compile_fail
-//! let _ = gat_core::selection::Selection::from_scope(
-//!     gat_core::lexical_path::GatSubpath::Root,
-//!     &[],
-//!     &[],
-//! );
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::selection::SelectionError;
-//! ```
-//!
-//! ```compile_fail
-//! use gat_core::globs::GlobFilter;
-//! ```
 
-mod hex;
 pub mod newline;
 mod serde_text;
 
@@ -88,6 +27,7 @@ pub mod git;
 pub mod git_ignore;
 pub mod git_location;
 pub mod globs;
+pub mod hex;
 pub mod history;
 pub mod lexical_path;
 pub mod lifecycle;

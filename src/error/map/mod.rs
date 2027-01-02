@@ -3,15 +3,13 @@
 //! subsystem's `impl From<SubsystemError> for Failure`.
 //!
 //! This is the *only* place (besides `crate::error` itself) permitted to
-//! construct a `Diagnostic`/`Failure` -- `Diagnostic::new`,
-//! `Failure::expected`, `Failure::with_source`, and `Failure::internal`
-//! are all `pub(in crate::error)`, so lower layers cannot construct
+//! construct a `Diagnostic`/`Failure` -- `Diagnostic::new` and
+//! `Failure::new` are `pub(in crate::error)`, so lower layers cannot construct
 //! application diagnostics; that boundary is a compiler error, not just a
 //! lint finding.
 
 #[cfg(test)]
 mod adversarial_injection_tests;
-mod app;
 mod commands;
 mod config;
 mod desired_revision;
@@ -21,13 +19,11 @@ mod interpolate;
 mod lexical_path;
 mod lock;
 mod mount;
-mod oid;
 mod output;
 mod path_policy;
 pub mod problem;
 mod remote;
 mod remote_catalog;
-mod remote_session;
 mod repository;
 mod repository_mutation;
 pub mod runtime_bootstrap;
@@ -36,21 +32,37 @@ mod sync;
 mod ui_layout_tests;
 mod worktree_path;
 
-use super::{Diagnostic, ErrorCode};
+use super::Diagnostic;
 use crate::presentation::UserLine;
 use gat_core::config::ConfigScope;
-use gat_engine::{FilesystemFailureKind, LockFailureKind, StateFailureKind};
+use gat_engine::{FilesystemFailureKind, StateFailureKind};
 
 /// The summary for a local object cache that could not be accessed.
 const CACHE_UNAVAILABLE_SUMMARY: &str = "Could not access the local object cache";
 
-// Classify the typed OS category only; raw messages and source chains are private.
-fn io_code(source: &std::io::Error) -> ErrorCode {
-    match source.kind() {
-        std::io::ErrorKind::PermissionDenied => ErrorCode::PermissionDenied,
-        std::io::ErrorKind::StorageFull => ErrorCode::StorageExhausted,
-        _ => ErrorCode::FilesystemUnavailable,
+/// The cache is shared, so its user can be working in another repository.
+fn cache_in_use_diagnostic() -> Diagnostic {
+    Diagnostic::new("Another Gat process is using the local object cache")
+        .with_hint("Wait for it to finish, then retry the command.")
+}
+
+/// `summary` for a failed local file operation, with the cause as a detail when
+/// it is one the user can fix.
+fn filesystem_diagnostic(kind: FilesystemFailureKind, summary: impl Into<UserLine>) -> Diagnostic {
+    let diagnostic = Diagnostic::new(summary);
+    match kind {
+        FilesystemFailureKind::PermissionDenied => diagnostic.with_detail("Permission denied."),
+        FilesystemFailureKind::StorageExhausted => {
+            diagnostic.with_detail("The storage device is full.")
+        }
+        FilesystemFailureKind::Unavailable => diagnostic,
     }
+}
+
+/// [`filesystem_diagnostic`] from the typed OS category alone: the message of
+/// `source` stays private.
+fn io_diagnostic(source: &std::io::Error, summary: impl Into<UserLine>) -> Diagnostic {
+    filesystem_diagnostic(source.into(), summary)
 }
 
 /// `prefix`, the scope's word, then `suffix`, e.g. "Could not load the project gat.yaml".
@@ -72,72 +84,37 @@ fn config_load_summary(scope: Option<ConfigScope>) -> UserLine {
     }
 }
 
-const fn filesystem_code(kind: FilesystemFailureKind) -> ErrorCode {
-    match kind {
-        FilesystemFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-        FilesystemFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
-        FilesystemFailureKind::Unavailable => ErrorCode::FilesystemUnavailable,
-    }
-}
-
-const fn state_code(kind: StateFailureKind) -> ErrorCode {
-    match kind {
-        StateFailureKind::Busy => ErrorCode::StateBusy,
-        StateFailureKind::Corrupt => ErrorCode::StateCorrupt,
-        StateFailureKind::Incompatible => ErrorCode::StateIncompatible,
-        StateFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-        StateFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
-        StateFailureKind::Unavailable => ErrorCode::StateUnavailable,
-    }
-}
-
 /// The diagnostic for a failure of Gat's local state, whichever workflow hit it.
 fn state_diagnostic(kind: StateFailureKind) -> Diagnostic {
-    let summary = match kind {
-        StateFailureKind::Busy
-        | StateFailureKind::PermissionDenied
-        | StateFailureKind::StorageExhausted
-        | StateFailureKind::Unavailable => "Could not read or write Gat's local state",
-        StateFailureKind::Corrupt => "Gat's local state is corrupted",
-        StateFailureKind::Incompatible => "Gat's local state uses an unsupported format version",
-    };
-    let diagnostic = Diagnostic::new(state_code(kind), summary);
-    if kind == StateFailureKind::Incompatible {
-        diagnostic.with_hint(crate::presentation::UserLine::run_hint(
+    const INACCESSIBLE: &str = "Could not read or write Gat's local state";
+    match kind {
+        StateFailureKind::Busy => Diagnostic::new("Another process is using Gat's local state")
+            .with_hint("Run the command again when the other Gat command has finished."),
+        StateFailureKind::Corrupt => Diagnostic::new("Gat's local state is corrupted").with_hint(
+            UserLine::run_hint("gat system repair state", " to rebuild it."),
+        ),
+        StateFailureKind::Incompatible => Diagnostic::new(
+            "Gat's local state uses an unsupported format version",
+        )
+        .with_hint(UserLine::run_hint(
             "gat system repair state",
             " to rebuild state from an older Gat. If a newer Gat wrote it, upgrade Gat.",
-        ))
-    } else {
-        diagnostic
+        )),
+        StateFailureKind::PermissionDenied => {
+            filesystem_diagnostic(FilesystemFailureKind::PermissionDenied, INACCESSIBLE)
+        }
+        StateFailureKind::StorageExhausted => {
+            filesystem_diagnostic(FilesystemFailureKind::StorageExhausted, INACCESSIBLE)
+        }
+        StateFailureKind::Unavailable => Diagnostic::new(INACCESSIBLE),
     }
 }
 
 /// The diagnostic for work stopped by a cancellation request.
-fn cancelled(summary: &'static str) -> Diagnostic {
-    Diagnostic::new(ErrorCode::Interrupted, summary)
-}
-
-const fn lock_code(kind: LockFailureKind) -> ErrorCode {
-    match kind {
-        LockFailureKind::Corrupt => ErrorCode::StateCorrupt,
-        LockFailureKind::Incompatible => ErrorCode::StateIncompatible,
-        LockFailureKind::InvalidPath => ErrorCode::InvalidPath,
-        LockFailureKind::UnsupportedFileType => ErrorCode::UnsupportedFileType,
-        LockFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-        LockFailureKind::StorageExhausted => ErrorCode::StorageExhausted,
-        LockFailureKind::Unavailable => ErrorCode::StateUnavailable,
-        LockFailureKind::RepairRequired => ErrorCode::RepairRequired,
-        LockFailureKind::RepositoryLocked => ErrorCode::RepositoryLocked,
-        LockFailureKind::InvalidArgument => ErrorCode::InvalidArgumentValue,
-    }
-}
-
-const fn repository_access_code(kind: gat_engine::RepositoryAccessFailureKind) -> ErrorCode {
-    match kind {
-        gat_engine::RepositoryAccessFailureKind::Filesystem(kind) => filesystem_code(kind),
-        gat_engine::RepositoryAccessFailureKind::Lock(kind) => lock_code(kind),
-        gat_engine::RepositoryAccessFailureKind::RepositoryLocked => ErrorCode::RepositoryLocked,
-    }
+fn cancelled(summary: impl Into<UserLine>) -> Diagnostic {
+    let mut diagnostic = Diagnostic::new(summary);
+    diagnostic.interrupted = true;
+    diagnostic
 }
 
 /// Asserts that `sentinel` reaches no rendered diagnostic field (summary,
@@ -159,22 +136,51 @@ fn assert_sentinel_hidden(failure: &super::Failure, sentinel: &str) {
     );
 }
 
-/// Asserts that `sentinel`, planted only in a mapped error's technical
-/// source, stays hidden (see [`assert_sentinel_hidden`]) while the retained
-/// technical source chain still carries it.
 #[cfg(test)]
-#[track_caller]
-fn assert_sentinel_hidden_but_retained(failure: &super::Failure, sentinel: &str) {
-    assert_sentinel_hidden(failure, sentinel);
-    let technical = failure
-        .technical_source()
-        .expect("the mapped failure retains its technical source");
-    assert!(
-        std::iter::successors(
-            Some(technical as &(dyn std::error::Error + 'static)),
-            |error| error.source()
-        )
-        .any(|error| error.to_string().contains(sentinel)),
-        "`{sentinel}` is missing from the retained technical source chain"
-    );
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixable_causes_are_stated_whichever_kind_of_error_carries_them() {
+        use gat_engine::{LockFailureKind, SyncCacheFailureKind, SyncErrorKind};
+        let io = |kind| io_diagnostic(&std::io::Error::new(kind, "SENTINEL"), "summary");
+        for (diagnostics, cause) in [
+            (
+                [
+                    io(std::io::ErrorKind::PermissionDenied),
+                    state_diagnostic(StateFailureKind::PermissionDenied),
+                    repository::lock_diagnostic(&LockFailureKind::PermissionDenied),
+                    sync::classify_kind(&SyncErrorKind::Cache(
+                        SyncCacheFailureKind::PermissionDenied,
+                    )),
+                ],
+                "Permission denied.",
+            ),
+            (
+                [
+                    io(std::io::ErrorKind::StorageFull),
+                    state_diagnostic(StateFailureKind::StorageExhausted),
+                    repository::lock_diagnostic(&LockFailureKind::StorageExhausted),
+                    sync::classify_kind(&SyncErrorKind::Cache(
+                        SyncCacheFailureKind::StorageExhausted,
+                    )),
+                ],
+                "The storage device is full.",
+            ),
+        ] {
+            for diagnostic in diagnostics {
+                assert_eq!(diagnostic.detail().as_deref(), Some(cause));
+            }
+        }
+        assert_eq!(io(std::io::ErrorKind::Other).detail(), None);
+    }
+
+    #[test]
+    fn a_busy_or_corrupt_state_database_says_what_to_do() {
+        let busy = state_diagnostic(StateFailureKind::Busy);
+        assert_eq!(busy.summary(), "Another process is using Gat's local state");
+        assert!(busy.hints()[0].contains("again when the other Gat command has finished"));
+        let corrupt = state_diagnostic(StateFailureKind::Corrupt);
+        assert!(corrupt.hints()[0].contains("gat system repair state"));
+    }
 }

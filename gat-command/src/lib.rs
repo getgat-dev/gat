@@ -6,6 +6,7 @@
 //! presentation remain outside this crate.
 
 mod add;
+mod comparison;
 mod config;
 mod diff;
 mod fetch;
@@ -26,11 +27,11 @@ mod transfer;
 mod transfer_routes;
 
 pub use add::{AddError, AddOutcome, AddRequest, AddedRow, add};
+pub use comparison::ComparisonError;
 pub use config::{
-    ConfigAction, ConfigChange, ConfigError, ConfigOutcome, ConfigRequest, ConfigScalarValue,
-    ConfigSource, ResourceAction, config,
+    ConfigAction, ConfigError, ConfigOutcome, ConfigRequest, ConfigSource, ResourceAction, config,
 };
-pub use diff::{DiffChange, DiffError, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
+pub use diff::{DiffChange, DiffOutcome, DiffRequest, DiffRow, DiffTarget, diff};
 pub use fetch::{FetchError, FetchOutcome, fetch};
 // Configuration-resource workflows and the Git merge driver are owned by
 // the engine.
@@ -40,11 +41,11 @@ pub use gat_engine::{
     RemoteOutcome, RemoteRecord, RemoteRequest, ResourceKind, ResourceScopeError, RouteError,
     RouteOutcome, RouteRecord, RouteRequest, SavedSelectionError, SelectionDefault,
     SelectionOutcome, SelectionRecord, SelectionRequest, UndefinedDefault, merge_driver, mount,
-    named_selection, remote, route, saved_selection,
+    remote, route, saved_selection,
 };
 pub use gc::{
-    GcEngineError, GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind,
-    GcRepositoryIssue, GcRequest, gc,
+    GcError, GcFailure, GcFailureKind, GcOutcome, GcRepositoryFailureKind, GcRepositoryIssue,
+    GcRequest, gc,
 };
 pub use init::{
     InitConfigOutcome, InitError, InitGitIntegrationOutcome, InitHooksOutcome, InitOutcome,
@@ -58,30 +59,46 @@ pub use push::{
 pub use remote_status::{
     MissingRemoteObject, RemoteStatusError, RemoteStatusOutcome, remote_status,
 };
-pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, remove};
+pub use remove::{RemoveError, RemoveOutcome, RemoveRequest, RemovedFiles, remove};
 pub use repair::{RepairError, RepairFailure};
-pub use selection::SelectionScope;
+pub use selection::{RequestedSelection, SelectionScope};
 pub use status::{
-    CachePresence, LsFilesError, LsFilesRequest, StatusChange, StatusError, StatusOutcome,
-    StatusRequest, StatusRow, status, visit_ls_files,
+    CachePresence, LsFilesError, StatusChange, StatusOutcome, StatusRow, StatusRows, ls_files,
+    status,
 };
 pub use sync::{SyncChanges, SyncError, SyncOutcome, SyncRequest, hook, pull, sync};
 pub use system::{
-    CacheClean, CacheDbState, CacheFact, CacheInspect, CacheRepair, CandidateInvalidReason,
-    CandidateOutcome, DbUnreadableReason, DomainFact, GitClean, GitFact, GitIgnoreClean,
-    GitIgnoreInspect, GitInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean,
-    LockFact, LockRepair, LockState, PreparedTxnStatus, RecoveryChoice, RecoverySelectionFailure,
-    StateClean, StateDbState, StateFact, StateInspect, StateRepair, SystemError, SystemOutcome,
-    SystemRequest, SystemScope, SystemVerb, TemporaryCleanOutcome, TransactionKind,
-    TransactionMalformedReason, TransactionState, system,
+    CacheClean, CacheDbState, CacheFact, CacheInspect, CachePurge, CacheRepair,
+    CandidateInvalidReason, CandidateOutcome, CleanTarget, DbUnreadableReason, DomainFact, GitFact,
+    GitIgnoreClean, GitIgnoreInspect, GitRepair, LiveLockInvalidReason, LiveLockState, LockClean,
+    LockFact, LockRepair, LockRepairRequest, LockState, PreparedTxnStatus, RecoveryChoice,
+    RecoverySelectionFailure, RepairTarget, StateClean, StateDbState, StateFact, StateInspect,
+    StateRepair, SystemError, SystemOutcome, SystemRequest, SystemScope, SystemVerb,
+    TemporaryCleanOutcome, TransactionKind, TransactionState, system,
 };
 
-pub use transfer::TransferRequest;
+pub use transfer::{TransferRequest, TransferSetupError};
 pub use transfer_routes::MissingRemoteConfigError;
 
+/// Run a read-only command again if another process changed `gat.lock` under
+/// it. It has reported nothing yet, so only a lock that keeps changing is an
+/// error.
+fn retry_changed<T, E>(
+    run: impl Fn() -> Result<T, E>,
+    changed: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    const RETRIES: usize = 2;
+    for _ in 0..RETRIES {
+        match run() {
+            Err(error) if changed(&error) => {}
+            result => return result,
+        }
+    }
+    run()
+}
+
 /// Test seams for other crates' tests: entry points that take an
-/// already-acquired operation (or, for `add`, an explicit ingest window size),
-/// and instrumentation counters.
+/// already-acquired operation or explicit limits, and instrumentation counters.
 /// Not part of the product API.
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -89,7 +106,7 @@ pub mod test_support {
     pub use crate::add::add_with_window;
     pub use crate::fetch::fetch_with_desired_operation;
     pub use crate::push::push_with_desired_operation;
-    pub use crate::remote_status::remote_status_with_desired_operation;
+    pub use crate::remote_status::remote_status_with_limits;
     pub use crate::repair::{RepairOutcome, RepairRequest, repair_with_operation};
     pub use crate::sync::{pull_with_desired_operation, sync_with_operation};
 }

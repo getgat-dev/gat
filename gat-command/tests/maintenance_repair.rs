@@ -11,7 +11,7 @@ fn sync(repo: &gat_engine::Repository, trust_state: bool) -> gat_command::SyncOu
     gat_command::sync(
         repo,
         gat_command::SyncRequest {
-            selection: Some(Selection::root()),
+            selection: Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state,

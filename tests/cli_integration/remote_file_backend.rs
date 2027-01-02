@@ -306,3 +306,39 @@ fn sync_recovery_preserves_explicit_root_and_subdirectory_selection_context() {
     assert_eq!(repo.read("data/a.bin"), "local");
     assert_eq!(repo.read("b.bin"), "local");
 }
+
+#[test]
+fn an_unmounted_file_remote_stops_every_transfer_without_creating_its_directory() {
+    let repo = init_repo();
+    let dir = repo.path();
+    let storage = tempfile::tempdir().unwrap();
+    let root = storage.path().join("mount").join("gat");
+    add_default_file_remote(dir, &root);
+    std::fs::write(dir.join("big.bin"), b"payload").unwrap();
+    assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
+    commit_all(dir, "add big.bin");
+
+    for args in [
+        &["push"][..],
+        &["fetch"],
+        &["status", "--remote"],
+        &["gc", "--remote", "origin", "--unsafe"],
+    ] {
+        // Fetch has work to do only without the cached object.
+        if args == ["fetch"] {
+            std::fs::remove_dir_all(dir.join(".gat/objects")).unwrap();
+        }
+        let out = gat(dir, args);
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("The file remote's directory does not exist"),
+            "{args:?}: {err}"
+        );
+        assert!(!storage.path().join("mount").exists(), "{args:?}");
+    }
+
+    std::fs::create_dir_all(&root).unwrap();
+    assert_ok(&gat(dir, &["sync"]), "restore the cache");
+    assert_ok(&gat(dir, &["push"]), "push to an existing directory");
+}

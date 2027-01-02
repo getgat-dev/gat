@@ -18,6 +18,7 @@
 
 use super::flow;
 pub use crate::output::rows::ListStatus as Status;
+use crate::output::writer::Lines;
 use crate::output::{Output, Stream, WriteFailure};
 use anstyle::{AnsiColor, Style};
 use clap::builder::Styles;
@@ -103,18 +104,12 @@ pub(super) fn error_summary<'a>(
         words,
         output.prose_width(Stream::Stderr),
     );
-    for (index, line) in lines.enumerate() {
-        if index == 0 {
-            output.stderr(format_args!(
-                "{RED}{ERROR}{RED:#} {BOLD_RED}error:{BOLD_RED:#}{}{}",
-                body_gap(&line),
-                line.body
-            ))?;
-        } else {
-            output.stderr(format_args!("{line}"))?;
-        }
-    }
-    Ok(())
+    labeled(
+        output,
+        Stream::Stderr,
+        lines,
+        format_args!("{RED}{ERROR}{RED:#} {BOLD_RED}error:{BOLD_RED:#}"),
+    )
 }
 
 /// → action/changed-item symbol.
@@ -246,33 +241,41 @@ pub fn paragraph(
     Ok(())
 }
 
-/// The flow engine omits padding for prefix-only lines. Body whitespace belongs
-/// to approved text and must survive even when it begins with spaces.
-const fn body_gap(line: &flow::PhysicalLine<'_>) -> &'static str {
-    if line.body.is_empty() { "" } else { " " }
+/// Padding between a first-line prefix and its body. The flow engine already
+/// omits it for a line without a body.
+fn body_gap<'a>(line: &flow::PhysicalLine<'a>) -> &'a str {
+    &line.prefix[line.prefix.trim_end().len()..]
+}
+
+/// Write one paragraph whose first prefix is styled: `label` replaces its text
+/// and keeps its padding.
+fn labeled<'a>(
+    output: &mut Output<'_>,
+    stream: Stream,
+    lines: impl Iterator<Item = flow::PhysicalLine<'a>>,
+    label: fmt::Arguments<'_>,
+) -> Result<(), WriteFailure> {
+    for (index, line) in lines.enumerate() {
+        if index == 0 {
+            let gap = body_gap(&line);
+            output.line(stream, format_args!("{label}{gap}{}", styled_body(&line)))?;
+        } else {
+            placed(output, stream, &line)?;
+        }
+    }
+    Ok(())
 }
 
 /// One status line on stderr, continued under its text.
 fn message(output: &mut Output<'_>, status: Status, text: &UserLine) -> Result<(), WriteFailure> {
     let prefix = format!("{} ", status.symbol());
-    for (index, line) in
-        flow::lines(&prefix, "  ", text, output.prose_width(Stream::Stderr)).enumerate()
-    {
-        if index == 0 {
-            output.line(
-                Stream::Stderr,
-                format_args!(
-                    "{}{}{}",
-                    status.styled(),
-                    body_gap(&line),
-                    styled_body(&line)
-                ),
-            )?;
-        } else {
-            placed(output, Stream::Stderr, &line)?;
-        }
-    }
-    Ok(())
+    let lines = flow::lines(&prefix, "  ", text, output.prose_width(Stream::Stderr));
+    labeled(
+        output,
+        Stream::Stderr,
+        lines,
+        format_args!("{}", status.styled()),
+    )
 }
 
 /// Semantic output methods resolve width from the destination, never the environment.
@@ -304,23 +307,13 @@ pub fn status_heading(
         }
         return Ok(());
     }
-    for (index, line) in flow::lines(&prefix, "  ", summary, width).enumerate() {
-        if index == 0 {
-            let style = status.style();
-            output.line(
-                stream,
-                format_args!(
-                    "{style}{marker}{style:#}{BOLD}{}{BOLD:#}:{}{}",
-                    label.as_str(),
-                    body_gap(&line),
-                    styled_body(&line)
-                ),
-            )?;
-        } else {
-            placed(output, stream, &line)?;
-        }
-    }
-    Ok(())
+    let style = status.style();
+    labeled(
+        output,
+        stream,
+        flow::lines(&prefix, "  ", summary, width),
+        format_args!("{style}{marker}{style:#}{BOLD}{}{BOLD:#}:", label.as_str()),
+    )
 }
 pub fn action_heading(
     output: &mut Output<'_>,
@@ -357,7 +350,7 @@ pub fn group_title(
     Ok(())
 }
 
-pub fn status_group(
+fn status_group(
     output: &mut Output<'_>,
     stream: Stream,
     status: Status,
@@ -743,13 +736,11 @@ impl FullColumns {
 
     pub(super) fn row(
         &self,
-        output: &mut Output<'_>,
-        stream: Stream,
+        lines: &mut Lines<'_, '_>,
         row: &super::rows::ListRow,
     ) -> Result<(), WriteFailure> {
         self.write(
-            output,
-            stream,
+            lines,
             row.status(),
             row.path().as_str(),
             row.metadata(super::layout::DetailMode::Full),
@@ -759,20 +750,18 @@ impl FullColumns {
     /// Borrow ordinary path labels. Only identities requiring quoting allocate.
     pub(super) fn path(
         &self,
-        output: &mut Output<'_>,
-        stream: Stream,
+        lines: &mut Lines<'_, '_>,
         status: Status,
-        path: &gat_core::lexical_path::GatPath,
+        path: gat_core::lexical_path::GatPathRef<'_>,
         detail: Option<&UserLine>,
     ) -> Result<(), WriteFailure> {
         let label = crate::presentation::display_identity(path.as_str());
-        self.write(output, stream, status, &label, detail)
+        self.write(lines, status, &label, detail)
     }
 
     fn write(
         &self,
-        output: &mut Output<'_>,
-        stream: Stream,
+        lines: &mut Lines<'_, '_>,
         status: Status,
         label: &str,
         detail: Option<&UserLine>,
@@ -781,14 +770,11 @@ impl FullColumns {
         if let Some(detail) = detail.filter(|text| !text.as_str().is_empty()) {
             let padding = self.padding.get(text_width(label)..).unwrap_or_default();
             let detail = styled(detail.as_str(), detail.secondary_ranges());
-            output.line(
-                stream,
-                format_args!(
-                    "{marker}{COLUMN_SEPARATOR}{label}{padding}{COLUMN_SEPARATOR}{detail}"
-                ),
-            )
+            lines.line(format_args!(
+                "{marker}{COLUMN_SEPARATOR}{label}{padding}{COLUMN_SEPARATOR}{detail}"
+            ))
         } else {
-            output.line(stream, format_args!("{marker}{COLUMN_SEPARATOR}{label}"))
+            lines.line(format_args!("{marker}{COLUMN_SEPARATOR}{label}"))
         }
     }
 }
@@ -818,22 +804,12 @@ pub fn fields(
         } else {
             let padding = widest - label_width(label);
             let prefix = format!("  {label}: {:padding$}", "");
-            for (index, line) in flow::lines(&prefix, &indent, value, width).enumerate() {
-                if index == 0 {
-                    let gap = if line.body.is_empty() { 0 } else { padding + 1 };
-                    output.line(
-                        stream,
-                        format_args!(
-                            "  {BOLD}{}{BOLD:#}:{:gap$}{}",
-                            label.as_str(),
-                            "",
-                            styled_body(&line)
-                        ),
-                    )?;
-                } else {
-                    placed(output, stream, &line)?;
-                }
-            }
+            labeled(
+                output,
+                stream,
+                flow::lines(&prefix, &indent, value, width),
+                format_args!("  {BOLD}{}{BOLD:#}:", label.as_str()),
+            )?;
         }
     }
     Ok(())
@@ -846,21 +822,6 @@ pub fn list_hint_text(text: &UserLine, width: usize) -> String {
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-#[cfg(test)]
-fn hint_text(text: &UserLine, width: usize) -> String {
-    wrap_user_line("hint: ", text, width)
-}
-
-#[cfg(test)]
-pub fn wrap_user_line(prefix: &str, text: &UserLine, width: usize) -> String {
-    flow::wrap(prefix, &" ".repeat(prefix.width()), text, width)
-}
-
-#[cfg(test)]
-fn wrap_with_hanging_indent(prefix: &str, text: &'static str, width: usize) -> String {
-    wrap_user_line(prefix, &UserLine::authored(text), width)
 }
 
 #[cfg(test)]
@@ -879,6 +840,11 @@ mod tests {
         output.set_full_output(full);
         render(&mut output);
         plain(&String::from_utf8(bytes).unwrap())
+    }
+
+    fn wrap_with_hanging_indent(prefix: &str, text: &'static str, width: usize) -> String {
+        let indent = " ".repeat(prefix.width());
+        flow::wrap(prefix, &indent, &UserLine::authored(text), width)
     }
 
     #[test]
@@ -1394,7 +1360,7 @@ mod tests {
             UserLine::path_text("data  files/日本語.bin"),
             UserLine::authored("' were skipped."),
         ]);
-        let wrapped = hint_text(&hint, 28);
+        let wrapped = list_hint_text(&hint, 28);
         assert!(wrapped.contains("'my mount'"));
         assert!(wrapped.contains("'data  files/日本語.bin'"));
         assert!(wrapped.lines().count() > 1);
@@ -1407,7 +1373,7 @@ mod tests {
                 .all(|line| line.starts_with("      "))
         );
         assert_eq!(
-            hint_text(&UserLine::authored("Nothing skipped."), 100),
+            list_hint_text(&UserLine::authored("Nothing skipped."), 100),
             "hint: Nothing skipped."
         );
     }

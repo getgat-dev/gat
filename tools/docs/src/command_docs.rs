@@ -191,6 +191,11 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
                 ["rm", "data/checkpoints/"],
                 "Remove all matching tracked rows recursively."
             ),
+            example!(
+                "Edited file",
+                ["rm", "--force", "data/model.bin"],
+                "Delete the file even though its local edits are stored nowhere else."
+            ),
         ]
     ),
     CommandDoc {
@@ -484,7 +489,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "No history",
                 ["gc", "--no-history", "--dry-run"],
-                "Retain the current working lock and peer protections without consulting this repository’s history."
+                "Retain working locks and peer protections without consulting this repository’s history."
             ),
             example!(
                 "Remote",
@@ -615,7 +620,7 @@ pub const COMMAND_DOCS: &[CommandDoc] = &[
             example!(
                 "Overwrite",
                 ["mv", "--force", "old.bin", "new.bin"],
-                "<Warning>This overwrites the destination file. A rollback does not restore its previous contents.</Warning>"
+                "<Warning>This overwrites the destination file. Back up its contents first if you still need them.</Warning>"
             ),
         ]
     ),

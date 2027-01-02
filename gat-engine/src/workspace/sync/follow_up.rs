@@ -2,7 +2,7 @@
 //! later in the same pass and a subsequent transfer both require a fresh
 //! check of the destination before it can be changed.
 
-use super::{FileCredits, Result, SyncOptions, SyncOutcome, SyncProgress, plan, set_phase};
+use super::{FileCredits, Result, SyncOptions, SyncOutcome, SyncProgress, plan};
 use crate::operation::Operation;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
@@ -30,11 +30,11 @@ pub(super) fn retry_local(
     if outcome.missing.is_empty() {
         return Ok(None);
     }
-    let (repo, snapshot, session) = operation.split_for_sync();
+    let (repo, config, session) = operation.split_for_sync();
     let retries = session
-        .cache_session_mut()
-        .sync_scoped_cache(snapshot.cache_root(), |cache| {
-            resolved_paths(resolved, repo, cache, store, &opts.selection, outcome)
+        .cache
+        .sync_scoped_cache(config.cache_root(), |cache| {
+            resolved_paths(resolved, repo, cache, store, opts, outcome)
         })?;
     // The first pass counted the warm sources. With fetching enabled,
     // destinations still need credit at publication or transfer.
@@ -78,23 +78,27 @@ fn resolved_paths(
     repo: &crate::Repository,
     cache: &CacheClient,
     store: &mut StateStore,
-    selection: &gat_core::selection::Selection,
+    opts: &SyncOptions,
     outcome: &mut SyncOutcome,
 ) -> Result<LocalRetries> {
     let mut retries = LocalRetries::default();
     // Unchanged files normally need no cache access. Only seek out
     // their bytes if another selected path needs the same object.
+    let policy = opts.policy.for_ledger(store.validation_required());
     let mut missing: Vec<_> = outcome
         .missing
         .iter()
         .map(|(_, oid)| oid)
-        .filter(|oid| cache.may_have_working_copy(oid) && !resolved.contains(oid))
+        // Trusted state must not read an unchanged file.
+        .filter(|oid| {
+            !policy.trusts_state() && cache.may_have_working_copy(oid) && !resolved.contains(oid)
+        })
         .collect();
     if !missing.is_empty() {
         let mut sources = RecoverySources::from_store(
             repo.recovery_source(),
             store,
-            selection,
+            &opts.selection,
             // Both lists are sorted by the completed first pass. A
             // known edit cannot be the unchecked warm copy we seek.
             |path| outcome.conflicts.binary_search(path).is_err(),
@@ -154,13 +158,9 @@ fn resolved_paths(
 /// Re-decides every path `first` reported missing or corrupted, from the
 /// current cache and working tree, and returns one outcome for both passes.
 ///
-/// `first` must be the outcome of [`super::sync_from_snapshot`] with the
-/// same selection, policy and force, through the same operation. If either
-/// pass is a preview, this runs a fresh reconciliation under `opts`. A
-/// preview reports only what would still change, excluding earlier work.
-///
-/// Two applying passes only need to retry paths that lacked usable cache
-/// content. The first pass already applied the removals those paths may
+/// `first` must be the outcome of [`super::apply_sync`] with the same
+/// options, through the same operation. Only paths that lacked usable cache
+/// content need a retry. The first pass already applied the removals those paths may
 /// depend on and reconciled `.gitignore`. Fetching cannot resolve an
 /// obstruction or a conflicting local edit.
 ///
@@ -172,22 +172,15 @@ fn resolved_paths(
 ///
 /// # Errors
 ///
-/// Fails like [`super::sync_from_snapshot`] when mutation authority, the
+/// Fails like [`super::apply_sync`] when mutation authority, the
 /// desired or materialized state, the cache, or the working tree cannot be
 /// read or updated.
 pub(super) fn sync_unresolved(
     operation: &mut Operation<'_>,
     opts: &SyncOptions,
     mut first: SyncOutcome,
-    progress: Option<RetryProgress<'_>>,
+    progress: RetryProgress<'_>,
 ) -> Result<SyncOutcome> {
-    let files = progress.map(|progress| progress.files);
-    if opts.dry_run || first.dry_run {
-        return super::sync_from_snapshot(operation, opts, files);
-    }
-    if first.missing.is_empty() && first.corrupted.is_empty() {
-        return Ok(first);
-    }
     // The retry reads current identities from the store. Release the old
     // digests before it starts accumulating its own unresolved objects.
     let take_paths = |entries: &mut Vec<(GatPath, Oid)>| {
@@ -199,9 +192,9 @@ pub(super) fn sync_unresolved(
     let paths = RetryPaths::Transferred {
         missing: take_paths(&mut first.missing),
         corrupted: take_paths(&mut first.corrupted),
-        progress: progress.and_then(|retry| retry.fetch.map(|credits| (retry.files, credits))),
+        progress: progress.fetch.map(|credits| (progress.files, credits)),
     };
-    match retry(operation, opts, paths, files, &mut first) {
+    match retry(operation, opts, paths, progress.files, &mut first) {
         Ok(()) => Ok(first),
         Err(error) => Err(error.after(first)),
     }
@@ -211,15 +204,14 @@ fn retry(
     operation: &mut Operation<'_>,
     opts: &SyncOptions,
     paths: RetryPaths<'_>,
-    progress: Option<&ProgressHandle>,
+    progress: &ProgressHandle,
     outcome: &mut SyncOutcome,
 ) -> Result<()> {
-    let mut guard = operation.mutate()?;
-    let mut store = super::open_revalidated_store(&guard, progress)?;
+    let mut guard = operation.mutate(Some(progress))?;
 
-    set_phase(progress, ProgressActivity::ReconcilingWorkingTree);
-    apply_paths(guard.operation_mut(), &store, opts, paths, None, outcome)?;
-    super::finish_validation(opts, outcome, &mut store)
+    progress.set_activity(ProgressActivity::ReconcilingWorkingTree);
+    apply_paths(guard.operation, &guard.store, opts, paths, None, outcome)?;
+    super::finish_validation(opts, outcome, &mut guard.store)
 }
 
 #[derive(Clone, Copy)]
@@ -298,7 +290,7 @@ fn apply_paths(
     let repo = operation.repo();
     let merge_window = operation.limits().sync.merge_window;
     let policy = opts.policy.for_ledger(store.validation_required());
-    let checkout = plan::Checkout::new(store, &opts.selection, policy.validation());
+    let checkout = plan::Checkout::new(store, &opts.selection, None);
     super::execute_plan(
         operation,
         &checkout,
@@ -315,14 +307,28 @@ fn apply_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::workspace::sync::test_fixtures::track;
+    use crate::workspace::sync::test_fixtures::{
+        edit_preserving_stat, preview, set_strategy, sync, test_operation, track, untrack,
+    };
     use crate::workspace::sync::{Obstruction, ReconciliationPolicy, sync_from_snapshot};
     use gat_io::StateStore;
 
     const UNCHANGED_FILES: usize = 40;
 
     fn operation(repo: &crate::Repository) -> crate::operation::Operation<'_> {
-        super::super::test_operation(repo, crate::session::Session::for_test())
+        test_operation(repo, crate::session::Session::for_test())
+    }
+
+    fn follow_up(
+        operation: &mut Operation<'_>,
+        opts: &SyncOptions,
+        first: SyncOutcome,
+    ) -> Result<SyncOutcome> {
+        let progress = RetryProgress {
+            files: &ProgressHandle::default(),
+            fetch: None,
+        };
+        sync_unresolved(operation, opts, first, progress)
     }
 
     fn path(path: &str) -> GatPath {
@@ -376,11 +382,11 @@ mod tests {
 
     /// Caches `content` through `operation`'s session, as a fetch does.
     fn fetch(operation: &mut Operation<'_>, content: &[u8]) {
-        let (_, snapshot, session) = operation.split_for_sync();
-        let cache_root = snapshot.cache_root();
+        let (_, config, session) = operation.split_for_sync();
+        let cache_root = config.cache_root();
         let (_, publication) = cache_root.writer().ingest(content).unwrap();
         session
-            .cache_session_mut()
+            .cache
             .record_publications(cache_root, &mut vec![publication]);
     }
 
@@ -390,9 +396,6 @@ mod tests {
 
     #[test]
     fn a_late_recovery_read_can_disprove_an_earlier_stat_match() {
-        use crate::workspace::sync::sync;
-        use crate::workspace::sync::test_fixtures::{edit_preserving_stat, set_strategy};
-
         for force in [false, true] {
             let tmp = crate::test_harness::git_repo();
             let repo = crate::test_harness::repository(tmp.path());
@@ -412,14 +415,7 @@ mod tests {
                 force,
                 ..Default::default()
             };
-            let preview = sync(
-                &repo,
-                &SyncOptions {
-                    dry_run: true,
-                    ..options.clone()
-                },
-            )
-            .unwrap();
+            let preview = preview(&repo, &options).unwrap();
             assert_eq!(preview.conflicts.len(), usize::from(!force));
             assert_eq!(preview.replaced, usize::from(force));
             assert_eq!(preview.materialized, 1);
@@ -455,14 +451,14 @@ mod tests {
         crate::workspace::sync::sync(&repo, &SyncOptions::default()).unwrap();
         let mut store = StateStore::open(repo.layout()).unwrap();
         let cache = repo.resolved_cache_root().unwrap().open_client();
-        let prior = store.materialized_rows_for([&warm.path]).unwrap();
+        let prior = store.materialized_rows_for([&warm.path]).unwrap()[0].identity();
         let batch = gat_io::WorktreeValidation::begin(&cache, None, RecoveryMode::Publish, false)
             .unwrap()
             .verify_files(
                 &repo.recovery_source(),
                 &[gat_io::WorktreeCheck::Desired {
                     entry: &warm,
-                    prior: Some(&prior[0]),
+                    prior: Some(&prior),
                 }],
                 || {},
             );
@@ -481,25 +477,27 @@ mod tests {
             missing: absent.into_iter().map(|e| (e.path, e.oid)).collect(),
             ..Default::default()
         };
-        let before = gat_io::state_test_support::snapshot().3;
+        let before = gat_io::state_test_support::snapshot().candidate_rows;
         let paths = resolved_paths(
             HashSet::new(),
             &repo,
             &cache,
             &mut store,
-            &gat_core::selection::Selection::root(),
+            &SyncOptions::default(),
             &mut outcome,
         )
         .unwrap();
         assert!(paths.destinations.is_empty());
         assert!(paths.changed_sources.is_empty());
         assert_eq!(outcome.missing.len(), 128);
-        assert_eq!(gat_io::state_test_support::snapshot().3, before);
+        assert_eq!(
+            gat_io::state_test_support::snapshot().candidate_rows,
+            before
+        );
     }
 
     #[test]
     fn scoped_rename_after_fetch_recognizes_the_prior_and_rechecks_edits() {
-        use crate::workspace::sync::test_fixtures::{set_strategy, untrack};
         use gat_core::lexical_path::GatSubpath;
         use gat_core::selection::Selection;
 
@@ -528,7 +526,7 @@ mod tests {
             if edited {
                 std::fs::write(&file, b"edited").unwrap();
             }
-            let result = sync_unresolved(&mut operation, &opts, first, None).unwrap();
+            let result = follow_up(&mut operation, &opts, first).unwrap();
             if edited {
                 assert_eq!(result.conflicts, [wanted.path]);
                 assert_eq!(std::fs::read(file).unwrap(), b"edited");
@@ -595,10 +593,10 @@ mod tests {
             );
             fetch(&mut operation, b"wanted");
             let before = probes();
-            let outcome = sync_unresolved(&mut operation, &opts, first.clone(), None).unwrap();
+            let outcome = follow_up(&mut operation, &opts, first.clone()).unwrap();
             let inspected = probes() - before;
 
-            assert_eq!(inspected, usize::from(validating), "{policy:?}");
+            assert_eq!(inspected, 1, "{policy:?}");
             assert!(outcome.missing.is_empty() && outcome.corrupted.is_empty());
             assert_eq!(outcome.materialized, first.materialized + 1, "{policy:?}");
             assert_eq!(outcome.replaced, first.replaced);
@@ -613,29 +611,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_follow_up_preview_after_an_applying_pass_leaves_the_tree_untouched() {
-        let tmp = crate::test_harness::git_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        track(&repo, "cached.bin", b"cached");
-        let wanted = track(&repo, "wanted.bin", b"wanted").oid;
-        evict(&repo, &wanted);
-        let mut operation = operation(&repo);
-        let mut opts = SyncOptions::default();
-        let first = sync_from_snapshot(&mut operation, &opts, None).unwrap();
-        assert_eq!(first.materialized, 1);
-        assert_eq!(first.missing, [(path("wanted.bin"), wanted)]);
-
-        fetch(&mut operation, b"wanted");
-        opts.dry_run = true;
-        let preview = sync_unresolved(&mut operation, &opts, first, None).unwrap();
-
-        assert!(preview.dry_run);
-        assert!(preview.is_clean());
-        assert_eq!(preview.materialized, 1);
-        assert!(!tmp.path().join("wanted.bin").exists());
-    }
-
     /// A follow-up whose object is still missing reports exactly what the
     /// first pass reported, without counting its work twice.
     #[test]
@@ -647,7 +622,7 @@ mod tests {
         let mut operation = operation(&repo);
 
         let first = sync_from_snapshot(&mut operation, &opts, None).unwrap();
-        let outcome = sync_unresolved(&mut operation, &opts, first.clone(), None).unwrap();
+        let outcome = follow_up(&mut operation, &opts, first.clone()).unwrap();
 
         assert_eq!(format!("{outcome:?}"), format!("{first:?}"));
         assert!(!tmp.path().join("wanted.bin").exists());
@@ -674,7 +649,7 @@ mod tests {
         let first = sync_from_snapshot(&mut operation, &opts, None).unwrap();
         assert_eq!(first.missing, vec![(path("a.bin"), oid)]);
         fetch(&mut operation, b"desired");
-        let outcome = sync_unresolved(&mut operation, &opts, first, None).unwrap();
+        let outcome = follow_up(&mut operation, &opts, first).unwrap();
 
         assert!(outcome.is_clean(), "{outcome:?}");
         assert_eq!(outcome.replaced, 1);
@@ -706,7 +681,7 @@ mod tests {
         let first = sync_from_snapshot(&mut operation, &opts, None).unwrap();
         assert!(validation_required());
         fetch(&mut operation, b"wanted");
-        let outcome = sync_unresolved(&mut operation, &opts, first, None).unwrap();
+        let outcome = follow_up(&mut operation, &opts, first).unwrap();
 
         assert!(outcome.is_clean(), "{outcome:?}");
         assert!(!validation_required());

@@ -3,42 +3,53 @@
 
 use super::receive::{ReceiveObject, WorkerError};
 use super::{
-    ReceiveRemoteFailureKind, TransferCacheError, TransferCacheOperation, TransferRoute,
-    diagnostic_remote,
+    TransferCacheError, TransferCacheOperation, TransferRoute, diagnostic_remote, remote_context,
 };
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
-use crate::remote_session::{OpenError, RemoteSessionError};
+use crate::remote_open::RemoteOpenError;
+use crate::remote_session::OpenError;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::CacheError;
+use gat_io::{CacheError, RemoteErrorClass};
 use std::error::Error;
 use std::sync::Arc;
 
 /// Everything receiving one route-resolved object can fail with.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ReceiveError {
-    Identity(crate::RemoteIdentityError),
+    #[error("receive cancelled")]
     Cancelled,
+    #[error(
+        "could not resolve/open {} for `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
     RemoteOpen {
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
-        source: RemoteSessionError,
+        source: Box<RemoteOpenError>,
     },
+    #[error(
+        "could not read from {} selected by `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
     RemoteRead {
-        kind: ReceiveRemoteFailureKind,
+        kind: RemoteErrorClass,
         remote_name: Arc<str>,
         route: Option<TransferRoute>,
         path: GatPath,
         source: Box<dyn Error + Send + Sync>,
     },
-    Cache(TransferCacheError),
+    #[error("{0}")]
+    Cache(#[source] TransferCacheError),
+    #[error("received object hash mismatch for `{path}`: expected {expected}, got {actual}")]
     HashMismatch {
         path: GatPath,
         expected: Oid,
         actual: Oid,
     },
+    #[error("the receive task for `{path}` did not complete normally")]
     TaskFailed {
         path: GatPath,
         source: tokio::task::JoinError,
@@ -54,8 +65,19 @@ impl ReceiveError {
     pub const fn is_remote(&self) -> bool {
         match self {
             Self::RemoteOpen { .. } | Self::RemoteRead { .. } | Self::HashMismatch { .. } => true,
-            Self::Identity(_) | Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
+            Self::Cancelled | Self::Cache(_) | Self::TaskFailed { .. } => false,
         }
+    }
+
+    /// Whether the remote was read and does not hold the object.
+    pub(super) const fn is_absent_object(&self) -> bool {
+        matches!(
+            self,
+            Self::RemoteRead {
+                kind: RemoteErrorClass::NotFound,
+                ..
+            }
+        )
     }
 
     /// A failure to open the remote `object` is routed to.
@@ -73,7 +95,7 @@ impl ReceiveError {
             remote_name,
             route,
             path: object.representative_path.clone(),
-            source,
+            source: Box::new(source),
         }
     }
 
@@ -110,16 +132,7 @@ impl ReceiveError {
         };
         match source {
             WorkerError::Cancelled => Self::Cancelled,
-            WorkerError::Remote(source) => remote_read(
-                ReceiveRemoteFailureKind::from_remote(&source),
-                Box::new(source),
-            ),
-            // Reading a file remote's source file is a remote read even though
-            // the cache ingest performs it.
-            WorkerError::Cache(CacheError::SourceUnreadable { source }) => remote_read(
-                ReceiveRemoteFailureKind::from_io(source.kind()),
-                Box::new(CacheError::SourceUnreadable { source }),
-            ),
+            WorkerError::Remote(source) => remote_read(source.class(), Box::new(source)),
             WorkerError::Cache(source) => {
                 Self::cache(TransferCacheOperation::StoreDownload, path, source)
             }
@@ -132,60 +145,6 @@ impl ReceiveError {
                 path: path.clone(),
                 source,
             },
-        }
-    }
-}
-
-impl std::fmt::Display for ReceiveError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("receive cancelled"),
-            Self::RemoteOpen {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not resolve/open ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::RemoteRead {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not read from ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " selected by `{path}`")
-            }
-            Self::Cache(error) => error.fmt(f),
-            Self::HashMismatch {
-                path,
-                expected,
-                actual,
-            } => write!(
-                f,
-                "received object hash mismatch for `{path}`: expected {expected}, got {actual}"
-            ),
-            Self::TaskFailed { path, .. } => {
-                write!(f, "the receive task for `{path}` did not complete normally")
-            }
-        }
-    }
-}
-
-impl Error for ReceiveError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled | Self::HashMismatch { .. } => None,
-            Self::RemoteOpen { source, .. } => Some(source),
-            Self::RemoteRead { source, .. } => Some(source.as_ref()),
-            Self::Cache(error) => Some(error),
-            Self::TaskFailed { source, .. } => Some(source),
         }
     }
 }

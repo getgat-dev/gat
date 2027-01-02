@@ -39,14 +39,14 @@ fn payload_path() -> GatPath {
 
 #[test]
 fn every_named_dynamic_surface_never_forges_an_extra_rendered_line() {
-    let tmp = ::test_support::empty_git_repo();
+    let tmp = ::test_support::TestRepo::empty_git_repo();
     let repo = ::test_support::repository(tmp.path());
-    let selection = gat_core::history::HistorySelection {
-        roots: vec![gat_core::history::HistoryRoot::Revision(PAYLOAD.into())],
-        ..Default::default()
-    };
+    let selection = gat_core::history::HistorySelection::new(
+        vec![gat_core::history::HistoryRoot::Revision(PAYLOAD.into())],
+        gat_core::history::HistoryTraversal::Ancestors { per_root: None },
+    );
     let revision = repo
-        .visit_history_commits::<gat_engine::HistoryError>(&selection, |_| Ok(()))
+        .visit_history_lock_files::<Failure>(&selection, |_| Ok(()))
         .unwrap_err();
 
     let failures = [
@@ -62,7 +62,7 @@ fn every_named_dynamic_surface_never_forges_an_extra_rendered_line() {
         Failure::from(ConfigError::UnknownKey {
             key: PAYLOAD.to_string(),
         }),
-        Failure::from(revision),
+        revision,
         Failure::from(OwnershipError {
             path: payload_path(),
             mount: MountName::from_string(PAYLOAD.to_string()),

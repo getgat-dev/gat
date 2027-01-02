@@ -1,6 +1,6 @@
 use super::{
-    BUSY_TIMEOUT_MS, Connection, OpenFlags, Path, PendingRecovery, RecoveryCheckpoint, Result,
-    StateResultExt, StateStoreError,
+    BUSY_TIMEOUT_MS, Connection, OpenFlags, Path, RecoveryCheckpoint, Result, StateResultExt,
+    StateStoreError,
 };
 
 mod validation;
@@ -38,29 +38,15 @@ impl Schema {
         matches!(self, Self::V2 | Self::Current)
     }
 
-    /// Only v2 has variants with different recovery checkpoints. Select
-    /// consistent defaults for absent columns without probing current stores.
+    /// Older releases recorded no pending recovery.
     pub(super) fn checkpoint(self, conn: &Connection) -> Result<rusqlite::Statement<'_>> {
-        match self {
-            Self::Current => conn.prepare(
-                "SELECT validation_required, pending_recovery, pending_replacements
-                 FROM reconciliation_meta WHERE id = 1",
-            ),
-            Self::V1 | Self::V2 => {
-                let column_or = |name: &'static str, default: &'static str| -> Result<&'static str> {
-                    if self == Self::V2 && conn.column_exists(None, "reconciliation_meta", name)? {
-                        Ok(name)
-                    } else {
-                        Ok(default)
-                    }
-                };
-                let status = column_or("pending_recovery", "0")?;
-                let targets = column_or("pending_replacements", "NULL")?;
-                conn.prepare(&format!(
-                    "SELECT validation_required, {status}, {targets} FROM reconciliation_meta WHERE id = 1"
-                ))
-            }
-        }
+        let pending = match self {
+            Self::V1 | Self::V2 => "0, NULL",
+            Self::Current => "pending_recovery, pending_replacements",
+        };
+        conn.prepare(&format!(
+            "SELECT validation_required, {pending} FROM reconciliation_meta WHERE id = 1"
+        ))
         .state_context("preparing the working file recovery checkpoint")
     }
 
@@ -84,14 +70,10 @@ impl Schema {
 /// Per-connection pragmas, applied on every open since (aside from
 /// `journal_mode`) none of these persist in the database file itself.
 ///
-/// - `synchronous = FULL` alongside `journal_mode = WAL`: fsyncs at every
-///   commit, not just at WAL checkpoints, preserving the required
-///   durability contract:
-///   the most recent commit always survives an OS crash or power loss,
-///   not only an application crash. `WAL + synchronous = NORMAL` trades
-///   that guarantee away for extra throughput and is deliberately *not*
-///   used here without a separate, explicit decision to
-///   accept weaker power-loss durability.
+/// - `synchronous = FULL` alongside `journal_mode = WAL`: every commit
+///   survives a power loss, not just a crash of the process. The rows could
+///   be derived again, but the pending-recovery checkpoint must be durable
+///   before a command replaces the cache objects it describes.
 /// - `busy_timeout`: bounded wait for another process's write lock,
 ///   matching [`BUSY_TIMEOUT_MS`].
 /// - `temp_store = FILE` lets large index builds spill sorted runs instead
@@ -227,7 +209,7 @@ fn create_reconciliation_meta(conn: &Connection) -> Result<()> {
          -- changed:
          --
          -- `desired_fingerprint` is the current
-         -- `crate::lock::CanonicalDesiredIdentity`, a domain-separated
+         -- `gat_core::lock::CanonicalDesiredIdentity`, a domain-separated
          -- XOR set accumulator over per-shard components, maintained
          -- incrementally in O(k) time for a k-shard
          -- change by `reconciliation::apply_shard_catalog_tx` XORing only
@@ -236,7 +218,7 @@ fn create_reconciliation_meta(conn: &Connection) -> Result<()> {
          -- Seeded to `zeroblob(32)` -- `CanonicalDesiredIdentity::empty()`,
          -- the XOR accumulator's identity element, not an arbitrary
          -- placeholder -- which already agrees with
-         -- `current_desired_revision`'s independently-computed identity
+         -- `current_desired_identity`'s independently-computed identity
          -- for a repository with nothing tracked yet, with no special
          -- empty-catalog case required anywhere to make that true.
          --
@@ -303,9 +285,9 @@ impl BulkImport {
             .exists([])?)
     }
 
-    /// Once the edits exceed one statement, rebuilding the content index
-    /// pays off at roughly one change per sixteen unchanged paths. Skip it
-    /// if scanning retired rows alone would exceed the changed set.
+    /// Rebuilding the content index pays off at roughly one change per
+    /// sixteen unchanged paths, once there are enough changes to matter.
+    /// Skip it if scanning retired rows alone would exceed the changed set.
     pub(super) fn should_rebuild(
         tx: &rusqlite::Transaction<'_>,
         changed: usize,
@@ -314,24 +296,17 @@ impl BulkImport {
         Ok(changed >= unchanged.div_ceil(16) && super::query::at_most_retired(tx, changed)?)
     }
 
-    pub(super) fn plan(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<Option<Self>> {
-        if Self::is_empty(tx)? {
-            return Ok(Some(Self::Merge));
-        }
+    /// Replacement requires at least 4,096 live paths and a contraction
+    /// by at least half. Every such merge encounters at least 2,048 stale
+    /// paths, so smaller edits never need to probe the live index.
+    pub(super) const MIN_REMOVALS: usize = 2_048;
 
-        // Rebuilding is worthwhile for large contractions. Probe only the
-        // narrow indexes and leave sparse checkouts with large retirement
-        // backlogs alone, since a rebuild would revisit all those rows.
-        let threshold = incoming.saturating_mul(2).max(4096);
-        if tx
-            .prepare_cached("SELECT 1 FROM state WHERE desired_oid IS NOT NULL LIMIT 1 OFFSET ?1")?
-            .exists([i64::try_from(threshold - 1).unwrap_or(i64::MAX)])?
-            && super::query::at_most_retired(tx, threshold / 2)?
-        {
-            Ok(Some(Self::Replace))
-        } else {
-            Ok(None)
-        }
+    pub(super) fn should_replace(tx: &rusqlite::Transaction<'_>, incoming: usize) -> Result<bool> {
+        // Leave sparse checkouts with large retirement backlogs alone,
+        // since a rebuild would revisit all those rows.
+        let threshold = incoming.max(Self::MIN_REMOVALS).saturating_mul(2);
+        Ok(!super::query::at_most_desired(tx, threshold - 1)?
+            && super::query::at_most_retired(tx, threshold / 2)?)
     }
 
     /// The caller's transaction owns both DDL and data. A failed write
@@ -386,11 +361,7 @@ fn compact_legacy_rows(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     // Free index pages before copying the table. Dropping the indexes
     // also makes retiring each old range a single primary-key walk.
     tx.execute_batch(
-        "DROP INDEX IF EXISTS state_by_desired_oid;
-         DROP INDEX IF EXISTS state_by_path_spelling;
-         DROP INDEX IF EXISTS state_missing_spelling_key;
-         DROP INDEX IF EXISTS state_by_desired_shard;
-         DROP INDEX IF EXISTS state_by_oid_prefix;
+        "DROP INDEX IF EXISTS state_by_desired_shard;
          DROP INDEX IF EXISTS state_desired_path;
          DROP INDEX IF EXISTS state_dirty_path;
          ALTER TABLE state RENAME TO legacy_state;",
@@ -420,11 +391,7 @@ fn compact_legacy_rows(tx: &rusqlite::Transaction<'_>) -> Result<()> {
 /// Copy the singleton into the same table definition used for new stores.
 /// The v1 exclude record describes .git/info/exclude and cannot prove
 /// anything about .gitignore. Leave those fields at their initial defaults.
-fn migrate_metadata(
-    tx: &rusqlite::Transaction<'_>,
-    source: Schema,
-    pending: &PendingRecovery,
-) -> Result<()> {
+fn migrate_metadata(tx: &rusqlite::Transaction<'_>, source: Schema) -> Result<()> {
     let mut columns = SHARED_METADATA.to_vec();
     if source.records_gitignore() {
         columns.extend_from_slice(GITIGNORE_METADATA);
@@ -438,19 +405,12 @@ fn migrate_metadata(
         [],
     )
     .state_context("migrating reconciliation metadata")?;
-    if !matches!(pending, PendingRecovery::None) {
-        pending.save(tx)?;
-    }
     tx.execute_batch("DROP TABLE legacy_meta")
         .state_context("removing legacy reconciliation metadata")
 }
 
-fn upgrade(
-    tx: &rusqlite::Transaction<'_>,
-    source: Schema,
-    pending: &PendingRecovery,
-) -> Result<()> {
-    migrate_metadata(tx, source, pending)?;
+fn upgrade(tx: &rusqlite::Transaction<'_>, source: Schema) -> Result<()> {
+    migrate_metadata(tx, source)?;
     compact_legacy_rows(tx)?;
     tx.execute_batch("DROP TABLE legacy_state")
         .state_context("removing legacy state")?;
@@ -504,12 +464,12 @@ fn update_schema(conn: &mut Connection, db_path: &Path) -> Result<()> {
         Some(Schema::Current) => return Ok(()),
         Some(source) => {
             let checkpoint = source.validate(&tx)?;
-            upgrade(&tx, source, &checkpoint.pending)?;
+            upgrade(&tx, source)?;
             checkpoint
         }
     };
-    // Never publish a version that cannot be opened, or silently clear
-    // pending checks during an upgrade.
+    // Never publish a version that cannot be opened, or silently clear a
+    // required validation.
     if Schema::Current.validate_layout(&tx)? != expected {
         return Err(StateStoreError::InvalidRow {
             detail: "state schema update changed the recovery checkpoint".to_owned(),
@@ -562,7 +522,7 @@ mod tests {
              PRAGMA user_version = {version};"
         ))
         .unwrap();
-        StateStore::from_connection(conn, Schema::from_version(version).unwrap()).unwrap()
+        StateStore::from_connection(conn, Schema::from_version(version).unwrap(), None).unwrap()
     }
 
     #[test]
@@ -580,7 +540,7 @@ mod tests {
         let row = "INSERT INTO state(path, target_oid, desired_shard_id)
                    VALUES ('file', zeroblob(32), 'gat.lock/01.tsv')";
         let tx = conn.transaction().unwrap();
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Merge));
+        assert!(BulkImport::is_empty(&tx).unwrap());
         let failure = BulkImport::Merge.run(&tx, true, || {
             assert_eq!(indexes(&tx), 2);
             tx.execute_batch(row)?;
@@ -600,7 +560,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(indexes(&tx), 4);
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
+        assert!(!BulkImport::is_empty(&tx).unwrap());
         tx.commit().unwrap();
     }
 
@@ -614,13 +574,14 @@ mod tests {
              SELECT printf('file-%05d', n), zeroblob(32), 'gat.lock', X'' FROM items;",
         )
         .unwrap();
-        assert_eq!(BulkImport::plan(&tx, 8191).unwrap(), None);
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), Some(BulkImport::Replace));
+        assert!(!BulkImport::should_replace(&tx, 4097).unwrap());
+        assert!(BulkImport::should_replace(&tx, 4096).unwrap());
+        assert!(BulkImport::should_replace(&tx, 1).unwrap());
         assert!(!BulkImport::should_rebuild(&tx, 1, 8191).unwrap());
         assert!(BulkImport::should_rebuild(&tx, 2048, 6144).unwrap());
         tx.execute_batch(&format!("{RETIRE_DESIRED} AND path <= 'file-04096'"))
             .unwrap();
-        assert_eq!(BulkImport::plan(&tx, 1).unwrap(), None);
+        assert!(!BulkImport::should_replace(&tx, 1).unwrap());
         assert!(!BulkImport::should_rebuild(&tx, 2048, 2048).unwrap());
     }
 
@@ -689,18 +650,21 @@ mod tests {
             let check = |store: &StateStore| {
                 assert!(store.validation_required());
                 assert_eq!(store.pending_recovery(), PendingRecovery::None);
-                assert_eq!(store.desired_fingerprint().unwrap(), [3; 32]);
+                assert_eq!(*store.desired_identity().unwrap().as_bytes(), [3; 32]);
                 let shards = store.all_shard_identities().unwrap();
                 let shard = &shards[&LockShardId::flat()];
                 assert_eq!(shard.identity, ShardContentIdentity::from_bytes([2; 32]));
                 assert_eq!(shard.proof, Some(proof));
                 assert_eq!(store.load_all_raw().unwrap()[0].proof, Some(proof));
-                let record = store.gitignore_record().unwrap();
-                let applicable = version == 2;
-                assert_eq!(record.fingerprint(), applicable.then_some([4; 32]));
-                assert_eq!(record.count(), if applicable { 7 } else { 0 });
-                assert_eq!(record.block_identity(), applicable.then_some([5; 32]));
-                assert_eq!(record.proof(), applicable.then_some(proof));
+                assert_eq!(
+                    store.gitignore_record().unwrap(),
+                    (version == 2).then_some(crate::state::GitIgnoreRecord {
+                        fingerprint: [4; 32],
+                        count: 7,
+                        block: Some([5; 32]),
+                        proof: Some(proof),
+                    })
+                );
             };
             assert!(matches!(
                 inspect_database(&repo).unwrap(),
@@ -755,6 +719,21 @@ mod tests {
     }
 
     #[test]
+    fn preview_requires_the_reverse_index_even_for_a_matching_catalog() {
+        for version in 1..SCHEMA_VERSION {
+            let tmp = tempfile::tempdir().unwrap();
+            let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
+            drop(legacy_store(&repo, version));
+            let old = StateStore::open_pinned_if_exists(&repo).unwrap().unwrap();
+            assert!(old.sync_preview_catalog(&repo).is_none());
+            drop(old);
+            drop(StateStore::open(&repo).unwrap());
+            let upgraded = StateStore::open_pinned_if_exists(&repo).unwrap().unwrap();
+            assert!(upgraded.sync_preview_catalog(&repo).is_some());
+        }
+    }
+
+    #[test]
     fn unknown_binary_proofs_do_not_block_preview_or_upgrade() {
         for version in 1..SCHEMA_VERSION {
             let tmp = tempfile::tempdir().unwrap();
@@ -783,7 +762,12 @@ mod tests {
                         .proof
                         .is_none()
                 );
-                assert!(store.gitignore_record().unwrap().proof().is_none());
+                assert!(
+                    store
+                        .gitignore_record()
+                        .unwrap()
+                        .is_none_or(|record| record.proof.is_none())
+                );
             };
             check(StateStore::open_if_exists(&repo).unwrap().unwrap());
             check(StateStore::open(&repo).unwrap());
@@ -792,7 +776,8 @@ mod tests {
 
     #[test]
     fn damaged_stores_are_repairable_without_committing_a_partial_upgrade() {
-        use crate::state::{StateDatabaseHealth, StateDatabaseUnreadable, inspect_database};
+        use crate::DatabaseUnreadable;
+        use crate::state::{StateDatabaseHealth, inspect_database};
 
         for (version, damage) in [
             (1, "DROP TABLE lock_shards"),
@@ -833,12 +818,6 @@ mod tests {
                 2,
                 "INSERT INTO state(path, desired_oid, desired_shard_id) VALUES ('file', zeroblob(32), 'bad')",
             ),
-            (
-                2,
-                "ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery INTEGER DEFAULT 0;
-                 ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB;
-                 UPDATE reconciliation_meta SET pending_replacements = 'invalid'",
-            ),
         ] {
             let tmp = tempfile::tempdir().unwrap();
             let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
@@ -850,7 +829,7 @@ mod tests {
             ));
             assert!(matches!(
                 inspect_database(&repo).unwrap(),
-                StateDatabaseHealth::Unreadable(StateDatabaseUnreadable::IntegrityCheckFailed(_))
+                StateDatabaseHealth::Unreadable(DatabaseUnreadable::IntegrityCheckFailed(_))
             ));
             assert_eq!(schema_version(&old.conn).unwrap(), version);
             assert!(!old.conn.column_exists(None, "state", "stored_oid").unwrap());
@@ -861,49 +840,19 @@ mod tests {
     }
 
     #[test]
-    fn preview_and_upgrade_agree_on_a_v2_replacement_checkpoint_without_a_status() {
-        let tmp = tempfile::tempdir().unwrap();
-        let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
-        let old = legacy_store(&repo, 2);
-        old.conn
-            .execute_batch(
-                "ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB;
-             UPDATE reconciliation_meta SET pending_replacements = X'00'",
-            )
-            .unwrap();
-        drop(old);
-
-        // A damaged filter requires checking all files, including on retry.
-        let preview = StateStore::open_if_exists(&repo).unwrap().unwrap();
-        assert_eq!(preview.pending_recovery(), PendingRecovery::Files);
-        assert_eq!(schema_version(&preview.conn).unwrap(), 2);
-        let upgraded = StateStore::open(&repo).unwrap();
-        assert_eq!(upgraded.pending_recovery(), preview.pending_recovery());
-    }
-
-    #[test]
-    fn upgrading_preserves_interrupted_validation_and_indexes_existing_rows() {
+    fn upgrading_indexes_existing_rows() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
         let store = legacy_store(&repo, 2);
         store
             .conn
             .execute_batch(
-                "ALTER TABLE reconciliation_meta ADD COLUMN duplicate_summary BLOB;
-                 ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery INTEGER NOT NULL DEFAULT 0;
-                 UPDATE reconciliation_meta SET pending_recovery = 2, duplicate_summary = zeroblob(2080);
-                 INSERT INTO state(path, desired_oid, desired_shard_id)
+                "INSERT INTO state(path, desired_oid, desired_shard_id)
                  VALUES ('first', zeroblob(32), 'gat.lock'), ('second', zeroblob(32), 'gat.lock');",
             )
             .unwrap();
         drop(store);
         let store = StateStore::open(&repo).unwrap();
-        assert!(
-            !store
-                .conn
-                .column_exists(None, "reconciliation_meta", "duplicate_summary")
-                .unwrap()
-        );
         assert!(
             store
                 .conn
@@ -915,8 +864,6 @@ mod tests {
                 .exists([])
                 .unwrap()
         );
-        assert_eq!(store.pending_recovery(), PendingRecovery::Files);
-        store.set_pending_recovery(PendingRecovery::None).unwrap();
         let count: i64 = store
             .conn
             .query_row(
@@ -969,7 +916,7 @@ mod tests {
 
     #[test]
     fn upgrading_replaces_old_lookup_indexes_and_preserves_materialized_proofs() {
-        for (path_index, with_spelling_keys) in [(true, false), (true, true), (false, true)] {
+        for path_index in [true, false] {
             let tmp = tempfile::tempdir().unwrap();
             let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
             let store = legacy_store(&repo, 2);
@@ -983,23 +930,8 @@ mod tests {
                     .execute_batch("DROP INDEX state_desired_path")
                     .unwrap();
             }
-            if with_spelling_keys {
-                store.conn.execute_batch(
-                    "ALTER TABLE state ADD COLUMN unicode_key TEXT;
-                     UPDATE state SET unicode_key = 'café';
-                     CREATE INDEX state_by_desired_oid ON state(desired_oid, path);
-                     CREATE INDEX state_by_path_spelling ON state(coalesce(unicode_key, path) COLLATE NOCASE);
-                     CREATE INDEX state_missing_spelling_key ON state(path) WHERE unicode_key IS NULL;",
-                ).unwrap();
-            }
             drop(store);
             let read = crate::StateStore::open_if_exists(&repo).unwrap().unwrap();
-            assert_eq!(
-                read.conn
-                    .column_exists(None, "state", "unicode_key")
-                    .unwrap(),
-                with_spelling_keys
-            );
             let has_path_index = |conn: &Connection| {
                 conn.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'state_desired_path'")
                     .unwrap()
@@ -1013,7 +945,6 @@ mod tests {
             let conn = &current.conn;
             assert_eq!(schema_version(conn).unwrap(), SCHEMA_VERSION);
             assert!(has_path_index(conn));
-            assert!(!conn.column_exists(None, "state", "unicode_key").unwrap());
             let indexes = conn.prepare(
                 "SELECT name FROM sqlite_schema WHERE type = 'index' AND tbl_name = 'state' ORDER BY name",
             ).unwrap().query_map([], |row| row.get::<_, String>(0)).unwrap()
@@ -1068,14 +999,12 @@ mod tests {
 
     #[test]
     fn a_failed_upgrade_preserves_the_legacy_snapshot_for_retry() {
-        let mut targets = crate::state::ReplacementTargets::default();
-        targets.insert(&gat_core::oid::Oid::from_bytes([7; 32]));
-        check_failed_upgrade(1, PendingRecovery::None);
-        check_failed_upgrade(2, PendingRecovery::Cache);
-        check_failed_upgrade(2, PendingRecovery::Replacements(targets));
+        for version in 1..SCHEMA_VERSION {
+            check_failed_upgrade(version);
+        }
     }
 
-    fn check_failed_upgrade(version: i64, pending: PendingRecovery) {
+    fn check_failed_upgrade(version: i64) {
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
         let old = legacy_store(&repo, version);
@@ -1087,13 +1016,6 @@ mod tests {
                     ('retired', NULL, NULL, zeroblob(32), X'34');
              CREATE TABLE state_by_oid_prefix (sentinel TEXT);",
         ).unwrap();
-        if pending != PendingRecovery::None {
-            old.conn.execute_batch(
-                "ALTER TABLE reconciliation_meta ADD COLUMN pending_recovery INTEGER NOT NULL DEFAULT 0;
-                 ALTER TABLE reconciliation_meta ADD COLUMN pending_replacements BLOB;",
-            ).unwrap();
-            old.set_pending_recovery(pending).unwrap();
-        }
         let rows = |store: &StateStore| {
             use rusqlite::types::Value;
             type Row = (String, Value, Value, Value, Value, bool);

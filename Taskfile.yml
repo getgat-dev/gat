@@ -62,9 +62,9 @@ tasks:
     cmds:
       - |
         if command -v cargo-nextest >/dev/null 2>&1; then
-          cargo nextest run --all-features --locked
+          cargo nextest run --workspace --all-features --locked
         else
-          cargo test --all-features --locked
+          cargo test --workspace --all-features --locked
         fi
 
   test:release:
@@ -88,7 +88,7 @@ tasks:
       compile_fail doctests that enforce presentation and workspace
       API boundaries.
     cmds:
-      - cargo test --doc --all-features --locked --quiet
+      - cargo test --doc --workspace --all-features --locked --quiet
 
   test:stress:
     desc: Repeat concurrency and isolation regression tests
@@ -98,12 +98,12 @@ tasks:
       associated with timing, environment, cache-state, locking, or
       concurrency failures, under normal parallelism, as a regression
       guard for the deterministic fixture architecture.
-      Covers: cache/cache-state racy-window tests, lock-process tests
+      Covers: concurrent-access tests, lock-process tests
       (lock_integration), environment-interpolation tests, Git-hook
       tests (sync_hooks_integration), merge-driver tests
-      (merge_driver_integration), newline tests (newline_integration),
-      and the parallel error-ordering test (par_map_ordered). Fails on
-      the first iteration that reports any failure.
+      (merge_driver_integration), and newline tests
+      (newline_integration). Fails on the first iteration that reports
+      any failure.
       Override the iteration count: task test:stress -- 50
     vars:
       ITERATIONS: '{{.CLI_ARGS | default 20}}'
@@ -113,20 +113,20 @@ tasks:
     cmds:
       - |
         set -eu
-        filter='test(racy) or test(stably_old) or test(cache_state) or binary(lock_integration) or binary(merge_driver_integration) or binary(newline_integration) or binary(sync_hooks_integration) or test(par_map_ordered) or test(environment) or test(interpolate)'
+        filter='test(concurrent) or binary(lock_integration) or binary(merge_driver_integration) or binary(newline_integration) or binary(sync_hooks_integration) or test(environment) or test(interpolate)'
         for i in $(seq 1 {{.ITERATIONS}}); do
           echo "=== stress iteration $i/{{.ITERATIONS}} ==="
-          cargo nextest run --all-features --locked -E "$filter"
+          cargo nextest run --workspace --all-features --locked -E "$filter"
         done
 
   rust:msrv:
-    desc: Check and test the workspace with the minimum supported Rust version from Cargo.toml
+    desc: Build and test the workspace with the minimum supported Rust version from Cargo.toml
     vars:
       MSRV:
         sh: sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml
     cmds:
       - rustup toolchain install {{.MSRV}} --profile minimal --no-self-update
-      - cargo +{{.MSRV}} check --workspace --all-targets --all-features --locked
+      - cargo +{{.MSRV}} test --workspace --benches --no-run --all-features --locked
       - cargo +{{.MSRV}} test --workspace --all-features --locked
 
   coverage:
@@ -150,7 +150,6 @@ tasks:
     deps:
       - task: fmt:check
       - task: lint
-      - task: test:checks
       - task: check:hygiene
       - task: test
       - task: test:doc

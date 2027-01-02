@@ -9,14 +9,13 @@
 //! filesystem observation protocol shared by state refresh and
 //! current-revision observation.
 
-use super::{LockError, LockShardId, Result};
+use super::{LockShardId, Result};
 use crate::file_state::{StatProof, coherent_observation, observe_regular_file_no_follow};
 use gat_core::lock::{CanonicalDesiredIdentity, ShardContentIdentity};
 use std::path::Path;
 
-/// The canonical content identity of one shard's exact bytes. Every
-/// publication and observation path hashes through this function, so
-/// identical bytes always produce the identical identity.
+/// Hash one contiguous shard. Streaming readers feed the same raw bytes
+/// to BLAKE3 as they decode each block.
 #[must_use]
 pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     #[cfg(any(test, feature = "test-support"))]
@@ -24,7 +23,7 @@ pub fn hash_shard_bytes(bytes: &[u8]) -> ShardContentIdentity {
     ShardContentIdentity::hash(bytes)
 }
 
-/// Test-only call counters for identity hashing and content reads.
+/// Test-only call counter for whole-buffer identity hashing.
 /// Thread-local so concurrently running tests cannot share counts.
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support {
@@ -32,7 +31,6 @@ pub mod test_support {
 
     thread_local! {
         static HASH_SHARD_BYTES_CALLS: Cell<usize> = const { Cell::new(0) };
-        static CURRENT_IDENTITY_CONTENT_READ_CALLS: Cell<usize> = const { Cell::new(0) };
     }
 
     pub fn record_hash_shard_bytes_call() {
@@ -41,14 +39,6 @@ pub mod test_support {
 
     pub fn hash_shard_bytes_call_count() -> usize {
         HASH_SHARD_BYTES_CALLS.with(Cell::get)
-    }
-
-    pub fn record_current_identity_content_read_call() {
-        CURRENT_IDENTITY_CONTENT_READ_CALLS.with(|c| c.set(c.get() + 1));
-    }
-
-    pub fn current_identity_content_read_call_count() -> usize {
-        CURRENT_IDENTITY_CONTENT_READ_CALLS.with(Cell::get)
     }
 }
 
@@ -84,14 +74,13 @@ pub enum ShardIdentityResolution {
 ///   of [`StatProof::matches`]: a shard rewritten at the same size and
 ///   modification time keeps its prior identity, so every command reading
 ///   the desired mirror sees the old rows until the shard's stat changes.
-/// - **Content read**: otherwise `read` runs exactly once inside
+/// - **Content read**: otherwise the file is read exactly once inside
 ///   [`crate::file_state::coherent_observation`] and the bytes are hashed
 ///   once ([`ShardIdentityResolution::Coherent`]). A concurrent mutation
 ///   observed during the read fails the call instead of retrying.
 pub fn resolve_shard_identity(
     full_path: &Path,
     prior: Option<(ShardContentIdentity, Option<StatProof>)>,
-    read: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<ShardIdentityResolution> {
     if let Some((prior_identity, Some(prior_proof))) = prior
         && let Some(current) = observe_regular_file_no_follow(full_path)
@@ -102,26 +91,15 @@ pub fn resolve_shard_identity(
         });
     }
 
-    let observation = coherent_observation(full_path, |_| read())?;
+    let observation = coherent_observation(full_path, |_| {
+        super::persistence::read_shard_bytes(full_path)
+    })?;
     let identity = hash_shard_bytes(&observation.value);
     Ok(ShardIdentityResolution::Coherent {
         identity,
         proof: observation.proof,
         bytes: observation.value,
     })
-}
-
-/// Test-only sequential reference fold of shard identities, used to
-/// cross-check the parallel reduction and incremental toggling.
-#[cfg(any(test, feature = "test-support"))]
-pub fn desired_identity_from_shards<'a>(
-    shards: impl IntoIterator<Item = (LockShardId, &'a ShardContentIdentity)>,
-) -> CanonicalDesiredIdentity {
-    shards
-        .into_iter()
-        .fold(CanonicalDesiredIdentity::empty(), |acc, (id, identity)| {
-            acc.toggle_shard(id, identity)
-        })
 }
 
 /// The canonical identity of the live lock, reading and hashing every
@@ -156,27 +134,22 @@ pub fn current_desired_identity_with_prior(
 
     let shard_files = super::persistence::list_shard_files(root)?;
 
-    shard_files
-        .par_iter()
-        .map(|shard| {
-            let resolution =
-                resolve_shard_identity(&shard.full_path, prior_for_shard(shard.shard_id), || {
-                    #[cfg(any(test, feature = "test-support"))]
-                    race_test_hooks::fire_before_read(&shard.full_path);
-                    #[cfg(any(test, feature = "test-support"))]
-                    test_support::record_current_identity_content_read_call();
-                    std::fs::read(&shard.full_path)
-                        .map_err(|source| LockError::io("reading", &shard.full_path, source))
-                })?;
-            let identity = match resolution {
-                ShardIdentityResolution::StatOnly { identity }
-                | ShardIdentityResolution::Coherent { identity, .. } => identity,
-            };
-            Ok::<_, LockError>(
-                CanonicalDesiredIdentity::empty().toggle_shard(shard.shard_id, &identity),
-            )
-        })
-        .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b)))
+    let contribution = |shard: &super::persistence::ShardFile| {
+        let prior = prior_for_shard(shard.shard_id);
+        let identity = match resolve_shard_identity(&shard.full_path, prior)? {
+            ShardIdentityResolution::StatOnly { identity }
+            | ShardIdentityResolution::Coherent { identity, .. } => identity,
+        };
+        Ok(CanonicalDesiredIdentity::empty().toggle_shard(shard.shard_id, &identity))
+    };
+    match shard_files.as_slice() {
+        [] => Ok(CanonicalDesiredIdentity::empty()),
+        [file] => contribution(file),
+        _ => shard_files
+            .par_iter()
+            .map(contribution)
+            .try_reduce(CanonicalDesiredIdentity::empty, |a, b| Ok(a.xor(b))),
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -216,162 +189,5 @@ mod tests {
         let observed = current_desired_identity_with_prior(tmp.path(), |_| None).unwrap();
         let expected = CanonicalDesiredIdentity::empty().toggle_shard(sid("gat.lock"), &direct);
         assert_eq!(observed, expected);
-    }
-
-    /// [`ShardContentIdentity::decode`] must reject any length other than
-    /// exactly 32 bytes rather than silently truncating or padding --
-    /// storage-boundary callers depend on this to fail closed on a
-    /// malformed persisted row.
-    #[test]
-    fn decode_rejects_any_length_other_than_32_bytes() {
-        assert!(ShardContentIdentity::decode(&[0u8; 31]).is_err());
-        assert!(ShardContentIdentity::decode(&[0u8; 33]).is_err());
-        assert!(ShardContentIdentity::decode(&[]).is_err());
-        assert!(ShardContentIdentity::decode(&[7u8; 32]).is_ok());
-    }
-
-    fn identity(byte: u8) -> ShardContentIdentity {
-        ShardContentIdentity::from_bytes([byte; 32])
-    }
-
-    /// XOR-accumulating the same shard set in a
-    /// different order must produce the identical [`CanonicalDesiredIdentity`]
-    /// -- the whole point of using an associative/commutative combine
-    /// instead of an ordered fold.
-    #[test]
-    fn desired_identity_from_shards_is_independent_of_order() {
-        let shards = [
-            (sid("gat.lock/00/0a.tsv"), identity(1)),
-            (sid("gat.lock/00/0b.tsv"), identity(2)),
-            (sid("gat.lock/01/0c.tsv"), identity(3)),
-        ];
-        let forward =
-            desired_identity_from_shards(shards.iter().map(|(id, identity)| (*id, identity)));
-        let mut reversed = shards;
-        reversed.reverse();
-        let backward =
-            desired_identity_from_shards(reversed.iter().map(|(id, identity)| (*id, identity)));
-        assert_eq!(forward, backward);
-
-        // A third, arbitrary permutation, for good measure.
-        let shuffled = [shards[1], shards[2], shards[0]];
-        let shuffled_result =
-            desired_identity_from_shards(shuffled.iter().map(|(id, identity)| (*id, identity)));
-        assert_eq!(forward, shuffled_result);
-    }
-
-    /// The identity element of the XOR set accumulator: an empty shard
-    /// set reduces to [`CanonicalDesiredIdentity::empty`] with no special
-    /// casing anywhere in [`desired_identity_from_shards`].
-    #[test]
-    fn desired_identity_from_shards_of_empty_set_is_the_empty_identity() {
-        let empty: [(LockShardId, &ShardContentIdentity); 0] = [];
-        assert_eq!(
-            desired_identity_from_shards(empty.into_iter()),
-            CanonicalDesiredIdentity::empty()
-        );
-    }
-
-    /// Adding a shard's contribution and then removing the exact same
-    /// `(shard_id, identity)` pair returns to the original accumulator --
-    /// XOR is self-inverting, so "toggle in, toggle out" is always a
-    /// no-op regardless of what else has accumulated in between.
-    #[test]
-    fn toggle_shard_is_self_inverting() {
-        let base = CanonicalDesiredIdentity::empty().toggle_shard(sid("gat.lock"), &identity(9));
-        let toggled_in = base.toggle_shard(sid("gat.lock/00/0a.tsv"), &identity(5));
-        assert_ne!(toggled_in, base);
-        let toggled_back_out = toggled_in.toggle_shard(sid("gat.lock/00/0a.tsv"), &identity(5));
-        assert_eq!(toggled_back_out, base);
-    }
-
-    /// A shard whose content identity is replaced (not merely added or
-    /// removed) must update the accumulator by exactly `old XOR new` --
-    /// toggling out the old identity's component and toggling in the new
-    /// one, as state reconciliation does incrementally for a changed shard.
-    #[test]
-    fn replacing_a_shard_identity_is_equivalent_to_toggling_old_out_and_new_in() {
-        let before = CanonicalDesiredIdentity::empty()
-            .toggle_shard(sid("gat.lock/00/0a.tsv"), &identity(1))
-            .toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(2));
-        let after_replace = before
-            .toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(2))
-            .toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(7));
-
-        let expected_from_scratch = desired_identity_from_shards([
-            (sid("gat.lock/00/0a.tsv"), &identity(1)),
-            (sid("gat.lock/00/0b.tsv"), &identity(7)),
-        ]);
-        assert_eq!(after_replace, expected_from_scratch);
-    }
-
-    /// A full from-scratch recomputation over some final shard set must
-    /// agree exactly with a sequence of sparse [`CanonicalDesiredIdentity::toggle_shard`]
-    /// calls that starts from empty, adds every shard once, then replaces
-    /// one shard's identity and removes another -- exercising add, replace,
-    /// and remove all in the same accumulator, the same three kinds of
-    /// sparse mutation `apply_shard_catalog_tx` performs incrementally.
-    #[test]
-    fn full_recomputation_matches_a_sequence_of_sparse_toggles() {
-        let mut acc = CanonicalDesiredIdentity::empty();
-        acc = acc.toggle_shard(sid("gat.lock/00/0a.tsv"), &identity(1));
-        acc = acc.toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(2));
-        acc = acc.toggle_shard(sid("gat.lock/01/0c.tsv"), &identity(3));
-        // Replace b's identity: toggle the old one out, the new one in.
-        acc = acc.toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(2));
-        acc = acc.toggle_shard(sid("gat.lock/00/0b.tsv"), &identity(9));
-        // Remove c entirely.
-        acc = acc.toggle_shard(sid("gat.lock/01/0c.tsv"), &identity(3));
-
-        let final_shards = [
-            (sid("gat.lock/00/0a.tsv"), identity(1)),
-            (sid("gat.lock/00/0b.tsv"), identity(9)),
-        ];
-        let from_scratch =
-            desired_identity_from_shards(final_shards.iter().map(|(id, identity)| (*id, identity)));
-        assert_eq!(acc, from_scratch);
-    }
-
-    /// Sequential [`desired_identity_from_shards`] and a differently
-    /// partitioned/ordered parallel Rayon reduction of the exact same
-    /// shard components must agree -- proving
-    /// `current_desired_identity_with_prior`'s embarrassingly parallel
-    /// map/reduce is just another valid grouping of the same associative
-    /// XOR combine, not a second, independently-defined algorithm.
-    #[test]
-    fn sequential_reduction_matches_differently_partitioned_parallel_reduction() {
-        use rayon::prelude::*;
-
-        let shards: Vec<(LockShardId, ShardContentIdentity)> = (0..37)
-            .map(|i| {
-                (
-                    sid(&format!("gat.lock/{i:02x}.tsv")),
-                    identity(u8::try_from(i % 251).unwrap()),
-                )
-            })
-            .collect();
-
-        let sequential =
-            desired_identity_from_shards(shards.iter().map(|(id, identity)| (*id, identity)));
-
-        // Chunk into differently-sized, arbitrarily ordered partitions and
-        // reduce each partition sequentially before combining partitions
-        // with Rayon's own (possibly out-of-order) parallel reduction.
-        let parallel = shards
-            .par_chunks(5)
-            .map(|chunk| {
-                chunk
-                    .iter()
-                    .rev()
-                    .fold(CanonicalDesiredIdentity::empty(), |acc, (id, identity)| {
-                        acc.toggle_shard(*id, identity)
-                    })
-            })
-            .reduce(
-                CanonicalDesiredIdentity::empty,
-                CanonicalDesiredIdentity::xor,
-            );
-
-        assert_eq!(sequential, parallel);
     }
 }

@@ -1,12 +1,11 @@
-use super::{RemoteCopy, TransferCacheError, diagnostic_remote};
+use super::{RemoteCopy, TransferCacheError, diagnostic_remote, remote_context};
 use crate::path_policy::EffectivePathPolicy;
 use crate::remote_catalog::RemoteCatalog;
 use crate::remote_executor::RemoteExecutor;
 use gat_core::lexical_path::GatPath;
 use gat_core::oid::Oid;
-use gat_io::{CacheObject, CacheObjectOpenError};
+use gat_io::{CacheObjectOpenError, VerifiedCacheObject};
 use gat_io::{RemoteClient, RemoteError, RemoteErrorClass};
-use std::error::Error;
 use std::sync::Arc;
 
 /// User-relevant classification of a local cache failure.
@@ -14,196 +13,98 @@ use std::sync::Arc;
 pub enum UploadCacheFailureKind {
     PermissionDenied,
     Missing,
+    /// The object's size no longer matches the one verified before the upload.
+    Changed,
     Unavailable,
 }
 
-/// User-relevant classification of a remote writer-open failure.
+/// The step of an upload to a remote that failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadRemoteFailureKind {
-    PermissionDenied,
-    Unavailable,
-    OperationFailed,
+pub enum UploadPhase {
+    /// Preparing the upload or opening its writer.
+    Open,
+    /// Sending bytes, including an object sent in a single request.
+    Write,
+    /// Completing a streamed upload.
+    Finalize,
 }
 
-/// User-relevant classification of a remote stream-write failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UploadWriteFailureKind {
-    PermissionDenied,
-    OperationFailed,
-}
-
-/// Publication status of a failed file upload. Cancellation is pre-publication.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FileUploadFailure {
-    Cancelled,
-    NotPublished,
-    Published,
+impl std::fmt::Display for UploadPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Open => "open",
+            Self::Write => "write",
+            Self::Finalize => "finalize",
+        })
+    }
 }
 
 /// Everything an upload can fail with.
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum UploadError {
-    Identity(crate::RemoteIdentityError),
+    #[error("transfer cancelled")]
     Cancelled,
+    #[error(
+        "could not write the file upload to {} for `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
     FileWrite {
-        kind: UploadWriteFailureKind,
-        state: FileUploadFailure,
+        kind: crate::FilesystemFailureKind,
+        /// Whether the object was already published when the write failed.
+        published: bool,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
         source: Box<gat_io::FileWriteError>,
     },
-    FileCleanup {
-        primary: Box<Self>,
-        cleanup: Box<gat_io::FileWriteError>,
-    },
+    /// The upload failed with `primary`, and what it left on the remote could
+    /// not be removed.
+    #[error("{primary}")]
     Cleanup {
+        #[source]
         primary: Box<Self>,
-        cleanup: Box<RemoteError>,
+        cleanup: Box<dyn std::error::Error + Send + Sync>,
     },
+    #[error(transparent)]
     Cache(TransferCacheError),
+    #[error("could not open the cached object for `{path}`")]
     CacheOpen {
         kind: UploadCacheFailureKind,
         path: GatPath,
         source: CacheObjectOpenError,
     },
+    #[error("could not read the cached object for `{path}`")]
     CacheRead {
         kind: UploadCacheFailureKind,
         path: GatPath,
         source: std::io::Error,
     },
-    WriterOpen {
-        kind: UploadRemoteFailureKind,
+    #[error(
+        "could not {phase} the upload to {} for `{path}`",
+        remote_context(.remote_name, .route.as_ref())
+    )]
+    RemoteWrite {
+        phase: UploadPhase,
+        kind: RemoteErrorClass,
         remote_name: Arc<str>,
         route: Option<super::TransferRoute>,
         path: GatPath,
         source: Box<RemoteError>,
     },
-    WriterWrite {
-        kind: UploadWriteFailureKind,
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: std::io::Error,
-    },
-    WriterFinalize {
-        remote_name: Arc<str>,
-        route: Option<super::TransferRoute>,
-        path: GatPath,
-        source: std::io::Error,
-    },
+    #[error("the upload task for `{path}` did not complete normally")]
     TaskFailed {
         path: GatPath,
         source: tokio::task::JoinError,
     },
 }
 
-impl std::fmt::Display for UploadError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Identity(source) => std::fmt::Display::fmt(source, f),
-            Self::Cancelled => f.write_str("transfer cancelled"),
-            Self::Cleanup { primary, .. } | Self::FileCleanup { primary, .. } => primary.fmt(f),
-            Self::FileWrite {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not write the file upload to ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::Cache(error) => error.fmt(f),
-            Self::CacheOpen { path, .. } => {
-                write!(f, "could not open the cached object for `{path}`")
-            }
-            Self::CacheRead { path, .. } => {
-                write!(f, "could not read the cached object for `{path}`")
-            }
-            Self::WriterOpen {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not open an upload to ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::WriterWrite {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not write the upload to ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::WriterFinalize {
-                remote_name,
-                route,
-                path,
-                ..
-            } => {
-                f.write_str("could not finalize the upload to ")?;
-                super::write_remote_context(f, remote_name, route.as_ref())?;
-                write!(f, " for `{path}`")
-            }
-            Self::TaskFailed { path, .. } => {
-                write!(f, "the upload task for `{path}` did not complete normally")
-            }
-        }
-    }
-}
-
-impl Error for UploadError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Identity(source) => Some(source),
-            Self::Cancelled => None,
-            Self::Cleanup { primary, .. } | Self::FileCleanup { primary, .. } => {
-                Some(primary.as_ref())
-            }
-            Self::FileWrite { source, .. } => Some(source.as_ref()),
-            Self::Cache(error) => Some(error),
-            Self::CacheOpen { source, .. } => Some(source),
-            Self::CacheRead { source, .. }
-            | Self::WriterWrite { source, .. }
-            | Self::WriterFinalize { source, .. } => Some(source),
-            Self::WriterOpen { source, .. } => Some(source.as_ref()),
-            Self::TaskFailed { source, .. } => Some(source),
-        }
-    }
-}
-
 const fn io_cache_kind(kind: std::io::ErrorKind) -> UploadCacheFailureKind {
     match kind {
         std::io::ErrorKind::PermissionDenied => UploadCacheFailureKind::PermissionDenied,
         std::io::ErrorKind::NotFound => UploadCacheFailureKind::Missing,
+        // Every upload reports a cached object of another size as this kind.
+        std::io::ErrorKind::InvalidData => UploadCacheFailureKind::Changed,
         _ => UploadCacheFailureKind::Unavailable,
-    }
-}
-
-impl UploadRemoteFailureKind {
-    /// A writer cannot be opened at a missing location: the remote as a
-    /// whole is unavailable.
-    const fn from_remote(source: &RemoteError) -> Self {
-        match source.class() {
-            RemoteErrorClass::PermissionDenied => Self::PermissionDenied,
-            RemoteErrorClass::NotFound | RemoteErrorClass::Unavailable => Self::Unavailable,
-            RemoteErrorClass::Failed => Self::OperationFailed,
-        }
-    }
-}
-
-impl UploadWriteFailureKind {
-    const fn from_io(kind: std::io::ErrorKind) -> Self {
-        match kind {
-            std::io::ErrorKind::PermissionDenied => Self::PermissionDenied,
-            _ => Self::OperationFailed,
-        }
     }
 }
 
@@ -218,24 +119,14 @@ pub(crate) fn worker_error(
         WorkerError::FileWrite(source) => {
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
             UploadError::FileWrite {
-                kind: UploadWriteFailureKind::from_io(source.source.kind()),
-                state: if source.is_published() {
-                    FileUploadFailure::Published
-                } else if source.phase == gat_io::FileWritePhase::Cancelled {
-                    FileUploadFailure::Cancelled
-                } else {
-                    FileUploadFailure::NotPublished
-                },
+                kind: crate::repository_access::classify_io(&source.source),
+                published: source.is_published(),
                 remote_name,
                 route,
                 path: object.representative_path.clone(),
                 source: Box::new(source),
             }
         }
-        WorkerError::FileCleanup { primary, cleanup } => UploadError::FileCleanup {
-            primary: Box::new(worker_error(catalog, policy, object, *primary)),
-            cleanup,
-        },
         WorkerError::Cleanup { primary, cleanup } => UploadError::Cleanup {
             primary: Box::new(worker_error(catalog, policy, object, *primary)),
             cleanup,
@@ -250,35 +141,15 @@ pub(crate) fn worker_error(
             path: object.representative_path.clone(),
             source,
         },
-        WorkerError::WriterOpen(source) => {
-            let kind = UploadRemoteFailureKind::from_remote(&source);
+        WorkerError::Remote { phase, source } => {
             let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            UploadError::WriterOpen {
-                kind,
+            UploadError::RemoteWrite {
+                phase,
+                kind: source.class(),
                 remote_name,
                 route,
                 path: object.representative_path.clone(),
                 source: Box::new(source),
-            }
-        }
-        WorkerError::WriterWrite(source) => {
-            let kind = UploadWriteFailureKind::from_io(source.kind());
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            UploadError::WriterWrite {
-                kind,
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source,
-            }
-        }
-        WorkerError::WriterFinalize(source) => {
-            let (remote_name, route) = diagnostic_remote(catalog, policy, &object.remote);
-            UploadError::WriterFinalize {
-                remote_name,
-                route,
-                path: object.representative_path.clone(),
-                source,
             }
         }
         WorkerError::Task(source) => UploadError::TaskFailed {
@@ -291,36 +162,53 @@ pub(crate) fn worker_error(
 pub(crate) enum WorkerError {
     Cancelled,
     FileWrite(gat_io::FileWriteError),
-    FileCleanup {
-        primary: Box<Self>,
-        cleanup: Box<gat_io::FileWriteError>,
-    },
     Cleanup {
         primary: Box<Self>,
-        cleanup: Box<RemoteError>,
+        cleanup: Box<dyn std::error::Error + Send + Sync>,
     },
     CacheOpen(CacheObjectOpenError),
     CacheRead(std::io::Error),
-    WriterOpen(RemoteError),
-    WriterWrite(std::io::Error),
-    WriterFinalize(std::io::Error),
+    Remote {
+        phase: UploadPhase,
+        source: RemoteError,
+    },
     Task(tokio::task::JoinError),
+}
+
+impl WorkerError {
+    pub(crate) const fn remote(phase: UploadPhase) -> impl FnOnce(RemoteError) -> Self {
+        move |source| match source {
+            // Only the remote writer can detect this, but the cache is at fault.
+            RemoteError::SourceSizeChanged => {
+                Self::CacheRead(std::io::Error::new(std::io::ErrorKind::InvalidData, source))
+            }
+            source => Self::Remote { phase, source },
+        }
+    }
+
+    /// Keeps `self` as the primary failure of an upload whose cleanup may have
+    /// failed too.
+    fn with_cleanup<E: std::error::Error + Send + Sync + 'static>(
+        self,
+        cleanup: Option<E>,
+    ) -> Self {
+        match cleanup {
+            Some(cleanup) => Self::Cleanup {
+                primary: Box::new(self),
+                cleanup: Box::new(cleanup),
+            },
+            None => self,
+        }
+    }
 }
 
 impl From<gat_io::FileUploadError> for WorkerError {
     fn from(error: gat_io::FileUploadError) -> Self {
         match error {
-            gat_io::FileUploadError::Cancelled => Self::Cancelled,
+            gat_io::FileUploadError::Cancelled { cleanup } => Self::Cancelled.with_cleanup(cleanup),
             gat_io::FileUploadError::CacheOpen(source) => Self::CacheOpen(source),
             gat_io::FileUploadError::CacheRead { source, cleanup } => {
-                let primary = Self::CacheRead(source);
-                match cleanup {
-                    Some(cleanup) => Self::FileCleanup {
-                        primary: Box::new(primary),
-                        cleanup: Box::new(cleanup),
-                    },
-                    None => primary,
-                }
+                Self::CacheRead(source).with_cleanup(cleanup)
             }
             gat_io::FileUploadError::Write(source) => Self::FileWrite(source),
         }
@@ -359,8 +247,7 @@ impl From<crate::remote_executor::LocalTransferError> for WorkerError {
 /// One fully prepared upload, containing only owned capabilities that can
 /// cross the async and blocking-worker boundaries.
 pub(crate) struct PreparedUpload {
-    source: CacheObject,
-    result_index: usize,
+    source: VerifiedCacheObject,
     prepared: PreparedWrite,
 }
 
@@ -369,19 +256,13 @@ impl PreparedUpload {
         self.prepared.buffer_bytes()
     }
 
-    #[cfg(test)]
-    pub(crate) const fn index(&self) -> usize {
-        self.result_index
-    }
-
     /// # Errors
     /// Returns the remote's refusal to prepare the write, such as a payload
     /// beyond its bounded envelope.
     pub(crate) fn new(
         oid: Oid,
         client: &RemoteClient,
-        source: gat_io::VerifiedCacheObject,
-        result_index: usize,
+        source: VerifiedCacheObject,
     ) -> Result<Self, RemoteError> {
         let size = source.size();
         let prepared =
@@ -395,17 +276,8 @@ impl PreparedUpload {
                     }))
                 }
             };
-        Ok(Self {
-            source: source.into_object(),
-            result_index,
-            prepared,
-        })
+        Ok(Self { source, prepared })
     }
-}
-
-pub(crate) struct ExecutedUpload {
-    pub(crate) result_index: usize,
-    pub(crate) result: Result<(), WorkerError>,
 }
 
 /// Executes one prepared upload under the operation-wide remote concurrency
@@ -413,23 +285,7 @@ pub(crate) struct ExecutedUpload {
 /// cache open/read, remote writer creation, streaming, and finalization.
 pub(crate) async fn execute_upload(
     executor: &RemoteExecutor,
-    upload: PreparedUpload,
-) -> ExecutedUpload {
-    let PreparedUpload {
-        source,
-        result_index,
-        prepared,
-    } = upload;
-    ExecutedUpload {
-        result_index,
-        result: upload_bytes(executor, source, prepared).await,
-    }
-}
-
-async fn upload_bytes(
-    executor: &RemoteExecutor,
-    source: CacheObject,
-    prepared: PreparedWrite,
+    PreparedUpload { source, prepared }: PreparedUpload,
 ) -> Result<(), WorkerError> {
     if executor.is_cancelled() {
         return Err(WorkerError::Cancelled);
@@ -456,9 +312,7 @@ async fn upload_bytes(
         let bytes = executor
             .local_transfer(move || {
                 let mut reader = source.open().map_err(WorkerError::CacheOpen)?;
-                reader
-                    .read_small(gat_io::TRANSFER_CHUNK_SIZE)
-                    .map_err(WorkerError::CacheRead)
+                reader.read_whole().map_err(WorkerError::CacheRead)
             })
             .await
             .map_err(WorkerError::from)??;
@@ -466,12 +320,13 @@ async fn upload_bytes(
             .cancellable(client.write_object(&oid, bytes, options))
             .await
             .map_err(|()| WorkerError::Cancelled)?
-            .map_err(WorkerError::WriterOpen);
+            .map_err(WorkerError::remote(UploadPhase::Write));
     }
+    let part_bytes = options.part_bytes();
     let (mut reader, first) = executor
         .local_transfer(move || {
             let mut reader = source.open()?;
-            let first = reader.read_chunk();
+            let first = reader.read_part(part_bytes);
             Ok::<_, CacheObjectOpenError>((reader, first))
         })
         .await
@@ -480,14 +335,12 @@ async fn upload_bytes(
     if executor.is_cancelled() {
         return Err(WorkerError::Cancelled);
     }
-    let expected_size = reader.size();
     let mut writer = executor
         .cancellable(client.open_writer(&oid, options))
         .await
         .map_err(|()| WorkerError::Cancelled)?
-        .map_err(WorkerError::WriterOpen)?;
+        .map_err(WorkerError::remote(UploadPhase::Open))?;
     let result = async {
-        let mut sent = 0u64;
         // A writer-open failure still takes precedence over a first-read
         // failure, and an opened writer still goes through abort on failure.
         let mut bytes = first.map_err(WorkerError::CacheRead)?;
@@ -495,24 +348,20 @@ async fn upload_bytes(
             if executor.is_cancelled() {
                 return Err(WorkerError::Cancelled);
             }
-            sent += bytes.len() as u64;
-            if sent > expected_size {
-                return Err(WorkerError::CacheRead(std::io::Error::other(
-                    "cache source changed after verification",
-                )));
-            }
             let ((), (returned, next)) = RemoteExecutor::overlap_transfer(
                 async {
                     executor
                         .cancellable(writer.write(bytes))
                         .await
                         .map_err(|()| WorkerError::Cancelled)?
-                        .map_err(|error| WorkerError::WriterWrite(remote_io(error)))
+                        .map_err(WorkerError::remote(UploadPhase::Write))
                 },
                 async {
                     executor
                         .local_transfer(move || {
-                            let bytes = reader.read_chunk().map_err(WorkerError::CacheRead)?;
+                            let bytes = reader
+                                .read_part(part_bytes)
+                                .map_err(WorkerError::CacheRead)?;
                             Ok::<_, WorkerError>((reader, bytes))
                         })
                         .await
@@ -523,45 +372,96 @@ async fn upload_bytes(
             reader = returned;
             bytes = next;
         }
-        if sent != expected_size {
-            return Err(WorkerError::CacheRead(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "cache source changed after verification",
-            )));
-        }
         executor
             .cancellable(writer.close())
             .await
             .map_err(|()| WorkerError::Cancelled)?
-            .map_err(|error| WorkerError::WriterFinalize(remote_io(error)))
+            .map_err(WorkerError::remote(UploadPhase::Finalize))
     }
     .await;
     if let Err(primary) = result {
         // Coordinators drain spawned uploads, so the writer stays owned until
         // cleanup finishes. Only a task aborted while a panic unwinds the
         // coordinator skips `abort`, leaving the remote's partial write to it.
-        return match writer.abort().await {
-            Ok(()) => Err(primary),
-            Err(cleanup) => Err(WorkerError::Cleanup {
-                primary: Box::new(primary),
-                cleanup: Box::new(cleanup),
-            }),
-        };
+        return Err(primary.with_cleanup(writer.abort().await.err()));
     }
     Ok(())
-}
-
-fn remote_io(error: RemoteError) -> std::io::Error {
-    let kind = match error.class() {
-        RemoteErrorClass::PermissionDenied => std::io::ErrorKind::PermissionDenied,
-        _ => std::io::ErrorKind::Other,
-    };
-    std::io::Error::new(kind, error)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The same outage or rejection is classified alike whichever step of
+    /// the upload it interrupts.
+    #[test]
+    fn remote_failures_keep_their_class_in_every_phase() {
+        let (_tmp, repo) = crate::transfer::fixtures::repository(&[(
+            "origin",
+            "s3://bucket?region=fixture".to_owned(),
+        )]);
+        let operation = crate::acquire_operation_without_desired_state(
+            &repo,
+            &gat_core::progress::NoopProgress,
+        )
+        .unwrap();
+        let object = RemoteCopy::new(
+            Oid::from_bytes([1; 32]),
+            GatPath::parse_canonical("data").unwrap(),
+            crate::transfer::fixtures::resolved(&operation, "origin"),
+        );
+        let outage = || RemoteError::ReadinessTimedOut {
+            budget: std::time::Duration::ZERO,
+        };
+        for phase in [UploadPhase::Open, UploadPhase::Write, UploadPhase::Finalize] {
+            for (source, expected) in [
+                (outage(), RemoteErrorClass::Unavailable),
+                (RemoteError::CleanupTimedOut, RemoteErrorClass::Failed),
+            ] {
+                let error = worker_error(
+                    operation.remotes_catalog(),
+                    operation.policy(),
+                    &object,
+                    WorkerError::remote(phase)(source),
+                );
+                assert_eq!(
+                    error.to_string(),
+                    format!("could not {phase} the upload to remote `origin` for `data`")
+                );
+                assert!(
+                    matches!(
+                        &error,
+                        UploadError::RemoteWrite { phase: at, kind, .. }
+                            if *at == phase && *kind == expected
+                    ),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+
+    /// Cancelling a file upload is a cancellation, whether or not its staging
+    /// file could be removed.
+    #[test]
+    fn a_cancelled_file_upload_keeps_only_a_failed_cleanup() {
+        let cancelled = |cleanup| WorkerError::from(gat_io::FileUploadError::Cancelled { cleanup });
+        assert!(matches!(cancelled(None), WorkerError::Cancelled));
+        assert!(matches!(
+            cancelled(Some(std::io::ErrorKind::PermissionDenied.into())),
+            WorkerError::Cleanup { primary, .. } if matches!(*primary, WorkerError::Cancelled)
+        ));
+    }
+
+    /// The writer notices a changed source, but the cache is what is wrong.
+    #[test]
+    fn a_source_of_the_wrong_size_is_reported_as_a_cache_failure() {
+        for phase in [UploadPhase::Open, UploadPhase::Write, UploadPhase::Finalize] {
+            assert!(matches!(
+                WorkerError::remote(phase)(RemoteError::SourceSizeChanged),
+                WorkerError::CacheRead(_)
+            ));
+        }
+    }
 
     #[test]
     fn file_upload_uses_one_worker_and_a_bounded_reservation_at_every_size() {
@@ -587,7 +487,7 @@ mod tests {
             cache.verify(&ingested.oid).unwrap();
             let completed = cache
                 .prepare_verification(&[ingested.oid])
-                .verify()
+                .verify(|| false)
                 .unwrap();
             let source = cache
                 .commit_verified_objects(completed)
@@ -597,8 +497,7 @@ mod tests {
             let gat_io::VerifiedCacheEntry::Valid(source) = source else {
                 panic!("fixture source must be verified");
             };
-            let prepared =
-                PreparedUpload::new(ingested.oid, handles[0].client(), source, 0).unwrap();
+            let prepared = PreparedUpload::new(ingested.oid, handles[0].client(), source).unwrap();
             assert_eq!(
                 prepared.buffer_bytes(),
                 (size + 1).min(gat_io::TRANSFER_CHUNK_SIZE)
@@ -610,7 +509,7 @@ mod tests {
                 .unwrap();
             let result = runtime.block_on(execute_upload(&executor, prepared));
             drop(lease);
-            assert!(result.result.is_ok());
+            assert!(result.is_ok());
             assert_eq!(executor.local_submissions() - before, 1);
             assert!(
                 handles[0]

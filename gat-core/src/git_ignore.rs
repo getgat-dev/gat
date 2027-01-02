@@ -127,12 +127,6 @@ mod tests {
                 GitIgnorePattern::parse(raw),
                 Err(GitIgnorePatternError::Multiline { .. })
             ));
-            assert!(matches!(
-                crate::config::validate_ignore_patterns(vec![raw.to_owned()]),
-                Err(crate::config::ConfigError::GitIgnorePattern(
-                    GitIgnorePatternError::Multiline { .. }
-                ))
-            ));
             let yaml = yaml_serde::to_string(raw).unwrap();
             assert!(yaml_serde::from_str::<GitIgnorePattern>(&yaml).is_err());
             let yaml = format!("version: 1\ngit:\n  ignore_patterns:\n    - {yaml}");
@@ -144,10 +138,8 @@ mod tests {
     fn nul_cannot_truncate_a_configured_rule() {
         let pattern = "/*\0.bin";
         assert!(matches!(
-            crate::config::validate_ignore_patterns(vec![pattern.to_owned()]),
-            Err(crate::config::ConfigError::GitIgnorePattern(
-                GitIgnorePatternError::Nul { .. }
-            ))
+            GitIgnorePattern::parse(pattern),
+            Err(GitIgnorePatternError::Nul { .. })
         ));
         let yaml = yaml_serde::to_string(pattern).unwrap();
         assert!(yaml_serde::from_str::<GitIgnorePattern>(&yaml).is_err());

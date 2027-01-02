@@ -1,6 +1,7 @@
 use super::layout::{ObjectFanout, parse_fanout_segment};
 use super::object::object_namespace_dir;
-use super::proof::{CacheProofError, CacheState};
+use super::proof::CacheState;
+use crate::local_directory::{remove_dir_if_empty, remove_file_if_present};
 use gat_core::oid::Oid;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -12,45 +13,45 @@ const PROOF_REMOVAL_BATCH: usize = 1024;
 pub enum CacheSweepDecision {
     Keep,
     Delete,
-    Uncertain,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CacheSweepStats {
     pub deleted: usize,
-    pub uncertain: usize,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub enum CacheEnumerationError {
-    #[error("could not {operation} `{}`", path.display())]
-    Io {
-        operation: &'static str,
-        path: PathBuf,
-        #[source]
-        source: std::io::Error,
-    },
-    #[error(transparent)]
-    Proof(#[from] CacheProofError),
+#[error("could not {operation} `{}`", path.display())]
+pub struct CacheEnumerationError {
+    operation: &'static str,
+    path: PathBuf,
+    source: std::io::Error,
 }
 
 impl CacheEnumerationError {
     fn io(operation: &'static str, path: impl Into<PathBuf>, source: std::io::Error) -> Self {
-        Self::Io {
+        Self {
             operation,
             path: path.into(),
             source,
         }
+    }
+
+    #[must_use]
+    pub fn io_kind(&self) -> std::io::ErrorKind {
+        self.source.kind()
     }
 }
 
 fn directory_entries(dir: &Path) -> Result<Vec<std::fs::DirEntry>, CacheEnumerationError> {
     // Complete each directory listing before mutating its entries. This also
     // avoids depending on directory-iterator behavior during deletion.
-    collect_entries(
-        dir,
-        std::fs::read_dir(dir).map_err(|source| CacheEnumerationError::io("read", dir, source))?,
-    )
+    match std::fs::read_dir(dir) {
+        Ok(entries) => collect_entries(dir, entries),
+        // Another process can remove a directory listed in its parent.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(source) => Err(CacheEnumerationError::io("read", dir, source)),
+    }
 }
 
 fn collect_entries(
@@ -91,18 +92,14 @@ pub(crate) fn sweep_objects<E: Send>(
         .into_par_iter()
         .map(|entry| sweep_entry(&sweep, entry, &decide))
         .collect();
-    let flushed = sweep.flush();
+    sweep.flush();
     let mut stats = CacheSweepStats::default();
     for result in results {
         match result? {
-            Ok(part) => {
-                stats.deleted += part.deleted;
-                stats.uncertain += part.uncertain;
-            }
+            Ok(part) => stats.deleted += part.deleted,
             Err(error) => return Ok(Err(error)),
         }
     }
-    flushed?;
     Ok(Ok(stats))
 }
 
@@ -115,7 +112,7 @@ struct Sweep<'root> {
 }
 
 impl Sweep<'_> {
-    fn remove(&self, path: &Path, oid: Oid) -> Result<(), CacheEnumerationError> {
+    fn remove(&self, path: &Path, oid: Oid) -> Result<bool, CacheEnumerationError> {
         {
             // Prepare storage before unlinking anything. Keep read-only sweeps
             // free of a proof connection; initialize at the first deletion.
@@ -124,40 +121,41 @@ impl Sweep<'_> {
                 *removals = Some(ProofRemovals::new(self.root)?);
             }
         }
-        std::fs::remove_file(path)
+        let removed = remove_file_if_present(path)
             .map_err(|source| CacheEnumerationError::io("remove", path, source))?;
         self.removals
             .lock()
             .expect("proof writer did not panic")
             .as_mut()
             .expect("proof storage was prepared before deletion")
-            .record(oid)
+            .record(oid);
+        Ok(removed)
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        allow(
+            clippy::unused_self,
+            reason = "Only the test counter lives in the sweep"
+        )
+    )]
     fn remove_dir_if_empty(&self, dir: &Path) -> Result<(), CacheEnumerationError> {
         #[cfg(any(test, feature = "test-support"))]
         self.remove_dir_attempts
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        match std::fs::remove_dir(dir) {
-            Ok(()) => Ok(()),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
-                ) =>
-            {
-                Ok(())
-            }
-            Err(source) => Err(CacheEnumerationError::io("remove", dir, source)),
-        }
+        remove_dir_if_empty(dir)
+            .map(drop)
+            .map_err(|source| CacheEnumerationError::io("remove", dir, source))
     }
 
-    fn flush(self) -> Result<(), CacheEnumerationError> {
-        self.removals
+    fn flush(self) {
+        if let Some(mut removals) = self
+            .removals
             .into_inner()
             .expect("proof writer did not panic")
-            .as_mut()
-            .map_or(Ok(()), ProofRemovals::flush)
+        {
+            removals.flush();
+        }
     }
 }
 
@@ -211,16 +209,12 @@ fn sweep_entry<E>(
             };
             match decision {
                 CacheSweepDecision::Keep => l2_nonempty = true,
-                CacheSweepDecision::Uncertain => {
-                    stats.uncertain += 1;
-                    l2_nonempty = true;
-                }
                 CacheSweepDecision::Delete => {
-                    stats.deleted += 1;
                     if dry_run {
+                        stats.deleted += 1;
                         l2_nonempty = true;
-                    } else {
-                        sweep.remove(&leaf.path(), oid)?;
+                    } else if sweep.remove(&leaf.path(), oid)? {
+                        stats.deleted += 1;
                     }
                 }
             }
@@ -240,6 +234,8 @@ fn sweep_entry<E>(
 }
 
 /// An active deletion batch always owns both its proof connection and buffer.
+/// A leftover proof is harmless, because verification checks that the object
+/// exists before consulting it. Failing to remove one must not end the sweep.
 struct ProofRemovals {
     state: CacheState,
     pending: Vec<Oid>,
@@ -250,28 +246,30 @@ impl ProofRemovals {
         let directory = root
             .prepare_directory()
             .map_err(|error| CacheEnumerationError::io("prepare", error.path, error.source))?;
+        let state = if CacheState::exists(directory.path()) {
+            CacheState::open_prepared(&directory)
+        } else {
+            CacheState::disabled()
+        };
         Ok(Self {
-            state: CacheState::open_prepared(&directory),
+            state,
             pending: Vec::with_capacity(PROOF_REMOVAL_BATCH),
         })
     }
 
-    fn record(&mut self, oid: Oid) -> Result<(), CacheEnumerationError> {
+    fn record(&mut self, oid: Oid) {
         self.pending.push(oid);
         if self.pending.len() >= PROOF_REMOVAL_BATCH {
-            self.flush()?;
+            self.flush();
         }
-        Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), CacheEnumerationError> {
-        if !self.pending.is_empty() {
-            self.state
-                .remove_many(&self.pending)
-                .map_err(CacheProofError::from)?;
-            self.pending.clear();
+    fn flush(&mut self) {
+        if self.state.remove_many(&self.pending).is_err() {
+            // A busy database would delay every later batch by its timeout.
+            self.state = CacheState::disabled();
         }
-        Ok(())
+        self.pending.clear();
     }
 }
 
@@ -331,7 +329,7 @@ mod tests {
             sweep_objects::<std::convert::Infallible>(&root, true, |_| Ok(
                 CacheSweepDecision::Keep
             )),
-            Err(CacheEnumerationError::Io { .. })
+            Err(CacheEnumerationError { .. })
         ));
     }
 
@@ -351,7 +349,7 @@ mod tests {
                 panic!("symlinked namespace must never reach the deletion policy")
             });
             assert!(
-                matches!(result, Err(CacheEnumerationError::Io { source, .. }) if source.kind() == std::io::ErrorKind::InvalidData)
+                matches!(result, Err(CacheEnumerationError { source, .. }) if source.kind() == std::io::ErrorKind::InvalidData)
             );
             assert_eq!(
                 std::fs::read(cache_path_oid(external.path(), &oid)).unwrap(),
@@ -493,7 +491,7 @@ mod tests {
             } else {
                 assert!(matches!(
                     result,
-                    Err(CacheEnumerationError::Io {
+                    Err(CacheEnumerationError {
                         operation: "remove",
                         ..
                     })
@@ -585,6 +583,50 @@ mod tests {
         assert!(!cache_has_proof_for_test(temp.path(), &deleted));
     }
 
+    #[test]
+    fn an_object_or_directory_removed_by_another_process_counts_as_swept() {
+        for remove_parents in [false, true] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = super::super::root::CacheRootInner::new(temp.path().to_path_buf(), None);
+            let mut objects = Vec::new();
+            for bytes in [b"first".as_slice(), b"second"] {
+                objects.push(ingest(temp.path(), bytes).unwrap().oid);
+            }
+            let lost = objects[0];
+            let stats = sweep_objects::<std::convert::Infallible>(&root, false, |oid| {
+                if oid == lost {
+                    let path = cache_path_oid(temp.path(), &oid);
+                    if remove_parents {
+                        let first_level = path.parent().unwrap().parent().unwrap();
+                        std::fs::remove_dir_all(first_level).unwrap();
+                    } else {
+                        std::fs::remove_file(path).unwrap();
+                    }
+                }
+                Ok(CacheSweepDecision::Delete)
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(stats.deleted, 1, "only this sweep's deletions count");
+            assert!(objects.iter().all(|oid| !has_object_oid(temp.path(), oid)));
+        }
+    }
+
+    #[test]
+    fn a_failing_proof_database_does_not_stop_the_sweep() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = super::super::root::CacheRootInner::new(temp.path().to_path_buf(), None);
+        let oid = ingest(temp.path(), &b"deleted"[..]).unwrap().oid;
+        CacheState::open_for_test(temp.path()).break_for_test();
+        let stats = sweep_objects::<std::convert::Infallible>(&root, false, |_| {
+            Ok(CacheSweepDecision::Delete)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(stats.deleted, 1);
+        assert!(!has_object_oid(temp.path(), &oid));
+    }
+
     /// A directory at the database path makes the proof store unopenable
     /// for every user and platform, so `SQLite` never touches the sidecars
     /// and only the sweep itself could remove them.
@@ -614,5 +656,20 @@ mod tests {
                 format!("sentinel:{name}")
             );
         }
+    }
+
+    #[test]
+    fn deletion_helpers_accept_what_another_process_already_changed() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("dir");
+        let file = dir.join("file");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(&file, b"").unwrap();
+        remove_dir_if_empty(&dir).unwrap();
+        assert!(remove_file_if_present(&file).unwrap());
+        assert!(!remove_file_if_present(&file).unwrap());
+        remove_dir_if_empty(&dir).unwrap();
+        remove_dir_if_empty(&dir).unwrap();
+        assert!(!dir.exists());
     }
 }

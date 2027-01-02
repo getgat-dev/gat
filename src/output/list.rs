@@ -5,7 +5,7 @@
 use super::layout::{DetailMode, RowSelection};
 use super::{Output, Stream, WriteFailure, rows, terminal as ui};
 use crate::presentation::UserLine;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::GatPathRef;
 
 fn row_items(
     rows: &[rows::ListRow],
@@ -119,17 +119,19 @@ pub(super) fn render_full_rows(
     rows: impl Iterator<Item = rows::ListRow>,
 ) -> Result<(), WriteFailure> {
     let columns = ui::FullColumns::measure(label_widths);
-    for row in rows {
-        columns.row(output, stream, &row)?;
-    }
-    Ok(())
+    output.lines(stream, |lines| {
+        for row in rows {
+            columns.row(lines, &row)?;
+        }
+        Ok(())
+    })
 }
 
 /// Write detail-free rows from a prefix of `total` paths. Callers may select
-/// full output after [`super::ReportPaths`] has already bounded the collection.
-pub(super) fn render_paths(
+/// full output after a compact collection has already limited the prefix.
+pub(super) fn render_paths<'a>(
     output: &mut Output<'_>,
-    paths: &[GatPath],
+    paths: impl Iterator<Item = GatPathRef<'a>>,
     total: usize,
     stream: Stream,
     status: rows::ListStatus,
@@ -137,15 +139,18 @@ pub(super) fn render_paths(
     let layout = output.layout(stream);
     if layout.detail_mode() == DetailMode::Full {
         let columns = ui::FullColumns::default();
-        for path in paths {
-            columns.path(output, stream, status, path, None)?;
-        }
-        return render_omission(output, stream, total - paths.len());
+        let mut written = 0;
+        output.lines(stream, |lines| {
+            for path in paths {
+                columns.path(lines, status, path, None)?;
+                written += 1;
+            }
+            Ok(())
+        })?;
+        return render_omission(output, stream, total - written);
     }
     let selection = layout.budget(total).take(total);
-    let rows = paths
-        .iter()
-        .map(|path| rows::ListRow::new(status, path.into()));
+    let rows = paths.map(|path| rows::ListRow::new(status, UserLine::path_text(path.as_str())));
     render_selected_rows(output, rows, stream, selection)
 }
 
@@ -169,28 +174,76 @@ pub(super) fn render_omission(
 mod tests {
     use super::*;
     use crate::output::rows::RowDetail;
+    use gat_core::lexical_path::GatPath;
 
     #[test]
     fn full_output_reports_paths_omitted_during_compact_collection() {
-        let mut paths = crate::output::ReportPaths::new(false);
-        for index in 0..25 {
-            paths.push(GatPath::parse_canonical(&format!("{index}.bin")).unwrap());
-        }
+        let paths: Vec<_> = (0..20)
+            .map(|index| GatPath::parse_canonical(&format!("{index}.bin")).unwrap())
+            .collect();
         let text = crate::output::rendered(
             Stream::Stdout,
-            crate::output::OutputLayout::full(),
+            crate::output::OutputLayout::default().with_full_output(true),
             |output| {
                 render_paths(
                     output,
-                    paths.retained(),
-                    paths.total(),
+                    paths.iter().map(Into::into),
+                    25,
                     Stream::Stdout,
                     rows::ListStatus::Neutral,
                 )
             },
         );
-        assert_eq!(text.matches(".bin").count(), paths.retained().len());
+        assert_eq!(text.matches(".bin").count(), paths.len());
         assert!(text.contains("5 more rows"), "{text}");
+    }
+
+    #[test]
+    fn full_rows_reach_stderr_as_one_flushed_block() {
+        #[derive(Default)]
+        struct Flushes {
+            text: String,
+            flushed: Vec<usize>,
+        }
+        impl std::io::Write for Flushes {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.text.push_str(std::str::from_utf8(bytes).unwrap());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                self.flushed.push(self.text.lines().count());
+                Ok(())
+            }
+        }
+        let paths: Vec<_> = (0..1000)
+            .map(|index| GatPath::parse_canonical(&format!("{index}.bin")).unwrap())
+            .collect();
+        for projected in [false, true] {
+            let mut stderr = Flushes::default();
+            let mut stdout = Vec::new();
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.set_full_output(true);
+            let status = rows::ListStatus::Neutral;
+            if projected {
+                render_projected_rows(
+                    &mut output,
+                    paths.iter(),
+                    Stream::Stderr,
+                    |_| None,
+                    |path| rows::ListRow::new(status, path.into()),
+                )
+            } else {
+                render_paths(
+                    &mut output,
+                    paths.iter().map(Into::into),
+                    paths.len(),
+                    Stream::Stderr,
+                    status,
+                )
+            }
+            .unwrap();
+            assert_eq!(stderr.flushed, [1000]);
+        }
     }
 
     #[test]
@@ -298,12 +351,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
-            if full {
-                output.set_layouts(
-                    crate::output::OutputLayout::full(),
-                    crate::output::OutputLayout::full(),
-                );
-            }
+            output.set_full_output(full);
             let mut projected = 0;
             render_projected_rows(
                 &mut output,
@@ -377,12 +425,7 @@ mod tests {
             let mut stdout = Vec::new();
             let mut stderr = Vec::new();
             let mut output = Output::new(&mut stdout, &mut stderr);
-            if full {
-                output.set_layouts(
-                    crate::output::OutputLayout::full(),
-                    crate::output::OutputLayout::full(),
-                );
-            }
+            output.set_full_output(full);
             render_projected_rows(
                 &mut output,
                 std::iter::once(row.clone()),

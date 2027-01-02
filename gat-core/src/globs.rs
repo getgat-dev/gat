@@ -3,8 +3,7 @@
 //! user-supplied globs: `gat mount add`'s `--include`/`--exclude`, and
 //! the shared `selections.<name>.include`/`selections.<name>.exclude` defaults.
 
-use crate::lexical_path::LexicalPathError;
-use crate::lexical_path::normalize_lexical;
+use crate::lexical_path::{GatPath, LexicalPathError};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::sync::{Arc, OnceLock};
 
@@ -20,7 +19,7 @@ use std::sync::{Arc, OnceLock};
 #[derive(Debug, thiserror::Error)]
 pub enum GlobError {
     /// The pattern fails Gat's lexical path rules (rooted, contains `..`,
-    /// non-UTF-8, ...), checked before glob syntax is even considered.
+    /// names the root, ...), checked before glob syntax is even considered.
     #[error("`{pattern}` is not a valid path pattern")]
     InvalidLexicalSyntax {
         pattern: String,
@@ -104,6 +103,7 @@ struct GatGlobPatternInner {
 #[derive(Debug)]
 struct WildcardPattern {
     first_meta: usize,
+    suffix_start: usize,
     compiled: glob::Pattern,
     directory_prefixes: OnceLock<Vec<glob::Pattern>>,
 }
@@ -112,24 +112,17 @@ impl GatGlobPattern {
     /// Normalize the pattern and compile its wildcard matcher when needed.
     pub fn parse(pattern: &str) -> Result<Self> {
         let normalized =
-            normalize_lexical(pattern).map_err(|source| GlobError::InvalidLexicalSyntax {
+            GatPath::normalize(pattern).map_err(|source| GlobError::InvalidLexicalSyntax {
                 pattern: pattern.to_string(),
                 source,
             })?;
-        Self::from_normalized(normalized)
+        Self::from_path(&normalized)
     }
 
     /// Compile glob syntax from a validated canonical path without repeating
     /// lexical normalization. Wildcards in `path` are interpreted as glob syntax.
     /// Invalid glob syntax still returns an error.
-    ///
-    /// Raw strings must go through [`Self::parse`] instead:
-    ///
-    /// ```compile_fail
-    /// use gat_core::globs::GatGlobPattern;
-    /// GatGlobPattern::from_path(&"../*.bin".to_string());
-    /// ```
-    pub fn from_path(path: &crate::lexical_path::GatPath) -> Result<Self> {
+    pub(crate) fn from_path(path: &GatPath) -> Result<Self> {
         Self::from_normalized(path.to_string())
     }
 
@@ -140,8 +133,13 @@ impl GatGlobPattern {
                     pattern: normalized.clone(),
                     source,
                 })?;
+            // A recursive wildcard can match zero directories, so keep
+            // only the literal suffix of the final component. A closing
+            // bracket ends a class or shortens the bound safely.
+            let suffix_start = normalized.rfind(['/', '*', '?', ']']).map_or(0, |i| i + 1);
             Some(WildcardPattern {
                 first_meta,
+                suffix_start,
                 compiled,
                 directory_prefixes: OnceLock::new(),
             })
@@ -164,7 +162,14 @@ impl GatGlobPattern {
     #[must_use]
     pub fn matches(&self, path: &str) -> bool {
         match &self.0.wildcard {
-            Some(wildcard) => wildcard.compiled.matches_with(path, match_options()),
+            Some(wildcard) => {
+                let pattern = self.as_str();
+                let prefix = &pattern[..wildcard.first_meta];
+                let suffix = &pattern[wildcard.suffix_start..];
+                (prefix.is_empty() || path.starts_with(prefix))
+                    && (suffix.is_empty() || path.ends_with(suffix))
+                    && wildcard.compiled.matches_with(path, match_options())
+            }
             None => self.as_str() == path,
         }
     }
@@ -388,6 +393,57 @@ mod tests {
     use super::*;
 
     #[test]
+    fn literal_bounds_preserve_compiled_glob_semantics() {
+        for pattern in [
+            "**/file",
+            "x/**/file",
+            "dir/**",
+            "dir/file*",
+            "f*e",
+            "**/file*",
+            "**/*.bin",
+            "*.bin",
+            "dir/*.é",
+            "a[bc]d",
+            "a[]b]d",
+            "[[]?.bin",
+            "[!]a]d",
+            "a?]d",
+            "**",
+        ] {
+            let glob = GatGlobPattern::parse(pattern).unwrap();
+            let compiled = glob::Pattern::new(pattern).unwrap();
+            for path in [
+                "",
+                "file",
+                "x/file",
+                "x/y/file",
+                "dir",
+                "dir/file",
+                "dir/file.bin",
+                "dir/sub/file.bin",
+                "afile",
+                "file.bin",
+                ".bin",
+                "x/file.bin",
+                "dir/a.é",
+                "abd",
+                "a]d",
+                "[x.bin",
+                "bd",
+                "ax]d",
+                "x/y",
+            ] {
+                assert_eq!(
+                    glob.matches(path),
+                    compiled.matches_with(path, match_options()),
+                    "{pattern} against {path}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn large_mixed_filters_match_linear_evaluation_and_preserve_order() {
         let patterns = |extra: [&str; 3]| {
             (0..64)
@@ -466,6 +522,22 @@ mod tests {
 
         let traversal = GatGlobPattern::parse("../*.bin").unwrap_err();
         assert!(matches!(traversal, GlobError::InvalidLexicalSyntax { .. }));
+    }
+
+    #[test]
+    fn a_pattern_naming_the_root_is_rejected_because_it_could_match_nothing() {
+        for raw in ["", ".", "./", ".//."] {
+            assert!(
+                matches!(
+                    GatGlobPattern::parse(raw),
+                    Err(GlobError::InvalidLexicalSyntax {
+                        source: LexicalPathError::EmptyPath { .. },
+                        ..
+                    })
+                ),
+                "{raw:?}"
+            );
+        }
     }
 
     // Failure-mapping tests ensure parser-library wording never leaks into

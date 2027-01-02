@@ -68,12 +68,16 @@ fn inspect(metadata: &Value, findings: &mut Vec<Finding>) -> Result<()> {
                 message,
             });
         };
-        if matches!(name, "gat-check" | "gat-docs" | "gat-bench")
-            && defaults.contains(&package["id"])
-        {
+        // Cargo unifies features across every selected package, so any other
+        // default member could compile its features into the shipped binary.
+        let product = matches!(
+            name,
+            "gat" | "gat-core" | "gat-io" | "gat-engine" | "gat-command"
+        );
+        if !product && defaults.contains(&package["id"]) {
             report(
                 "workspace/defaults",
-                "developer tools must not be default workspace members".into(),
+                "only product crates may be default workspace members".into(),
             );
         }
         if package["rust_version"].as_str() != Some(root_msrv) {
@@ -173,6 +177,23 @@ mod tests {
             ["workspace/defaults", "workspace/optional"]
         );
         assert_eq!(findings[0].path, "tools/check/Cargo.toml");
+    }
+
+    #[test]
+    fn test_support_crates_are_not_default_members() {
+        let metadata = json!({
+            "workspace_root": "/w",
+            "workspace_default_members": ["app", "support"],
+            "packages": [
+                {"name":"gat", "id":"app", "manifest_path":"/w/Cargo.toml", "rust_version":"1.91", "dependencies":[]},
+                {"name":"test-support-gat", "id":"support", "manifest_path":"/w/test-support-gat/Cargo.toml", "rust_version":"1.91", "dependencies":[]}
+            ]
+        });
+        let mut findings = Vec::new();
+        inspect(&metadata, &mut findings).unwrap();
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].rule, "workspace/defaults");
+        assert_eq!(findings[0].path, "test-support-gat/Cargo.toml");
     }
 
     #[test]

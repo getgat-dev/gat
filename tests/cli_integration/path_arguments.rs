@@ -1,7 +1,7 @@
 //! Path arguments resolve against the process working directory, like Git
 //! pathspecs, while results stay repository-root-relative.
 use crate::common::{
-    assert_failure_code, assert_stderr_contains, assert_success, gat, init_repo, stdout,
+    assert_failure_code, assert_ok, assert_stderr_contains, gat, init_repo, stdout,
 };
 use std::path::Path;
 
@@ -23,7 +23,7 @@ fn listed(dir: &Path, selection: &[&str]) -> Vec<String> {
 
 fn run(dir: &Path, args: &[&str]) -> String {
     let out = gat(dir, args);
-    assert_success(dir, args, &out);
+    assert_ok(&out, &args.join(" "));
     stdout(&out)
 }
 
@@ -54,6 +54,52 @@ fn add_resolves_literals_globs_and_dot_from_a_subdirectory() {
         tracked(repo.path()),
         ["data/a.bin", "data/sub/b.bin", "data/sub/c.txt", "top.bin"]
     );
+}
+
+#[test]
+fn local_mount_urls_are_saved_relative_to_the_destination_root() {
+    use crate::common::{assert_ok, commit_all, git};
+
+    let parent = tempfile::tempdir().unwrap();
+    let repository = |name: &str| {
+        let path = parent.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        assert_ok(&git(&path, &["init", "-q", "-b", "main"]), "git init");
+        path
+    };
+    for name in ["original", "replacement"] {
+        let source = repository(name);
+        let lock = format!(
+            "{}\n{}\t{name}.bin\n",
+            gat_core::lock::VERSION,
+            "a".repeat(64)
+        );
+        std::fs::write(source.join("gat.lock"), lock).unwrap();
+        commit_all(&source, name);
+    }
+
+    let root = repository("consumer");
+    let nested = root.join("nested");
+    let other = root.join("other");
+    std::fs::create_dir(&nested).unwrap();
+    std::fs::create_dir(&other).unwrap();
+    let config = || std::fs::read_to_string(root.join("gat.yaml")).unwrap();
+
+    run(
+        &nested,
+        &["mount", "add", "models", "../../original", "../vendor"],
+    );
+    assert!(config().contains("url: ../original"));
+    run(&other, &["mount", "update", "models"]);
+    assert_eq!(tracked(&root), ["vendor/original.bin"]);
+
+    run(
+        &other,
+        &["mount", "update", "models", "--url", "../../replacement"],
+    );
+    assert!(config().contains("url: ../replacement"));
+    run(&root, &["mount", "update", "models"]);
+    assert_eq!(tracked(&root), ["vendor/replacement.bin"]);
 }
 
 /// `root` spelled as discovery sees it from inside: Unix reports the working
@@ -245,4 +291,33 @@ fn git_tracking_hint_keeps_a_subdirectory_path_literal_and_root_relative() {
     let selected = stdout(&preview);
     assert_eq!(selected.lines().count(), 1, "{selected}");
     assert!(selected.contains("dir/two words.bin"), "{selected}");
+}
+
+/// The name fails in the filesystem itself, whoever runs the test. The error
+/// names the path as the repository tracks it, not where the clone lives.
+#[cfg(unix)]
+#[test]
+fn an_inaccessible_path_is_named_relative_to_the_repository() {
+    let repo = init_repo();
+    let dir = repo.path();
+    std::fs::write(dir.join("a.bin"), b"a").unwrap();
+    run(dir, &["add", "a.bin"]);
+    let unusable = format!("{}/a.bin", "x".repeat(300));
+
+    let moved = gat(dir, &["mv", "a.bin", &unusable]);
+    let lock = std::fs::read_to_string(dir.join("gat.lock")).unwrap();
+    std::fs::write(
+        dir.join("gat.lock"),
+        lock.replace("\ta.bin", &format!("\t{unusable}")),
+    )
+    .unwrap();
+    let synced = gat(dir, &["sync"]);
+
+    for output in [moved, synced] {
+        assert_eq!(output.status.code(), Some(1));
+        let message = crate::common::stderr(&output);
+        assert!(message.contains("Could not access this path"), "{message}");
+        assert!(message.contains(&unusable), "{message}");
+        assert!(!message.contains(dir.to_str().unwrap()), "{message}");
+    }
 }

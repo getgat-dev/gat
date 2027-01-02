@@ -4,7 +4,6 @@
 mod add;
 mod compare;
 mod config;
-mod diff;
 mod gc;
 mod init;
 mod merge_driver;
@@ -14,13 +13,13 @@ mod ownership;
 mod remote;
 mod remote_status;
 mod remove;
-mod repo_snapshot;
+pub(super) mod repo_snapshot;
 mod route;
 mod selection;
 mod status;
 mod sync;
 mod system;
-mod transfer;
+pub(super) mod transfer;
 
 fn definition_scope(
     actual: gat_core::config::ConfigScope,

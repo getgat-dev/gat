@@ -6,6 +6,8 @@ run to preview working file changes, cache recovery and unresolved paths.
 gat sync --path . --dry-run
 ```
 
+A dry run writes nothing, including Gat's own local state.
+
 Run `gat sync --path .` at the repository root to reconcile the whole checkout.
 If the object cache is gone, sync can rebuild it from regular working files.
 Gat verifies the bytes against the lock before caching them. A normal warm sync
@@ -35,11 +37,15 @@ you reviewed. Move any blocking directory or file aside yourself.
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving conflicts](/concepts/automatic-sync#local-changes-and-conflicts).
 
+On a case-insensitive Linux volume, an interrupted rename can leave a
+temporary entry beside its destination. See [recovering a move](/commands/mv)
+before removing any `.gat-materialize-*.rename` entry.
+
 | Option | Effect |
 | --- | --- |
 | `--fetch` | Fetch missing objects needed during reconciliation. Also enabled by `sync.auto_fetch`. |
 | `--repair` | Fetch clean replacements for corrupted cache objects. Also enabled by `sync.auto_repair`. |
-| `--trust-state` | Skip file checks where desired content and recorded materialized state agree. Also enabled by `sync.trust_state`. |
+| `--trust-state` | Skip file checks where desired content and recorded materialized state agree. Files Gat would replace or remove are still checked. Also enabled by `sync.trust_state`. |
 | `--rematerialize` | Recreate clean files using the current materialization strategy, always validating them. Preview with `--dry-run`. |
 
 If a fetch fails, sync still applies what it can from the cache. Run it again once
@@ -52,5 +58,7 @@ control how cached bytes become working files.
 apply to one clone or the whole project.
 
 <Warning>
-Trusting recorded state can miss files changed or deleted outside Gat.
+Trusting recorded state can miss files changed or deleted outside Gat until their
+tracked content changes. Sync still never replaces or removes an edited file
+without `--force`.
 </Warning>

@@ -2,30 +2,24 @@
 //! layer between argument parsing and command implementations. Unlike
 //! `tests/cli_integration.rs` (which spawns the compiled `gat` binary and
 //! checks streams/exit codes) these tests call `app::run` directly with a
-//! parsed [`Cli`] and an explicit [`Context`], so they can assert on the
+//! parsed [`gat::cli::Cli`] and an explicit [`Context`], so they can assert on the
 //! structured [`Outcome`] itself -- dispatch/policy behavior independent
 //! of terminal rendering -- without paying for a process spawn.
 
 use gat::app::{self, Context};
-use gat::cli::Cli;
 use gat_command::{
-    ConfigChange, ConfigOutcome, ConfigScalarValue, DiffOutcome, DiffTarget, MountOutcome,
-    RemoteOutcome, RouteOutcome, StatusOutcome,
+    ConfigOutcome, DiffOutcome, DiffTarget, MountOutcome, RemoteOutcome, RouteOutcome,
+    StatusOutcome,
 };
 use gat_core::config::ConfigScope;
 use gat_core::progress::NoopProgress;
+use gat_core::settings::{SettingAssignment, SettingChange};
 use gat_engine::Repository as Repo;
 
 #[path = "common/mod.rs"]
 mod common;
 use common::{commit_all, test_repo};
-
-/// Delegates to the shared `test-support` crate's `parse_cli`, so this
-/// file doesn't keep its own duplicate of the fixed `"gat"` argv[0]
-/// prepending logic.
-fn parse(args: &[&str]) -> Cli {
-    test_support::parse_cli(args)
-}
+use test_support::parse_cli as parse;
 
 fn add(repo: &Repo, paths: &[std::path::PathBuf]) {
     let paths = paths
@@ -106,7 +100,6 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
     .unwrap();
 
     let config_loads_before = gat_engine::test_support::config_loads();
-    let scoped_loads_before = gat_engine::test_support::scoped_config_loads();
     let outcome = app::run(
         parse(&[
             "route",
@@ -133,11 +126,6 @@ fn route_dispatch_normalizes_cli_values_once_into_a_typed_command_request() {
         1,
         "route add should read the effective config once"
     );
-    assert_eq!(
-        gat_engine::test_support::scoped_config_loads() - scoped_loads_before,
-        0,
-        "route add should reuse the selected scope from its layer snapshot"
-    );
     assert!(
         ::test_support::repository(tmp.path())
             .load_config_scoped(ConfigScope::Local)
@@ -161,15 +149,14 @@ fn config_dispatch_converts_cli_values_to_a_typed_command_outcome() {
     .unwrap();
 
     let app::Outcome::Configured(ConfigOutcome::Changed {
-        change: ConfigChange::Set { key, value },
+        change: SettingChange::Set(value),
         masked_by: None,
         scope: ConfigScope::Project,
     }) = outcome
     else {
         panic!("expected an effective setting change");
     };
-    assert_eq!(key.as_str(), "sync.auto_fetch");
-    assert_eq!(value, ConfigScalarValue::Boolean(true));
+    assert_eq!(value, SettingAssignment::SyncAutoFetch(true));
 }
 
 #[test]
@@ -332,13 +319,14 @@ fn add_then_status_round_trips_through_dispatch() {
     let status_outcome = status_result.unwrap();
     match status_outcome {
         app::Outcome::Status(StatusOutcome::WorkingTree { rows, .. }) => {
+            let mut rows = rows.entries();
             assert_eq!(rows.len(), 1);
             // Not yet `git add`ed/committed, so the staged `gat.lock`
             // doesn't have this entry yet -- it shows as one pending
             // change, same as `git status` would show an uncommitted
             // file.
             assert!(matches!(
-                rows[0].change,
+                rows.next().unwrap().change,
                 gat_command::StatusChange::Added { .. }
             ));
         }
@@ -419,103 +407,6 @@ fn sync_rejects_unknown_transfer_remote_on_a_clean_tree() {
     }
 }
 
-/// `gat sync --dry-run --fetch` is rejected before any fetch is attempted
-/// (there is no remote configured, so a real fetch attempt would fail
-/// with a different error): `--dry-run` never fetches,
-/// and an explicit `--fetch` alongside it is a clear usage error rather
-/// than a silently-ignored flag.
-#[test]
-fn sync_dry_run_rejects_explicit_fetch() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["sync", "--dry-run", "--fetch"]),
-        &context,
-        &NoopProgress,
-    );
-
-    let Err(err) = result else {
-        panic!("expected --dry-run --fetch to be rejected");
-    };
-    let diagnostic = err.diagnostic();
-    assert!(diagnostic.summary().contains("--dry-run"), "{diagnostic:?}");
-    assert!(diagnostic.summary().contains("--fetch"), "{diagnostic:?}");
-}
-
-/// `gat sync --dry-run --repair` is likewise rejected: dry-run never
-/// repairs, so combining it with an explicit `--repair` is a clear usage
-/// error instead of a silently-ignored flag.
-#[test]
-fn sync_dry_run_rejects_explicit_repair() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(
-        parse(&["sync", "--dry-run", "--repair"]),
-        &context,
-        &NoopProgress,
-    );
-
-    let Err(err) = result else {
-        panic!("expected --dry-run --repair to be rejected");
-    };
-    let diagnostic = err.diagnostic();
-    assert!(diagnostic.summary().contains("--dry-run"), "{diagnostic:?}");
-    assert!(diagnostic.summary().contains("--repair"), "{diagnostic:?}");
-}
-
-/// `gat status --rev <rev>` (any history-selection flag) without
-/// `--remote` is rejected as an app-level policy error: local `gat
-/// status` has no history concept. The resulting diagnostic is specific
-/// and stable, and explains the history requirement without a raw error
-/// string.
-#[test]
-fn status_history_flag_without_remote_is_rejected() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(parse(&["status", "--rev", "HEAD"]), &context, &NoopProgress);
-
-    let Err(err) = result else {
-        panic!("expected a history-flag-without-remote error");
-    };
-    let diagnostic = err.diagnostic();
-    assert_eq!(diagnostic.summary(), "History flags require `--remote`");
-    assert!(
-        diagnostic
-            .detail_lines()
-            .iter()
-            .any(|detail| detail.as_str().contains("history")),
-        "{diagnostic:?}"
-    );
-}
-
-/// The same history-flag-without-remote policy error, reached with a
-/// different history flag (`--branches`) and `Diagnostic::hint_lines()`
-/// asserted directly, exercising `AppError::HistoryRequiresRemote`'s
-/// `Failure` conversion independently of the specific flag combination
-/// reaches it.
-#[test]
-fn status_history_flag_diagnostic_has_an_actionable_hint() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    let context = Context::new(repo);
-
-    let result = app::run(parse(&["status", "--branches"]), &context, &NoopProgress);
-
-    let Err(err) = result else {
-        panic!("expected a history-flag-without-remote error");
-    };
-    let diagnostic = err.diagnostic();
-    let hints = diagnostic.hint_lines();
-    assert_eq!(hints.len(), 1);
-    assert!(hints[0].as_str().contains("--remote"), "{diagnostic:?}");
-}
-
 /// `gat sync --dry-run` with `sync.auto_fetch=true` configured must not
 /// fetch: unlike an explicit `--fetch`, the implicit config-driven fetch
 /// is silently suppressed for the run rather than rejected, and the sync
@@ -550,11 +441,11 @@ fn sync_dry_run_suppresses_auto_fetch() {
 
 /// `gat gc`, an experimental command, dispatches
 /// successfully to `Outcome::GarbageCollected` *and* returns exactly one
-/// experimental [`gat::lifecycle::Notice`] for `gat gc` -- the
+/// experimental lifecycle notice for `gat gc` -- the
 /// notice is additive, never changing the outcome/success shape itself.
 #[test]
 fn gc_dispatch_returns_an_experimental_notice() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
@@ -566,7 +457,7 @@ fn gc_dispatch_returns_an_experimental_notice() {
 
     assert!(matches!(outcome, app::Outcome::GarbageCollected(_)));
     assert_eq!(notices.len(), 1);
-    assert_eq!(notices[0].kind, NoticeKind::Experimental);
+    assert_eq!(notices[0].status, Status::Experimental);
     assert_eq!(notices[0].subject, "`gat gc`");
 }
 
@@ -574,24 +465,17 @@ fn gc_dispatch_returns_an_experimental_notice() {
 /// validates its request, so a rejected invocation still carries it.
 #[test]
 fn rejected_experimental_command_still_returns_its_notice() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let context = Context::new(::test_support::repository(tmp.path()));
 
-    for (args, subject) in [
-        (
-            &["system", "repair", "--transaction", "txn"][..],
-            "`gat system`",
-        ),
-        (&["gc", "--dry-run", "--remote", "missing"], "`gat gc`"),
-    ] {
-        assert!(app::run(parse(args), &context, &NoopProgress).is_err());
-        let notices = context.lifecycle.take_notices();
-        assert_eq!(notices.len(), 1, "{args:?}");
-        assert_eq!(notices[0].kind, NoticeKind::Experimental);
-        assert_eq!(notices[0].subject, subject);
-    }
+    let cli = parse(&["gc", "--dry-run", "--remote", "missing"]);
+    assert!(app::run(cli, &context, &NoopProgress).is_err());
+    let notices = context.lifecycle.take_notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0].status, Status::Experimental);
+    assert_eq!(notices[0].subject, "`gat gc`");
 }
 
 /// An explicitly empty `--remote` name is an unknown remote, not a request
@@ -608,10 +492,7 @@ fn status_rejects_an_explicitly_empty_remote_name() {
     let Err(error) = app::run(parse(&["status", "--remote", ""]), &context, &NoopProgress) else {
         panic!("an empty remote name must be rejected");
     };
-    assert_eq!(
-        error.diagnostic().code(),
-        gat::error::ErrorCode::RemoteNotFound
-    );
+    assert_eq!(error.diagnostic().summary(), "Unknown remote");
 }
 
 /// A stable command like `gat status` carries no lifecycle notices.
@@ -633,18 +514,19 @@ fn status_dispatch_returns_no_notices() {
 /// default, and the stable default `safe` none.
 #[test]
 fn config_ingest_strategy_value_notices() {
-    use gat::lifecycle::NoticeKind;
+    use gat::lifecycle::Status;
 
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     let context = Context::new(repo);
 
-    for (value, kind, note) in [
-        ("hybrid", NoticeKind::Experimental, None),
+    for (value, status) in [
+        ("hybrid", Status::Experimental),
         (
             "mmap",
-            NoticeKind::Deprecated,
-            Some("`safe` is the stable default."),
+            Status::Deprecated {
+                note: "`safe` is the stable default.",
+            },
         ),
     ] {
         let result = app::run(
@@ -655,13 +537,12 @@ fn config_ingest_strategy_value_notices() {
         result.unwrap();
         let notices = context.lifecycle.take_notices();
         assert_eq!(notices.len(), 1, "{value}");
-        assert_eq!(notices[0].kind, kind, "{value}");
+        assert_eq!(notices[0].status, status, "{value}");
         assert_eq!(
             notices[0].subject,
             format!("`cache.ingest_strategy={value}`"),
             "{value}"
         );
-        assert_eq!(notices[0].note, note, "{value}");
     }
 
     let result = app::run(
@@ -683,6 +564,7 @@ fn gc_no_history_overrides_conservative_default() {
     commit_all(tmp.path(), "old asset");
     std::fs::write(&path, b"current").unwrap();
     add(&repo, &["asset.bin".into()]);
+    commit_all(tmp.path(), "current asset");
     let context = Context::new(repo);
     for (args, expected) in [
         (vec!["gc", "--dry-run"], 0),

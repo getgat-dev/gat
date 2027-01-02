@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::InitError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::InitError;
 use gat_engine::InitializationErrorKind;
@@ -12,83 +12,43 @@ impl From<InitError> for Failure {
             InitError::Engine(ref source) => source,
         };
         match source.kind() {
-            InitializationErrorKind::OpenRepository { path } => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::RepositoryUnavailable),
-                    "Could not open the Git repository",
-                )
-                .with_subject(UserLine::path(path)),
-                err,
+            InitializationErrorKind::OpenRepository { path } => Self::new(
+                stage_diagnostic(source, "Could not open the Git repository")
+                    .with_subject(UserLine::path(path)),
             ),
-            InitializationErrorKind::NonUtf8Hook { path } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::GitOperationFailed,
-                    "An existing Git hook is not valid UTF-8",
-                )
-                .with_subject(UserLine::path(path))
-                .with_hint(
-                    "Gat only supports text-based managed-block editing; convert or remove it \
-                     manually.",
-                ),
-            ),
-            InitializationErrorKind::GitConfigLocked => Self::with_source(
-                Diagnostic::new(
-                    ErrorCode::Conflict,
-                    "Git's configuration lock is already present",
-                )
-                .with_hint(
+            InitializationErrorKind::GitConfigLocked => Self::new(
+                Diagnostic::new("Git's configuration lock is already present").with_hint(
                     "Wait for any Git process updating configuration to finish. If the lock \
                      remains, confirm that no process owns it before removing the stale lock.",
                 ),
-                err,
             ),
-            InitializationErrorKind::GitConfig => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::GitOperationFailed),
-                    "Could not access the Git repository's configuration",
-                ),
-                err,
-            ),
-            InitializationErrorKind::Read => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not read Git integration files",
-                ),
-                err,
-            ),
-            InitializationErrorKind::Write => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not update Git integration files",
-                ),
-                err,
-            ),
-            InitializationErrorKind::ConfigScaffold => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not create gat.yaml",
-                ),
-                err,
-            ),
-            InitializationErrorKind::GatIgnoreScaffold => Self::with_source(
-                Diagnostic::new(
-                    filesystem_or(source, ErrorCode::FilesystemUnavailable),
-                    "Could not create .gatignore",
-                ),
-                err,
-            ),
+            InitializationErrorKind::GitConfig => Self::new(stage_diagnostic(
+                source,
+                "Could not access the Git repository's configuration",
+            )),
+            InitializationErrorKind::Read => Self::new(stage_diagnostic(
+                source,
+                "Could not read Git integration files",
+            )),
+            InitializationErrorKind::Write => Self::new(stage_diagnostic(
+                source,
+                "Could not update Git integration files",
+            )),
+            InitializationErrorKind::ConfigScaffold => {
+                Self::new(stage_diagnostic(source, "Could not create gat.yaml"))
+            }
+            InitializationErrorKind::GatIgnoreScaffold => {
+                Self::new(stage_diagnostic(source, "Could not create .gatignore"))
+            }
         }
     }
 }
 
-/// The specific filesystem classification when there is one, else `fallback`.
-/// `Unavailable` is deliberately treated like no classification at all: it is
-/// the generic catch-all, so the stage's own `fallback` code says more.
-fn filesystem_or(error: &gat_engine::InitializationError, fallback: ErrorCode) -> ErrorCode {
-    match error.filesystem_failure() {
-        Some(gat_engine::FilesystemFailureKind::Unavailable) | None => fallback,
-        Some(kind) => super::super::filesystem_code(kind),
-    }
+fn stage_diagnostic(error: &gat_engine::InitializationError, summary: &'static str) -> Diagnostic {
+    let cause = error
+        .filesystem_failure()
+        .unwrap_or(gat_engine::FilesystemFailureKind::Unavailable);
+    super::super::filesystem_diagnostic(cause, summary)
 }
 
 #[cfg(test)]
@@ -97,7 +57,7 @@ mod tests {
     use gat_engine::InitializationError;
 
     #[test]
-    fn git_config_parser_source_is_retained_but_not_rendered() {
+    fn git_config_parser_source_is_not_rendered() {
         const SENTINEL: &str = "SENTINEL_PRIVATE_GIT_CONFIG";
         let tmp = test_support::git_repo_with_initial_commit();
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
@@ -105,20 +65,25 @@ mod tests {
         std::fs::write(tmp.path().join(".git/config"), format!("[{SENTINEL}\n")).unwrap();
         let error = integration.install_merge_driver().unwrap_err();
         let failure: Failure = InitError::Engine(error.into()).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not access the Git repository's configuration"
+        );
         assert!(!format!("{:?}", failure.diagnostic()).contains(SENTINEL));
-        assert!(failure.technical_source().is_some());
     }
 
     #[test]
     fn scaffold_failure_preserves_os_category_without_rendering_sources() {
-        for (kind, code) in [
+        for (kind, cause) in [
             (
                 std::io::ErrorKind::PermissionDenied,
-                ErrorCode::PermissionDenied,
+                Some("Permission denied."),
             ),
-            (std::io::ErrorKind::StorageFull, ErrorCode::StorageExhausted),
-            (std::io::ErrorKind::Other, ErrorCode::FilesystemUnavailable),
+            (
+                std::io::ErrorKind::StorageFull,
+                Some("The storage device is full."),
+            ),
+            (std::io::ErrorKind::Other, None),
         ] {
             let error = InitializationError::from(gat_io::ConfigWriteError::Write(
                 gat_io::AtomicError::WriteFailed {
@@ -127,9 +92,8 @@ mod tests {
                 },
             ));
             let failure: Failure = InitError::Engine(error).into();
-            assert_eq!(failure.diagnostic().code(), code);
+            assert_eq!(failure.diagnostic().detail().as_deref(), cause);
             assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
-            assert!(failure.technical_source().is_some());
         }
     }
 
@@ -145,7 +109,10 @@ mod tests {
             .install_merge_driver()
             .unwrap_err();
         let failure: Failure = InitError::Engine(error).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Conflict);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Git's configuration lock is already present"
+        );
         assert_eq!(std::fs::read(&lock).unwrap(), b"owned by another process");
         assert!(
             !failure
@@ -165,8 +132,8 @@ mod tests {
         };
         let failure: Failure = InitError::Engine(error).into();
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::RepositoryUnavailable
+            failure.diagnostic().summary(),
+            "Could not open the Git repository"
         );
     }
 
@@ -174,7 +141,7 @@ mod tests {
     /// config file as access denied, a permission failure.
     #[test]
     #[cfg(unix)]
-    fn unavailable_git_config_access_keeps_the_git_operation_code() {
+    fn unreadable_git_config_without_a_fixable_cause_names_only_the_stage() {
         let tmp = test_support::git_repo_with_initial_commit();
         let config = tmp.path().join(".git/config");
         let layout = gat_io::RepositoryLayout::at(tmp.path().to_path_buf());
@@ -191,7 +158,11 @@ mod tests {
             Some(gat_engine::FilesystemFailureKind::Unavailable)
         );
         let failure: Failure = InitError::Engine(error).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::GitOperationFailed);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not access the Git repository's configuration"
+        );
+        assert_eq!(failure.diagnostic().detail(), None);
     }
 
     #[cfg(unix)]
@@ -217,7 +188,10 @@ mod tests {
             gat_engine::InitializationErrorKind::GitConfig
         ));
         let failure: Failure = InitError::Engine(error).into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::PermissionDenied);
+        assert_eq!(
+            failure.diagnostic().detail().as_deref(),
+            Some("Permission denied.")
+        );
     }
 
     #[test]
@@ -228,15 +202,12 @@ mod tests {
         let name = gat_core::git::ManagedHook::PostCheckout;
         let path = tmp.path().join(".git/hooks").join(name.as_str());
         std::fs::create_dir_all(&path).unwrap();
-        let source = integration.write_hook(name, "payload").unwrap_err();
+        let source = integration.write_hook(name, b"payload").unwrap_err();
         assert_eq!(source.kind(), gat_io::GitIntegrationErrorKind::Write);
         let failure: Failure = InitError::Engine(source.into()).into();
-        // Windows reports writing over a directory as access denied.
-        let expected = if cfg!(windows) {
-            ErrorCode::PermissionDenied
-        } else {
-            ErrorCode::FilesystemUnavailable
-        };
-        assert_eq!(failure.diagnostic().code(), expected);
+        assert_eq!(
+            failure.diagnostic().summary(),
+            "Could not update Git integration files"
+        );
     }
 }

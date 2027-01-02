@@ -1,7 +1,7 @@
 //! Streaming current- and history-aware fetch orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer::TransferRequest;
+use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
 use super::transfer_routes::TransferRoutes;
 use gat_core::history::HistorySelection;
 use gat_core::lexical_path::GatPath;
@@ -13,9 +13,8 @@ use gat_core::progress::{
 };
 use gat_core::selection::Selection;
 use gat_engine::{
-    DesiredOperation, DownloadFailure, Downloader, HistoryError, ObjectDemand, Operation,
-    ReceiveObject, RemoteCatalogError, RemoteSessionError, Repository, UnknownRemoteOverrideError,
-    visit_current_state_objects, visit_history_objects,
+    DesiredOperation, DownloadFailure, Downloader, ObjectDemand, Operation, ReceiveObject,
+    Repository, visit_history_entries,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,25 +27,11 @@ pub struct FetchOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum FetchError {
     #[error(transparent)]
-    Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
-    #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
-    #[error(transparent)]
-    History(#[from] HistoryError),
-    #[error(transparent)]
-    Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    RemoteCatalog(#[from] RemoteCatalogError),
-    #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
-    #[error(transparent)]
-    UnknownOverride(#[from] UnknownRemoteOverrideError),
-    #[error(transparent)]
-    MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
+    Setup(TransferSetupError),
     #[error(transparent)]
     Download(#[from] gat_engine::ReceiveError),
+    #[error(transparent)]
+    Cache(#[from] gat_engine::SyncError),
     /// Objects reached the cache before a transfer, routing or history failure.
     #[error("{source}")]
     Partial {
@@ -54,6 +39,15 @@ pub enum FetchError {
         #[source]
         source: Box<Self>,
     },
+}
+
+impl<E> From<E> for FetchError
+where
+    TransferSetupError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Setup(error.into())
+    }
 }
 
 impl From<Box<DownloadFailure>> for FetchError {
@@ -82,31 +76,11 @@ impl FetchError {
     #[must_use]
     pub const fn is_remote_failure(&self) -> bool {
         match self {
-            Self::RemoteCatalog(error) => match error {
-                RemoteCatalogError::UnknownDefault { .. }
-                | RemoteCatalogError::NoRemoteConfigured
-                | RemoteCatalogError::UnknownOverride(_) => true,
-                RemoteCatalogError::Identity(_) => false,
-            },
-            Self::RemoteSession(error) => match error {
-                RemoteSessionError::Open { .. } => true,
-                RemoteSessionError::Identity(_) => false,
-            },
-            Self::UnknownOverride(_) | Self::MissingRemoteConfig(_) => true,
+            Self::Setup(error) => error.is_remote_failure(),
             Self::Download(error) => error.is_remote(),
             Self::Partial { source, .. } => source.is_remote_failure(),
-            Self::Repository(_)
-            | Self::Acquisition(_)
-            | Self::DesiredState(_)
-            | Self::History(_)
-            | Self::Lock(_) => false,
+            Self::Cache(_) => false,
         }
-    }
-}
-
-impl From<gat_engine::RepoSnapshotError> for FetchError {
-    fn from(error: gat_engine::RepoSnapshotError) -> Self {
-        Self::Acquisition(Box::new(error))
     }
 }
 
@@ -125,7 +99,7 @@ pub fn fetch_with_desired_operation(
     progress: &dyn ProgressReporter,
 ) -> Result<FetchOutcome, FetchError> {
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), desired.operation().config())?;
+        selection::resolve(&request.selection, desired.operation().config())?;
     let history = request.history.as_ref();
     let fetching = progress.begin(ProgressSpec::items(
         ProgressOperation::Fetching,
@@ -183,7 +157,7 @@ pub(crate) fn fetch_selected(
     // The downloader borrows the operation; scope it so the borrow ends
     // before the final remote validation.
     let (result, saw_any) = {
-        let mut downloader = transfers.downloader(task);
+        let mut downloader = transfers.downloader(task)?;
         if let Some(policy) = checkout {
             downloader = downloader.with_worktree_recovery(desired_view, selection, policy);
         }
@@ -191,27 +165,23 @@ pub(crate) fn fetch_selected(
         let mut demand = ObjectDemand::new(current.then_some(desired_view), selection);
         let mut walk = || -> Result<bool, FetchError> {
             if current {
-                visit_current_state_objects(desired_view, selection, |object| {
-                    if demand.request(&object)? {
-                        downloads.admit(
-                            object.oid,
-                            object.representative_path,
-                            1,
-                            checkout.is_some(),
-                        )
+                desired_view.visit_entries(selection, |object| {
+                    let entry = object.as_borrowed();
+                    if demand.request(entry)? {
+                        downloads.admit(entry.oid, object.into_owned().path, 1, checkout.is_some())
                     } else {
-                        downloads.share(object.oid)
+                        downloads.share(entry.oid)
                     }
                 })?;
             }
             history.map_or(Ok(false), |history| {
-                visit_history_objects(repo, history, selection, |object| {
+                visit_history_entries(repo, history, selection, |entry| {
                     // A pull counts current paths only. A history-only
                     // fetch has no checkout and counts distinct objects.
-                    if demand.request_historical(object.oid)? {
+                    if demand.request_historical(entry.oid)? {
                         downloads.admit(
-                            object.oid,
-                            object.representative_path,
+                            entry.oid,
+                            entry.path.to_owned(),
                             u64::from(!current),
                             false,
                         )?;
@@ -237,25 +207,20 @@ pub(crate) fn fetch_selected(
     })
 }
 
-/// Resolves and validates an explicit `--remote` override without opening it,
-/// so an unknown or unusable name fails even when nothing is transferred.
-pub(crate) fn validate_remote_override(
-    operation: &Operation<'_>,
-    name: &RemoteName,
-) -> Result<(), FetchError> {
-    let id = operation.remotes_catalog().resolve(Some(name))?;
-    operation.validate_remote(id)?;
-    Ok(())
-}
-
 /// Route a sync's outstanding objects through the same downloader as
 /// standalone fetch. The pass retains the file credits on a partial fetch.
+/// With `past_absent`, objects a remote does not hold fail the fetch only
+/// after every other object was attempted.
 pub(crate) fn fetch_objects(
     operation: &mut Operation<'_>,
     pass: &mut gat_engine::SyncPass<'_>,
     remote: Option<&RemoteName>,
+    past_absent: bool,
 ) -> Result<usize, FetchError> {
-    pass.fetch_with(operation, |downloader, files| {
+    pass.fetch_with(operation, |mut downloader, files| {
+        if past_absent {
+            downloader = downloader.past_absent_objects();
+        }
         let mut downloads = Downloads::new(downloader, remote);
         let walked = files
             .distinct_objects()
@@ -270,16 +235,14 @@ pub(crate) fn fetch_objects(
 struct Downloads<'op, 'a> {
     /// Taken while admitting; absent once a failed download ended the walk.
     downloader: Option<Downloader<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
 }
 
 impl<'op, 'a> Downloads<'op, 'a> {
     const fn new(downloader: Downloader<'op>, remote: Option<&'a RemoteName>) -> Self {
         Self {
-            routing: downloader.routing(),
+            routes: TransferRoutes::new(downloader.routing(), remote),
             downloader: Some(downloader),
-            routes: TransferRoutes::new(remote),
         }
     }
 
@@ -315,11 +278,7 @@ impl<'op, 'a> Downloads<'op, 'a> {
         entries: u64,
         recover: bool,
     ) -> Result<(), FetchError> {
-        let remote = self.routes.resolve::<FetchError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            &path,
-        )?;
+        let remote = self.routes.resolve::<FetchError>(path.as_borrowed())?;
         let downloader = self
             .downloader
             .take()
@@ -330,11 +289,5 @@ impl<'op, 'a> Downloads<'op, 'a> {
         }
         self.downloader = Some(downloader.download(object)?);
         Ok(())
-    }
-}
-
-impl From<gat_engine::RepositoryError> for FetchError {
-    fn from(error: gat_engine::RepositoryError) -> Self {
-        Self::Repository(Box::new(error))
     }
 }

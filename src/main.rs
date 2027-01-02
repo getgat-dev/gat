@@ -1,32 +1,34 @@
+#![deny(
+    clippy::print_stderr,
+    reason = "diagnostics go through the output renderer"
+)]
+
 mod process_interrupts;
 
 use clap::{CommandFactory, FromArgMatches};
 use gat::cli::Cli;
 use gat::error::Failure;
 use gat::output::error as error_output;
-use gat::{app, output};
+use gat::{app, output, process_resources};
 use gat_engine::Invocation;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let mut stdout = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stdout()));
-    // Output flushes stderr after each line. Batch its formatting fragments
-    // into the same write, including the status marker and column padding.
-    let mut stderr = std::io::BufWriter::new(anstream::AutoStream::auto(std::io::stderr()));
+    let mut stdout = output::StandardStream::new(std::io::stdout());
+    let mut stderr = output::StandardStream::new(std::io::stderr());
     // Records are data: they bypass the ANSI-stripping presentation stream.
     let mut records = std::io::stdout();
     let mut output = output::Output::new(&mut stdout, &mut stderr).with_record_stream(&mut records);
     let code = report(&mut output);
-    // `Output` flushed every completed rendering pass; bytes still buffered
-    // belong to a failed write, which dropping the buffer would retry.
-    drop(stdout.into_parts());
-    drop(stderr.into_parts());
+    stdout.abandon();
+    stderr.abandon();
     code
 }
 
 fn report(output: &mut output::Output<'_>) -> ExitCode {
     refresh_output_layouts(output, false);
-    match run(output) {
+    let mut runtime = None;
+    let code = match run(output, &mut runtime) {
         Ok(code) => ExitCode::from(code),
         Err(ProcessFailure::Usage(error)) => {
             let code = if error.use_stderr() { 2 } else { 0 };
@@ -37,7 +39,12 @@ fn report(output: &mut output::Output<'_>) -> ExitCode {
         }
         Err(ProcessFailure::Command(failure)) => report_failure(output, &failure),
         Err(ProcessFailure::Output(error)) => report_output_failure(output, error, 0),
+    };
+    // Stop last, so a stalled task cannot delay the report.
+    if let Some(runtime) = runtime {
+        process_resources::shutdown(runtime);
     }
+    code
 }
 
 // Terminal discovery stays at the process boundary; rendering uses injected layouts.
@@ -58,7 +65,7 @@ fn report_failure(output: &mut output::Output<'_>, failure: &Failure) -> ExitCod
     // If stderr fails, retain the failure's exit code and stop. Never recurse
     // into diagnostic rendering or send a fallback diagnostic to stdout.
     let _ = error_output::render(output, failure.diagnostic());
-    ExitCode::from(failure.exit_code())
+    ExitCode::from(Failure::EXIT_CODE)
 }
 
 fn report_output_failure(
@@ -119,7 +126,11 @@ fn parse_cli(output: &output::Output<'_>) -> Result<Cli, clap::Error> {
     }
 }
 
-fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
+/// Leaves the runtime it starts in `runtime` for the caller to shut down.
+fn run(
+    output: &mut output::Output<'_>,
+    runtime: &mut Option<tokio::runtime::Runtime>,
+) -> Result<u8, ProcessFailure> {
     let cli = parse_cli(output).map_err(ProcessFailure::Usage)?;
     let invocation = Invocation::capture_process().map_err(Failure::from)?;
     // opendal auto-registers enabled services (S3/Azblob/Fs/...) via a
@@ -130,12 +141,12 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
     // The process bootstrap owns one explicitly sized Rayon pool and Tokio
     // runtime for remote I/O, owned blocking work, and OS signal delivery.
     // Commands remain synchronous at the dispatch boundary.
-    let rt = gat::process_resources::initialize()
-        .map_err(gat::error::map::runtime_bootstrap::runtime_start_failed)?;
-    let _guard = rt.enter();
+    let started = process_resources::initialize(&cli.command)
+        .map_err(|_| gat::error::map::runtime_bootstrap::runtime_start_failed())?;
+    let _guard = runtime.insert(started).enter();
 
     let interrupts = process_interrupts::ProcessInterrupts::install(invocation.cancellation())
-        .map_err(gat::error::map::runtime_bootstrap::signal_start_failed)?;
+        .map_err(|_| gat::error::map::runtime_bootstrap::signal_start_failed())?;
     // Internal Git commands (hooks and the merge driver) stay silent about the
     // interruption itself, exactly as they suppress transient progress.
     let git_entrypoint = cli.command.is_git_entrypoint();
@@ -146,7 +157,7 @@ fn run(output: &mut output::Output<'_>) -> Result<u8, ProcessFailure> {
         let details: &[_] = match &result {
             Err(ProcessFailure::Command(failure)) => {
                 let diagnostic = failure.diagnostic();
-                if diagnostic.code() == gat::error::ErrorCode::Interrupted {
+                if diagnostic.interrupted() {
                     diagnostic.detail_lines()
                 } else {
                     let _ = error_output::render(output, diagnostic);
@@ -188,11 +199,8 @@ fn run_command(
 
     let offers_integration_hint = app::offers_integration_hint(&cli.command);
     let result = app::run(cli, &context, progress.as_ref());
-    // Clear any transient progress UI before emitting notices/rendering the
-    // durable outcome or error, so final output never interleaves with (or
-    // gets clobbered by) a spinner still mid-redraw.
-    progress.finish_all();
-    // A long operation may outlive a resize. Refresh after clearing progress so
+    // Every progress task ended with the dispatch that owned it, so the screen
+    // is clear for durable output. A long operation may outlive a resize:
     // notices, results, and command failures use the current per-stream widths.
     refresh_output_layouts(output, full_output);
     if interrupts.exit_code().is_some() {
@@ -200,9 +208,9 @@ fn run_command(
     }
     // Notices recorded into `context.lifecycle` (by CLI dispatch, `gat
     // config` read/write, or actual consumption of a persisted config
-    // value) are emitted unconditionally, before the command's durable
-    // result/error is handled: a failing experimental command must still
-    // tell the user it's experimental, not just a successful one.
+    // value) are emitted before the command's durable result or error, so a
+    // failing experimental command still says that it is experimental. An
+    // interrupted command returned above without them.
     output_result(output::notices::emit(output, &context.lifecycle))?;
     let outcome = result?;
     let code = app::exit_code(&outcome);

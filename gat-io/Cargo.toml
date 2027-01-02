@@ -3,7 +3,7 @@ name = "gat-io"
 edition.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Physical I/O capabilities for gat: filesystem access, atomic publication, repository discovery/layout, and (over time) config/lock/state persistence, Git, content-addressed storage, and remote transfer. Depends only on gat-core among workspace crates."
+description = "Physical I/O capabilities for gat: filesystem access, atomic publication, repository discovery/layout, config/lock/state persistence, Git, content-addressed storage, and remote transfer. Depends only on gat-core among workspace crates."
 
 [lib]
 name = "gat_io"
@@ -20,11 +20,30 @@ default = []
 # test-only instrumentation calls through to `gat_core::lock::test_probes`.
 test-support = ["gat-core/test-support"]
 
+[[test]]
+name = "desired_identity"
+required-features = ["test-support"]
+
+[[test]]
+name = "desired_refresh"
+required-features = ["test-support"]
+
+[[test]]
+name = "lock_publication"
+required-features = ["test-support"]
+
+[[test]]
+name = "lock_store_contract"
+required-features = ["test-support"]
+
+[[test]]
+name = "repository_local_capabilities"
+required-features = ["test-support"]
+
 [dependencies]
 gat-core.workspace = true
 thiserror.workspace = true
 tempfile.workspace = true
-fs2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 yaml_serde.workspace = true
@@ -35,11 +54,11 @@ unicase = "2.10"
 unicode-normalization.workspace = true
 memmap2 = "0.9"
 reflink-copy = "0.1"
-mea = "0.6"
 bytes = "1"
+http = "1"
 futures.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
-opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss", "services-fs", "layers-concurrent-limit"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time"] }
+opendal = { workspace = true, features = ["services-s3", "services-azblob", "services-gcs", "services-oss"] }
 # Classifies opendal's request-signing failures (e.g. missing credentials) by
 # their typed kind, never by message text.
 reqsign-core.workspace = true
@@ -48,6 +67,7 @@ gix.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+rustix.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
@@ -55,7 +75,6 @@ winapi-util = "0.1"
 [dev-dependencies]
 # Standalone gat-io tests need core probes without workspace feature unification.
 gat-core = { workspace = true, features = ["test-support"] }
-http = "1"
 tokio = { workspace = true, features = ["test-util"] }
 test-support-git.workspace = true
 

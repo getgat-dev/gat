@@ -125,7 +125,7 @@ pub fn stat_proof_from_metadata(meta: &std::fs::Metadata) -> Option<StatProof> {
     proof_from_timestamp(meta.len(), mtime)
 }
 
-fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatProof> {
+pub(crate) fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatProof> {
     let nanos = match mtime.duration_since(UNIX_EPOCH) {
         Ok(duration) => i128::try_from(duration.as_nanos()).ok()?,
         Err(before) => -i128::try_from(before.duration().as_nanos()).ok()?,
@@ -135,6 +135,18 @@ fn proof_from_timestamp(size: u64, mtime: std::time::SystemTime) -> Option<StatP
         mtime_secs: i64::try_from(nanos.div_euclid(1_000_000_000)).ok()?,
         mtime_nanos: u32::try_from(nanos.rem_euclid(1_000_000_000)).ok()?,
     })
+}
+
+/// Accept at most `max` bytes. A one-byte lookahead distinguishes a
+/// complete file at the limit from a truncated read of a larger one.
+pub(crate) fn read_bounded(file: std::fs::File, max: u64, buffer: &mut Vec<u8>) -> Option<u64> {
+    use std::io::Read as _;
+
+    let limit = max.checked_add(1)?;
+    buffer.clear();
+    buffer.try_reserve(usize::try_from(limit).ok()?).ok()?;
+    let size = file.take(limit).read_to_end(buffer).ok()? as u64;
+    (size <= max).then_some(size)
 }
 
 /// The result of a successful `coherent_observation`: `op`'s own
@@ -255,8 +267,7 @@ pub(crate) const fn check_stat(
 /// [`stat_proof_from_metadata`]), so a caller that already inspected the
 /// path's metadata does not stat it a second time. When no proof-only match
 /// can be established, `hash` is invoked to actually (re-)read `path`
-/// (e.g. [`crate::cache::object::hash_file_oid`]) through
-/// `coherent_observation`: a mutation observed while hashing fails
+/// through `coherent_observation`: a mutation observed while hashing fails
 /// this call outright rather than returning any `Hashed` result that
 /// could be mistaken for a confirmed identity.
 ///

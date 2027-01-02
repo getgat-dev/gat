@@ -206,11 +206,15 @@ mod tests {
         workers: usize,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
+        let prior = prior.map(|row| (row.path(), row.identity()));
         let checks: Vec<_> = entries
             .iter()
             .map(|entry| WorktreeCheck::Desired {
                 entry,
-                prior: prior.filter(|row| row.path() == &entry.path),
+                prior: prior
+                    .as_ref()
+                    .filter(|(path, _)| *path == &entry.path)
+                    .map(|(_, identity)| identity),
             })
             .collect();
         rayon::ThreadPoolBuilder::new()
@@ -229,7 +233,7 @@ mod tests {
         crate::state::record_materialized_for_test(layout, std::slice::from_ref(entry)).unwrap();
         StateStore::open(layout)
             .unwrap()
-            .load_scope_raw(entry.path.as_str())
+            .materialized_rows_for([&entry.path])
             .unwrap()
             .pop()
             .unwrap()
@@ -250,7 +254,7 @@ mod tests {
         assert!(
             StateStore::open(layout)
                 .unwrap()
-                .load_scope_raw("b")
+                .materialized_rows_for([&entries[1].path])
                 .unwrap()[0]
                 .proof()
                 .is_none()

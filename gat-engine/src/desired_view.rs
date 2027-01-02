@@ -3,15 +3,14 @@
 //! [`DesiredView`] is the narrow capability through which route/ownership
 //! planners (`push`, `fetch`, ...) read current desired rows. It borrows a
 //! desired-state mirror refreshed in the same [`gat_io::RepoLock`]
-//! acquisition as the paired [`crate::snapshot::Snapshot`], so both describe
+//! acquisition as the paired [`crate::operation_config::OperationConfig`], so both describe
 //! the same `gat.lock` generation.
 //!
 //! [`DesiredView::visit_entries`] streams semantic entries through the caller's
 //! typed error surface. Storage errors become [`crate::RepositoryStateError`];
 //! callback errors retain their original type.
 
-use crate::repository::Repository as Repo;
-use gat_core::lock::Entry;
+use gat_core::lock::LockEntry;
 use gat_core::selection::Selection;
 use gat_io::{DesiredQuery, StateStore, StateStoreError};
 
@@ -51,12 +50,13 @@ impl<'a> DesiredView<'a> {
         policy: crate::ReconciliationPolicy,
     ) -> gat_io::RecoverySources<'a> {
         let sources = self.recovery_sources(worktree, selection, |_| true);
-        match policy
+        if policy
             .for_ledger(self.store.validation_required())
-            .validation()
+            .trusts_state()
         {
-            crate::Validation::Validate => sources.for_validation(),
-            crate::Validation::TrustState => sources,
+            sources
+        } else {
+            sources.for_validation()
         }
     }
 
@@ -70,7 +70,7 @@ impl<'a> DesiredView<'a> {
     pub fn visit_entries<E>(
         &self,
         selection: &Selection,
-        mut visit: impl FnMut(Entry) -> std::result::Result<(), E>,
+        mut visit: impl FnMut(LockEntry<'_>) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E>
     where
         E: From<crate::RepositoryStateError>,
@@ -87,33 +87,14 @@ impl<'a> DesiredView<'a> {
         }
 
         self.store
-            .with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-                while let Some(row) = rows.next()? {
-                    visit(row.into_entry()).map_err(Bridge::Callback)?;
-                }
-                Ok(())
+            .with_desired_rows(DesiredQuery::for_selection(selection), |rows| {
+                rows.try_for_each(|row| visit(row).map_err(Bridge::Callback))
             })
             .map_err(|error| match error {
                 Bridge::State(error) => E::from(crate::RepositoryStateError::read(error)),
                 Bridge::Callback(error) => error,
             })
     }
-}
-
-/// Streams semantic entries from one freshly refreshed desired-state mirror
-/// through an engine-owned error surface.
-pub(crate) fn visit_current_desired_entries(
-    repo: &Repo,
-    selection: &Selection,
-    mut visit: impl FnMut(Entry),
-) -> Result<(), crate::RepositoryStateError> {
-    let mut store = StateStore::open(repo.layout()).map_err(crate::RepositoryStateError::open)?;
-    crate::workspace::sync::refresh_desired_index(repo, &mut store)
-        .map_err(crate::RepositoryStateError::refresh)?;
-    DesiredView::new(&store).visit_entries::<crate::RepositoryStateError>(selection, |entry| {
-        visit(entry);
-        Ok(())
-    })
 }
 
 #[cfg(test)]
@@ -143,7 +124,7 @@ mod tests {
         let mut seen = Vec::new();
         DesiredView::new(&store)
             .visit_entries(&Selection::default(), |row| {
-                seen.push(row.path);
+                seen.push(row.into_owned().path);
                 Ok::<(), crate::RepositoryStateError>(())
             })
             .unwrap();

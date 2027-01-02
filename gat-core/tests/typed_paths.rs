@@ -11,7 +11,6 @@ fn gat_path_normalizes_every_supported_user_spelling() {
         ("file with spaces.bin", "file with spaces.bin"),
         ("C:foo", "C:foo"),
         ("C:/foo", "C:/foo"),
-        // hygiene-ok: pure string literal exercising host-independent normalization.
         ("C:\\foo", "C:/foo"),
     ] {
         assert_eq!(GatPath::normalize(input).unwrap(), expected, "{input:?}");

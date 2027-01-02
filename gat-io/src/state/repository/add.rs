@@ -16,16 +16,18 @@ use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_core::progress::ProgressHandle;
 use rayon::prelude::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 struct AddBatch<'a, S> {
     root: &'a Path,
-    candidates: HashMap<GatPath, ReuseCandidate>,
+    candidates: Vec<Option<ReuseCandidate>>,
+    siblings: worktree::SiblingChecks<String>,
     objects: ReuseChecks<'a>,
     writer: CacheWriter,
     strategy: S,
+    is_cancelled: &'a (dyn Fn() -> bool + Sync),
     disproved: DisprovedStats,
     checkpoint: bool,
     progress: &'a ProgressHandle,
@@ -58,17 +60,25 @@ struct Deferred {
 impl DesiredStateSession<'_> {
     /// One set-based lookup. Reuse and ingestion share a work queue, so
     /// one slow verification cannot delay ingestion of unrelated files.
+    /// The result leaves out every file the ledger already describes in full.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure in input order. Once `is_cancelled`, every
+    /// file not yet prepared fails with [`WorktreeMutationError::Cancelled`].
     pub fn prepare_materializations(
         &self,
         cache: &CacheClient,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &ProgressHandle,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
         self.prepare_with_limit(
             cache,
             files,
             strategy,
+            is_cancelled,
             progress,
             StagingWindow::DEFAULT_LIMIT,
         )
@@ -79,24 +89,41 @@ impl DesiredStateSession<'_> {
         cache: &CacheClient,
         files: Vec<GatPath>,
         strategy: impl Fn(u64) -> Option<IngestStrategy> + Sync,
+        is_cancelled: &(dyn Fn() -> bool + Sync),
         progress: &ProgressHandle,
         limit: u64,
     ) -> Result<Vec<PreparedMaterialization>, Error> {
-        let candidates = self.store.reuse_candidates(&files)?;
+        // A pinned empty catalog has no desired IDs to reuse. Retired
+        // materializations still require the replacement checkpoint below.
+        let candidates = if self.refresh.catalog.is_empty() {
+            vec![None; files.len()]
+        } else {
+            self.store.reuse_candidates(&files)?
+        };
         // Even a new path can supply an unselected replacement. Its
         // content ID becomes known only after the staging read.
         let checkpoint = self.replacements.required(|| self.store.has_dirty())?;
         let objects = cache.prepare_reuse(
             candidates
-                .values()
+                .iter()
+                .flatten()
                 .map(|candidate| (candidate.oid, candidate.prior.map(|prior| prior.oid))),
         );
+        let siblings = worktree::SiblingChecks::for_add(files.iter().zip(&candidates).filter_map(
+            |(path, candidate)| {
+                let candidate = candidate.as_ref()?;
+                let prior = candidate.prior?;
+                (prior.oid == candidate.oid && prior.proof.is_some()).then_some(path)
+            },
+        ));
         let batch = AddBatch {
             root: self.layout.root_path(),
             candidates,
+            siblings,
             objects,
             writer: cache.writer(),
             strategy,
+            is_cancelled,
             disproved: DisprovedStats::default(),
             checkpoint,
             progress,
@@ -126,8 +153,9 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         let window = StagingWindow::new(limit);
         loop {
             let results = if let Some(files) = first_pass.take() {
-                self.process(files.into_par_iter().enumerate(), |path| {
-                    self.prepare(path, history, &window)
+                let inputs = files.into_par_iter().zip_eq(&self.candidates);
+                self.process(inputs.enumerate(), |(path, candidate)| {
+                    self.prepare(path, *candidate, history, &window)
                 })
             } else {
                 let count = window.start_next(pending.iter().map(|(_, file)| file.size));
@@ -168,7 +196,21 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             .map(|entry| entry.expect("all inputs prepared"))
             .collect();
         self.complete_shared(session, &mut entries, output)?;
-        Ok(entries)
+        Ok(entries
+            .into_iter()
+            .zip(&self.candidates)
+            .filter_map(|(entry, candidate)| (!Self::recorded(&entry, *candidate)).then_some(entry))
+            .collect())
+    }
+
+    /// Whether the row this window looked up holds exactly this result.
+    fn recorded(file: &PreparedMaterialization, candidate: Option<ReuseCandidate>) -> bool {
+        file.unchanged_desired()
+            && candidate.and_then(|candidate| candidate.prior)
+                == Some(FileIdentity {
+                    oid: file.entry.oid,
+                    proof: file.proof,
+                })
     }
 
     /// Deferred work keeps its original index. Only jobs that could
@@ -182,7 +224,11 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             if index > self.first_failure.load(Ordering::Relaxed) {
                 return None;
             }
-            let result = prepare(input);
+            let result = if (self.is_cancelled)() {
+                Err(WorktreeMutationError::Cancelled.into())
+            } else {
+                prepare(input)
+            };
             match result {
                 Ok(Step::Prepared(..)) => self.progress.inc(1),
                 Ok(Step::Deferred(_)) => {}
@@ -222,10 +268,11 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
     fn prepare(
         &self,
         path: GatPath,
+        candidate: Option<ReuseCandidate>,
         history: &RecoveryHistory,
         window: &StagingWindow,
     ) -> Result<Step, Error> {
-        let Some(&ReuseCandidate { oid, mut prior }) = self.candidates.get(&path) else {
+        let Some(ReuseCandidate { oid, mut prior }) = candidate else {
             return self.ingest(
                 Ingest {
                     path,
@@ -240,26 +287,33 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
         // A previous window may have supplied the very object whose
         // absence would have forced this file to prove its bytes.
         let trusted = prior.filter(|prior| prior.oid != oid || !history.may_contain(&oid));
-        let staging =
-            match worktree::check_regular_file(self.root, &path, oid, trusted, &self.objects)? {
-                FileReuse::Match(proof, reuse) => {
-                    return Ok(Step::Prepared(
-                        PreparedMaterialization::matched(Entry { path, oid }, proof, reuse),
-                        None,
-                    ));
+        let entry = Entry { path, oid };
+        let staging = match worktree::check_regular_file(
+            &self.siblings,
+            self.root,
+            &entry,
+            trusted,
+            &self.objects,
+            self.is_cancelled,
+        )? {
+            FileReuse::Match(proof, reuse) => {
+                return Ok(Step::Prepared(
+                    PreparedMaterialization::matched(entry, proof, reuse),
+                    None,
+                ));
+            }
+            FileReuse::Changed(actual, proof) => {
+                if self.disproved.record(prior, &entry.path, actual, proof) {
+                    prior = None;
                 }
-                FileReuse::Changed(actual, proof) => {
-                    if self.disproved.record(prior, &path, actual, proof) {
-                        prior = None;
-                    }
-                    Staging::Required
-                }
-                FileReuse::Ingest => Staging::Required,
-                FileReuse::CheckStaged => Staging::Speculative,
-            };
+                Staging::Required
+            }
+            FileReuse::Ingest => Staging::Required,
+            FileReuse::CheckStaged => Staging::Speculative,
+        };
         self.ingest(
             Ingest {
-                path,
+                path: entry.path,
                 expected: Some(oid),
                 prior,
                 staging,
@@ -283,6 +337,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             &self.strategy,
             job.staging,
             |size| !reserved || window.admit(size),
+            self.is_cancelled,
         )
         .map_err(Error::Ingest)?;
         let size = staged.proof.size;
@@ -329,8 +384,12 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             .prepare_once(object, defer)
             .map_err(|error| Error::Ingest(error.into()))?;
         let mut entry = PreparedMaterialization::new(Entry { path, oid }, Some(staged.proof));
-        if expected == Some(oid) {
-            entry.preparation = Preparation::Recached;
+        if let Some(expected) = expected {
+            entry.preparation = if expected == oid {
+                Preparation::Recached
+            } else {
+                Preparation::Changed
+            };
         }
         Ok(Step::Prepared(entry, publication))
     }
@@ -363,7 +422,7 @@ impl<S: Fn(u64) -> Option<IngestStrategy> + Sync> AddBatch<'_, S> {
             let job = Ingest {
                 path: path.clone(),
                 expected: Some(*oid),
-                prior: self.candidates[path].prior,
+                prior: self.candidates[index].and_then(|candidate| candidate.prior),
                 staging: Staging::Required,
             };
             match self.ingest(job, &StagingWindow::new(StagingWindow::DEFAULT_LIMIT)) {
@@ -467,6 +526,7 @@ mod tests {
                             reads.fetch_add(1, Ordering::Relaxed);
                             None
                         },
+                        &|| false,
                         &progress.handle(),
                         8,
                     )
@@ -523,6 +583,7 @@ mod tests {
                 &CacheClient::open(objects.clone()),
                 vec![path("a"), path("b")],
                 |_| None,
+                &|| false,
                 &progress.handle(),
                 3,
             )
@@ -533,7 +594,11 @@ mod tests {
         let store = StateStore::open(&layout).unwrap();
         for entry in entries {
             let name = entry.path.as_str();
-            assert!(store.load_scope_raw(name).unwrap()[0].proof().is_none());
+            assert!(
+                store.materialized_rows_for([&entry.path]).unwrap()[0]
+                    .proof()
+                    .is_none()
+            );
             assert_eq!(
                 fs::read(crate::cache::object::cache_path_oid(&objects, &entry.oid)).unwrap(),
                 name.to_uppercase().repeat(3).as_bytes()
@@ -569,6 +634,7 @@ mod tests {
                                 }
                                 None
                             },
+                            &|| false,
                             &ProgressHandle::default(),
                             5,
                         )
@@ -581,6 +647,121 @@ mod tests {
                 fs::read(crate::cache::object::cache_path_oid(&objects, &oid)).unwrap(),
                 b"one"
             );
+        }
+    }
+
+    #[test]
+    fn cancellation_stops_a_read_that_has_begun_and_every_later_file() {
+        let temp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(temp.path().to_owned());
+        let objects = temp.path().join("objects");
+        let files = ["first", "second", "third"].map(path);
+        for file in &files {
+            fs::write(temp.path().join(file.as_str()), file.as_str()).unwrap();
+        }
+        let count = Arc::new(Files::default());
+        let progress = ProgressTask::from_backend(count.clone());
+        // The strategy is chosen once a file is open for staging.
+        let staged = AtomicUsize::new(0);
+        let error = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap()
+            .install(|| {
+                DesiredStateSession::open(&layout)
+                    .unwrap()
+                    .prepare_materializations(
+                        &CacheClient::open(objects.clone()),
+                        files.into(),
+                        |_| {
+                            staged.fetch_add(1, Ordering::Relaxed);
+                            None
+                        },
+                        &|| staged.load(Ordering::Relaxed) == 2,
+                        &progress.handle(),
+                    )
+                    .unwrap_err()
+            });
+        assert!(matches!(
+            error,
+            Error::Ingest(WorktreeMutationError::Cancelled)
+        ));
+        assert_eq!(staged.load(Ordering::Relaxed), 2);
+        assert_eq!(count.0.load(Ordering::Relaxed), 1);
+        let cached = |name: &str| {
+            let oid = Oid::from_bytes(*blake3::hash(name.as_bytes()).as_bytes());
+            crate::cache::object::cache_path_oid(&objects, &oid).exists()
+        };
+        assert_eq!(
+            ["first", "second", "third"].map(cached),
+            [true, false, false]
+        );
+    }
+
+    /// `path` is all that tells the user which selected file to look at.
+    #[test]
+    fn a_failure_to_read_a_file_names_it() {
+        type Disturb = fn(&Path);
+        let grow: Disturb = |file| {
+            fs::write(file, b"more than before").unwrap();
+        };
+        let remove: Disturb = |file| fs::remove_file(file).unwrap();
+        // A file that is already tracked is hashed before it is ingested.
+        for tracked in [false, true] {
+            for (disturb, changed) in [(grow, true), (remove, false)] {
+                let temp = tempfile::tempdir().unwrap();
+                let layout = RepositoryLayout::at(temp.path().to_owned());
+                let objects = temp.path().join("objects");
+                let file = temp.path().join("file");
+                fs::write(&file, b"payload").unwrap();
+                if tracked {
+                    let entry = Entry {
+                        path: path("file"),
+                        oid: Oid::from_bytes(*blake3::hash(b"payload").as_bytes()),
+                    };
+                    StateStore::publish_repository_for_test(
+                        &layout,
+                        &Lock {
+                            entries: vec![entry],
+                        },
+                        crate::lock::LockShardLevels::FLAT,
+                    )
+                    .unwrap();
+                    crate::cache::object::ingest(&objects, &b"payload"[..]).unwrap();
+                }
+                let _hook = crate::file_state::read_test_hooks::install(file, disturb);
+                // One worker finishes the copy before the disturbed hash.
+                let error = rayon::ThreadPoolBuilder::new()
+                    .num_threads(1)
+                    .build()
+                    .unwrap()
+                    .install(|| {
+                        DesiredStateSession::open(&layout)
+                            .unwrap()
+                            .prepare_materializations(
+                                &CacheClient::open(objects),
+                                vec![path("file")],
+                                |_| Some(IngestStrategy::Hybrid),
+                                &|| false,
+                                &ProgressHandle::default(),
+                            )
+                            .unwrap_err()
+                    });
+                let source = match error {
+                    Error::Worktree(source) if tracked => source,
+                    Error::Ingest(source) if !tracked => source,
+                    other => panic!("tracked {tracked}: {other:?}"),
+                };
+                let named =
+                    match &source {
+                        WorktreeMutationError::WorkingFileState { path, .. } if changed => path,
+                        WorktreeMutationError::Path(crate::WorktreePathError::Io {
+                            path, ..
+                        }) if !changed => path,
+                        other => panic!("changed {changed}: {other:?}"),
+                    };
+                assert_eq!(*named, path("file"));
+            }
         }
     }
 }

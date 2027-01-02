@@ -7,19 +7,20 @@
 
 use crate::SyncError;
 use crate::cache_session::CacheSession;
-use crate::repository::Repository;
+use crate::repository::{Confirmed, PinnedConfig, Repository};
 use gat_core::config::{Config, IngestStrategy};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::GatGlobPattern;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::Entry;
+use gat_core::lock::{Entry, LockDomainError, LockEntry};
 use gat_core::selection::DesiredScope;
 use gat_io::GatIgnore;
 use gat_io::{
-    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationError,
-    DesiredStateOpenError, DesiredStateSession, MaterializationPreparationError,
-    PreparedMaterialization,
+    DesiredMutationOpenError, DesiredMutationSession, DesiredPublicationCause,
+    DesiredPublicationError, DesiredStateOpenError, DesiredStateSession, LockOutcome,
+    MaterializationPreparationError, PreparedMaterialization, WorktreeMutationError,
 };
+use std::cell::OnceCell;
 use std::sync::OnceLock;
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
@@ -40,11 +41,6 @@ impl MaterializedEntry {
     pub const fn entry(&self) -> &Entry {
         self.0.entry()
     }
-
-    #[must_use]
-    pub const fn reused(&self) -> bool {
-        self.0.reused()
-    }
 }
 
 impl PartialEq for MaterializedEntry {
@@ -58,6 +54,8 @@ impl Eq for MaterializedEntry {}
 /// Semantic preparation/read stages for repository mutation workflows.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryStateError {
+    #[error("repository operation cancelled")]
+    Cancelled,
     #[error("could not open repository state")]
     Open {
         #[source]
@@ -115,7 +113,7 @@ impl RepositoryStateError {
         }
     }
 
-    fn from_open(error: DesiredStateOpenError) -> Self {
+    pub(crate) fn from_open(error: DesiredStateOpenError) -> Self {
         match error {
             DesiredStateOpenError::Open(source) => Self::open(source),
             DesiredStateOpenError::Refresh(source) => Self::refresh(source.into()),
@@ -165,8 +163,13 @@ pub struct Publication(());
 /// Semantic mutation stages for desired/materialized repository state.
 #[derive(Debug, thiserror::Error)]
 pub enum RepositoryMutationError {
-    #[error("desired state changed during preparation")]
+    #[error("repository state changed during preparation")]
     Stale,
+    #[error("the update would track a file as a directory")]
+    DirectoryConflict {
+        ancestor: String,
+        descendant: String,
+    },
     #[error("could not acquire repository mutation state")]
     Acquire {
         #[source]
@@ -177,8 +180,14 @@ pub enum RepositoryMutationError {
         #[source]
         source: Box<SyncError>,
     },
+    #[error("could not check worktree files for local edits")]
+    CheckEdits {
+        #[source]
+        source: Box<SyncError>,
+    },
     #[error("could not publish desired repository state")]
     Publish {
+        lock: LockOutcome,
         #[source]
         source: Box<SyncError>,
     },
@@ -195,15 +204,14 @@ pub enum RepositoryMutationError {
 }
 
 impl RepositoryMutationError {
-    /// Whether the mutation had already published its desired state when
-    /// it failed, so that what is tracked changed and only bookkeeping is
-    /// behind.
+    /// What the failed mutation left in `gat.lock`.
     #[must_use]
-    pub const fn is_after_publication(&self) -> bool {
-        matches!(
-            self,
-            Self::ForgetMaterialized { .. } | Self::ReconcileGitIgnore { .. }
-        )
+    pub const fn lock_outcome(&self) -> LockOutcome {
+        match self {
+            Self::Publish { lock, .. } => *lock,
+            Self::ReconcileGitIgnore { .. } => LockOutcome::Published,
+            _ => LockOutcome::Unchanged,
+        }
     }
 
     fn acquire(source: DesiredMutationOpenError) -> Self {
@@ -224,19 +232,26 @@ impl RepositoryMutationError {
         }
     }
 
-    fn publish(source: DesiredPublicationError) -> Self {
-        let source = publication_failure(source);
+    fn publish(error: DesiredPublicationError) -> Self {
+        let source = match error.cause {
+            DesiredPublicationCause::Lock(gat_io::LockError::Domain(
+                LockDomainError::DirectoryPrefixConflict {
+                    ancestor,
+                    descendant,
+                },
+            )) => {
+                return Self::DirectoryConflict {
+                    ancestor,
+                    descendant,
+                };
+            }
+            DesiredPublicationCause::State(source) => source.into(),
+            DesiredPublicationCause::Lock(source) => source.into(),
+        };
         Self::Publish {
+            lock: error.lock,
             source: Box::new(source),
         }
-    }
-}
-
-fn publication_failure(source: DesiredPublicationError) -> SyncError {
-    match source {
-        DesiredPublicationError::State(source) => source.into(),
-        DesiredPublicationError::Lock(source) => source.into(),
-        DesiredPublicationError::Atomic(source) => source.into(),
     }
 }
 
@@ -248,20 +263,23 @@ fn preparation_failure(source: MaterializationPreparationError) -> SyncError {
     }
 }
 
-/// Unlocked desired/materialized preparation bound to one repository and one
-/// immutable effective-config snapshot.
-pub struct DesiredState<'repo, 'config> {
+/// What `gat add` prepares without the repository lock: discovery, hashing and
+/// caching against one pinned desired state and configuration.
+pub struct AddPreparation<'repo, 'config> {
     repo: &'repo Repository,
-    config: &'config Config,
+    config: &'config PinnedConfig,
     cache_root: gat_io::CacheRoot,
     gatignore: GatIgnore,
     session: DesiredStateSession<'repo>,
+    /// Taken by the first materialization and held through publication, so a
+    /// collection cannot delete an object before `gat.lock` references it.
+    lease: OnceCell<gat_io::CacheLease>,
 }
 
-impl<'repo, 'config> DesiredState<'repo, 'config> {
+impl<'repo, 'config> AddPreparation<'repo, 'config> {
     pub(crate) fn open(
         repo: &'repo Repository,
-        config: &'config Config,
+        config: &'config PinnedConfig,
         force: bool,
     ) -> Result<Self, RepositoryStateError> {
         let gatignore = if force {
@@ -276,9 +294,10 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok(Self {
             repo,
             config,
-            cache_root: repo.resolved_cache_root_from(config),
+            cache_root: repo.resolved_cache_root_from(&config.effective),
             gatignore,
             session,
+            lease: OnceCell::new(),
         })
     }
 
@@ -303,12 +322,18 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
     }
 
     /// Visit selected files in order so preparation can run between subtrees.
+    ///
+    /// # Errors
+    ///
+    /// Returns discovery or visitor errors, and
+    /// [`RepositoryStateError::Cancelled`] at the first file reached after
+    /// the invocation is cancelled.
     pub fn visit_add_candidates(
         &self,
         dir: Option<&GatPath>,
         residual: Option<&GatGlobPattern>,
         exclusions: &mut Vec<crate::AddExclusion>,
-        visit: impl FnMut(GatPath) -> Result<(), RepositoryStateError>,
+        mut visit: impl FnMut(GatPath) -> Result<(), RepositoryStateError>,
     ) -> Result<(), RepositoryStateError> {
         self.session.visit_add_candidates(
             dir,
@@ -316,7 +341,12 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
             &self.gatignore,
             &self.cache_root,
             exclusions,
-            visit,
+            |path| {
+                if self.repo.cancellation.is_cancelled() {
+                    return Err(RepositoryStateError::Cancelled);
+                }
+                visit(path)
+            },
         )
     }
 
@@ -325,12 +355,36 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
         Ok(self.session.is_git_tracked(path)?)
     }
 
-    pub fn into_mutation(self) -> Result<DesiredMutation<'repo, 'config>, RepositoryMutationError> {
+    /// Recheck both ownership and desired state after unlocked preparation.
+    /// An empty mount can reserve a target without changing any lock rows.
+    /// Keep repository authority until publication and reconciliation finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RepositoryMutationError::Stale`] if the captured state has
+    /// changed, or propagates acquisition, recovery and callback failures.
+    pub fn with_mutation<T, E>(
+        self,
+        publish: impl FnOnce(&Confirmed, &mut DesiredMutation<'repo, 'config>) -> Result<T, E>,
+    ) -> Result<T, E>
+    where
+        E: From<crate::RepoSnapshotError> + From<RepositoryMutationError>,
+    {
+        let _guard = crate::repo_snapshot::lock_after_recovery(
+            self.repo,
+            &gat_core::progress::NoopProgress,
+        )?;
+        let confirmed = self.config.confirm::<E>(self.repo)?;
+        let _lease = self.lease;
+        let config = &self.config.effective;
         let session = self
             .session
-            .into_mutation(self.config.lock.shard_levels())
+            .into_mutation(config.lock.shard_levels())
             .map_err(RepositoryMutationError::acquire)?;
-        Ok(DesiredMutation::new(self.repo, self.config, session))
+        publish(
+            &confirmed,
+            &mut DesiredMutation::new(self.repo, config, session),
+        )
     }
 }
 
@@ -338,7 +392,7 @@ impl<'repo, 'config> DesiredState<'repo, 'config> {
 ///
 /// The proof database stays closed until a batch needs hashing.
 pub struct MaterializationSession<'state, 'repo, 'config> {
-    desired: &'state DesiredState<'repo, 'config>,
+    desired: &'state AddPreparation<'repo, 'config>,
     cache: CacheSession,
     used_strategy: OnceLock<IngestStrategy>,
 }
@@ -351,27 +405,49 @@ impl MaterializationSession<'_, '_, '_> {
         self.used_strategy.get().copied()
     }
 
-    /// Prepare a window in input order. Each file contributes exactly once
-    /// to the same counter, whether reused or newly ingested.
+    /// Prepare a window in input order, leaving out the files whose record
+    /// is already complete. Each file contributes exactly once to the same
+    /// counter, whether reused or newly ingested.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failure in input order, or
+    /// [`RepositoryStateError::Cancelled`] once the invocation is cancelled.
+    /// Objects already cached stay there.
     pub fn prepare(
         &mut self,
         files: Vec<GatPath>,
         progress: &gat_core::progress::ProgressHandle,
     ) -> Result<Vec<MaterializedEntry>, RepositoryStateError> {
-        let strategy = self.desired.config.cache.ingest_strategy();
+        if self.desired.lease.get().is_none() {
+            let lease =
+                self.desired
+                    .cache_root
+                    .lease()
+                    .map_err(|source| RepositoryStateError::Ingest {
+                        source: Box::new(source.into()),
+                    })?;
+            let _ = self.desired.lease.set(lease);
+        }
+        let strategy = self.desired.config.effective.cache.ingest_strategy();
         self.cache
             .prepare_materializations(
                 &self.desired.session,
                 &self.desired.cache_root,
                 files,
                 |size| {
-                    let selected = *self.used_strategy.get_or_init(|| strategy);
-                    (size > LARGE_FILE_INGEST_THRESHOLD).then_some(selected)
+                    (size > LARGE_FILE_INGEST_THRESHOLD)
+                        .then(|| *self.used_strategy.get_or_init(|| strategy))
                 },
+                &|| self.desired.repo.cancellation.is_cancelled(),
                 progress,
             )
             .map(|entries| entries.into_iter().map(MaterializedEntry).collect())
             .map_err(|error| match error {
+                MaterializationPreparationError::Worktree(WorktreeMutationError::Cancelled)
+                | MaterializationPreparationError::Ingest(WorktreeMutationError::Cancelled) => {
+                    RepositoryStateError::Cancelled
+                }
                 MaterializationPreparationError::Ingest(_) => RepositoryStateError::ingest(error),
                 _ => RepositoryStateError::verify(error),
             })
@@ -416,6 +492,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
 
     pub fn publish_upserts(
         &mut self,
+        _confirmed: &Confirmed,
         entries: Vec<MaterializedEntry>,
     ) -> Result<Publication, RepositoryMutationError> {
         self.session
@@ -432,21 +509,66 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
         self.session
             .prepare_move(src, dst)
             .map(|plan| plan.map(|plan| PreparedMove { plan }))
-            .map_err(RepositoryMutationError::read)
+            .map_err(|error| match error.cause {
+                DesiredPublicationCause::State(source) => RepositoryMutationError::read(source),
+                DesiredPublicationCause::Lock(_) => RepositoryMutationError::publish(error),
+            })
     }
 
-    pub fn resolve_removals<'a>(
-        &mut self,
+    /// Visit the desired rows in any of `scopes`, once each in path order.
+    pub fn visit_desired<'a>(
+        &self,
         scopes: impl IntoIterator<Item = DesiredScope<'a>>,
-        remove: impl FnMut(&GatPath) -> bool,
+        visit: impl FnMut(LockEntry<'_>),
     ) -> Result<(), RepositoryMutationError> {
         self.session
-            .resolve_removals(scopes, remove)
+            .visit_desired(scopes, visit)
             .map_err(RepositoryMutationError::read)
     }
 
+    /// Check whether the files of tracked `paths` can be deleted without losing
+    /// local edits, by the same comparison that sync uses.
+    ///
+    /// # Errors
+    ///
+    /// Fails if a file or its recorded state cannot be read.
+    pub fn check_removals(
+        &self,
+        paths: &[GatPath],
+    ) -> Result<gat_io::RemovalCheck, RepositoryMutationError> {
+        let cache = self
+            .repo
+            .resolved_cache_root_from(self.config)
+            .open_client();
+        self.session
+            .check_removals(&cache, &self.repo.recovery_source(), paths)
+            .map_err(|source| RepositoryMutationError::CheckEdits {
+                source: Box::new(source.into()),
+            })
+    }
+
+    /// Deletes working files and the directories this empties. A file that is
+    /// already gone, or replaced by a directory, is skipped.
+    ///
+    /// # Errors
+    ///
+    /// Every removal is attempted before the first failure in input order is
+    /// returned; a failure skips pruning and may leave some files removed.
+    pub fn delete_files(
+        &self,
+        _confirmed: &Confirmed,
+        files: &[gat_io::FileRemoval],
+        progress: &gat_core::progress::ProgressHandle,
+    ) -> Result<(), crate::WorktreeRemoveError> {
+        self.repo
+            .worktree_client()
+            .remove_and_prune(files, progress)
+    }
+
+    /// Stop tracking the exact paths and everything at or below each prefix.
     pub fn publish_removals(
         &mut self,
+        _confirmed: &Confirmed,
         exact_paths: &[GatPath],
         prefixes: &[GatPath],
     ) -> Result<Publication, RepositoryMutationError> {
@@ -458,6 +580,7 @@ impl<'repo, 'config> DesiredMutation<'repo, 'config> {
 
     pub fn forget_materialized(
         &mut self,
+        _confirmed: &Confirmed,
         paths: &[GatPath],
     ) -> Result<(), RepositoryMutationError> {
         self.session.forget_materialized(paths).map_err(|source| {
@@ -522,7 +645,7 @@ impl PreparedMove<'_, '_> {
     }
     /// Publish the move: every source path moves below its destination, and
     /// tracked destination collisions are dropped.
-    pub fn publish(self) -> Result<Publication, RepositoryMutationError> {
+    pub fn publish(self, _confirmed: &Confirmed) -> Result<Publication, RepositoryMutationError> {
         self.plan
             .publish()
             .map(Publication)

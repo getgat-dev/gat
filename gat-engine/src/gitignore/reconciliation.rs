@@ -21,7 +21,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 
 use gat_core::git_ignore::{GitIgnorePattern, GitIgnoreRule, GitIgnoreScope};
-use gat_core::lexical_path::{GatPath, GatPathRef};
+use gat_core::lexical_path::GatPathRef;
 use gat_io::{DesiredWalk, GitIgnoreMatcher};
 
 use super::Result;
@@ -47,6 +47,9 @@ pub(super) struct Reconciliation<'a> {
     root: Option<usize>,
     /// Candidates naming one path, by that path.
     named: HashMap<Cow<'a, str>, usize>,
+    /// The directory of the last path below no named candidate. Its other
+    /// files need no lookup.
+    unnamed: String,
     patterns: Vec<Pattern<'a>>,
     /// Rules for the tracked paths no candidate covers.
     uncovered: Vec<GitIgnoreRule<'static>>,
@@ -81,6 +84,7 @@ impl<'a> Reconciliation<'a> {
             candidates,
             root,
             named,
+            unnamed: String::new(),
             patterns,
             uncovered: Vec::new(),
             approximated: false,
@@ -88,13 +92,13 @@ impl<'a> Reconciliation<'a> {
     }
 
     /// Settle the rules in a single walk, except when an uncovered path
-    /// needs a surrogate `?` for LF or NUL. Such a rule can make another
+    /// needs a surrogate `?` for LF. Such a rule can make another
     /// file's exact rule redundant, even one visited earlier. Apply the
     /// same coverage policy now so the next sync sees a stable block.
     pub fn reconcile(
         pinned: &[GitIgnorePattern],
         candidates: &'a [GitIgnoreRule<'a>],
-        walk: impl Fn(&mut dyn FnMut(&GatPath) -> Result<DesiredWalk>) -> Result<()>,
+        walk: impl Fn(&mut dyn FnMut(GatPathRef<'_>) -> Result<DesiredWalk>) -> Result<()>,
     ) -> Result<Vec<GitIgnoreRule<'a>>> {
         let mut pass = Self::new(pinned, candidates);
         walk(&mut |path| Ok(pass.cover(path)))?;
@@ -114,7 +118,7 @@ impl<'a> Reconciliation<'a> {
     /// pattern, else the outermost candidate naming a directory above it
     /// (the root first), else every candidate pattern matching it, else
     /// the candidate naming it, else a new rule of its own.
-    fn cover(&mut self, path: &GatPath) -> DesiredWalk {
+    fn cover(&mut self, path: GatPathRef<'_>) -> DesiredWalk {
         let text = path.as_str();
         let pinned = self.pinned.as_ref();
         if let Some(ignored) = pinned.and_then(|pinned| pinned.ignored_at(text)) {
@@ -125,14 +129,18 @@ impl<'a> Reconciliation<'a> {
             return skip_to(path.ancestors().skip(1).last());
         }
         // `ancestors` runs from the path itself outwards.
-        let above = path
-            .ancestors()
-            .skip(1)
-            .filter_map(|ancestor| Some((ancestor, *self.named.get(ancestor.as_str())?)))
-            .last();
-        if let Some((directory, candidate)) = above {
-            self.used[candidate] = true;
-            return skip_to(Some(directory));
+        if let Some(parent) = path.ancestors().nth(1)
+            && parent.as_str() != self.unnamed
+        {
+            let above = parent
+                .ancestors()
+                .filter_map(|ancestor| Some((ancestor, *self.named.get(ancestor.as_str())?)))
+                .last();
+            if let Some((directory, candidate)) = above {
+                self.used[candidate] = true;
+                return skip_to(Some(directory));
+            }
+            parent.as_str().clone_into(&mut self.unnamed);
         }
         let mut outermost: Option<&str> = None;
         for pattern in &self.patterns {
@@ -153,7 +161,7 @@ impl<'a> Reconciliation<'a> {
         if let Some(&candidate) = self.named.get(text) {
             self.used[candidate] = true;
         } else {
-            self.approximated |= text.contains(['\n', '\0']);
+            self.approximated |= text.contains('\n');
             self.uncovered.push(GitIgnoreRule::path(path));
         }
         DesiredWalk::Next
@@ -183,7 +191,7 @@ impl<'a> Reconciliation<'a> {
 
 /// How the walk goes on once a rule ignores `ignored`, which is `path` or
 /// a directory above it.
-fn skip_below(path: &GatPath, ignored: &str) -> DesiredWalk {
+fn skip_below(path: GatPathRef<'_>, ignored: &str) -> DesiredWalk {
     skip_to(
         path.ancestors()
             .skip(1)
@@ -201,6 +209,7 @@ fn skip_to(directory: Option<GatPathRef<'_>>) -> DesiredWalk {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gat_core::lexical_path::GatPath;
 
     fn reconcile(candidates: &[&str], tracked: &[&str]) -> Vec<String> {
         reconcile_pinned(&[], candidates, tracked)
@@ -224,7 +233,7 @@ mod tests {
                 if skipped.iter().any(|directory| path.is_or_under(directory)) {
                     continue;
                 }
-                if let DesiredWalk::SkipBelow(directory) = visit(&path)? {
+                if let DesiredWalk::SkipBelow(directory) = visit(path.as_borrowed())? {
                     skipped.push(directory);
                 }
             }
@@ -335,7 +344,7 @@ mod tests {
             let expected = skipped.map_or(DesiredWalk::Next, |directory| {
                 DesiredWalk::SkipBelow(GatPath::parse_canonical(directory).unwrap())
             });
-            assert_eq!(reconciliation.cover(&path), expected);
+            assert_eq!(reconciliation.cover(path.as_borrowed()), expected);
         }
     }
 
@@ -349,7 +358,7 @@ mod tests {
 
     #[test]
     fn fallback_wildcards_absorb_redundant_rules_on_the_first_sync() {
-        for tracked in [["a\nb", "axb"], ["axb", "a\0b"], ["a\nb", "axb/nested"]] {
+        for tracked in [["a\nb", "axb"], ["axb", "a\nb"], ["a\nb", "axb/nested"]] {
             assert_eq!(reconcile(&[], &tracked), ["/a?b"]);
             assert_eq!(reconcile(&["/a?b"], &tracked), ["/a?b"]);
         }
@@ -390,7 +399,11 @@ mod tests {
             ("other/a", None),
         ] {
             let expected = skip.map_or(DesiredWalk::Next, |dir| DesiredWalk::SkipBelow(path(dir)));
-            assert_eq!(reconciliation.cover(&path(tracked)), expected, "{tracked}");
+            assert_eq!(
+                reconciliation.cover(path(tracked).as_borrowed()),
+                expected,
+                "{tracked}"
+            );
         }
     }
 }

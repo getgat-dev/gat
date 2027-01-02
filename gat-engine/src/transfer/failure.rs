@@ -1,7 +1,5 @@
 //! Failure bookkeeping shared by the streaming coordinators.
 
-use gat_core::oid::Oid;
-
 /// Whether a failure outranks others when a pipeline chooses which one to
 /// report.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -23,7 +21,8 @@ pub(super) enum Severity {
 /// The reported failure is the lowest-index failure of the most severe
 /// [`Severity`] recorded: a remote failure never hides a local one, even one
 /// past the frontier from an object that had already started. When every
-/// failure has one severity, it is the frontier's failure.
+/// failure has one severity, it is the frontier's failure. A deferred failure
+/// is ranked with the others but sets no frontier.
 pub(super) struct LowestFailure<E> {
     frontier: Option<usize>,
     reported: Option<(Severity, usize, E)>,
@@ -49,13 +48,7 @@ impl<E> LowestFailure<E> {
     /// Records `error` for `index` and reports whether it moved the frontier
     /// earlier.
     pub(super) fn record_ranked(&mut self, index: usize, severity: Severity, error: E) -> bool {
-        let reported = self
-            .reported
-            .as_ref()
-            .is_none_or(|(current, at, _)| (severity, index) < (*current, *at));
-        if reported {
-            self.reported = Some((severity, index, error));
-        }
+        self.defer(index, severity, error);
         let earlier = self.frontier.is_none_or(|frontier| index < frontier);
         if earlier {
             self.frontier = Some(index);
@@ -63,7 +56,24 @@ impl<E> LowestFailure<E> {
         earlier
     }
 
-    /// The index of the earliest failure.
+    /// Records `error` for `index` as reportable without stopping the
+    /// pipeline.
+    pub(super) fn defer(&mut self, index: usize, severity: Severity, error: E) {
+        let reported = self
+            .reported
+            .as_ref()
+            .is_none_or(|(current, at, _)| (severity, index) < (*current, *at));
+        if reported {
+            self.reported = Some((severity, index, error));
+        }
+    }
+
+    /// Whether any failure was recorded, including deferred ones.
+    pub(super) const fn has_reported(&self) -> bool {
+        self.reported.is_some()
+    }
+
+    /// The index of the earliest stopping failure.
     pub(super) const fn frontier(&self) -> Option<usize> {
         self.frontier
     }
@@ -84,31 +94,6 @@ impl<E> LowestFailure<E> {
         self.reported
             .take()
             .map_or_else(cancelled, |(_, _, error)| error)
-    }
-}
-
-/// Where a failed cache verification batch is attributed, the same for every
-/// coordinator.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum BatchFailure {
-    /// The failure names its object: it belongs to that object's lowest
-    /// waiting index.
-    Object(Oid),
-    /// The failure names no object, so the batch is verified again one
-    /// object at a time; it then lands where a batch of one would fail,
-    /// independent of how admission grouped objects into batches.
-    RetrySingly,
-    /// An unnamed failure of a single object belongs to that object.
-    Only,
-}
-
-impl BatchFailure {
-    pub(super) const fn of(batch_len: usize, named: Option<Oid>) -> Self {
-        match named {
-            Some(oid) => Self::Object(oid),
-            None if batch_len == 1 => Self::Only,
-            None => Self::RetrySingly,
-        }
     }
 }
 
@@ -173,13 +158,5 @@ mod tests {
             assert_eq!(failure.frontier(), Some(1), "{recorded:?}");
             assert_eq!(failure.take_or(|| "cancelled"), reported, "{recorded:?}");
         }
-    }
-
-    #[test]
-    fn unnamed_batch_failures_are_retried_singly() {
-        let oid = Oid::from_bytes([1; 32]);
-        assert_eq!(BatchFailure::of(5, Some(oid)), BatchFailure::Object(oid));
-        assert_eq!(BatchFailure::of(5, None), BatchFailure::RetrySingly);
-        assert_eq!(BatchFailure::of(1, None), BatchFailure::Only);
     }
 }

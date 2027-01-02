@@ -13,8 +13,9 @@ Gat-managed path below its <Tooltip tip="The destination subtree in your reposit
 Its stable name identifies the source independently of where the files are placed.
 
 Use `gat mount update NAME --target TARGET` to change the destination in
-place. Removing the mount also removes its tracked entries unless you pass
-`--detach-only`.
+place. The next sync replaces or removes the old files and keeps local edits.
+Removing the mount also removes its tracked entries unless you pass
+`--detach-only`. Its working files stay on disk, no longer managed by Gat.
 
 Adding or updating a mount records a <Tooltip tip="The imported paths and content IDs selected from the source repository. Recording the snapshot does not download its file bytes." cta="Pin an upstream version" href="/guides/consuming-gat-assets#pin-the-upstream-version">snapshot</Tooltip>;
 use [gat pull](/commands/pull) to restore its working files. Follow
@@ -109,6 +110,9 @@ Arguments:
   <URL>
           Upstream Git repository: a local path or a remote URL
 
+          Relative local paths start at the current directory. Gat saves them
+          relative to the destination repository root.
+
           Remote URLs may use `http://`, `https://`, `ssh://`, `git://`,
           `file://`, or scp-like `[user@]host:path`.
 
@@ -123,7 +127,8 @@ Options:
       --rev <REV>
           Git ref (branch, tag, or commit) to track
 
-          Defaults to the other repository's default branch.
+          Defaults to the source repository's `HEAD`. For a remote branch, use
+          its name in the source, such as `main`.
 
       --remote <REMOTE>
           Route the target to this remote
@@ -375,13 +380,17 @@ Arguments:
 
 Options:
       --url <URL>
-          New upstream Git repository URL (keeps the current URL if omitted)
+          New upstream Git repository URL (keeps the current URL if omitted).
+
+          Relative local paths start at the current directory. Gat saves them
+          relative to the destination repository root.
 
       --target <TARGET>
           New destination target this mount owns (keeps the current one if
           omitted)
 
-          Cannot be `.`, and cannot overlap another mount's target.
+          Cannot be `.`, overlap another mount's target, contain root-owned
+          entries, or sit below a tracked file.
 
       --rev <REV>
           New Git ref to track (keeps the current `--rev` if omitted)

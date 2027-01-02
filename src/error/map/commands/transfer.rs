@@ -1,72 +1,51 @@
 //! `Failure` mapping for typed transfer command and engine errors.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use super::super::remote::remote_open_diagnostic;
 use crate::presentation::UserLine;
 use gat_core::lexical_path::GatPath;
-use gat_engine::{RemoteSessionError, TransferRoute};
+use gat_engine::{RemoteOpenError, TransferRoute};
 
-/// A transfer failure's presentation, built from the borrowed typed error
-/// before the complete error moves into the [`Failure`] as its source.
-enum Presentation {
-    /// Fully described by the identity error's own mapping.
-    Identity(gat_engine::RemoteIdentityError),
-    Expected(Diagnostic),
-    Infrastructure(Diagnostic),
-    /// A classified remote-open failure, reframed around the transfer
-    /// that selected the remote.
-    RemoteOpen {
-        open: Diagnostic,
-        summary: UserLine,
-    },
-}
-
-impl Presentation {
-    /// The selected remote could not be opened, including its readiness
-    /// check: the classified open failure becomes a detail of the
-    /// transfer's own summary. The failure concerns the remote, not the
-    /// object whose transfer happened to open it first, so no object path
-    /// is attached.
-    fn remote_open(
-        remote_name: &str,
-        route: Option<&TransferRoute>,
-        source: &RemoteSessionError,
-    ) -> Self {
-        match source {
-            RemoteSessionError::Identity(identity) => Self::Identity(*identity),
-            RemoteSessionError::Open { source } => Self::RemoteOpen {
-                open: remote_open_diagnostic(source.kind(), source.template()),
-                summary: remote_action("Could not open ", remote_name, route),
-            },
-        }
-    }
-
-    fn into_failure(self, err: impl std::error::Error + Send + Sync + 'static) -> Failure {
-        match self {
-            Self::Identity(identity) => identity.into(),
-            Self::Expected(diagnostic) => Failure::expected(diagnostic),
-            Self::Infrastructure(diagnostic) => Failure::with_source(diagnostic, err),
-            Self::RemoteOpen { open, summary } => {
-                // The open failure's cause becomes the detail under the
-                // transfer's summary; its subject (the redacted endpoint or
-                // the offending variable) and hints stay.
-                let (diagnostic, cause) = open.replace_summary(summary);
-                let cause = UserLine::compose([cause, UserLine::authored(".")]);
-                Failure::with_source(diagnostic.with_detail(cause), err)
-            }
-        }
-    }
-}
-
-/// An infrastructure failure about the object that `path` selected.
-fn object_failure(code: ErrorCode, summary: impl Into<UserLine>, path: &GatPath) -> Presentation {
-    Presentation::Infrastructure(
-        Diagnostic::new(code, summary).with_subject(UserLine::gat_path(path)),
+/// The selected remote could not be opened, including its readiness check: the
+/// classified open failure becomes a detail of the transfer's own summary. The
+/// failure concerns the remote, not the object whose transfer happened to open
+/// it first, so no object path is attached.
+fn remote_open(
+    remote_name: &str,
+    route: Option<&TransferRoute>,
+    source: &RemoteOpenError,
+) -> Failure {
+    // The open failure's subject (the redacted endpoint or the offending
+    // variable) and hints stay.
+    Failure::new(
+        remote_open_diagnostic(source.kind(), source.template()).reframe(remote_action(
+            "Could not open ",
+            remote_name,
+            route,
+        )),
     )
 }
 
-fn cancelled() -> Presentation {
-    Presentation::Expected(super::super::cancelled("Transfer cancelled"))
+/// A failure about the object that `path` selected.
+fn object_failure(summary: impl Into<UserLine>, path: &GatPath) -> Failure {
+    Failure::new(Diagnostic::new(summary).with_subject(UserLine::gat_path(path)))
+}
+
+/// A failure of the open remote that `summary` names.
+fn remote_failure(
+    class: gat_engine::RemoteErrorClass,
+    summary: UserLine,
+    path: &GatPath,
+) -> Failure {
+    let diagnostic = Diagnostic::new(summary);
+    Failure::new(
+        super::super::remote::with_remote_cause(diagnostic, class)
+            .with_subject(UserLine::gat_path(path)),
+    )
+}
+
+fn cancelled() -> Failure {
+    Failure::new(super::super::cancelled("Transfer cancelled"))
 }
 
 /// ``{action}remote `name` via route `route` (`path`)``, naming the remote
@@ -93,18 +72,32 @@ fn remote_action(
     UserLine::compose(parts)
 }
 
+impl From<gat_command::TransferSetupError> for Failure {
+    fn from(err: gat_command::TransferSetupError) -> Self {
+        use gat_command::TransferSetupError;
+        match err {
+            TransferSetupError::Repository(source) => (*source).into(),
+            TransferSetupError::Acquisition(source) => (*source).into(),
+            TransferSetupError::DesiredState(source) => source.into(),
+            TransferSetupError::History(source) => source.into(),
+            TransferSetupError::Lock(source) => source.into(),
+            TransferSetupError::RemoteCatalog(source) => source.into(),
+            TransferSetupError::RemoteOpen(source) => source.into(),
+            TransferSetupError::MissingRemoteConfig(source) => source.into(),
+        }
+    }
+}
+
+impl From<gat_command::MissingRemoteConfigError> for Failure {
+    fn from(err: gat_command::MissingRemoteConfigError) -> Self {
+        Self::new(super::super::remote_catalog::no_remote_configured_diagnostic(Some(&err.path)))
+    }
+}
+
 impl From<gat_command::PushError> for Failure {
     fn from(err: gat_command::PushError) -> Self {
         match err {
-            gat_command::PushError::Repository(source) => (*source).into(),
-            gat_command::PushError::Acquisition(source) => (*source).into(),
-            gat_command::PushError::DesiredState(source) => source.into(),
-            gat_command::PushError::History(source) => source.into(),
-            gat_command::PushError::Lock(source) => source.into(),
-            gat_command::PushError::RemoteCatalog(source) => source.into(),
-            gat_command::PushError::RemoteSession(source) => source.into(),
-            gat_command::PushError::UnknownOverride(source) => source.into(),
-            gat_command::PushError::MissingRemoteConfig(source) => source.into(),
+            gat_command::PushError::Setup(source) => source.into(),
             gat_command::PushError::Presence(source) => source.into(),
             gat_command::PushError::Upload(source) => source.into(),
             gat_command::PushError::Recovery(source) => source.into(),
@@ -123,16 +116,9 @@ impl From<gat_command::PushError> for Failure {
 impl From<gat_command::FetchError> for Failure {
     fn from(err: gat_command::FetchError) -> Self {
         match err {
-            gat_command::FetchError::Repository(source) => (*source).into(),
-            gat_command::FetchError::Acquisition(source) => (*source).into(),
-            gat_command::FetchError::DesiredState(source) => source.into(),
-            gat_command::FetchError::History(source) => source.into(),
-            gat_command::FetchError::Lock(source) => source.into(),
-            gat_command::FetchError::RemoteCatalog(source) => source.into(),
-            gat_command::FetchError::RemoteSession(source) => source.into(),
-            gat_command::FetchError::UnknownOverride(source) => source.into(),
-            gat_command::FetchError::MissingRemoteConfig(source) => source.into(),
+            gat_command::FetchError::Setup(source) => source.into(),
             gat_command::FetchError::Download(source) => source.into(),
+            gat_command::FetchError::Cache(source) => source.into(),
             gat_command::FetchError::Partial { completed, source } => Self::from(*source)
                 .map_diagnostic(|mut diagnostic| {
                     for (label, count, detail) in [
@@ -163,16 +149,12 @@ impl From<gat_command::FetchError> for Failure {
 
 impl From<gat_engine::ReceiveError> for Failure {
     fn from(err: gat_engine::ReceiveError) -> Self {
-        receive_presentation(&err).into_failure(err)
+        receive_failure(&err)
     }
 }
 
-fn cache_presentation(error: &gat_engine::TransferCacheError) -> Presentation {
-    use gat_engine::{FilesystemFailureKind, TransferCacheOperation};
-    let code = match error.kind {
-        FilesystemFailureKind::Unavailable => ErrorCode::CacheUnavailable,
-        kind => super::super::filesystem_code(kind),
-    };
+fn cache_failure(error: &gat_engine::TransferCacheError) -> Failure {
+    use gat_engine::TransferCacheOperation;
     let (summary, hint) = match error.operation {
         TransferCacheOperation::Verify => (
             "Could not verify the cached object",
@@ -187,24 +169,24 @@ fn cache_presentation(error: &gat_engine::TransferCacheError) -> Presentation {
             super::super::problem::cache_write_hint(error.kind),
         ),
     };
-    Presentation::Infrastructure(
-        Diagnostic::new(code, summary)
+    Failure::new(
+        super::super::filesystem_diagnostic(error.kind, summary)
             .with_subject(UserLine::gat_path(&error.path))
             .with_hint(hint),
     )
 }
 
-fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
-    use gat_engine::{ReceiveError, ReceiveRemoteFailureKind};
+/// Also words the rows of a repair report.
+pub(in crate::error::map) fn receive_failure(err: &gat_engine::ReceiveError) -> Failure {
+    use gat_engine::{ReceiveError, RemoteErrorClass};
     match err {
-        ReceiveError::Identity(source) => Presentation::Identity(*source),
         ReceiveError::Cancelled => cancelled(),
         ReceiveError::RemoteOpen {
             remote_name,
             route,
             source,
             ..
-        } => Presentation::remote_open(remote_name, route.as_ref(), source),
+        } => remote_open(remote_name, route.as_ref(), source),
         ReceiveError::RemoteRead {
             kind,
             remote_name,
@@ -212,35 +194,22 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
             path,
             ..
         } => {
-            let (code, message) = match kind {
-                ReceiveRemoteFailureKind::PermissionDenied => {
-                    (ErrorCode::RemotePermissionDenied, "Read access denied by ")
-                }
-                ReceiveRemoteFailureKind::NotFound => {
-                    (ErrorCode::ObjectMissing, "Object missing from ")
-                }
-                ReceiveRemoteFailureKind::Unavailable => {
-                    (ErrorCode::RemoteUnavailable, "Could not reach ")
-                }
-                ReceiveRemoteFailureKind::OperationFailed => (
-                    ErrorCode::RemoteOperationFailed,
-                    "Could not read the object from ",
-                ),
+            let message = match kind {
+                RemoteErrorClass::PermissionDenied => "Read access denied by ",
+                RemoteErrorClass::NotFound => "Object missing from ",
+                RemoteErrorClass::Unavailable => "Could not reach ",
+                RemoteErrorClass::Failed => "Could not read the object from ",
             };
             let summary = remote_action(message, remote_name, route.as_ref());
-            object_failure(code, summary, path)
+            object_failure(summary, path)
         }
-        ReceiveError::Cache(error) => cache_presentation(error),
-        ReceiveError::HashMismatch { path, .. } => Presentation::Expected(
-            Diagnostic::new(
-                ErrorCode::ObjectCorrupt,
-                "The downloaded object's content did not match its expected hash",
-            )
-            .with_subject(UserLine::gat_path(path))
-            .with_hint("Verify the source and retry with a remote that holds a clean copy."),
+        ReceiveError::Cache(error) => cache_failure(error),
+        ReceiveError::HashMismatch { path, .. } => Failure::new(
+            Diagnostic::new("The downloaded object's content did not match its expected hash")
+                .with_subject(UserLine::gat_path(path))
+                .with_hint("Verify the source and retry with a remote that holds a clean copy."),
         ),
         ReceiveError::TaskFailed { path, .. } => object_failure(
-            ErrorCode::Internal,
             "The download task for this object did not complete normally",
             path,
         ),
@@ -249,122 +218,84 @@ fn receive_presentation(err: &gat_engine::ReceiveError) -> Presentation {
 
 impl From<gat_engine::UploadError> for Failure {
     fn from(err: gat_engine::UploadError) -> Self {
-        upload_presentation(&err, false).into_failure(err)
+        upload_failure(&err, false)
     }
 }
 
 /// Presents the primary upload failure; `cleanup_failed` records that a
 /// cleanup wrapper around it also failed.
-fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> Presentation {
-    use gat_engine::{
-        FileUploadFailure, UploadCacheFailureKind, UploadError, UploadRemoteFailureKind,
-        UploadWriteFailureKind,
-    };
+fn upload_failure(err: &gat_engine::UploadError, cleanup_failed: bool) -> Failure {
+    use gat_engine::{FilesystemFailureKind, UploadCacheFailureKind, UploadError, UploadPhase};
     match err {
-        UploadError::Cleanup { primary, .. } | UploadError::FileCleanup { primary, .. } => {
-            upload_presentation(primary, true)
-        }
-        UploadError::Identity(source) => Presentation::Identity(*source),
-        UploadError::Cancelled if cleanup_failed => Presentation::Infrastructure(Diagnostic::new(
-            ErrorCode::RemoteOperationFailed,
+        UploadError::Cleanup { primary, .. } => upload_failure(primary, true),
+        UploadError::Cancelled if cleanup_failed => Failure::new(Diagnostic::new(
             "Transfer cancelled, but upload cleanup failed",
         )),
         UploadError::Cancelled => cancelled(),
         UploadError::FileWrite {
             kind,
-            state,
+            published,
             remote_name,
             route,
             path,
-            source,
+            ..
         } => {
-            let cleanly_cancelled = *state == FileUploadFailure::Cancelled
-                && !cleanup_failed
-                && source.cleanup.is_none();
-            let code = if cleanly_cancelled {
-                ErrorCode::Interrupted
+            let action = if *published {
+                "The object is published, but its directory could not be synced on "
             } else {
-                match kind {
-                    UploadWriteFailureKind::PermissionDenied => ErrorCode::RemotePermissionDenied,
-                    UploadWriteFailureKind::OperationFailed => ErrorCode::RemoteOperationFailed,
-                }
+                "Could not publish the file upload to "
             };
-            let action = match state {
-                FileUploadFailure::Published => {
-                    "The object is published, but upload cleanup or durability failed on "
-                }
-                FileUploadFailure::Cancelled => "File upload cancelled on ",
-                FileUploadFailure::NotPublished => "Could not publish the file upload to ",
-            };
-            let diagnostic =
-                Diagnostic::new(code, remote_action(action, remote_name, route.as_ref()))
-                    .with_subject(UserLine::gat_path(path));
-            Presentation::Infrastructure(if code == ErrorCode::RemotePermissionDenied {
-                diagnostic
-                    .with_detail("Permission denied.")
-                    .with_hint(super::super::remote::FILE_REMOTE_PERMISSION_HINT)
+            let summary = remote_action(action, remote_name, route.as_ref());
+            let diagnostic = super::super::filesystem_diagnostic(*kind, summary)
+                .with_subject(UserLine::gat_path(path));
+            Failure::new(if *kind == FilesystemFailureKind::PermissionDenied {
+                diagnostic.with_hint(super::super::remote::FILE_REMOTE_PERMISSION_HINT)
             } else {
                 diagnostic
             })
         }
-        UploadError::Cache(error) => cache_presentation(error),
+        UploadError::Cache(error) => cache_failure(error),
         UploadError::CacheOpen { kind, path, .. } | UploadError::CacheRead { kind, path, .. } => {
-            let code = match kind {
-                UploadCacheFailureKind::PermissionDenied => ErrorCode::PermissionDenied,
-                UploadCacheFailureKind::Missing => ErrorCode::ObjectMissing,
-                UploadCacheFailureKind::Unavailable => ErrorCode::CacheUnavailable,
+            const SUMMARY: &str = "Could not read the cached object";
+            let diagnostic = match kind {
+                UploadCacheFailureKind::Changed => Diagnostic::new(
+                    "The cached object changed while it was uploaded",
+                )
+                .with_hint(UserLine::run_hint(
+                    "gat sync --repair",
+                    " to replace corrupt cached objects, then push again.",
+                )),
+                UploadCacheFailureKind::PermissionDenied => super::super::filesystem_diagnostic(
+                    FilesystemFailureKind::PermissionDenied,
+                    SUMMARY,
+                ),
+                UploadCacheFailureKind::Missing => {
+                    Diagnostic::new(SUMMARY).with_detail("It is no longer in the cache.")
+                }
+                UploadCacheFailureKind::Unavailable => Diagnostic::new(SUMMARY),
             };
-            object_failure(code, "Could not read the cached object", path)
+            Failure::new(diagnostic.with_subject(UserLine::gat_path(path)))
         }
-        UploadError::WriterOpen {
+        UploadError::RemoteWrite {
+            phase,
             kind,
             remote_name,
             route,
             path,
             ..
         } => {
-            let code = match kind {
-                UploadRemoteFailureKind::PermissionDenied => ErrorCode::RemotePermissionDenied,
-                UploadRemoteFailureKind::Unavailable => ErrorCode::RemoteUnavailable,
-                UploadRemoteFailureKind::OperationFailed => ErrorCode::RemoteOperationFailed,
+            let action = match phase {
+                UploadPhase::Open => "Could not open an upload to ",
+                UploadPhase::Write => "Could not write the object to ",
+                UploadPhase::Finalize => "Could not finalize the upload to ",
             };
-            let summary =
-                remote_action("Could not open an upload to ", remote_name, route.as_ref());
-            object_failure(code, summary, path)
-        }
-        UploadError::WriterWrite {
-            kind,
-            remote_name,
-            route,
-            path,
-            ..
-        } => {
-            let code = match kind {
-                UploadWriteFailureKind::PermissionDenied => ErrorCode::RemotePermissionDenied,
-                UploadWriteFailureKind::OperationFailed => ErrorCode::RemoteOperationFailed,
-            };
-            let summary = remote_action(
-                "Could not write the object to ",
-                remote_name,
-                route.as_ref(),
-            );
-            object_failure(code, summary, path)
-        }
-        UploadError::WriterFinalize {
-            remote_name,
-            route,
-            path,
-            ..
-        } => {
-            let summary = remote_action(
-                "Could not finalize the upload to ",
-                remote_name,
-                route.as_ref(),
-            );
-            object_failure(ErrorCode::RemoteOperationFailed, summary, path)
+            remote_failure(
+                *kind,
+                remote_action(action, remote_name, route.as_ref()),
+                path,
+            )
         }
         UploadError::TaskFailed { path, .. } => object_failure(
-            ErrorCode::Internal,
             "The upload task for this object did not complete normally",
             path,
         ),
@@ -374,36 +305,35 @@ fn upload_presentation(err: &gat_engine::UploadError, cleanup_failed: bool) -> P
 impl From<gat_engine::RemotePresenceError> for Failure {
     fn from(err: gat_engine::RemotePresenceError) -> Self {
         use gat_engine::RemotePresenceError;
-        let presentation = match &err {
-            RemotePresenceError::Identity(source) => Presentation::Identity(*source),
+        match &err {
             RemotePresenceError::Cancelled => cancelled(),
             RemotePresenceError::RemoteOpen {
                 remote_name,
                 route,
                 source,
                 ..
-            } => Presentation::remote_open(remote_name, route.as_ref(), source),
+            } => remote_open(remote_name, route.as_ref(), source),
             RemotePresenceError::PresenceCheck {
                 remote_name,
                 route,
                 path,
+                kind,
                 ..
             } => {
                 let summary = UserLine::compose([
                     remote_action("Could not check ", remote_name, route.as_ref()),
                     UserLine::authored(" for this object"),
                 ]);
-                object_failure(ErrorCode::RemoteOperationFailed, summary, path)
+                remote_failure(*kind, summary, path)
             }
-        };
-        presentation.into_failure(err)
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::map::assert_sentinel_hidden_but_retained;
+    use crate::error::map::assert_sentinel_hidden;
 
     fn object_path() -> GatPath {
         GatPath::parse_canonical("assets/a.bin").unwrap()
@@ -414,32 +344,18 @@ mod tests {
     #[test]
     fn object_failures_classify_and_hide_their_source_text() {
         const SENTINEL: &str = "SENTINEL-transfer-io";
-        let cases: Vec<(Failure, ErrorCode)> = vec![
-            (
-                gat_engine::UploadError::CacheRead {
-                    kind: gat_engine::UploadCacheFailureKind::Missing,
-                    path: object_path(),
-                    source: std::io::Error::other(SENTINEL),
-                }
-                .into(),
-                ErrorCode::ObjectMissing,
-            ),
-            (
-                gat_engine::UploadError::WriterFinalize {
-                    remote_name: "origin".into(),
-                    route: None,
-                    path: object_path(),
-                    source: std::io::Error::other(SENTINEL),
-                }
-                .into(),
-                ErrorCode::RemoteOperationFailed,
-            ),
-        ];
-        for (failure, expected) in cases {
-            assert_eq!(failure.diagnostic().code(), expected);
-            assert_eq!(failure.diagnostic().subject(), Some("assets/a.bin"));
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        let failure: Failure = gat_engine::UploadError::CacheRead {
+            kind: gat_engine::UploadCacheFailureKind::Missing,
+            path: object_path(),
+            source: std::io::Error::other(SENTINEL),
         }
+        .into();
+        assert_eq!(
+            failure.diagnostic().detail().as_deref(),
+            Some("It is no longer in the cache.")
+        );
+        assert_eq!(failure.diagnostic().subject(), Some("assets/a.bin"));
+        assert_sentinel_hidden(&failure, SENTINEL);
 
         let mismatch: Failure = gat_engine::ReceiveError::HashMismatch {
             path: object_path(),
@@ -447,7 +363,10 @@ mod tests {
             actual: gat_core::oid::Oid::from_bytes([2; 32]),
         }
         .into();
-        assert_eq!(mismatch.diagnostic().code(), ErrorCode::ObjectCorrupt);
+        assert_eq!(
+            mismatch.diagnostic().summary(),
+            "The downloaded object's content did not match its expected hash"
+        );
         assert_eq!(mismatch.diagnostic().subject(), Some("assets/a.bin"));
         assert!(!mismatch.diagnostic().hints().is_empty());
     }
@@ -461,14 +380,9 @@ mod tests {
         let local = tempfile::tempdir().unwrap();
         let secret_path = remote.path().join("FILE-READ-SECRET");
         std::fs::create_dir(&secret_path).unwrap();
-        let client = gat_io::RemoteClient::open(
-            &gat_io::remote_file_url_for_test(&secret_path),
-            &gat_io::InvocationInputs::from_pairs([] as [(&str, &str); 0])
-                .unwrap()
-                .templates(),
-            gat_core::settings::NetworkOptions::default(),
-        )
-        .unwrap();
+        let client =
+            gat_io::RemoteClient::open_for_test(&test_support_git::file_remote_url(&secret_path))
+                .unwrap();
         let cache = gat_io::RepositoryLayout::at(local.path().to_owned()).resolve_cache_root(None);
         let gat_io::PreparedObjectRead::File(read) =
             client.prepare_read(gat_core::oid::Oid::from_bytes([0; 32]))
@@ -480,7 +394,7 @@ mod tests {
             panic!("expected remote source failure")
         };
         let failure: Failure = gat_engine::ReceiveError::RemoteRead {
-            kind: gat_engine::ReceiveRemoteFailureKind::NotFound,
+            kind: gat_engine::RemoteErrorClass::NotFound,
             remote_name: "origin".into(),
             route: Some(gat_engine::TransferRoute {
                 name: gat_core::name::RouteName::from_string("assets".into()),
@@ -490,44 +404,27 @@ mod tests {
             source: Box::new(source),
         }
         .into();
-        assert_eq!(failure.diagnostic().code(), ErrorCode::ObjectMissing);
         assert_eq!(
             failure.diagnostic().summary(),
             "Object missing from remote `origin` via route `assets` (`data files`)"
         );
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
         crate::error::map::assert_sentinel_hidden(&failure, "FILE-READ-SECRET");
-        assert!(
-            failure
-                .technical_source()
-                .unwrap()
-                .downcast_ref::<gat_engine::ReceiveError>()
-                .is_some()
-        );
     }
 
     #[test]
-    fn push_lock_failure_retains_the_core_error_without_io_rewrapping() {
-        let source = gat_core::lock::LockError::from(
-            gat_core::lexical_path::GatPath::normalize("../escape").unwrap_err(),
-        );
-        let failure: Failure = gat_command::PushError::Lock(source).into();
+    fn push_lock_failure_uses_the_core_lock_mapping() {
+        let source = gat_core::lock::Lock::parse("not-a-lock").unwrap_err();
+        let failure: Failure = gat_command::PushError::from(source).into();
 
-        assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::PathOutsideRepository
-        );
-        assert!(
-            failure
-                .technical_source()
-                .is_some_and(|source| source.downcast_ref::<gat_core::lock::LockError>().is_some())
-        );
+        assert_eq!(failure.diagnostic().summary(), "gat.lock is malformed");
     }
 
     #[test]
     fn remote_presence_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-BACKEND-SENTINEL";
         let err = gat_engine::RemotePresenceError::PresenceCheck {
+            kind: gat_engine::RemoteErrorClass::PermissionDenied,
             remote_name: "origin".into(),
             route: Some(gat_engine::TransferRoute {
                 name: gat_core::name::RouteName::from_string("assets".to_string()),
@@ -543,25 +440,28 @@ mod tests {
         assert!(diagnostic.summary().contains("assets"));
         assert!(diagnostic.summary().contains("vendor/assets"));
         assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
-        assert!(!diagnostic.summary().contains(SENTINEL));
-        assert!(!diagnostic.subject().unwrap().contains(SENTINEL));
+        assert_eq!(
+            diagnostic.detail().as_deref(),
+            Some("The remote denied access.")
+        );
+        assert_sentinel_hidden(&failure, SENTINEL);
     }
 
     #[test]
     fn remote_open_uses_the_engine_classification_and_retains_transfer_context() {
-        let source = gat_engine::test_support::remote_session_error_for_test(
+        let source = gat_engine::test_support::remote_open_error_for_test(
             "unsupported://host/path?token=SYNTHETIC-SECRET",
         );
         let err = gat_engine::ReceiveError::RemoteOpen {
             remote_name: "origin".into(),
             route: None,
             path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source,
+            source: Box::new(source),
         };
 
         let failure: Failure = err.into();
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), ErrorCode::RemoteInvalid);
+        assert_eq!(diagnostic.summary(), "Could not open remote `origin`");
         assert!(
             diagnostic
                 .summary()
@@ -580,52 +480,27 @@ mod tests {
         for text in [diagnostic.summary(), &detail, &diagnostic.hints().join(" ")] {
             assert!(!text.contains("SYNTHETIC-SECRET"), "{text}");
         }
-        assert!(
-            failure.technical_source().is_some_and(|source| {
-                source.downcast_ref::<gat_engine::ReceiveError>().is_some()
-            })
-        );
-    }
-
-    #[test]
-    fn remote_open_identity_failure_uses_the_identity_mapping() {
-        let identity = gat_engine::RemoteIdentityError::ForeignOwner;
-        let failure: Failure = gat_engine::RemotePresenceError::RemoteOpen {
-            remote_name: "origin".into(),
-            route: None,
-            path: gat_core::lexical_path::GatPath::parse_canonical("assets/a.bin").unwrap(),
-            source: Box::new(gat_engine::RemoteSessionError::Identity(identity)),
-        }
-        .into();
-        assert_eq!(
-            failure.diagnostic().summary(),
-            Failure::from(identity).diagnostic().summary()
-        );
     }
 
     #[test]
     fn download_diagnostic_keeps_semantic_context_and_redacts_source() {
         const SENTINEL: &str = "SECRET-DOWNLOAD-SENTINEL";
-        for (kind, code, wording) in [
+        for (kind, summary) in [
             (
-                gat_engine::ReceiveRemoteFailureKind::NotFound,
-                ErrorCode::ObjectMissing,
-                "Object missing from",
+                gat_engine::RemoteErrorClass::NotFound,
+                "Object missing from remote `origin` via route `assets` (`vendor/assets`)",
             ),
             (
-                gat_engine::ReceiveRemoteFailureKind::Unavailable,
-                ErrorCode::RemoteUnavailable,
-                "Could not reach",
+                gat_engine::RemoteErrorClass::Unavailable,
+                "Could not reach remote `origin` via route `assets` (`vendor/assets`)",
             ),
             (
-                gat_engine::ReceiveRemoteFailureKind::OperationFailed,
-                ErrorCode::RemoteOperationFailed,
-                "Could not read the object from",
+                gat_engine::RemoteErrorClass::Failed,
+                "Could not read the object from remote `origin` via route `assets` (`vendor/assets`)",
             ),
             (
-                gat_engine::ReceiveRemoteFailureKind::PermissionDenied,
-                ErrorCode::RemotePermissionDenied,
-                "Read access denied by",
+                gat_engine::RemoteErrorClass::PermissionDenied,
+                "Read access denied by remote `origin` via route `assets` (`vendor/assets`)",
             ),
         ] {
             let err = gat_engine::ReceiveError::RemoteRead {
@@ -643,116 +518,89 @@ mod tests {
 
             let failure: Failure = err.into();
             let diagnostic = failure.diagnostic();
-            assert!(diagnostic.summary().starts_with(wording));
-            assert_eq!(diagnostic.code(), code);
-            assert!(diagnostic.summary().contains("origin"));
-            assert!(diagnostic.summary().contains("assets"));
-            assert!(diagnostic.summary().contains("vendor/assets"));
+            assert_eq!(diagnostic.summary(), summary);
             assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
-            assert!(!diagnostic.summary().contains(SENTINEL));
-            assert!(!diagnostic.subject().unwrap().contains(SENTINEL));
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 
     #[test]
-    fn upload_writer_diagnostic_keeps_semantic_context_and_redacts_source() {
+    fn upload_diagnostic_names_the_phase_and_cause_and_redacts_source() {
+        use gat_engine::{RemoteErrorClass, UploadPhase};
         const SENTINEL: &str = "SECRET-UPLOAD-SENTINEL";
-        for (kind, code) in [
-            (
-                gat_engine::UploadWriteFailureKind::OperationFailed,
-                ErrorCode::RemoteOperationFailed,
-            ),
-            (
-                gat_engine::UploadWriteFailureKind::PermissionDenied,
-                ErrorCode::RemotePermissionDenied,
-            ),
+        for (phase, wording) in [
+            (UploadPhase::Open, "Could not open an upload to"),
+            (UploadPhase::Write, "Could not write the object to"),
+            (UploadPhase::Finalize, "Could not finalize the upload to"),
         ] {
-            let err = gat_engine::UploadError::WriterWrite {
-                kind,
-                remote_name: "origin".into(),
-                route: Some(gat_engine::TransferRoute {
-                    name: gat_core::name::RouteName::from_string("assets".to_string()),
-                    path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets")
-                        .unwrap(),
-                }),
-                path: gat_core::lexical_path::GatPath::parse_canonical("vendor/assets/a.bin")
-                    .unwrap(),
-                source: std::io::Error::other(SENTINEL),
-            };
-            let failure: Failure = err.into();
-            let diagnostic = failure.diagnostic();
-            assert_eq!(diagnostic.code(), code);
-            assert!(diagnostic.summary().contains("origin"));
-            assert!(diagnostic.summary().contains("assets"));
-            assert!(diagnostic.summary().contains("vendor/assets"));
-            assert_eq!(diagnostic.subject(), Some("vendor/assets/a.bin"));
-            assert!(!diagnostic.summary().contains(SENTINEL));
-            let source = failure
-                .technical_source()
-                .expect("with_source() must retain a technical source");
-            assert!(source.downcast_ref::<gat_engine::UploadError>().is_some());
+            for (kind, cause) in [
+                (
+                    RemoteErrorClass::PermissionDenied,
+                    Some("The remote denied access."),
+                ),
+                (
+                    RemoteErrorClass::NotFound,
+                    Some("The remote bucket, container, or path was not found."),
+                ),
+                (
+                    RemoteErrorClass::Unavailable,
+                    Some("The remote could not be reached or did not respond in time."),
+                ),
+                (RemoteErrorClass::Failed, None),
+            ] {
+                let gat_io::OpenRemoteError::Remote(source) =
+                    gat_io::remote_test_support::backend_open_error(SENTINEL)
+                else {
+                    panic!("backend failures are remote errors")
+                };
+                let failure: Failure = gat_engine::UploadError::RemoteWrite {
+                    phase,
+                    kind,
+                    remote_name: "origin".into(),
+                    route: Some(gat_engine::TransferRoute {
+                        name: gat_core::name::RouteName::from_string("assets".to_string()),
+                        path: GatPath::parse_canonical("vendor/assets").unwrap(),
+                    }),
+                    path: object_path(),
+                    source: Box::new(source),
+                }
+                .into();
+                let diagnostic = failure.diagnostic();
+                assert_eq!(diagnostic.detail().as_deref(), cause);
+                assert_eq!(diagnostic.hints().is_empty(), cause.is_none());
+                assert!(diagnostic.summary().starts_with(wording));
+                assert!(diagnostic.summary().contains("origin"));
+                assert!(diagnostic.summary().contains("vendor/assets"));
+                assert_eq!(diagnostic.subject(), Some("assets/a.bin"));
+                assert_sentinel_hidden(&failure, SENTINEL);
+            }
         }
     }
 
     #[test]
     fn cancellation_does_not_hide_a_failed_cleanup() {
         let cancelled = Failure::from(gat_engine::UploadError::Cancelled);
-        assert_eq!(cancelled.diagnostic().code(), ErrorCode::Interrupted);
-        let failure = Failure::from(gat_engine::UploadError::FileCleanup {
+        assert!(cancelled.diagnostic().interrupted());
+        let failure = Failure::from(gat_engine::UploadError::Cleanup {
             primary: Box::new(gat_engine::UploadError::Cancelled),
-            cleanup: Box::new(gat_io::FileWriteError {
-                phase: gat_io::FileWritePhase::Cleanup,
-                source: std::io::Error::other("CLEANUP-SECRET"),
-                cleanup: None,
-            }),
+            cleanup: Box::new(std::io::Error::other("CLEANUP-SECRET")),
         });
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::RemoteOperationFailed
+            failure.diagnostic().summary(),
+            "Transfer cancelled, but upload cleanup failed"
         );
-        assert!(failure.diagnostic().summary().contains("cleanup failed"));
-        assert!(!failure.diagnostic().summary().contains("CLEANUP-SECRET"));
-    }
-
-    #[test]
-    fn file_cancellation_without_cleanup_failure_remains_interrupted() {
-        let failure = Failure::from(gat_engine::UploadError::FileWrite {
-            kind: gat_engine::UploadWriteFailureKind::OperationFailed,
-            state: gat_engine::FileUploadFailure::Cancelled,
-            remote_name: "origin".into(),
-            route: None,
-            path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
-            source: Box::new(gat_io::FileWriteError {
-                phase: gat_io::FileWritePhase::Cancelled,
-                source: std::io::Error::other("CANCELLATION-SECRET"),
-                cleanup: None,
-            }),
-        });
-        assert_eq!(failure.diagnostic().code(), ErrorCode::Interrupted);
-        assert!(!failure.diagnostic().summary().contains("SECRET"));
+        assert!(!failure.diagnostic().interrupted());
     }
 
     #[test]
     fn file_publication_diagnostic_is_honest_and_redacts_both_sources() {
-        for (state, phase) in [
-            (
-                gat_engine::FileUploadFailure::NotPublished,
-                gat_io::FileWritePhase::Copy,
-            ),
-            (
-                gat_engine::FileUploadFailure::Published,
-                gat_io::FileWritePhase::DirectorySync,
-            ),
-            (
-                gat_engine::FileUploadFailure::Cancelled,
-                gat_io::FileWritePhase::Cancelled,
-            ),
+        for (published, phase) in [
+            (false, gat_io::FileWritePhase::Copy),
+            (true, gat_io::FileWritePhase::DirectorySync),
         ] {
-            let published = state == gat_engine::FileUploadFailure::Published;
-            let cancelled = state == gat_engine::FileUploadFailure::Cancelled;
             let failure: Failure = gat_engine::UploadError::FileWrite {
-                kind: gat_engine::UploadWriteFailureKind::OperationFailed,
-                state,
+                kind: gat_engine::FilesystemFailureKind::Unavailable,
+                published,
                 remote_name: "origin".into(),
                 route: None,
                 path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
@@ -767,24 +615,14 @@ mod tests {
             assert!(!diagnostic.summary().contains("SECRET"));
             assert_eq!(diagnostic.subject(), Some("file.bin"));
             assert_eq!(diagnostic.summary().contains("is published"), published);
-            assert_eq!(diagnostic.summary().contains("cancelled"), cancelled);
-            let retained = failure
-                .technical_source()
-                .unwrap()
-                .downcast_ref::<gat_engine::UploadError>()
-                .unwrap();
-            assert!(matches!(
-                retained,
-                gat_engine::UploadError::FileWrite { source, .. }
-                    if source.cleanup.is_some() != published
-            ));
         }
     }
 
     #[test]
-    fn upload_payload_limit_retains_counts_without_rendering_low_level_context() {
-        let failure: Failure = gat_engine::UploadError::WriterOpen {
-            kind: gat_engine::UploadRemoteFailureKind::OperationFailed,
+    fn upload_payload_limit_names_the_remote_and_object() {
+        let failure: Failure = gat_engine::UploadError::RemoteWrite {
+            phase: gat_engine::UploadPhase::Open,
+            kind: gat_engine::RemoteErrorClass::Failed,
             remote_name: "origin".into(),
             route: None,
             path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
@@ -796,21 +634,10 @@ mod tests {
         .into();
         assert!(failure.diagnostic().summary().contains("origin"));
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
-        let source = failure
-            .technical_source()
-            .unwrap()
-            .downcast_ref::<gat_engine::UploadError>()
-            .unwrap();
-        assert!(
-            matches!(source, gat_engine::UploadError::WriterOpen { source, .. }
-            if matches!(source.as_ref(), gat_io::RemoteError::PayloadLimitExceeded {
-                required_bytes: 1024, limit_bytes: 512, ..
-            }))
-        );
     }
 
     #[test]
-    fn upload_cleanup_failure_retains_both_errors_without_rendering_sources() {
+    fn upload_cleanup_failure_describes_the_primary_failure() {
         let primary = gat_engine::UploadError::CacheRead {
             kind: gat_engine::UploadCacheFailureKind::Unavailable,
             path: gat_core::lexical_path::GatPath::parse_canonical("file.bin").unwrap(),
@@ -824,12 +651,6 @@ mod tests {
         .into();
         assert_eq!(failure.diagnostic().subject(), Some("file.bin"));
         assert!(!failure.diagnostic().summary().contains("SECRET"));
-        let source = failure
-            .technical_source()
-            .unwrap()
-            .downcast_ref::<gat_engine::UploadError>()
-            .unwrap();
-        assert!(matches!(source, gat_engine::UploadError::Cleanup { .. }));
     }
 
     /// A repository tracking `data.bin` through the remote `origin` at
@@ -906,7 +727,7 @@ mod tests {
         let cache_parent = tempfile::tempdir().unwrap();
         let cache = cache_parent.path().join(SENTINEL);
         let (_tmp, repo, oid) = uncached_fetch_fixture(
-            gat_io::remote_file_url_for_test(remote.path()),
+            test_support_git::file_remote_url(remote.path()),
             Remote::Seeded,
             &cache,
         );
@@ -934,11 +755,10 @@ mod tests {
             TransferCacheOperation::Recover => panic!("fetch must not read the worktree"),
         };
         let failure = Failure::from(error);
-        assert_eq!(failure.diagnostic().code(), ErrorCode::CacheUnavailable);
         assert_eq!(failure.diagnostic().summary(), summary);
         assert!(failure.diagnostic().hints()[0].contains(hint));
         assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
-        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        assert_sentinel_hidden(&failure, SENTINEL);
     }
 
     #[test]
@@ -951,7 +771,7 @@ mod tests {
             let remote = tempfile::tempdir().unwrap();
             let cache_parent = tempfile::tempdir().unwrap();
             let (tmp, repo, oid) = uncached_fetch_fixture(
-                gat_io::remote_file_url_for_test(remote.path()),
+                test_support_git::file_remote_url(remote.path()),
                 Remote::Empty,
                 &cache_parent.path().join(SENTINEL),
             );
@@ -971,14 +791,13 @@ mod tests {
             } else {
                 Failure::from(gat_command::push(&repo, request, progress).unwrap_err())
             };
-            assert_eq!(failure.diagnostic().code(), ErrorCode::CacheUnavailable);
             assert_eq!(
                 failure.diagnostic().summary(),
                 "Could not cache the object from a working file"
             );
             assert!(failure.diagnostic().hints()[0].contains("free space"));
             assert_eq!(failure.diagnostic().subject(), Some("data.bin"));
-            assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+            assert_sentinel_hidden(&failure, SENTINEL);
         }
     }
 
@@ -1030,7 +849,6 @@ mod tests {
         }
 
         fn url(&self) -> String {
-            // hygiene-ok: endpoint belongs to this fixture's ephemeral loopback listener.
             format!(
                 "s3://fixture?endpoint=http://{}&region=fixture&skip_signature=true",
                 self.address
@@ -1071,10 +889,6 @@ mod tests {
         );
         let failure = Failure::from(error);
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::RemotePermissionDenied
-        );
-        assert_eq!(
             failure.diagnostic().summary(),
             "Could not open remote `origin`"
         );
@@ -1088,7 +902,7 @@ mod tests {
                 .subject()
                 .is_some_and(|subject| subject.starts_with("s3://fixture?endpoint="))
         );
-        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        assert_sentinel_hidden(&failure, SENTINEL);
     }
 
     /// A cancelled (never-panicked) `JoinError` is the easiest one to
@@ -1106,7 +920,7 @@ mod tests {
     }
 
     #[test]
-    fn upload_task_failed_retains_the_whole_typed_error_as_the_technical_source() {
+    fn upload_task_failure_hides_the_join_error() {
         let err = gat_engine::UploadError::TaskFailed {
             path: gat_core::lexical_path::GatPath::parse_canonical("objects/up/loaded").unwrap(),
             source: cancelled_join_error(),
@@ -1115,22 +929,10 @@ mod tests {
         let diagnostic = failure.diagnostic();
         assert!(!diagnostic.summary().contains("JoinError"));
         assert!(!diagnostic.summary().contains("cancelled"));
-        let source = failure
-            .technical_source()
-            .expect("with_source() must retain a technical source");
-        let typed = source
-            .downcast_ref::<gat_engine::UploadError>()
-            .expect("the whole UploadError must be retained, not just its JoinError");
-        assert!(matches!(
-            typed,
-            gat_engine::UploadError::TaskFailed { path, .. }
-                if path.as_str() == "objects/up/loaded"
-        ));
     }
 
-    /// Download task-failure retention mirrors the upload-side test above.
     #[test]
-    fn download_task_failed_retains_the_whole_typed_error_as_the_technical_source() {
+    fn download_task_failure_hides_the_join_error() {
         let err = gat_engine::ReceiveError::TaskFailed {
             path: gat_core::lexical_path::GatPath::parse_canonical("objects/down/loaded").unwrap(),
             source: cancelled_join_error(),
@@ -1139,16 +941,5 @@ mod tests {
         let diagnostic = failure.diagnostic();
         assert!(!diagnostic.summary().contains("JoinError"));
         assert!(!diagnostic.summary().contains("cancelled"));
-        let source = failure
-            .technical_source()
-            .expect("with_source() must retain a technical source");
-        let typed = source
-            .downcast_ref::<gat_engine::ReceiveError>()
-            .expect("the whole ReceiveError must be retained, not just its JoinError");
-        assert!(matches!(
-            typed,
-            gat_engine::ReceiveError::TaskFailed { path, .. }
-                if path.as_str() == "objects/down/loaded"
-        ));
     }
 }

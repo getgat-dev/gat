@@ -13,7 +13,7 @@
 //! | `[^a]`                 | `[\^a]`              | Only `!` negates in Gat; Git also has `^`. |
 //! | `[[:alpha:]]`          | `[\[:alpha:]]`       | Git would read a POSIX class.              |
 //! | trailing space         | `\ `                 | Git strips unescaped trailing spaces.      |
-//! | line feed or NUL       | `?`                  | Git cannot read one in a rule.             |
+//! | line feed              | `?`                  | Git cannot read one in a rule.             |
 //! | `*`, `?`, `**`, `[!a]` | unchanged            | Same meaning in both.                      |
 //! | `data/**`, `**`        | `/data`, `/*`        | The directory's own rule; see below.       |
 //!
@@ -34,7 +34,7 @@
 use std::borrow::Cow;
 
 use crate::globs::{GatGlobPattern, GlobBound};
-use crate::lexical_path::{GatPath, GatSubpath};
+use crate::lexical_path::{GatPathRef, GatSubpath};
 
 /// A root-anchored, non-negated `.gitignore` line: translated from what Gat
 /// tracks, or read back from the block, whose text it then borrows.
@@ -62,21 +62,23 @@ impl GitIgnoreRule<'static> {
     /// The rule ignoring everything below `directory`.
     #[must_use]
     pub fn directory(directory: &GatSubpath) -> Self {
-        directory.as_path().map_or(Self::ROOT, Self::path)
+        directory
+            .as_path()
+            .map_or(Self::ROOT, |path| Self::path(path.as_borrowed()))
     }
 
     /// The rule ignoring `path` and, where it is a directory, everything
     /// below it.
     #[must_use]
-    pub fn path(path: &GatPath) -> Self {
+    pub fn path(path: GatPathRef<'_>) -> Self {
         Self::named(path.as_str())
     }
 
     /// Append the exact rule for `path` and return the appended slice.
-    /// If Git requires a wildcard for LF or NUL, leave `out` untouched
+    /// If Git requires a wildcard for LF, leave `out` untouched
     /// and return `None` so the caller can reconcile overlapping rules.
-    pub fn append_exact_path<'a>(out: &'a mut String, path: &GatPath) -> Option<&'a str> {
-        if path.as_str().contains(['\n', '\0']) {
+    pub fn append_exact_path<'a>(out: &'a mut String, path: GatPathRef<'_>) -> Option<&'a str> {
+        if path.as_str().contains('\n') {
             return None;
         }
         let start = out.len();
@@ -235,8 +237,8 @@ fn push_literal(rule: &mut String, c: char) {
 
 const fn literal_escape(c: char) -> Option<&'static str> {
     match c {
-        // A line feed starts another rule and a NUL truncates the line.
-        '\n' | '\0' => Some("?"),
+        // A line feed starts another rule.
+        '\n' => Some("?"),
         // Git would strip a carriage return that ends a line.
         '\r' => Some("[\r]"),
         '\\' => Some("\\\\"),
@@ -261,7 +263,7 @@ fn push_class<'a>(rule: &mut String, rest: &'a str) -> &'a str {
     let first = rest.chars().next().map_or(0, char::len_utf8);
     let close = first + rest[first..].find(']').unwrap_or(rest.len() - first);
     let members = &rest[..close];
-    if members.contains(['\n', '\0']) {
+    if members.contains('\n') {
         rule.push('?');
     } else {
         rule.push('[');
@@ -295,8 +297,8 @@ fn escape_trailing_spaces(rule: &mut String) {
 mod tests {
     use super::*;
 
-    fn path(raw: &str) -> GatPath {
-        GatPath::parse_canonical(raw).unwrap()
+    fn path(raw: &str) -> GatPathRef<'_> {
+        GatPathRef::parse_canonical(raw).unwrap()
     }
 
     fn glob(raw: &str) -> String {
@@ -322,9 +324,7 @@ mod tests {
             ("*.x ", "/*.x\\ "),
             ("*  ", "/*\\ \\ "),
             ("a\nb*", "/a?b*"),
-            ("a\0b*", "/a?b*"),
             ("[a\nb]", "/?"),
-            ("[a\0b]", "/?"),
             ("a\r*", "/a[\r]*"),
             ("#*", "/#*"),
             ("!*", "/!*"),
@@ -347,14 +347,13 @@ mod tests {
             ("x ", "/x\\ "),
             ("x  ", "/x\\ \\ "),
             ("a\nb", "/a?b"),
-            ("a\0b", "/a?b"),
             ("a\r", "/a[\r]"),
         ] {
-            assert_eq!(GitIgnoreRule::path(&path(raw)).as_str(), rule, "{raw:?}");
+            assert_eq!(GitIgnoreRule::path(path(raw)).as_str(), rule, "{raw:?}");
 
             let mut out = String::from("/previous\n");
-            let exact = GitIgnoreRule::append_exact_path(&mut out, &path(raw));
-            if raw.contains(['\n', '\0']) {
+            let exact = GitIgnoreRule::append_exact_path(&mut out, path(raw));
+            if raw.contains('\n') {
                 assert_eq!(exact, None);
                 assert_eq!(out, "/previous\n");
             } else {
@@ -367,7 +366,7 @@ mod tests {
     #[test]
     fn scope_reads_back_what_a_literal_rule_names() {
         for raw in ["data/a.bin", "a*b?c[d]e", "x ", " x", "é/ü"] {
-            let rule = GitIgnoreRule::path(&path(raw));
+            let rule = GitIgnoreRule::path(path(raw));
             assert_eq!(rule.scope(), GitIgnoreScope::Path(raw.into()), "{raw:?}");
         }
     }
@@ -390,8 +389,8 @@ mod tests {
         let root = GitIgnoreRule::directory(&GatSubpath::Root);
         assert_eq!(root.as_str(), "/*");
         assert_eq!(
-            GitIgnoreRule::directory(&GatSubpath::Path(path("data/raw"))),
-            GitIgnoreRule::path(&path("data/raw"))
+            GitIgnoreRule::directory(&GatSubpath::Path(path("data/raw").to_owned())),
+            GitIgnoreRule::path(path("data/raw"))
         );
         assert_eq!(root.scope(), GitIgnoreScope::Root);
         // Only the rule Gat writes: any other spelling is Git's to match.

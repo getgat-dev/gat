@@ -1,7 +1,8 @@
 use crate::{gp, layout, matching_lock_shape};
-use ::test_support::add;
+use ::test_support::{add, remove as rm, remove_with_progress as rm_with_progress};
+use gat_core::lexical_path::LexicalPathError;
 use gat_core::lock::Lock;
-use gat_core::progress::{NoopProgress, ProgressReporter};
+use gat_core::progress::NoopProgress;
 use gat_engine::Repository as Repo;
 use std::path::PathBuf;
 use test_support::git_repo_with_initial_commit as test_repo;
@@ -10,29 +11,12 @@ type RemoveError = gat_command::RemoveError;
 type RemoveOutcome = gat_command::RemoveOutcome;
 type Result<T> = std::result::Result<T, RemoveError>;
 
-fn rm(repo: &Repo, paths: &[PathBuf], cached: bool) -> Result<RemoveOutcome> {
-    rm_with_progress(repo, paths, cached, &NoopProgress)
-}
-
 /// `rm` rejected an argument that selects no tracked file.
 fn assert_no_match(result: Result<RemoveOutcome>, expected: &str) {
     match result.unwrap_err() {
         RemoveError::NoMatch { path } => assert_eq!(path.to_string(), expected),
         error => panic!("expected an unmatched argument, got {error:?}"),
     }
-}
-
-fn rm_with_progress(
-    repo: &Repo,
-    paths: &[PathBuf],
-    cached: bool,
-    progress: &dyn ProgressReporter,
-) -> Result<RemoveOutcome> {
-    let paths = paths
-        .iter()
-        .map(|path| repo.pathspec_base().pathspec(path))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    gat_command::remove(repo, gat_command::RemoveRequest { paths, cached }, progress)
 }
 
 #[test]
@@ -144,16 +128,12 @@ fn rm_untracks_a_file_replaced_by_user_data_and_keeps_that_data() {
     }
 }
 
-#[test]
-fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
-    for cached in [false, true] {
-        let tmp = test_repo();
-        let repo = ::test_support::repository(tmp.path());
-        std::fs::write(tmp.path().join("a.bin"), b"tracked").unwrap();
-        add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
-        let gitignore = std::fs::read(tmp.path().join(".gitignore")).unwrap();
-        let connection =
-            rusqlite::Connection::open(tmp.path().join(".gat/state/state.sqlite3")).unwrap();
+/// Makes every attempt to give up materialized ownership fail until dropped.
+struct RejectForget(rusqlite::Connection);
+
+impl RejectForget {
+    fn install(root: &std::path::Path) -> Self {
+        let connection = rusqlite::Connection::open(root.join(".gat/state/state.sqlite3")).unwrap();
         connection
             .execute_batch(
                 "CREATE TRIGGER reject_forget BEFORE UPDATE ON state
@@ -164,39 +144,111 @@ fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
              BEGIN SELECT RAISE(FAIL, 'injected ownership failure'); END;",
             )
             .unwrap();
+        Self(connection)
+    }
+}
 
-        let error = rm(&repo, &[PathBuf::from("a.bin")], cached).unwrap_err();
-        assert!(
-            matches!(error, RemoveError::ForgetMaterialized { cached: actual, .. } if actual == cached)
-        );
-        assert!(
-            gat_io::LockStore::load_repository(&layout(tmp.path()))
-                .unwrap()
-                .entries
-                .is_empty()
-        );
-        assert_eq!(tmp.path().join("a.bin").exists(), cached);
-        assert_eq!(
-            gat_engine::test_support::load_materialized_for_test(&repo)
-                .unwrap()
-                .entries
-                .len(),
-            1
-        );
-        connection
+impl Drop for RejectForget {
+    fn drop(&mut self) {
+        self.0
             .execute_batch("DROP TRIGGER reject_forget; DROP TRIGGER reject_forget_delete;")
             .unwrap();
-        assert_no_match(rm(&repo, &[PathBuf::from("a.bin")], cached), "a.bin");
+    }
+}
+
+fn tracked_and_owned(root: &std::path::Path, repo: &Repo) -> (usize, usize) {
+    (
+        gat_io::LockStore::load_repository(&layout(root))
+            .unwrap()
+            .entries
+            .len(),
+        gat_engine::test_support::load_materialized_for_test(repo)
+            .unwrap()
+            .entries
+            .len(),
+    )
+}
+
+#[test]
+fn rm_ownership_failure_leaves_stale_state_and_retry_does_not_resume() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.bin"), b"tracked").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+    let gitignore = std::fs::read(tmp.path().join(".gitignore")).unwrap();
+
+    let rejecting = RejectForget::install(tmp.path());
+    let error = rm(&repo, &[PathBuf::from("a.bin")], false).unwrap_err();
+    assert!(matches!(error, RemoveError::ForgetMaterialized(_)));
+    assert!(!tmp.path().join("a.bin").exists());
+    assert_eq!(tracked_and_owned(tmp.path(), &repo), (0, 1));
+    drop(rejecting);
+
+    assert_no_match(rm(&repo, &[PathBuf::from("a.bin")], false), "a.bin");
+    assert_eq!(tracked_and_owned(tmp.path(), &repo), (0, 1));
+    assert_eq!(
+        std::fs::read(tmp.path().join(".gitignore")).unwrap(),
+        gitignore
+    );
+}
+
+/// Untracking a file before giving up its ownership would let the next sync,
+/// often run by a Git hook, delete the file the user asked to keep.
+#[test]
+fn rm_cached_changes_nothing_when_ownership_cannot_be_given_up() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    std::fs::write(tmp.path().join("a.bin"), b"tracked").unwrap();
+    add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+
+    let rejecting = RejectForget::install(tmp.path());
+    let error = rm(&repo, &[PathBuf::from("a.bin")], true).unwrap_err();
+    assert!(matches!(
+        error,
+        RemoveError::RepositoryMutation(error) if error.lock_outcome() == gat_engine::LockOutcome::Unchanged
+    ));
+    drop(rejecting);
+    assert_eq!(tracked_and_owned(tmp.path(), &repo), (1, 1));
+
+    ::test_support::sync(&repo, &NoopProgress).unwrap();
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"tracked");
+    rm(&repo, &[PathBuf::from("a.bin")], true).unwrap();
+    assert_eq!(tracked_and_owned(tmp.path(), &repo), (0, 0));
+    assert_eq!(std::fs::read(tmp.path().join("a.bin")).unwrap(), b"tracked");
+}
+
+#[test]
+#[cfg(unix)]
+fn rm_cached_interrupted_before_publication_never_lets_sync_delete_the_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !test_support_git::permission_denial_is_enforced() {
+        return;
+    }
+    for edited in [false, true] {
+        let tmp = test_repo();
+        let repo = ::test_support::repository(tmp.path());
+        let file = tmp.path().join("a.bin");
+        std::fs::write(&file, b"tracked").unwrap();
+        add(&repo, &[PathBuf::from("a.bin")], &NoopProgress).unwrap();
+        let content: &[u8] = if edited { b"local edit" } else { b"tracked" };
+        std::fs::write(&file, content).unwrap();
+
+        // A read-only root rejects publishing gat.lock.
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let result = rm(&repo, &[PathBuf::from("a.bin")], true);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(
+            result.unwrap_err(),
+            RemoveError::RepositoryMutation(_)
+        ));
+        assert_eq!(tracked_and_owned(tmp.path(), &repo), (1, 0));
+
+        ::test_support::sync(&repo, &NoopProgress).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), content);
         assert_eq!(
-            gat_engine::test_support::load_materialized_for_test(&repo)
-                .unwrap()
-                .entries
-                .len(),
-            1
-        );
-        assert_eq!(
-            std::fs::read(tmp.path().join(".gitignore")).unwrap(),
-            gitignore
+            tracked_and_owned(tmp.path(), &repo),
+            (1, usize::from(!edited))
         );
     }
 }
@@ -860,31 +912,25 @@ fn rm_glob_is_non_recursive_unless_double_star_is_used() {
 }
 
 #[test]
-fn rm_rejects_rooted_scope_without_removing_everything() {
+fn rm_rejects_rooted_and_unc_inputs_without_removing_everything() {
     let tmp = test_repo();
     let repo = ::test_support::repository(tmp.path());
     std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
     add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
 
-    assert!(rm(&repo, &[PathBuf::from("/")], true).is_err());
-    assert_eq!(
-        gat_io::LockStore::load_repository(&layout(tmp.path()))
-            .unwrap()
-            .entries
-            .len(),
-        1
-    );
-}
-
-#[test]
-fn rm_rejects_rooted_and_unc_inputs_consistently() {
-    let tmp = test_repo();
-    let repo = ::test_support::repository(tmp.path());
-    std::fs::write(tmp.path().join("big.bin"), b"payload").unwrap();
-    add(&repo, &[PathBuf::from("big.bin")], &NoopProgress).unwrap();
-
-    for input in [r"\\server\share", "//server/share"] {
-        assert!(rm(&repo, &[PathBuf::from(input)], true).is_err());
+    for input in ["/", r"\\server\share", "//server/share"] {
+        let error = rm(&repo, &[PathBuf::from(input)], true).unwrap_err();
+        // Which forms count as absolute depends on the host.
+        assert!(
+            matches!(
+                error,
+                RemoveError::Lexical(
+                    LexicalPathError::NotRelative { .. }
+                        | LexicalPathError::OutsideRepository { .. }
+                )
+            ),
+            "{input}: {error:?}"
+        );
     }
     assert_eq!(
         gat_io::LockStore::load_repository(&layout(tmp.path()))
@@ -1033,7 +1079,8 @@ fn rm_bounded_glob_uses_bounded_candidates_not_full_scan() {
     let outcome = rm(&repo, &[PathBuf::from("data/models/model-*.onnx")], true).unwrap();
     let after = test_support::snapshot();
     assert_eq!(publication::flat_shard_publish_calls(), 1);
-    let candidate_rows_visited = after.3 - before.3 - publication::flat_shard_publish_row_total();
+    let candidate_rows_visited =
+        after.candidate_rows - before.candidate_rows - publication::flat_shard_publish_row_total();
 
     assert_eq!(outcome.paths.len(), 1);
     assert!(
@@ -1074,9 +1121,9 @@ fn rm_collapses_multiple_glob_selectors_into_one_full_cursor_pass() {
         PathBuf::from("keep.*"),
     ];
     publication::reset_flat_shard_publish_counters();
-    let (_, calls_before, ..) = test_support::snapshot();
+    let calls_before = test_support::snapshot().row_queries;
     let outcome = rm(&repo, &glob_selectors, true).unwrap();
-    let (_, calls_after, ..) = test_support::snapshot();
+    let calls_after = test_support::snapshot().row_queries;
     // The publication cursor is empty, so it removes the lock without rendering rows.
     assert_eq!(publication::flat_shard_publish_calls(), 0);
 
@@ -1141,12 +1188,12 @@ fn rm_mixed_literal_and_bounded_globs_share_one_logical_candidate_stream() {
 
     assert_eq!(outcome.paths.len(), 4);
     assert_eq!(
-        after.1 - before.1 - publication::flat_shard_publish_calls(),
+        after.row_queries - before.row_queries - publication::flat_shard_publish_calls(),
         selectors.len(),
         "two glob classification checks plus one removal stream"
     );
     assert_eq!(
-        after.3 - before.3 - publication::flat_shard_publish_row_total(),
+        after.candidate_rows - before.candidate_rows - publication::flat_shard_publish_row_total(),
         4,
         "bounded literal+glob selection should only visit the coalesced candidate union"
     );
@@ -1173,12 +1220,12 @@ fn rm_unbounded_glob_keeps_single_full_scan_fallback() {
     assert_eq!(publication::flat_shard_publish_calls(), 1);
     assert_eq!(outcome.paths.len(), 2);
     assert_eq!(
-        after.1 - before.1 - publication::flat_shard_publish_calls(),
+        after.row_queries - before.row_queries - publication::flat_shard_publish_calls(),
         2,
         "one classification existence check plus one full removal stream"
     );
     assert_eq!(
-        after.3 - before.3 - publication::flat_shard_publish_row_total(),
+        after.candidate_rows - before.candidate_rows - publication::flat_shard_publish_row_total(),
         4
     );
 }
@@ -1334,7 +1381,7 @@ fn rm_in_a_sharded_repo_only_rewrites_the_touched_shard_file() {
 /// touched-shard-scoped pipeline as a sharded one (flat is
 /// the degenerate one-shard case, not a separate full-lock rewrite).
 /// Asserts that removing one of several tracked files from a flat repo
-/// keeps the shape `Some(OnDiskShape::Flat)`, keeps `gat.lock` a plain
+/// keeps the shape `Some(LockShardLevels::FLAT)`, keeps `gat.lock` a plain
 /// file rather than a `gat.lock/` directory, and leaves the desired
 /// mirror with exactly one logical shard identity keyed by the
 /// `"gat.lock"` sentinel.
@@ -1665,21 +1712,22 @@ fn rm_reports_the_first_confinement_failure_in_path_order_regardless_of_thread_c
         symlink(outside.path(), tmp.path().join("bad-b")).unwrap();
         symlink(outside.path(), tmp.path().join("bad-c")).unwrap();
 
-        let mut lock = Lock::default();
-        lock.upsert_many([
-            gat_core::lock::Entry {
-                path: gp("bad-a/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
-            },
-            gat_core::lock::Entry {
-                path: gp("bad-b/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
-            },
-            gat_core::lock::Entry {
-                path: gp("bad-c/file.bin"),
-                oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
-            },
-        ]);
+        let lock = Lock {
+            entries: vec![
+                gat_core::lock::Entry {
+                    path: gp("bad-a/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"a".repeat(64)).unwrap(),
+                },
+                gat_core::lock::Entry {
+                    path: gp("bad-b/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"b".repeat(64)).unwrap(),
+                },
+                gat_core::lock::Entry {
+                    path: gp("bad-c/file.bin"),
+                    oid: gat_core::oid::Oid::from_hex(&"c".repeat(64)).unwrap(),
+                },
+            ],
+        };
         repo.publish_lock_fixture(&lock).unwrap();
 
         let paths = [
@@ -1917,4 +1965,40 @@ fn rm_error_path_never_has_more_than_one_active_progress_task() {
         0,
         "ApplyingChanges must never begin once ResolvingSelection has already failed"
     );
+}
+
+/// Recorded stats answer for an unchanged file, whether or not its object is
+/// cached and even when the lock already names a newer version.
+#[test]
+fn rm_reads_neither_unchanged_files_nor_the_cache() {
+    let tmp = test_repo();
+    let repo = ::test_support::repository(tmp.path());
+    let write = |name: &str, bytes: &[u8]| std::fs::write(tmp.path().join(name), bytes).unwrap();
+    let ahead = gat_core::oid::Oid::from_bytes([7; 32]);
+    write("ahead.bin", b"placed");
+    write("same.bin", b"payload");
+    add(
+        &repo,
+        &["ahead.bin".into(), "same.bin".into()],
+        &NoopProgress,
+    )
+    .unwrap();
+    let mut lock = repo.load_lock_fixture().unwrap();
+    lock.upsert(gp("ahead.bin"), ahead);
+    repo.publish_lock_fixture(&lock).unwrap();
+    std::fs::remove_dir_all(tmp.path().join(".gat/objects")).unwrap();
+
+    let (hashes, opens) = gat_io::with_exclusive_hash_file_call_count(|| {
+        let repo = ::test_support::repository(tmp.path());
+        let before = gat_engine::test_support::cache_db_opens();
+        rm(&repo, &["ahead.bin".into(), "same.bin".into()], false).unwrap();
+        (
+            gat_io::hash_file_call_count(),
+            gat_engine::test_support::cache_db_opens() - before,
+        )
+    });
+    assert_eq!((hashes, opens), (0, 0));
+    assert!(!tmp.path().join("ahead.bin").exists());
+    assert!(!tmp.path().join("same.bin").exists());
+    assert!(!tmp.path().join(".gat/objects").exists());
 }

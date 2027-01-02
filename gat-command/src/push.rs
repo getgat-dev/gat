@@ -1,18 +1,18 @@
 //! Streaming current- and history-aware push orchestration.
 
 use super::selection::{self, ResolvedSelection};
-use super::transfer::TransferRequest;
+use super::transfer::{TransferRequest, TransferSetupError, validate_remote_override};
 use super::transfer_routes::TransferRoutes;
 use gat_core::lexical_path::GatPath;
+use gat_core::lock::LockEntry;
 use gat_core::name::{MountName, RemoteName};
 use gat_core::oid::Oid;
 use gat_core::progress::{
     ProgressActivity, ProgressOperation, ProgressReporter, ProgressSpec, ProgressUnit,
 };
 use gat_engine::{
-    DesiredOperation, HistoryError, ObjectDemand, PublishError, PublishStatus, RemoteCatalogError,
-    RemoteCopy, RemoteId, RemotePresenceError, RemoteSessionError, Repository, SelectedObject,
-    UnknownRemoteOverrideError, UploadError, visit_current_state_objects, visit_history_objects,
+    DesiredOperation, ObjectDemand, PublishError, PublishStatus, RemoteCopy, RemoteId,
+    RemotePresenceError, Repository, UploadError, visit_transfer_entries,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::num::NonZeroUsize;
@@ -76,23 +76,7 @@ impl PushOutcome {
 #[derive(Debug, thiserror::Error)]
 pub enum PushError {
     #[error(transparent)]
-    Repository(Box<gat_engine::RepositoryError>),
-    #[error(transparent)]
-    Acquisition(#[from] Box<gat_engine::RepoSnapshotError>),
-    #[error(transparent)]
-    DesiredState(#[from] gat_engine::RepositoryStateError),
-    #[error(transparent)]
-    History(#[from] HistoryError),
-    #[error(transparent)]
-    Lock(#[from] gat_core::lock::LockError),
-    #[error(transparent)]
-    RemoteCatalog(#[from] RemoteCatalogError),
-    #[error(transparent)]
-    RemoteSession(#[from] RemoteSessionError),
-    #[error(transparent)]
-    UnknownOverride(#[from] UnknownRemoteOverrideError),
-    #[error(transparent)]
-    MissingRemoteConfig(#[from] super::MissingRemoteConfigError),
+    Setup(TransferSetupError),
     #[error(transparent)]
     Presence(#[from] RemotePresenceError),
     #[error(transparent)]
@@ -109,6 +93,15 @@ pub enum PushError {
     },
 }
 
+impl<E> From<E> for PushError
+where
+    TransferSetupError: From<E>,
+{
+    fn from(error: E) -> Self {
+        Self::Setup(error.into())
+    }
+}
+
 impl PushError {
     fn after_uploads(self, count: usize) -> Self {
         match NonZeroUsize::new(count) {
@@ -118,12 +111,6 @@ impl PushError {
             },
             None => self,
         }
-    }
-}
-
-impl From<gat_engine::RepoSnapshotError> for PushError {
-    fn from(error: gat_engine::RepoSnapshotError) -> Self {
-        Self::Acquisition(Box::new(error))
     }
 }
 
@@ -156,12 +143,9 @@ pub fn push_with_desired_operation(
     let (mut transfers, desired_view) = desired.split_for_selection();
     let operation = transfers.operation();
     let ResolvedSelection { selection, scope } =
-        selection::resolve(request.selection.as_ref(), operation.config())?;
+        selection::resolve(&request.selection, operation.config())?;
     let repo = operation.repo();
     let remote = request.remote.as_ref();
-    let policy = operation.policy();
-    // A cache skip can repeat only if the object needs multiple copies.
-    let can_route_to_multiple_remotes = remote.is_none() && policy.may_route_to_multiple_remotes();
 
     let unit = request.progress_unit(ProgressUnit::Entries);
     let pushing = progress.begin(ProgressSpec::items(ProgressOperation::Pushing, unit, None));
@@ -172,46 +156,39 @@ pub fn push_with_desired_operation(
 
     // The walk state borrows the operation; scope it so the borrow ends
     // before the final remote validation.
-    let (walked, publisher, total, excluded_mounts, mut retired) = {
-        let mut publisher = transfers.publisher(task);
+    let (walked, publisher, total, excluded_mounts, mut published) = {
+        let mut publisher = transfers.publisher(task)?;
         let routing = publisher.routing();
         if request.history.is_none() {
             let mut scope = selection::PushScope::new(&selection, routing.policy);
             publisher = publisher.with_worktree_recovery(desired_view, &selection, move |path| {
-                scope.excluded_by(path).is_none()
+                scope.excluded_by(path.as_borrowed()).is_none()
             });
         }
         let mut walk = PushWalk {
             scope: selection::PushScope::new(&selection, routing.policy),
-            routing,
             publisher: Some(publisher),
-            routes: TransferRoutes::new(remote),
+            routes: TransferRoutes::new(routing, remote),
             excluded_mounts: BTreeMap::new(),
             demand: ObjectDemand::new(
                 request.history.is_none().then_some(desired_view),
                 &selection,
             ),
-            retired: Retired {
-                skipped: Vec::new(),
-                cache_skips: can_route_to_multiple_remotes.then(HashSet::new),
-                destinations: BTreeMap::new(),
-            },
+            published: Published::default(),
         };
-        let walked = match &request.history {
-            None => visit_current_state_objects(desired_view, &selection, &mut |object| {
-                walk.visit(object)
-            })
-            .map(|()| false),
-            Some(history) => {
-                visit_history_objects(repo, history, &selection, &mut |object| walk.visit(object))
-            }
-        };
+        let walked = visit_transfer_entries(
+            repo,
+            desired_view,
+            request.history.as_ref(),
+            &selection,
+            |entry| walk.visit(entry),
+        );
         (
             walked,
             walk.publisher,
             walk.demand.objects(),
             walk.excluded_mounts,
-            walk.retired,
+            walk.published,
         )
     };
     // A failed publisher ended the walk with its failure. Otherwise drain
@@ -220,41 +197,44 @@ pub fn push_with_desired_operation(
     // Progress ends on every path once the pipeline drained.
     let finished = publisher
         .map(|publisher| {
-            publisher.finish(&mut |obligation, status| retired.record(obligation, status))
+            publisher.finish(&mut |index, copy, status| published.record(index, copy, status))
         })
         .transpose();
     pushing.finish();
     let after_uploads = |error: PushError| {
-        let uploaded = retired.destinations.values().map(|counts| counts.uploaded);
+        let uploaded = published
+            .destinations
+            .values()
+            .map(|counts| counts.uploaded);
         error.after_uploads(uploaded.sum())
     };
-    let operation = desired
-        .finish_recovery()
-        .map_err(|error| after_uploads(error.into()))?;
+    // Recovery evidence is persisted even after a failed push, whose own
+    // failure is the one to report.
+    let recovered = desired.finish_recovery();
     let shallow = finished
         .map_err(PushError::from)
         .and(walked)
         .map_err(after_uploads)?;
+    let operation = recovered.map_err(|error| after_uploads(error.into()))?;
     if total == 0
         && let Some(name) = remote
     {
-        let id = operation.remotes_catalog().resolve(Some(name))?;
-        operation.validate_remote(id)?;
+        validate_remote_override(&operation, name)?;
     }
 
     let catalog = operation.remotes_catalog();
+    let skipped = first_skips(published.skipped);
     let mut destinations = BTreeMap::new();
-    for (id, counts) in retired.destinations {
-        let name = catalog.remote_name(id).map_err(RemoteCatalogError::from)?;
-        destinations.insert(name, counts);
+    for (id, counts) in published.destinations {
+        destinations.insert(catalog.remote_name(id), counts);
     }
     Ok(PushOutcome {
         scope,
         total,
         destinations,
         excluded_mounts,
+        skipped,
         shallow,
-        skipped: retired.skipped,
     })
 }
 
@@ -263,17 +243,16 @@ pub fn push_with_desired_operation(
 struct PushWalk<'op, 'a> {
     /// Taken while admitting; absent once a failed publication ended the walk.
     publisher: Option<gat_engine::Publisher<'op>>,
-    routing: gat_engine::Routing<'op>,
-    routes: TransferRoutes<'a>,
+    routes: TransferRoutes<'op, 'a>,
     scope: selection::PushScope<'op>,
     excluded_mounts: BTreeMap<MountName, MountExclusion>,
     demand: ObjectDemand<'a, RemoteId>,
-    retired: Retired,
+    published: Published,
 }
 
 impl PushWalk<'_, '_> {
-    fn visit(&mut self, object: SelectedObject) -> Result<(), PushError> {
-        let path = &object.representative_path;
+    fn visit(&mut self, object: LockEntry<'_>) -> Result<(), PushError> {
+        let path = object.as_borrowed().path;
         if let Some(owner) = self.scope.excluded_by(path) {
             // Clone only the first entry's owner, even for large history walks.
             if let Some(exclusion) = self.excluded_mounts.get_mut(owner.name) {
@@ -290,39 +269,36 @@ impl PushWalk<'_, '_> {
             return Ok(());
         }
 
-        let remote = self.routes.resolve::<PushError>(
-            self.routing.policy,
-            self.routing.remotes_catalog,
-            path,
-        )?;
+        let remote = self.routes.resolve::<PushError>(path)?;
         let request = self.demand.route(object, remote, |prior| {
             if self.scope.excluded_by(prior).is_some() {
                 return Ok(None);
             }
             self.routes
-                .resolve::<PushError>(self.routing.policy, self.routing.remotes_catalog, prior)
+                .resolve::<PushError>(prior)
                 .map(|route| Some(route.id()))
         })?;
         let publisher = self
             .publisher
             .take()
             .expect("a failed publication ends the walk");
-        self.publisher = Some(publisher.publish(request, &mut |obligation, status| {
-            self.retired.record(obligation, status);
+        self.publisher = Some(publisher.publish(request, &mut |index, copy, status| {
+            self.published.record(index, copy, status);
         })?);
         Ok(())
     }
 }
 
-/// Publication results retire in selection order, so cache skips need no sort.
-struct Retired {
-    skipped: Vec<PushSkip>,
-    cache_skips: Option<HashSet<Oid>>,
+/// Publication results, received in completion order.
+#[derive(Default)]
+struct Published {
+    /// Cache problems by input index.
+    skipped: Vec<(usize, PushSkip)>,
     destinations: BTreeMap<RemoteId, PushCounts>,
 }
 
-impl Retired {
-    fn record(&mut self, object: RemoteCopy, status: PublishStatus) {
+impl Published {
+    fn record(&mut self, index: usize, object: RemoteCopy, status: PublishStatus) {
         let counts = self.destinations.entry(object.remote.id()).or_default();
         let reason = match status {
             PublishStatus::AlreadyPresent => {
@@ -337,23 +313,23 @@ impl Retired {
             PublishStatus::CacheCorrupt => PushSkipReason::CacheCorrupt { oid: object.oid },
         };
         counts.unpublished += 1;
-        // Obligations retire in selection order, so the first skip of an OID
-        // is the same regardless of the in-flight limit.
-        if self
-            .cache_skips
-            .as_mut()
-            .is_none_or(|seen| seen.insert(object.oid))
-        {
-            self.skipped.push(PushSkip {
-                path: object.representative_path,
-                reason,
-            });
-        }
+        let path = object.representative_path;
+        self.skipped.push((index, PushSkip { path, reason }));
     }
 }
 
-impl From<gat_engine::RepositoryError> for PushError {
-    fn from(error: gat_engine::RepositoryError) -> Self {
-        Self::Repository(Box::new(error))
-    }
+/// Restores selection order and keeps the first skip of an object that
+/// several remotes need.
+fn first_skips(mut skipped: Vec<(usize, PushSkip)>) -> Vec<PushSkip> {
+    skipped.sort_unstable_by_key(|(index, _)| *index);
+    let mut seen = HashSet::new();
+    skipped
+        .into_iter()
+        .map(|(_, skip)| skip)
+        .filter(|skip| {
+            let (PushSkipReason::CacheMissing { oid } | PushSkipReason::CacheCorrupt { oid }) =
+                skip.reason;
+            seen.insert(oid)
+        })
+        .collect()
 }

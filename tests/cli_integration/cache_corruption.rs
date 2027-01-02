@@ -50,7 +50,7 @@ fn sync_reports_error_when_cached_object_content_is_corrupted() {
     let unselected = gat(dir, &["sync", "--repair"]);
     assert_eq!(unselected.status.code(), Some(1));
     let text = stderr(&unselected);
-    assert!(text.contains("no remote selected for this path"), "{text}");
+    assert!(text.contains("No remote selected for this path"), "{text}");
     assert!(text.contains("gat remote list"), "{text}");
     assert!(text.contains("gat fetch --remote <name>"), "{text}");
     assert!(!text.contains("Check the remote"), "{text}");
@@ -58,7 +58,7 @@ fn sync_reports_error_when_cached_object_content_is_corrupted() {
     assert_eq!(selected.status.code(), Some(1));
     let text = stderr(&selected);
     assert!(
-        text.contains("object missing from remote `archive`"),
+        text.contains("Object missing from remote `archive`"),
         "{text}"
     );
     assert!(!text.contains(&url));

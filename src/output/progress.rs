@@ -44,8 +44,8 @@ use gat_core::progress::{
     ProgressSpec, ProgressTask, ProgressUnit,
 };
 use indicatif::{ProgressBar, ProgressDrawTarget, ProgressStyle};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 /// The only place a [`ProgressOperation`] variant's fixed label is
@@ -66,7 +66,6 @@ fn operation_line(operation: ProgressOperation) -> UserLine {
         ProgressOperation::ApplyingChanges => "applying changes",
         ProgressOperation::Deleting => "deleting",
         ProgressOperation::InspectingCache => "inspecting cache",
-        ProgressOperation::Repairing => "repairing",
         ProgressOperation::GarbageCollecting => "collecting garbage",
         ProgressOperation::ComputingReachability => "computing reachability",
         ProgressOperation::SystemInspect => "inspecting",
@@ -92,10 +91,11 @@ const fn unit_label(unit: ProgressUnit, count: u64) -> &'static str {
 /// -- commands never construct this text themselves. Dynamic fields
 /// (paths, patterns, percentages, an already-redacted URL) are composed
 /// through [`UserLine`]'s own approved constructors, so a raw technical
-/// value can never reach the terminal unsanitized.
-fn activity_line(activity: &ProgressActivity) -> UserLine {
-    match activity {
-        ProgressActivity::Working => UserLine::authored(""),
+/// value can never reach the terminal unsanitized. Plain work has no wording
+/// beyond the operation's own label.
+fn activity_line(activity: &ProgressActivity) -> Option<UserLine> {
+    Some(match activity {
+        ProgressActivity::Working => return None,
         ProgressActivity::ReshapingLock => UserLine::authored("reshaping gat.lock"),
         ProgressActivity::StagingRows => UserLine::authored("staging matched rows"),
         ProgressActivity::ReplayingRows => UserLine::authored("replaying staged rows"),
@@ -119,7 +119,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
             UserLine::identifier(pattern),
         ]),
         ProgressActivity::ResolvingDeltas => UserLine::authored("resolving deltas"),
-        ProgressActivity::CheckingOutFiles => UserLine::authored("checking out files"),
         ProgressActivity::FetchingObjects => UserLine::authored("fetching missing objects"),
         ProgressActivity::RepairingObjects => UserLine::authored("repairing corrupt objects"),
         ProgressActivity::Connecting => UserLine::authored("connecting"),
@@ -128,7 +127,6 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::CheckingRemote => UserLine::authored("checking remote"),
         ProgressActivity::ClassifyingSelectors => UserLine::authored("classifying selectors"),
         ProgressActivity::ScanningDesiredState => UserLine::authored("scanning desired state"),
-        ProgressActivity::ScanningLock => UserLine::authored("scanning gat.lock"),
         ProgressActivity::MatchingSourcePath => UserLine::authored("matching source path"),
         ProgressActivity::CheckingDestination => UserLine::authored("checking destination"),
         ProgressActivity::LoadingMaterializedState => {
@@ -137,8 +135,7 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
         ProgressActivity::LoadingTrackedState => UserLine::authored("loading tracked state"),
         ProgressActivity::ValidatingWorkingTree => UserLine::authored("validating working tree"),
         ProgressActivity::PlanningChanges => UserLine::authored("planning changes"),
-        ProgressActivity::ApplyingChanges => UserLine::authored("applying changes"),
-    }
+    })
 }
 
 /// The message indicatif renders: the operation's label plus an optional
@@ -148,11 +145,10 @@ fn activity_line(activity: &ProgressActivity) -> UserLine {
 fn compose_message(operation: ProgressOperation, activity: Option<UserLine>) -> UserLine {
     let operation_line = operation_line(operation);
     match activity {
-        Some(activity) if activity.as_str().is_empty() || activity == operation_line => {
-            operation_line
+        Some(activity) if activity != operation_line => {
+            UserLine::compose([operation_line, UserLine::authored(" · "), activity])
         }
-        Some(activity) => UserLine::compose([operation_line, UserLine::authored(" · "), activity]),
-        None => operation_line,
+        _ => operation_line,
     }
 }
 
@@ -248,14 +244,14 @@ impl ActivityBackend for TerminalTask {
     /// Update only the semantic activity text; never touches styles or
     /// tickers.
     fn set_activity(&self, activity: &ProgressActivity) {
-        let message = compose_message(self.operation, Some(activity_line(activity)));
+        let message = compose_message(self.operation, activity_line(activity));
         self.bar.set_message(message.into_text());
     }
 
     fn finish(&self) {
         // A whole batch can complete between ticks. Flush its credits
         // once on the coordinator without making workers redraw the bar.
-        if self.finished.load(Ordering::Relaxed) != 0 && !self.bar.is_finished() {
+        if self.finished.load(Ordering::Relaxed) != 0 {
             self.bar.force_draw();
         }
         self.bar.finish_and_clear();
@@ -264,12 +260,10 @@ impl ActivityBackend for TerminalTask {
 
 /// The terminal implementation. Commands run their progress tasks strictly
 /// sequentially, so each task gets one stderr `ProgressBar` and no
-/// `MultiProgress`. Weak references let `finish_all` reach live tasks
-/// without keeping finished bars and their ticker threads alive.
+/// `MultiProgress`.
 #[derive(Default)]
 pub struct TerminalProgress {
     counter: anstyle::Style,
-    active: Mutex<Vec<Weak<TerminalTask>>>,
 }
 
 impl TerminalProgress {
@@ -279,28 +273,13 @@ impl TerminalProgress {
         if target.is_hidden() {
             return NoopProgress.begin(spec);
         }
-        let task = Arc::new(TerminalTask::begin(spec, target, self.counter));
-        let mut active = self.active.lock().unwrap();
-        active.retain(|entry| entry.upgrade().is_some_and(|task| !task.bar.is_finished()));
-        active.push(Arc::downgrade(&task));
-        drop(active);
-        ProgressTask::from_backend(task)
+        ProgressTask::from_backend(Arc::new(TerminalTask::begin(spec, target, self.counter)))
     }
 }
 
 impl ProgressReporter for TerminalProgress {
     fn begin(&self, spec: ProgressSpec) -> ProgressTask {
         self.begin_on(spec, ProgressDrawTarget::stderr())
-    }
-
-    fn finish_all(&self) {
-        // Clearing the terminal can block. Release the registry first.
-        let active = std::mem::take(&mut *self.active.lock().unwrap());
-        for task in active.iter().filter_map(Weak::upgrade) {
-            if !task.bar.is_finished() {
-                task.finish();
-            }
-        }
     }
 }
 
@@ -546,7 +525,7 @@ mod tests {
     fn remote_gc_deletion_has_an_explicit_activity_label() {
         let message = compose_message(
             ProgressOperation::GarbageCollecting,
-            Some(activity_line(&ProgressActivity::DeletingRemoteObjects)),
+            activity_line(&ProgressActivity::DeletingRemoteObjects),
         );
         assert_eq!(
             message.as_str(),
@@ -560,7 +539,8 @@ mod tests {
         // protocol; escaping belongs to UserLine construction.
         let line = activity_line(&ProgressActivity::ExpandingPattern {
             pattern: "line one\nline two\r\ttabbed".to_string(),
-        });
+        })
+        .unwrap();
         assert!(!line.as_str().contains('\n'));
         assert!(!line.as_str().contains('\r'));
         assert!(!line.as_str().contains('\t'));
@@ -587,8 +567,8 @@ mod tests {
     #[test]
     fn compose_message_uses_operation_label_alone_when_no_activity() {
         assert_eq!(
-            compose_message(ProgressOperation::Repairing, None).as_str(),
-            "repairing"
+            compose_message(ProgressOperation::Pulling, None).as_str(),
+            "pulling"
         );
     }
 
@@ -597,7 +577,7 @@ mod tests {
         assert_eq!(
             compose_message(
                 ProgressOperation::RemoteStatus,
-                Some(activity_line(&ProgressActivity::CheckingRemote)),
+                activity_line(&ProgressActivity::CheckingRemote),
             )
             .as_str(),
             "checking remote"
@@ -753,7 +733,7 @@ mod tests {
         assert_eq!(
             compose_message(
                 ProgressOperation::Fetching,
-                Some(activity_line(&ProgressActivity::Working))
+                activity_line(&ProgressActivity::Working)
             )
             .as_str(),
             "fetching"
@@ -761,44 +741,28 @@ mod tests {
     }
 
     #[test]
-    fn hidden_targets_disable_worker_updates_and_task_registration() {
+    fn hidden_targets_disable_worker_updates() {
         let progress = TerminalProgress::default();
         let task = progress.begin_on(
             ProgressSpec::indeterminate(ProgressOperation::Adding),
             ProgressDrawTarget::hidden(),
         );
         assert!(!task.handle().is_enabled());
-        assert!(progress.active.lock().unwrap().is_empty());
     }
 
+    /// A command that returns early only drops its task. The screen must be
+    /// clear by then, because the report follows immediately.
     #[test]
-    fn terminal_progress_registry_stays_bounded_across_many_sequential_tasks() {
-        let progress = TerminalProgress::default();
-        let term = FakeTerminal::new(60);
-        let begin = || {
-            progress.begin_on(
-                ProgressSpec::items(ProgressOperation::Adding, ProgressUnit::Files, Some(2)),
-                ProgressDrawTarget::term_like(Box::new(term.clone())),
-            )
-        };
-        for _ in 0..500 {
-            let task = begin();
-            assert!(task.handle().is_enabled());
-            assert_eq!(progress.active.lock().unwrap().len(), 1);
-            task.finish();
-        }
-        // A task still in scope at the end of dispatch must be cleared too.
-        let _task = begin();
-        for active in progress.active.lock().unwrap().iter() {
-            let task = active.upgrade().unwrap();
-            task.bar.disable_steady_tick();
-            task.bar.force_draw();
-        }
+    fn dropping_an_unfinished_task_clears_the_screen() {
+        let spec = ProgressSpec::items(ProgressOperation::Adding, ProgressUnit::Files, Some(2));
+        let (backend, term) = draw_frame(spec, anstyle::Style::new(), 1);
+        let task = ProgressTask::from_backend(Arc::new(backend));
+        let worker = task.handle();
         assert!(!term.lines().is_empty());
-        progress.finish_all();
-        progress.finish_all();
+        drop(task);
         assert!(term.lines().is_empty());
-        assert!(progress.active.lock().unwrap().is_empty());
+        worker.inc(1);
+        assert!(term.lines().is_empty());
     }
 
     /// Draw a real `indicatif::ProgressBar` (the actual renderer, not a

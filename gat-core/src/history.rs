@@ -42,33 +42,20 @@ pub enum HistoryRoot {
     /// implementation.
     Tags,
     /// Every commit-bearing ref of any kind: branches, tags, and anything
-    /// else (e.g. notes/CI refs). Exposed as `--all-history`; also used
-    /// internally to build `gc`'s conservative no-selection default, but
-    /// that reuse is incidental -- `--all-history` goes through the same
-    /// general roots+traversal pipeline as every other scope, it does
-    /// not borrow `gc`-only safety semantics. A ref that *validly*
-    /// resolves to a non-commit object is skipped, not an error --
-    /// unlike an explicit `--rev`, which stays strict on that point --
-    /// but a ref that *fails* to resolve/peel at all (dangling, corrupt,
-    /// unreadable) makes resolution fail closed inside the Git I/O
-    /// implementation, which is what keeps `gc`'s
-    /// conservative default from ever computing an incomplete keep-set
-    /// silently.
+    /// else (e.g. notes/CI refs), plus what no ref reaches: the `HEAD` of
+    /// every worktree and the older stashes. A ref that *validly* resolves to a
+    /// non-commit object is skipped, not an error -- unlike an explicit
+    /// `Revision`, which stays strict on that point -- but a ref that *fails*
+    /// to resolve/peel at all (dangling, corrupt, unreadable) makes
+    /// resolution fail closed inside the Git I/O implementation, so a `gc`
+    /// keep-set is never silently incomplete.
     AllRefs,
 }
 
 /// How far to walk from each selected root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HistoryTraversal {
-    /// Only the root commits themselves, no ancestry walk. This is the
-    /// default traversal for an explicit scope selector (`--rev`,
-    /// `--branches`, `--tags`) given on its own: selecting a revision
-    /// does not inherently mean selecting all of its ancestors too.
-    /// `app::resolve_history_selection` switches to `Ancestors` only when
-    /// the user asks for ancestry, explicitly (`--ancestors`, `--depth`,
-    /// `--all-history`) or because a flag logically requires walking
-    /// history rather than just inspecting roots (`--since`/`--until`,
-    /// `--first-parent`, `--exclude-rev`).
+    /// Only the root commits themselves, no ancestry walk.
     Tips,
     /// Walk ancestors of each root independently. `per_root`, when set,
     /// caps how many commits are *traversed* per root (graph-ancestry
@@ -78,12 +65,6 @@ pub enum HistoryTraversal {
     /// depth. Per-root results are unioned/deduplicated only after both
     /// the depth cap and the time filter have been applied.
     Ancestors { per_root: Option<NonZeroUsize> },
-}
-
-impl Default for HistoryTraversal {
-    fn default() -> Self {
-        Self::Ancestors { per_root: None }
-    }
 }
 
 /// Inclusive commit-time (committer time, matching `git log --since/--until`)
@@ -149,7 +130,7 @@ pub enum ParentMode {
 
 /// User intent: which Git commits has the user selected? Gix-independent;
 /// `gat-io` resolves this selection against an open repository.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct HistorySelection {
     pub roots: Vec<HistoryRoot>,
     pub traversal: HistoryTraversal,
@@ -161,23 +142,27 @@ pub struct HistorySelection {
 }
 
 impl HistorySelection {
-    /// The conservative, `gat.lock`-agnostic default used by plain `gat
-    /// gc` (no history flags at all) for every explicitly selected repository:
-    /// every ref, unbounded
-    /// ancestry, every parent, no exclusions. This is a *GC safety
-    /// default*, not the meaning of an explicit `--rev`/`--branches`/
-    /// `--tags` -- an explicit scope selector defaults to
-    /// [`HistoryTraversal::Tips`] instead (see
-    /// `crate::app::resolve_history_selection`).
+    /// Selects `roots` and what `traversal` reaches from them, at any time,
+    /// through every parent, without exclusions.
     #[must_use]
-    pub fn conservative_default() -> Self {
+    pub fn new(roots: Vec<HistoryRoot>, traversal: HistoryTraversal) -> Self {
         Self {
-            roots: vec![HistoryRoot::AllRefs],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
+            roots,
+            traversal,
             time: TimeWindow::default(),
             parents: ParentMode::All,
             excluded: Vec::new(),
         }
+    }
+
+    /// [`HistoryRoot::AllRefs`] and its unbounded ancestry: the garbage-collection keep set
+    /// when the user selects no history, which must never miss a commit.
+    #[must_use]
+    pub fn conservative_default() -> Self {
+        Self::new(
+            vec![HistoryRoot::AllRefs],
+            HistoryTraversal::Ancestors { per_root: None },
+        )
     }
 }
 

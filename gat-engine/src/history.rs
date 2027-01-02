@@ -3,31 +3,15 @@
 //! Selection and result values remain semantic, while repository opening,
 //! revision resolution, traversal, and object reads stay in `gat-io`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gat_core::git::{GitCommitId, GitRevisionSpec, GitTimestamp};
+use gat_core::git::GitTimestamp;
 use gat_core::history::HistorySelection;
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use crate::repository::Repository;
 
-/// Semantic stage at which history traversal failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum HistoryErrorKind {
-    /// The repository could not be opened.
-    OpenRepository,
-    /// A date expression was invalid.
-    InvalidDate,
-    /// A selected revision could not be resolved.
-    RevisionResolution,
-    /// Commit/ref traversal failed.
-    Traversal,
-    /// A historical lock snapshot was invalid.
-    InvalidLockSnapshot,
-    /// A selected commit used an unsupported hash kind.
-    UnsupportedHashKind,
-}
+pub use gat_io::{GitHistoryErrorKind as HistoryErrorKind, HistoryCoverage};
 
 /// Engine-owned history failure retaining the I/O error as its source.
 /// Storage-layer conversion stays inside the engine's history operations.
@@ -45,36 +29,19 @@ impl HistoryError {
     /// Returns the semantic failure stage.
     #[must_use]
     pub const fn kind(&self) -> HistoryErrorKind {
-        match self.0.kind() {
-            gat_io::GitHistoryErrorKind::OpenRepository => HistoryErrorKind::OpenRepository,
-            gat_io::GitHistoryErrorKind::InvalidDate => HistoryErrorKind::InvalidDate,
-            gat_io::GitHistoryErrorKind::RevisionResolution => HistoryErrorKind::RevisionResolution,
-            gat_io::GitHistoryErrorKind::Traversal => HistoryErrorKind::Traversal,
-            gat_io::GitHistoryErrorKind::InvalidLockSnapshot => {
-                HistoryErrorKind::InvalidLockSnapshot
-            }
-            gat_io::GitHistoryErrorKind::UnsupportedHashKind => {
-                HistoryErrorKind::UnsupportedHashKind
-            }
-        }
+        self.0.kind()
     }
 
-    /// Returns the repository root for open failures.
+    /// Returns the repository or worktree directory involved, if any.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         self.0.root()
     }
 
-    /// Returns the revision, date, operation, or snapshot label.
+    /// Returns the revision, date, ref, object, operation, or snapshot label.
     #[must_use]
     pub fn subject(&self) -> &str {
         self.0.subject()
-    }
-
-    /// Returns safe structural detail for invalid lock snapshots.
-    #[must_use]
-    pub fn detail(&self) -> Option<&str> {
-        self.0.detail()
     }
 }
 
@@ -83,80 +50,8 @@ pub fn parse_cli_date(input: &str) -> Result<GitTimestamp, HistoryError> {
     gat_io::parse_cli_date(input).map_err(HistoryError)
 }
 
-/// Semantic stage at which strict commit resolution failed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ResolveCommitErrorKind {
-    /// The repository could not be opened.
-    OpenRepository,
-    /// The revision did not resolve to a commit.
-    ResolveRevision,
-    /// The resolved commit used an unsupported hash kind.
-    UnsupportedHashKind,
-}
-
-/// Engine-owned strict revision-resolution failure.
-/// Storage-layer conversion stays inside the engine's history operations.
-///
-/// ```compile_fail
-/// fn forward(value: gat_io::ResolveCommitError) -> gat_engine::ResolveCommitError {
-///     value.into()
-/// }
-/// ```
-#[derive(Debug, thiserror::Error)]
-#[error(transparent)]
-pub struct ResolveCommitError(gat_io::ResolveCommitError);
-
-impl ResolveCommitError {
-    /// Returns the semantic failure stage.
-    #[must_use]
-    pub const fn kind(&self) -> ResolveCommitErrorKind {
-        match self.0.kind() {
-            gat_io::ResolveCommitErrorKind::OpenRepository => {
-                ResolveCommitErrorKind::OpenRepository
-            }
-            gat_io::ResolveCommitErrorKind::ResolveRevision => {
-                ResolveCommitErrorKind::ResolveRevision
-            }
-            gat_io::ResolveCommitErrorKind::UnsupportedHashKind => {
-                ResolveCommitErrorKind::UnsupportedHashKind
-            }
-        }
-    }
-
-    /// Returns the unresolved revision expression.
-    #[must_use]
-    pub fn revision(&self) -> &str {
-        self.0.revision()
-    }
-}
-
-/// Outcome of visiting a resolved history selection.
-/// Storage-layer conversion stays inside the engine's history operations.
-///
-/// ```compile_fail
-/// fn forward(value: gat_io::HistoryStats) -> gat_engine::HistoryVisitStats {
-///     value.into()
-/// }
-/// ```
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HistoryVisitStats {
-    /// Number of distinct commits visited after root deduplication.
-    pub visited: usize,
-    /// Whether the repository's available history is shallow.
-    pub shallow: bool,
-}
-
-impl HistoryVisitStats {
-    const fn from_io(stats: gat_io::HistoryStats) -> Self {
-        Self {
-            visited: stats.visited,
-            shallow: stats.shallow,
-        }
-    }
-}
-
 // Convert storage failures at this boundary while preserving callback errors
-// unchanged. Both history visitors share the same conversion policy.
+// unchanged.
 struct HistoryCallbackError<E>(E);
 
 impl<E: From<HistoryError>> From<gat_io::GitHistoryError> for HistoryCallbackError<E> {
@@ -165,62 +60,63 @@ impl<E: From<HistoryError>> From<gat_io::GitHistoryError> for HistoryCallbackErr
     }
 }
 
-impl<E: From<gat_core::lock::LockError>> From<gat_core::lock::LockError>
+impl<E: From<gat_core::lock::LockDomainError>> From<gat_core::lock::LockDomainError>
     for HistoryCallbackError<E>
 {
-    fn from(error: gat_core::lock::LockError) -> Self {
+    fn from(error: gat_core::lock::LockDomainError) -> Self {
         Self(E::from(error))
     }
 }
 
 impl Repository {
-    fn history_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
+    pub(crate) fn git_reader(&self) -> Result<gat_io::GitReader, HistoryError> {
         gat_io::GitReader::open(self.layout())
             .map_err(|error| HistoryError(gat_io::GitHistoryError::from(error)))
     }
 
-    /// Resolves a revision strictly to a commit in this repository.
-    pub fn resolve_commit(
-        &self,
-        revision: &GitRevisionSpec,
-    ) -> Result<GitCommitId, ResolveCommitError> {
-        gat_io::resolve_commit(self.layout(), revision).map_err(ResolveCommitError)
+    pub(crate) fn other_worktrees(&self) -> Result<Vec<PathBuf>, HistoryError> {
+        self.git_reader()?.other_worktrees().map_err(HistoryError)
     }
 
-    /// Streams each selected commit exactly once in deterministic ID order.
-    pub fn visit_history_commits<E>(
+    /// Lend each distinct lock file or shard once, after complete validation.
+    /// Callers can read paths or only object IDs while the blob is resident.
+    /// Cancellation also stops a walk with no matching files.
+    pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
-        mut visit: impl FnMut(GitCommitId) -> Result<(), E>,
-    ) -> Result<HistoryVisitStats, E>
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+    ) -> Result<HistoryCoverage, E>
     where
-        E: From<HistoryError>,
+        E: From<HistoryError>
+            + From<gat_core::lock::LockDomainError>
+            + From<crate::RepositoryError>,
     {
-        let reader = self.history_reader().map_err(E::from)?;
-        reader
-            .visit_history_commits::<HistoryCallbackError<E>>(selection, |commit| {
-                visit(commit).map_err(HistoryCallbackError)
-            })
-            .map(HistoryVisitStats::from_io)
-            .map_err(|HistoryCallbackError(error)| error)
+        self.check_cancelled()?;
+        let reader = self.git_reader().map_err(E::from)?;
+        visit_recorded_history(
+            &mut reader.recorded_lock_files(),
+            selection,
+            || self.check_cancelled().map_err(E::from),
+            visit,
+        )
     }
+}
 
-    /// Streams borrowed historical lock rows after collecting and deduplicating
-    /// the selected commit IDs in deterministic order.
-    pub fn visit_history_lock_entries<E>(
-        &self,
-        selection: &HistorySelection,
-        mut visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
-    ) -> Result<HistoryVisitStats, E>
-    where
-        E: From<HistoryError> + From<gat_core::lock::LockError>,
-    {
-        let reader = self.history_reader().map_err(E::from)?;
-        reader
-            .visit_history_lock_entries::<HistoryCallbackError<E>>(selection, |path, oid| {
-                visit(path, oid).map_err(HistoryCallbackError)
-            })
-            .map(HistoryVisitStats::from_io)
-            .map_err(|HistoryCallbackError(error)| error)
-    }
+/// Lend each lock file or shard in history that `files` has not lent before.
+pub(crate) fn visit_recorded_history<E>(
+    files: &mut gat_io::RecordedLockFiles<'_>,
+    selection: &HistorySelection,
+    check: impl Fn() -> Result<(), E>,
+    mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+) -> Result<HistoryCoverage, E>
+where
+    E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
+{
+    files
+        .visit_history_while(
+            selection,
+            || check().map_err(HistoryCallbackError),
+            |file| visit(file).map_err(HistoryCallbackError),
+        )
+        .map_err(|HistoryCallbackError(error)| error)
 }

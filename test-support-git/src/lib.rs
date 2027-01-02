@@ -6,27 +6,15 @@
 //! fixtures to share one Git process boundary and one filesystem
 //! permission probe without dependency cycles.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, Output};
-use std::sync::OnceLock;
 
 /// Empty Git configuration used in place of ambient global and system files.
-///
-/// # Panics
-/// Panics if the isolated configuration directory or file cannot be created.
+/// It is a checked-in file, so tests must never write to it. Git treats it as
+/// empty where it does not exist, such as in the release-acceptance container.
+#[must_use]
 pub fn isolated_gitconfig() -> &'static Path {
-    static PATH: OnceLock<PathBuf> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let dir = std::env::temp_dir().join(format!(
-            "gat-test-isolated-gitconfig-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).expect("creating isolated gitconfig directory");
-        let path = dir.join("gitconfig");
-        std::fs::write(&path, "").expect("writing isolated gitconfig");
-        path
-    })
-    .as_path()
+    Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/empty.gitconfig"))
 }
 
 /// Creates an owned, empty Git repository on `main`.
@@ -278,5 +266,10 @@ mod tests {
                     .is_some_and(Option::is_some)
             );
         }
+    }
+
+    #[test]
+    fn isolated_config_is_an_existing_empty_file() {
+        assert_eq!(std::fs::read(isolated_gitconfig()).unwrap(), b"");
     }
 }

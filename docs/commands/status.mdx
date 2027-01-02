@@ -8,13 +8,21 @@ current `gat.lock` with the <Tooltip tip="The gat.lock version in Git’s index,
 Paths remain visible even when their working files are missing.
 
 <Note>
-Status reads only `gat.lock`, Git's index, and the cache. It never reads
-working files, so it costs the same however large they are, and it does not
-see a tracked file that was edited or deleted without [gat add](/commands/add) or
-[gat rm](/commands/rm): such a path is reported as unchanged. Run `gat sync --dry-run`
-to check working files against `gat.lock`, and [gat add](/commands/add) to record
-edits. Cache presence does not verify cached bytes.
+Status compares tracking metadata without reading the tracked files.
+If you edit or delete a tracked file without running [gat add](/commands/add) or
+[gat rm](/commands/rm), status still reports that path as unchanged. Run
+`gat sync --dry-run` to check working files against `gat.lock`, and
+[gat add](/commands/add) to record edits. Cache presence does not verify cached bytes.
 </Note>
+
+Local status and scoped remote checks can reuse previously indexed paths
+when the size and modification time of each lock file still match.
+If a tool rewrites a lock file and preserves both, these checks can show
+the previous object IDs until the file's size or modification time changes.
+
+Status changes nothing, so it also works in a read-only repository. If a mount
+change was interrupted, status stops and asks you to run `gat mount list`, which
+finishes that change.
 
 For paths marked `uncached`, run [gat fetch](/commands/fetch) with the same selection options.
 Use `gat status -o` to see every row and full object IDs.
@@ -114,8 +122,9 @@ Remote history:
       --all-history
           Walk every commit-bearing ref and its ancestors
 
-          Includes refs beyond branches and tags. Use `--depth` to limit the
-          walk. Conflicts with other tip selectors.
+          Includes refs beyond branches and tags, every stash, and the HEAD of
+          each worktree. Use `--depth` to limit the walk. Conflicts with other
+          tip selectors.
 
       --ancestors
           Walk all ancestors of each selected tip (default tip is HEAD)

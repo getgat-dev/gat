@@ -11,12 +11,19 @@ pub enum RemoteOpenFailureKind {
     MissingVariable {
         name: crate::EnvironmentName,
     },
+    AmbiguousVariable {
+        name: crate::EnvironmentName,
+    },
     MalformedUrl,
     UnsupportedBackend,
     InvalidFileRemote {
         reason: gat_io::InvalidFileRemoteReason,
     },
+    /// The directory of a file remote does not exist.
+    MissingFileRoot,
     FileOnlyOption,
+    /// The URL has a fragment, which no backend reads.
+    UnexpectedFragment,
     DisallowedScheme,
     UnsupportedCapability,
     /// No usable credentials were found to sign requests (missing,
@@ -37,11 +44,14 @@ pub enum RemoteOpenFailureKind {
 
 /// An opaque remote-opening failure that preserves the complete physical
 /// source while exposing semantic classification and original typed context.
-#[derive(Debug)]
+///
+/// Cloneable, since one failed open is reported for every object that needs
+/// the remote.
+#[derive(Clone, Debug)]
 pub struct RemoteOpenError {
     kind: RemoteOpenFailureKind,
     template: gat_core::endpoint::RemoteUrlTemplate,
-    source: Box<gat_io::OpenRemoteError>,
+    source: std::sync::Arc<gat_io::OpenRemoteError>,
 }
 
 impl RemoteOpenError {
@@ -62,13 +72,18 @@ impl RemoteOpenError {
             OpenRemoteError::Interpolate(InterpolateError::MissingVariable { name }) => {
                 RemoteOpenFailureKind::MissingVariable { name: name.clone() }
             }
+            OpenRemoteError::Interpolate(InterpolateError::AmbiguousVariable { name }) => {
+                RemoteOpenFailureKind::AmbiguousVariable { name: name.clone() }
+            }
             OpenRemoteError::Remote(remote) => match remote {
                 RemoteError::MalformedUrl { .. } => RemoteOpenFailureKind::MalformedUrl,
                 RemoteError::UnsupportedScheme { .. } => RemoteOpenFailureKind::UnsupportedBackend,
                 RemoteError::InvalidFileRemote { reason } => {
                     RemoteOpenFailureKind::InvalidFileRemote { reason: *reason }
                 }
+                RemoteError::MissingFileRoot => RemoteOpenFailureKind::MissingFileRoot,
                 RemoteError::FileOnlyOption => RemoteOpenFailureKind::FileOnlyOption,
+                RemoteError::UnexpectedFragment => RemoteOpenFailureKind::UnexpectedFragment,
                 RemoteError::DisallowedScheme => RemoteOpenFailureKind::DisallowedScheme,
                 RemoteError::UnsupportedCapability { .. } => {
                     RemoteOpenFailureKind::UnsupportedCapability
@@ -89,6 +104,7 @@ impl RemoteOpenError {
                 },
                 RemoteError::OperationFailed { .. }
                 | RemoteError::CleanupTimedOut
+                | RemoteError::SourceSizeChanged
                 | RemoteError::PayloadLimitExceeded { .. } => {
                     RemoteOpenFailureKind::OperationFailed
                 }
@@ -97,7 +113,7 @@ impl RemoteOpenError {
         Self {
             kind,
             template: template.clone(),
-            source: Box::new(source),
+            source: std::sync::Arc::new(source),
         }
     }
 

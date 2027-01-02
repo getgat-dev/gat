@@ -4,13 +4,18 @@ mod common;
 use common::commit_all;
 use common::{RecordingProgress, add_paths, git, repository};
 use gat_command::{
-    LsFilesError, LsFilesRequest, StatusError, StatusOutcome, StatusRequest, status, visit_ls_files,
+    ComparisonError, LsFilesError, RequestedSelection, StatusOutcome, ls_files, status,
 };
 use gat_core::lexical_path::{GatPath, GatSubpath};
-use gat_core::progress::{NoopProgress, ProgressOperation, ProgressUnit};
+use gat_core::progress::{
+    ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
+    ProgressSpec, ProgressTask, ProgressUnit,
+};
 use gat_core::selection::Selection;
 use gat_engine::Repository;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 fn scoped_selection(path: &Path) -> Selection {
     Selection::from_scope_patterns(GatSubpath::normalize(path).unwrap(), Vec::new(), Vec::new())
@@ -20,14 +25,8 @@ fn run_status(
     repo: &Repository,
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
-) -> Result<StatusOutcome, StatusError> {
-    status(
-        repo,
-        StatusRequest {
-            selection: Some(selection),
-        },
-        progress,
-    )
+) -> Result<StatusOutcome, ComparisonError> {
+    status(repo, &selection.into(), progress)
 }
 
 fn run_ls_files(
@@ -35,16 +34,93 @@ fn run_ls_files(
     selection: Selection,
     progress: &dyn gat_core::progress::ProgressReporter,
 ) -> Result<Vec<GatPath>, LsFilesError> {
-    let mut paths = Vec::new();
-    visit_ls_files(
-        repo,
-        LsFilesRequest {
-            selection: Some(selection),
-        },
-        progress,
-        |entry| paths.push(entry.path),
-    )?;
-    Ok(paths)
+    let (_, entries) = ls_files(repo, &selection.into(), progress, None)?;
+    Ok(entries.entries().map(|row| row.path.to_owned()).collect())
+}
+
+/// Cancels the invocation as soon as a task reports finished work.
+#[derive(Clone)]
+struct CancelOnProgress {
+    cancellation: gat_engine::TransferCancellation,
+    completed: Arc<AtomicU64>,
+}
+
+impl ActivityBackend for CancelOnProgress {
+    fn inc(&self, delta: u64) {
+        self.completed.fetch_add(delta, Ordering::Relaxed);
+        self.cancellation.cancel();
+    }
+
+    fn set_activity(&self, _activity: &ProgressActivity) {}
+
+    fn finish(&self) {}
+}
+
+impl ProgressReporter for CancelOnProgress {
+    fn begin(&self, _spec: ProgressSpec) -> ProgressTask {
+        ProgressTask::from_backend(Arc::new(self.clone()))
+    }
+}
+
+#[test]
+fn read_only_reports_stop_at_the_next_entry_after_cancellation() {
+    let (temp, repo) = repository();
+    let paths = ["a.bin", "b.bin", "c.bin"].map(PathBuf::from);
+    for path in &paths {
+        std::fs::write(temp.path().join(path), b"payload").unwrap();
+    }
+    add_paths(&repo, &paths);
+    let cancellable = || {
+        let invocation = gat_engine::Invocation::from_pairs([] as [(&str, &str); 0]).unwrap();
+        let progress = CancelOnProgress {
+            cancellation: invocation.cancellation(),
+            completed: Arc::default(),
+        };
+        (invocation.repository_at(temp.path().to_owned()), progress)
+    };
+
+    let (repo, progress) = cancellable();
+    let error = ls_files(&repo, &RequestedSelection::Configured, &progress, Some(1)).unwrap_err();
+    assert!(matches!(
+        error,
+        LsFilesError::Snapshot(error) if error.kind() == &gat_engine::RepoSnapshotErrorKind::Cancelled
+    ));
+    assert_eq!(progress.completed.load(Ordering::Relaxed), 1);
+
+    let (repo, progress) = cancellable();
+    assert!(matches!(
+        status(&repo, &RequestedSelection::Configured, &progress).unwrap_err(),
+        ComparisonError::Repository(gat_engine::RepositoryError::Cancelled)
+    ));
+}
+
+#[test]
+fn a_named_selection_is_read_from_the_configuration_the_command_uses() {
+    let (temp, repo) = repository();
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(temp.path().join(path), path).unwrap();
+    }
+    add_paths(&repo, &[PathBuf::from("a.bin"), PathBuf::from("b.bin")]);
+    std::fs::write(
+        temp.path().join("gat.yaml"),
+        "selections:\n  one:\n    path: a.bin\n",
+    )
+    .unwrap();
+    let one = RequestedSelection::Named("one".into());
+    let loads = gat_engine::test_support::config_loads;
+
+    let before = loads();
+    let StatusOutcome::WorkingTree { rows, .. } = status(&repo, &one, &NoopProgress).unwrap()
+    else {
+        panic!("expected rows")
+    };
+    assert_eq!(rows.entries().len(), 1);
+    assert_eq!(loads() - before, 1);
+
+    let before = loads();
+    let (_, listed) = ls_files(&repo, &one, &NoopProgress, None).unwrap();
+    assert_eq!(listed.total(), 1);
+    assert_eq!(loads() - before, 1);
 }
 
 #[cfg(unix)]
@@ -64,7 +140,7 @@ fn status_reports_a_symlinked_gat_lock_as_a_local_state_error() {
     let error = run_status(&repo, Selection::root(), &NoopProgress).unwrap_err();
     assert!(matches!(
         error,
-        StatusError::Snapshot(source)
+        ComparisonError::Snapshot(source)
             if matches!(source.kind(), gat_engine::RepoSnapshotErrorKind::Lock(gat_engine::LockFailureKind::UnsupportedFileType))
     ));
 }
@@ -81,7 +157,7 @@ fn status_with_path_filter_restricts_output() {
         panic!("expected working tree status");
     };
     assert_eq!(
-        rows.into_iter()
+        rows.entries()
             .map(|row| row.path.to_string())
             .collect::<Vec<_>>(),
         vec!["a.bin"]
@@ -116,6 +192,64 @@ fn ls_files_path_filter_matches_a_tracked_file_missing_on_disk() {
 }
 
 #[test]
+fn status_in_a_fresh_clone_reports_all_missing_objects_without_creating_a_cache() {
+    let (source, publisher) = repository();
+    for path in ["a.bin", "b.bin"] {
+        std::fs::write(source.path().join(path), path).unwrap();
+    }
+    add_paths(
+        &publisher,
+        &[PathBuf::from("a.bin"), PathBuf::from("b.bin")],
+    );
+    let (temp, repo) = repository();
+    std::fs::copy(source.path().join("gat.lock"), temp.path().join("gat.lock")).unwrap();
+    let progress = RecordingProgress::new();
+
+    let outcome = run_status(&repo, Selection::root(), &progress).unwrap();
+    let StatusOutcome::WorkingTree { rows, .. } = outcome else {
+        panic!("expected working tree status");
+    };
+    assert_eq!(rows.entries().len(), 2);
+    assert!(
+        rows.entries()
+            .all(|row| row.change.cache_presence() == Some(gat_command::CachePresence::Missing))
+    );
+    assert_eq!(
+        progress.only(ProgressOperation::InspectingCache).position,
+        2
+    );
+    assert!(!temp.path().join(".gat").exists());
+}
+
+#[test]
+fn status_borrows_mount_names_from_its_own_snapshot() {
+    let (temp, repo) = repository();
+    std::fs::create_dir(temp.path().join("assets")).unwrap();
+    std::fs::write(temp.path().join("assets/a.bin"), b"a").unwrap();
+    add_paths(&repo, &[PathBuf::from("assets/a.bin")]);
+    let read = || run_status(&repo, Selection::root(), &NoopProgress).unwrap();
+    let mount = |target| {
+        std::fs::write(
+            temp.path().join("gat.yaml"),
+            format!("mounts:\n  models:\n    url: ../source\n    target: {target}\n"),
+        )
+        .unwrap();
+    };
+    let original = read();
+    mount("other");
+    assert_eq!(original, read());
+    mount("assets");
+    let mounted = read();
+    mount("another");
+    assert_ne!(original, mounted);
+    let StatusOutcome::WorkingTree { rows, .. } = mounted else {
+        panic!("expected working tree status");
+    };
+    let path = rows.entries().next().unwrap().path;
+    assert_eq!(rows.mount_for_path(path).unwrap().as_str(), "models");
+}
+
+#[test]
 fn status_preserves_lexical_order_after_parallel_cache_annotation() {
     let (temp, repo) = repository();
     let mut names = (0..64)
@@ -132,7 +266,7 @@ fn status_preserves_lexical_order_after_parallel_cache_annotation() {
         panic!("expected working tree status");
     };
     let observed = rows
-        .into_iter()
+        .entries()
         .map(|row| row.path.to_string())
         .collect::<Vec<_>>();
     names.sort();
@@ -151,14 +285,13 @@ fn status_reports_sequential_acquisition_comparison_and_cache_progress() {
     assert_eq!(
         progress.operations(),
         vec![
-            ProgressOperation::WaitingForRepository,
             ProgressOperation::LoadingState,
             ProgressOperation::ComparingState,
             ProgressOperation::InspectingCache,
         ]
     );
     for operation in [
-        ProgressOperation::WaitingForRepository,
+        ProgressOperation::LoadingState,
         ProgressOperation::ComparingState,
     ] {
         let task = progress.only(operation);
@@ -213,7 +346,7 @@ fn status_finishes_comparison_progress_when_staged_lock_validation_fails() {
 
     let error = run_status(&repo, Selection::root(), &progress).unwrap_err();
 
-    assert!(matches!(error, StatusError::Compare(_)));
+    assert!(matches!(error, ComparisonError::Compare(_)));
     assert!(progress.only(ProgressOperation::ComparingState).finished);
     assert!(
         !progress

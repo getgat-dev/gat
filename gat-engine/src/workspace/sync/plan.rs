@@ -3,23 +3,23 @@
 //! per distinct object. Both preparation and execution can recover objects
 //! and discard disproved stat metadata. Only execution changes the worktree.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroUsize;
 
 use super::{
-    PlanSink, PlanTarget, Publication, PublishKind, Result, SyncAction, Unresolved, Validation,
+    PlanSink, PlanTarget, Publication, PublishKind, ReconciliationPolicy, Result, SyncAction,
+    Unresolved,
 };
 use crate::repository::Repository as Repo;
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::Entry;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use gat_io::{
-    CacheClient, CheckoutRow, ObjectVerification, RecoveryMode, VERIFY_WINDOW, WorktreeCheck,
-    WorktreeFileStatus, WorktreeStatusKind as FileStatus, WorktreeValidation,
+    CacheClient, CheckoutRow, ObjectVerification, RecoveryMode, VERIFY_WINDOW, ValidatedLock,
+    WorktreeCheck, WorktreeFileStatus, WorktreeStatusKind as FileStatus, WorktreeValidation,
 };
-use gat_io::{DesiredQuery, DirtyRow, MaterializedRow, StateMutation, StateStore};
+use gat_io::{DesiredQuery, FileIdentity, MaterializedRow, StateMutation, StateStore};
 
 /// Explicit intent for a verified desired object, including local-edit policy.
 enum MaterializationIntent {
@@ -32,7 +32,6 @@ enum MaterializationIntent {
 
 impl MaterializationIntent {
     /// Decide what the path permits without consulting the object store.
-    /// Only a forced checkout may discard evidence of a conflicting edit.
     fn observed(
         file: WorktreeFileStatus,
         prior: Option<Oid>,
@@ -40,6 +39,7 @@ impl MaterializationIntent {
         force: bool,
         rematerialize: bool,
     ) -> Self {
+        let guard = approved(&file, force);
         let kind = match file.kind() {
             FileStatus::Absent => PublishKind::Materialize,
             FileStatus::MatchesPrior => PublishKind::Replace,
@@ -53,7 +53,7 @@ impl MaterializationIntent {
             }
             FileStatus::Differs => PublishKind::Replace,
         };
-        Self::Publish(kind, (!force).then_some(file.guard()))
+        Self::Publish(kind, guard)
     }
 }
 
@@ -73,14 +73,6 @@ struct PendingCache {
 }
 
 impl PendingCache {
-    const fn new(entry: Entry, intent: MaterializationIntent) -> Self {
-        Self {
-            entry,
-            intent,
-            credited: false,
-        }
-    }
-
     /// Cache corruption takes precedence over a local conflict. A missing
     /// object matters only for paths allowed to use its content.
     fn resolve(self, status: ObjectVerification) -> DesiredChange {
@@ -125,11 +117,14 @@ impl BufferedRow {
 }
 
 /// A preview must account for file/directory transitions in path order,
-/// without publishing any objects. Seek into its in-memory lock for a
-/// matching copy before the path leaves the window. Execution can instead
+/// without publishing any objects. Seek into its selected generation for
+/// a matching copy before the path leaves the window. Execution can instead
 /// reconcile actual misses after the streaming pass.
 struct PreviewRecovery<'a> {
     sources: gat_io::RecoverySources<'a>,
+    /// Only a live-lock search needs to look up clean rows separately.
+    /// A current mirror supplies their identities directly.
+    trusted: Option<&'a StateStore>,
 }
 
 impl PreviewRecovery<'_> {
@@ -169,15 +164,27 @@ impl PreviewRecovery<'_> {
         if missing.is_empty() {
             return Ok(());
         }
+        let trusted = self.trusted;
+        let mut unreadable = None;
         let recovered = cache.recover_files(
             &mut self.sources,
             &missing,
             RecoveryMode::Preview,
-            |_, path| {
+            |oid, path| {
                 // Pending paths already failed to supply their own content.
                 rows.binary_search_by(|row| row.path().cmp(path)).is_err()
+                    && trusted.is_none_or(|store| match store.materialized_rows_for([path]) {
+                        Ok(prior) => prior.first().is_none_or(|row| row.oid() != *oid),
+                        Err(error) => {
+                            unreadable.get_or_insert(error);
+                            false
+                        }
+                    })
             },
         );
+        if let Some(error) = unreadable {
+            return Err(error.into());
+        }
         for (status, result) in slots.into_iter().zip(recovered) {
             if result? {
                 *status = ObjectVerification::Valid;
@@ -219,13 +226,45 @@ struct Retirements {
     advanced: HashSet<GatPath>,
 }
 
+/// What a pass may do beyond classifying the rows it is given.
+enum Pass<'a> {
+    /// Walk the selection in order, retiring files that left the lock.
+    Checkout(Retirements),
+    /// Simulate that walk, including the objects it would recover.
+    Preview(Retirements, Box<PreviewRecovery<'a>>),
+    /// Exact-path retries cannot authorize any additional removals.
+    Retry,
+}
+
+impl<'a> Pass<'a> {
+    const fn retirements(&mut self) -> Option<&mut Retirements> {
+        match self {
+            Self::Checkout(retirements) | Self::Preview(retirements, _) => Some(retirements),
+            Self::Retry => None,
+        }
+    }
+
+    fn preview(&mut self) -> Option<&mut PreviewRecovery<'a>> {
+        match self {
+            Self::Preview(_, recovery) => Some(recovery),
+            Self::Checkout(_) | Self::Retry => None,
+        }
+    }
+}
+
+/// Force resolves the conflict it was shown. Any other file must still be the
+/// one that was checked, so a later edit becomes a conflict of its own.
+fn approved(file: &WorktreeFileStatus, force: bool) -> Option<gat_io::WorktreeGuard> {
+    (!force || file.kind() != FileStatus::Differs).then(|| file.guard())
+}
+
 fn retirement(path: GatPath, file: &WorktreeFileStatus, force: bool) -> SyncAction {
     match file.kind() {
         FileStatus::Absent => SyncAction::Forget(path),
         FileStatus::Differs if !force => SyncAction::Unresolved(Unresolved::Conflict(path)),
         _ => SyncAction::Remove {
             path,
-            guard: (!force).then_some(file.guard()),
+            guard: approved(file, force),
         },
     }
 }
@@ -248,20 +287,27 @@ struct MergeBuffer<'a> {
     /// Maps each distinct OID to its position in `pending_oids`, and so in
     /// the aligned verification statuses of the next flush.
     pending_slots: HashMap<Oid, usize>,
-    preview: Option<PreviewRecovery<'a>>,
     checkout: Option<&'a Checkout<'a>>,
     validation: WorktreeValidation<'a>,
-    // Exact-path retries cannot authorize any additional removals.
-    retirements: Option<Retirements>,
+    pass: Pass<'a>,
 }
 
 impl<'a> MergeBuffer<'a> {
     fn new(
+        cache: &'a CacheClient,
         merge_window: NonZeroUsize,
         target: &'a mut PlanTarget<'_>,
-        validation: WorktreeValidation<'a>,
-    ) -> Self {
-        Self {
+        policy: ReconciliationPolicy,
+        checkout: Option<&'a Checkout<'a>>,
+        pass: Pass<'a>,
+    ) -> Result<Self> {
+        let validation = WorktreeValidation::begin(
+            cache,
+            checkout.map(|view| view.store),
+            target.sink.recovery_mode(),
+            policy.rematerialize(),
+        )?;
+        Ok(Self {
             merge_window,
             target: PlanTarget {
                 force: target.force,
@@ -271,33 +317,10 @@ impl<'a> MergeBuffer<'a> {
             rows: Vec::new(),
             pending_oids: Vec::new(),
             pending_slots: HashMap::new(),
-            preview: None,
-            checkout: None,
+            checkout,
             validation,
-            retirements: None,
-        }
-    }
-
-    fn checkout(
-        cache: &'a CacheClient,
-        merge_window: NonZeroUsize,
-        target: &'a mut PlanTarget<'_>,
-        policy: crate::ReconciliationPolicy,
-        checkout: Option<&'a Checkout<'a>>,
-    ) -> Result<Self> {
-        let validation = if policy.validation() == Validation::Validate {
-            WorktreeValidation::begin(
-                cache,
-                checkout.map(|view| view.store),
-                target.sink.recovery_mode(),
-                policy.rematerialize(),
-            )?
-        } else {
-            WorktreeValidation::trusted(cache)
-        };
-        let mut buffer = Self::new(merge_window, target, validation);
-        buffer.checkout = checkout;
-        Ok(buffer)
+            pass,
+        })
     }
 
     /// Look up an alternate spelling only for a real obstacle. A match
@@ -306,11 +329,11 @@ impl<'a> MergeBuffer<'a> {
     fn parent_will_clear(
         &mut self,
         repo: &Repo,
-        checkout: &mut gat_io::WorktreeCheckout<'_>,
+        checkout: &gat_io::WorktreeCheckout<'_>,
         parent: &GatPath,
         child: &GatPath,
     ) -> Result<bool> {
-        let (Some(retirements), Some(view)) = (&mut self.retirements, self.checkout) else {
+        let (Some(retirements), Some(view)) = (self.pass.retirements(), self.checkout) else {
             return Ok(false);
         };
         if let Some((_, clears)) = retirements.parents.iter().find(|(name, _)| name == parent) {
@@ -368,36 +391,6 @@ impl<'a> MergeBuffer<'a> {
         self.flush_if_full()
     }
 
-    fn trusted_rows(&mut self, rows: &mut Vec<MergeRow<'_>>) -> Result<()> {
-        for row in rows.drain(..) {
-            match row {
-                MergeRow::Desired { entry, prior } => {
-                    self.trusted(entry, prior.as_ref().map(MaterializedRow::oid))?;
-                }
-                MergeRow::Removed(prior) => {
-                    self.push_ready(SyncAction::remove(prior.into_entry().path))?;
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Dirty-row lookups and trusted full merges make the same decision
-    /// solely from the desired and recorded object IDs.
-    fn trusted(&mut self, entry: Cow<'_, Entry>, prior: Option<Oid>) -> Result<()> {
-        let kind = match prior {
-            Some(oid) if oid == entry.oid => {
-                return self.target.unchanged(None);
-            }
-            Some(_) => PublishKind::Replace,
-            None => PublishKind::Materialize,
-        };
-        self.push_pending(PendingCache::new(
-            entry.into_owned(),
-            MaterializationIntent::Publish(kind, None),
-        ))
-    }
-
     fn flush_if_full(&mut self) -> Result<()> {
         if self.rows.len() >= self.merge_window.get() {
             self.flush()?;
@@ -416,7 +409,7 @@ impl<'a> MergeBuffer<'a> {
         test_support::record_merge_buffer_flush(self.rows.len());
         let mut statuses = self.validation.verify_cache(&self.pending_oids)?;
         if !self.pending_oids.is_empty() {
-            if let Some(preview) = &mut self.preview {
+            if let Some(preview) = self.pass.preview() {
                 preview.resolve(
                     self.validation.cache(),
                     &self.rows,
@@ -447,120 +440,91 @@ impl<'a> MergeBuffer<'a> {
     }
 }
 
-enum MergeRow<'a> {
-    Desired {
-        entry: Cow<'a, Entry>,
-        prior: Option<MaterializedRow>,
-    },
-    Removed(MaterializedRow),
-}
-
-impl From<CheckoutRow> for MergeRow<'_> {
-    fn from(row: CheckoutRow) -> Self {
-        match row {
-            CheckoutRow::Desired { entry, prior } => Self::Desired {
-                entry: Cow::Owned(entry),
-                prior,
-            },
-            CheckoutRow::Removed(prior) => Self::Removed(prior),
-        }
+const fn worktree_check(row: &CheckoutRow) -> WorktreeCheck<'_> {
+    match row {
+        CheckoutRow::Desired { entry, prior } => WorktreeCheck::Desired {
+            entry,
+            prior: prior.as_ref(),
+        },
+        CheckoutRow::Removed(prior) => WorktreeCheck::Removed(prior),
     }
 }
 
-impl MergeRow<'_> {
-    fn path(&self) -> &GatPath {
-        match self {
-            Self::Desired { entry, .. } => &entry.path,
-            Self::Removed(prior) => prior.path(),
+fn classify(
+    row: CheckoutRow,
+    checkout: &gat_io::WorktreeCheckout<'_>,
+    mut file: WorktreeFileStatus,
+    buffer: &mut MergeBuffer<'_>,
+    recovered: &HashSet<Oid>,
+) -> Result<()> {
+    let force = buffer.target.force;
+    let (entry, prior) = match row {
+        CheckoutRow::Desired { entry, prior } => (entry, prior),
+        CheckoutRow::Removed(prior) => {
+            // A conflict has no removal action. Only here must the
+            // planner check whether the desired owner will handle it.
+            if file.kind() == FileStatus::Differs
+                && !force
+                && checkout.delegates_retirement(prior.path())?
+            {
+                return buffer.target.unchanged(None);
+            }
+            let action = retirement(prior.into_entry().path, &file, force);
+            if let SyncAction::Remove { path, .. } = &action
+                && let Some(retirements) = buffer.pass.retirements()
+            {
+                retirements.parents.push((path.clone(), true));
+            }
+            return buffer.push_ready(action);
+        }
+    };
+    if prior.is_none()
+        && file.kind() == FileStatus::Differs
+        && let Some(view) = buffer.checkout
+    {
+        for old in view.spellings.previous(&entry.path)? {
+            if file.recognize_prior(checkout, &entry.path, &old)? {
+                break;
+            }
         }
     }
-
-    fn check(&self) -> WorktreeCheck<'_> {
-        match self {
-            Self::Desired { entry, prior, .. } => WorktreeCheck::Desired {
-                entry,
-                prior: prior.as_ref(),
-            },
-            Self::Removed(prior) => WorktreeCheck::Removed(prior),
+    let credited = file.kind() == FileStatus::Matches;
+    let intent = MaterializationIntent::observed(
+        file,
+        prior.as_ref().map(FileIdentity::oid),
+        entry.oid,
+        force,
+        buffer.validation.rematerialize(),
+    );
+    match intent {
+        // Workers already credited independent matches.
+        MaterializationIntent::Adopt(change) if credited => {
+            if change.is_some() {
+                buffer.target.sink.unchanged(change)?;
+            }
+            Ok(())
         }
-    }
-
-    fn classify(
-        self,
-        checkout: &mut gat_io::WorktreeCheckout<'_>,
-        mut file: WorktreeFileStatus,
-        buffer: &mut MergeBuffer<'_>,
-        recovered: &HashSet<Oid>,
-    ) -> Result<()> {
-        let force = buffer.target.force;
-        let (entry, prior) = match self {
-            Self::Desired { entry, prior } => (entry, prior),
-            Self::Removed(prior) => {
-                // A conflict has no removal action. Only here must the
-                // planner check whether the desired owner will handle it.
-                if file.kind() == FileStatus::Differs
-                    && !force
-                    && checkout.delegates_retirement(prior.path())?
-                {
-                    return buffer.target.unchanged(None);
-                }
-                let action = retirement(prior.into_entry().path, &file, force);
-                if let SyncAction::Remove { path, .. } = &action
-                    && let Some(retirements) = &mut buffer.retirements
-                {
-                    retirements.parents.push((path.clone(), true));
-                }
-                return buffer.push_ready(action);
-            }
-        };
-        if prior.is_none()
-            && file.kind() == FileStatus::Differs
-            && let Some(view) = buffer.checkout
-        {
-            for old in view.spellings.previous(&entry.path)? {
-                if file.recognize_prior(checkout, buffer.validation.cache(), &entry.path, &old)? {
-                    break;
-                }
-            }
+        MaterializationIntent::Adopt(change) if recovered.contains(&entry.oid) => {
+            buffer.target.unchanged(change)
         }
-        let credited = file.kind() == FileStatus::Matches;
-        let intent = MaterializationIntent::observed(
-            file,
-            prior.as_ref().map(MaterializedRow::oid),
-            entry.oid,
-            force,
-            buffer.validation.rematerialize(),
-        );
-        match intent {
-            // Workers already credited independent matches.
-            MaterializationIntent::Adopt(change) if credited => {
-                if change.is_some() {
-                    buffer.target.sink.unchanged(change)?;
-                }
-                Ok(())
-            }
-            MaterializationIntent::Adopt(change) if recovered.contains(&entry.oid) => {
-                buffer.target.unchanged(change)
-            }
-            intent => buffer.push_pending(PendingCache {
-                entry: entry.into_owned(),
-                intent,
-                credited,
-            }),
-        }
+        intent => buffer.push_pending(PendingCache {
+            entry,
+            intent,
+            credited,
+        }),
     }
 }
 
 /// The probe window follows the merge bound. It owns no database handles,
 /// and both verification errors and state changes retire in input order.
 fn process_window(
-    rows: &mut Vec<MergeRow<'_>>,
+    rows: &mut Vec<CheckoutRow>,
     buffer: &mut MergeBuffer<'_>,
     repo: &Repo,
     prefetch: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     let worktree = repo.worktree_client();
-    let checks = rows.iter().map(MergeRow::check).collect::<Vec<_>>();
+    let checks = rows.iter().map(worktree_check).collect::<Vec<_>>();
     // Already-correct files finish in the worker unless an explicit
     // rematerialization still needs to write them.
     let progress = if buffer.validation.rematerialize() {
@@ -573,13 +537,12 @@ fn process_window(
             progress.inc(1);
         }
     };
-    let (batch, next) = match &mut buffer.preview {
-        Some(preview) => (
+    let (batch, next) = match buffer.pass.preview() {
+        Some(preview) => {
             preview
                 .sources
-                .preview_files(&checks, &mut buffer.validation, on_match),
-            prefetch(),
-        ),
+                .preview_files_while(&checks, &mut buffer.validation, on_match, prefetch)
+        }
         None => buffer.validation.verify_files_while(
             &repo.recovery_source(),
             &checks,
@@ -598,8 +561,8 @@ fn process_window(
     }
     for (row, file) in rows.drain(..).zip(batch.files) {
         let path = row.path();
-        if let Some(retirements) = &mut buffer.retirements {
-            if matches!(row, MergeRow::Removed(_)) && retirements.advanced.remove(path) {
+        if let Some(retirements) = buffer.pass.retirements() {
+            if matches!(row, CheckoutRow::Removed(_)) && retirements.advanced.remove(path) {
                 continue;
             }
             retirements
@@ -607,10 +570,10 @@ fn process_window(
                 .retain(|(name, _)| super::may_contain_later(name, path));
         }
         let file = match &row {
-            MergeRow::Desired { .. } => worktree.after_parent_removals(file, |parent| {
-                buffer.parent_will_clear(repo, &mut checkout, parent, path)
+            CheckoutRow::Desired { .. } => worktree.after_parent_removals(file, |parent| {
+                buffer.parent_will_clear(repo, &checkout, parent, path)
             })?,
-            MergeRow::Removed(_) => match file {
+            CheckoutRow::Removed(_) => match file {
                 Err(error)
                     if let Some(view) = buffer.checkout
                         && worktree.stale_descendant(
@@ -625,7 +588,7 @@ fn process_window(
                 other => other?,
             },
         };
-        row.classify(&mut checkout, file, buffer, &batch.recovered)?;
+        classify(row, &checkout, file, buffer, &batch.recovered)?;
     }
     // A read failure belongs to the next window. Earlier actions and
     // errors take precedence regardless of when the workers finished.
@@ -639,26 +602,25 @@ fn process_window(
 pub(super) fn plan(
     repo: &Repo,
     selection: &Selection,
-    validation: Validation,
+    policy: ReconciliationPolicy,
 ) -> Result<CollectPlanSink> {
-    plan_with_force(repo, selection, validation, false)
+    plan_with_force(repo, selection, policy, false)
 }
 
 #[cfg(test)]
 pub(super) fn plan_with_force(
     repo: &Repo,
     selection: &Selection,
-    validation: Validation,
+    policy: ReconciliationPolicy,
     force: bool,
 ) -> Result<CollectPlanSink> {
     let merge_window = crate::limits::ExecutionLimits::default().sync.merge_window;
     let store = StateStore::open_if_exists(repo.layout())?;
-    let policy = crate::ReconciliationPolicy::from(validation)
-        .for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
-    let desired_lock = gat_io::LockStore::load_repository(repo.layout())?;
+    let policy = policy.for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
+    let desired_lock = gat_io::LockStore::read_for_checkout(repo.layout())?;
     let checkout = store
         .as_ref()
-        .map(|store| Checkout::with_lock(store, selection, Some(&desired_lock)));
+        .map(|store| Checkout::new(store, selection, Some(&desired_lock)));
     let cache_root = repo.resolved_cache_root()?;
     let cache = cache_root.open_client();
     let mut sink = CollectPlanSink::default();
@@ -668,8 +630,8 @@ pub(super) fn plan_with_force(
         DesiredSource::Lock {
             checkout: checkout.as_ref(),
             lock: &desired_lock,
+            selection,
         },
-        selection,
         policy,
         merge_window,
         &mut PlanTarget {
@@ -722,19 +684,7 @@ impl<'a> Checkout<'a> {
     pub(super) fn new(
         store: &'a StateStore,
         selection: &'a Selection,
-        validation: Validation,
-    ) -> Self {
-        let mut checkout = Self::with_lock(store, selection, None);
-        if validation == Validation::TrustState {
-            checkout.spellings = checkout.spellings.dirty_only();
-        }
-        checkout
-    }
-
-    pub(super) fn with_lock(
-        store: &'a StateStore,
-        selection: &'a Selection,
-        lock: Option<&'a Lock>,
+        lock: Option<&'a ValidatedLock>,
     ) -> Self {
         Self {
             store,
@@ -742,38 +692,68 @@ impl<'a> Checkout<'a> {
             selection,
         }
     }
+
+    fn has_dirty(&self) -> Result<bool> {
+        let dirty = self.store.has_dirty()?;
+        if !dirty || self.selection.is_unrestricted() {
+            return Ok(dirty);
+        }
+        // A dirty path outside this scope cannot require a checkpoint.
+        // Release the probe's read transaction before opening a writer.
+        let mut found = false;
+        self.store
+            .dirty_checkout_rows(self.selection)?
+            .read(NonZeroUsize::MIN, |_| found = true)?;
+        Ok(found)
+    }
 }
 
 /// An authoritative desired source, with prior materialized state when available.
+#[derive(Clone, Copy)]
 pub(super) enum DesiredSource<'a> {
     /// Use a freshly loaded lock when the desired mirror may be stale or absent.
     Lock {
-        lock: &'a Lock,
+        lock: &'a ValidatedLock,
+        selection: &'a Selection,
         checkout: Option<&'a Checkout<'a>>,
     },
-    /// Stream desired and materialized rows from an already refreshed store.
+    /// Stream desired and materialized rows from one current store.
     Store(&'a Checkout<'a>),
 }
 
-/// A preview cannot rely on the desired mirror. Borrow entries from
-/// the lock, sorting just the selected references for a sharded lock.
-fn selected_entries<'a>(
-    lock: &'a Lock,
-    selection: &'a Selection,
-) -> impl Iterator<Item = &'a Entry> {
-    let mut filtered = lock
-        .entries
-        .iter()
-        .filter(|entry| selection.matches(&entry.path));
-    let mut sorted = Vec::new();
-    if !lock
-        .entries
-        .is_sorted_by(|left, right| left.path < right.path)
-    {
-        sorted.extend(filtered.by_ref());
-        sorted.sort_unstable_by(|left, right| left.path.cmp(&right.path));
+impl<'a> DesiredSource<'a> {
+    pub(super) const fn checkout(self) -> Option<&'a Checkout<'a>> {
+        match self {
+            Self::Store(checkout) => Some(checkout),
+            Self::Lock { checkout, .. } => checkout,
+        }
     }
-    sorted.into_iter().chain(filtered)
+
+    fn preview_recovery(self, repo: &Repo, policy: ReconciliationPolicy) -> PreviewRecovery<'a> {
+        let source = repo.recovery_source();
+        match self {
+            Self::Store(view) => PreviewRecovery {
+                sources: gat_io::RecoverySources::preview_from_store(
+                    source,
+                    view.store,
+                    view.selection,
+                    policy.trusts_state(),
+                ),
+                trusted: None,
+            },
+            Self::Lock {
+                lock,
+                selection,
+                checkout,
+            } => {
+                let store = checkout.map(|view| view.store);
+                PreviewRecovery {
+                    sources: gat_io::RecoverySources::from_lock(source, lock, selection, store),
+                    trusted: store.filter(|_| policy.trusts_state()),
+                }
+            }
+        }
+    }
 }
 
 /// Delivers classified actions and stat refreshes in bounded batches to `sink`.
@@ -782,55 +762,81 @@ pub(super) fn plan_into_sink(
     repo: &Repo,
     cache: &CacheClient,
     desired: DesiredSource<'_>,
-    selection: &Selection,
-    policy: crate::ReconciliationPolicy,
+    policy: ReconciliationPolicy,
     merge_window: NonZeroUsize,
-    sink: &mut PlanTarget<'_>,
+    target: &mut PlanTarget<'_>,
 ) -> Result<HashSet<Oid>> {
-    let checkout = match desired {
-        DesiredSource::Store(checkout) => Some(checkout),
-        DesiredSource::Lock { checkout, .. } => checkout,
+    // A trusted pass visits only dirty rows. With none, leave pending
+    // checks for a later validated pass instead of writing and restoring
+    // a recovery checkpoint. A lost cache still needs to record its loss.
+    if policy.trusts_state()
+        && let DesiredSource::Store(view) = desired
+        && !view.has_dirty()?
+        && !cache.object_namespace_missing()
+    {
+        repo.check_cancelled()?;
+        return Ok(HashSet::new());
+    }
+
+    // The sink decides whether recovery may publish. Both previews and
+    // mutations can stream the same desired/materialized cursor.
+    let pass = if target.sink.recovery_mode() == RecoveryMode::Preview {
+        Pass::Preview(
+            Retirements::default(),
+            Box::new(desired.preview_recovery(repo, policy)),
+        )
+    } else {
+        Pass::Checkout(Retirements::default())
     };
-    let mut buffer = MergeBuffer::checkout(cache, merge_window, sink, policy, checkout)?;
-    buffer.retirements = Some(Retirements::default());
-    match desired {
+    let mut buffer = MergeBuffer::new(
+        cache,
+        merge_window,
+        target,
+        policy,
+        desired.checkout(),
+        pass,
+    )?;
+    let selection = match desired {
         DesiredSource::Store(checkout) => {
-            let mut cursor = checkout.store.checkout_rows(selection)?;
-            plan_ordered_rows(repo, policy, &mut buffer, |rows, limit| {
-                Ok(cursor.read(limit, |row| rows.push(row.into()))?)
-            })
+            let store = checkout.store;
+            let selection = checkout.selection;
+            let mut cursor = if policy.trusts_state() {
+                store.dirty_checkout_rows(selection)?
+            } else {
+                store.checkout_rows(selection)?
+            };
+            plan_ordered_rows(repo, &mut buffer, |rows, limit| {
+                Ok(cursor.read(limit, |row| rows.push(row))?)
+            })?;
+            selection
         }
-        DesiredSource::Lock { lock, checkout } => {
-            let store = checkout.map(|view| view.store);
-            if policy.validation() == Validation::Validate {
-                buffer.preview = Some(PreviewRecovery {
-                    sources: gat_io::RecoverySources::from_lock(
-                        repo.recovery_source(),
-                        lock,
-                        selection,
-                        store,
-                    ),
-                });
-            }
-            let mut entries = selected_entries(lock, selection);
+        DesiredSource::Lock {
+            lock,
+            selection,
+            checkout,
+        } => {
+            let mut entries = lock.ordered_entries(Some(selection)).map(Entry::from);
             let mut merge = |prior: &mut dyn FnMut() -> Result<Option<MaterializedRow>>| {
                 merge_desired_with_prior(
                     repo,
-                    policy,
-                    &mut || Ok(entries.next().map(Cow::Borrowed)),
+                    policy.trusts_state(),
+                    &mut || Ok(entries.next()),
                     prior,
                     &mut buffer,
                 )
             };
-            match store {
+            match checkout.map(|view| view.store) {
                 Some(store) => store.with_materialized_rows(selection, |mut materialized| {
                     merge(&mut || Ok(materialized.next()?))
                 }),
                 None => merge(&mut || Ok(None)),
-            }
+            }?;
+            selection
         }
-    }?;
-    Ok(buffer.validation.complete(selection.is_unrestricted())?)
+    };
+    // Trusted state leaves the clean rows unchecked, like a partial selection.
+    let full = selection.is_unrestricted() && !policy.trusts_state();
+    Ok(buffer.validation.complete(full)?)
 }
 
 /// Retry sorted, unique paths against an already refreshed store. Bound
@@ -841,20 +847,27 @@ pub(super) fn plan_paths_into_sink(
     cache: &CacheClient,
     checkout: &Checkout<'_>,
     paths: super::follow_up::RetryPaths<'_>,
-    policy: crate::ReconciliationPolicy,
+    policy: ReconciliationPolicy,
     merge_window: NonZeroUsize,
     sink: &mut PlanTarget<'_>,
 ) -> Result<()> {
     let store = checkout.store;
-    let mut buffer = MergeBuffer::checkout(cache, merge_window, sink, policy, Some(checkout))?;
+    let mut buffer = MergeBuffer::new(
+        cache,
+        merge_window,
+        sink,
+        policy,
+        Some(checkout),
+        Pass::Retry,
+    )?;
     paths.for_each_window(merge_window, |window| {
         debug_assert!(window.is_sorted_by(|a, b| a < b));
         let mut prior = store.materialized_rows_for(window)?.into_iter();
         store.with_desired_rows(DesiredQuery::exact(window), |mut desired| {
             merge_desired_with_prior(
                 repo,
-                policy,
-                &mut || Ok(desired.next()?.map(|row| Cow::Owned(row.into_entry()))),
+                false,
+                &mut || desired.next().map_err(Into::into),
                 &mut || Ok(prior.next()),
                 &mut buffer,
             )
@@ -867,27 +880,30 @@ pub(super) fn plan_paths_into_sink(
 
 /// The streaming desired/materialized merge. Both cursors yield rows in
 /// strictly increasing path order; `next_prior` yields `None` once exhausted
-/// or when no materialized state exists. Borrowed lock entries are cloned
-/// only for actions that retain them. Classifications reach `sink` one
-/// bounded [`MergeBuffer`] window at a time.
-fn merge_desired_with_prior<'a>(
+/// or when no materialized state exists. Both yield owned rows, but only one
+/// planning window of them is retained. `dirty_only` leaves out rows whose
+/// recorded content is already the desired one.
+fn merge_desired_with_prior(
     repo: &Repo,
-    policy: crate::ReconciliationPolicy,
-    next_desired: &mut dyn FnMut() -> Result<Option<Cow<'a, Entry>>>,
+    dirty_only: bool,
+    next_desired: &mut dyn FnMut() -> Result<Option<Entry>>,
     next_prior: &mut dyn FnMut() -> Result<Option<MaterializedRow>>,
     buffer: &mut MergeBuffer<'_>,
 ) -> Result<()> {
     let mut desired = next_desired()?;
     let mut prior = next_prior()?;
-    plan_ordered_rows(repo, policy, buffer, |rows, limit| {
+    plan_ordered_rows(repo, buffer, |rows, limit| {
         while rows.len() < limit.get() {
             let row = match (desired.take(), prior.take()) {
                 (Some(entry), Some(previous)) if entry.path == *previous.path() => {
                     desired = next_desired()?;
                     prior = next_prior()?;
-                    MergeRow::Desired {
+                    if dirty_only && previous.oid() == entry.oid {
+                        continue;
+                    }
+                    CheckoutRow::Desired {
                         entry,
-                        prior: Some(previous),
+                        prior: Some(previous.identity()),
                     }
                 }
                 (Some(entry), previous)
@@ -895,12 +911,12 @@ fn merge_desired_with_prior<'a>(
                 {
                     desired = next_desired()?;
                     prior = previous;
-                    MergeRow::Desired { entry, prior: None }
+                    CheckoutRow::Desired { entry, prior: None }
                 }
                 (entry, Some(previous)) => {
                     desired = entry;
                     prior = next_prior()?;
-                    MergeRow::Removed(previous)
+                    CheckoutRow::Removed(previous)
                 }
                 (_, None) => break,
             };
@@ -912,13 +928,11 @@ fn merge_desired_with_prior<'a>(
 
 /// A refreshed ledger, a read-only preview and exact retries share the
 /// same window bound, verification policy and ordered sink.
-fn plan_ordered_rows<'a>(
+fn plan_ordered_rows(
     repo: &Repo,
-    policy: crate::ReconciliationPolicy,
     buffer: &mut MergeBuffer<'_>,
-    mut fill: impl FnMut(&mut Vec<MergeRow<'a>>, NonZeroUsize) -> Result<()>,
+    mut fill: impl FnMut(&mut Vec<CheckoutRow>, NonZeroUsize) -> Result<()>,
 ) -> Result<()> {
-    let validating = policy.validation() == Validation::Validate;
     let limit = buffer.merge_window;
     let mut rows = Vec::new();
     let mut next = Vec::new();
@@ -937,17 +951,9 @@ fn plan_ordered_rows<'a>(
         }
 
         let more = rows.len() == limit.get();
-        let mut read_next = || if more { fill(&mut next, limit) } else { Ok(()) };
-        if validating {
-            process_window(&mut rows, buffer, repo, read_next)?;
-        } else {
-            buffer.trusted_rows(&mut rows)?;
-            read_next()?;
-        }
+        let read_next = || if more { fill(&mut next, limit) } else { Ok(()) };
+        process_window(&mut rows, buffer, repo, read_next)?;
         std::mem::swap(&mut rows, &mut next);
-    }
-    if !validating {
-        return buffer.flush();
     }
     if !buffer.validation.checks_proven_files() {
         replay_disproved_matches(repo, buffer, rows)?;
@@ -961,9 +967,9 @@ fn plan_ordered_rows<'a>(
 fn replay_disproved_matches(
     repo: &Repo,
     buffer: &mut MergeBuffer<'_>,
-    mut rows: Vec<MergeRow<'_>>,
+    mut rows: Vec<CheckoutRow>,
 ) -> Result<()> {
-    let Some(preview) = &mut buffer.preview else {
+    let Some(preview) = buffer.pass.preview() else {
         return Ok(());
     };
     let mut changed = preview.sources.take_preview_replays().into_iter();
@@ -973,46 +979,14 @@ fn replay_disproved_matches(
             changed
                 .by_ref()
                 .take(buffer.merge_window.get())
-                .map(|prior| MergeRow::Desired {
-                    entry: Cow::Owned(prior.clone().into_entry()),
-                    prior: Some(prior),
+                .map(|prior| CheckoutRow::Desired {
+                    prior: Some(prior.identity()),
+                    entry: prior.into_entry(),
                 }),
         );
         process_window(&mut rows, buffer, repo, || Ok(()))?;
     }
     Ok(())
-}
-
-/// Classify one chunk of dirty rows from a refreshed desired mirror without
-/// walking clean paths. Valid only under `Validation::TrustState`, where the
-/// merge never inspects the working tree, so this makes the same decisions
-/// as [`merge_desired_with_prior`]. The store has already selected these
-/// paths. Classifications reach `sink` in row order.
-pub(super) fn plan_from_dirty_rows(
-    cache: &CacheClient,
-    rows: Vec<DirtyRow>,
-    sink: &mut PlanTarget<'_>,
-) -> Result<()> {
-    let Some(window) = NonZeroUsize::new(rows.len()) else {
-        return Ok(());
-    };
-    // Dirty chunks already have their own bound. Share classification and
-    // aligned verification with the full merge, without per-row memo lookups.
-    let mut buffer = MergeBuffer::new(window, sink, WorktreeValidation::trusted(cache));
-    for row in rows {
-        match (row.desired, row.materialized) {
-            (Some(oid), prior) => buffer.trusted(
-                Cow::Owned(Entry {
-                    path: row.path,
-                    oid,
-                }),
-                prior,
-            )?,
-            (None, Some(_)) => buffer.push_ready(SyncAction::remove(row.path))?,
-            (None, None) => {}
-        }
-    }
-    buffer.flush()
 }
 
 #[cfg(test)]
@@ -1021,10 +995,13 @@ mod tests {
     use crate::repository_mutation::record_materialized_for_test as record_materialized;
     use crate::test_harness::git_repo;
     use crate::test_harness::repository;
-    use crate::workspace::sync::test_fixtures::{ingest, set_strategy, track};
-    use crate::workspace::sync::{SyncOptions, sync, sync_with_limits};
+    use crate::workspace::sync::SyncOptions;
+    use crate::workspace::sync::test_fixtures::{
+        evict, ingest, preview_with_limits, set_strategy, sync, sync_with_limits, track,
+    };
     use gat_core::globs::GatGlobPattern;
     use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::Lock;
 
     fn selection(path: Option<&str>, include: &[&str], exclude: &[&str]) -> Selection {
         let scope = path
@@ -1046,6 +1023,14 @@ mod tests {
         Selection::from_scope_patterns(scope, include, exclude)
     }
 
+    const fn pending(entry: Entry, intent: MaterializationIntent) -> PendingCache {
+        PendingCache {
+            entry,
+            intent,
+            credited: false,
+        }
+    }
+
     #[test]
     fn object_availability_never_authorizes_replacing_an_edit() {
         use DesiredChange::{Act, Retain};
@@ -1056,7 +1041,7 @@ mod tests {
             path: GatPath::parse_canonical("model").unwrap(),
             oid: Oid::from_bytes([17; 32]),
         };
-        let resolve = |intent, status| PendingCache::new(entry.clone(), intent).resolve(status);
+        let resolve = |intent, status| pending(entry.clone(), intent).resolve(status);
         for status in [Valid, Missing] {
             assert!(matches!(resolve(Protect, status),
                 Act(SyncAction::Unresolved(Unresolved::Conflict(path))) if path == entry.path));
@@ -1083,6 +1068,71 @@ mod tests {
         }
     }
 
+    /// An unreadable ledger row cannot say whether its file may be read, so
+    /// recovery fails instead of calling the object missing.
+    #[test]
+    fn preview_recovery_reports_a_ledger_it_cannot_consult() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        set_strategy(&repo, "copy");
+        track(&repo, "z", b"previous");
+        sync(&repo, &SyncOptions::default()).unwrap();
+        let wanted = track(&repo, "a", b"shared");
+        track(&repo, "z", b"shared");
+        std::fs::write(tmp.path().join("z"), b"shared").unwrap();
+        evict(&repo, &wanted);
+
+        let lock = gat_io::LockStore::read_repository(repo.layout()).unwrap();
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        store.refresh_desired_state(repo.layout()).unwrap();
+        let selection = Selection::root();
+        let checkout = Checkout::new(&store, &selection, None);
+        let sources = [
+            DesiredSource::Store(&checkout),
+            DesiredSource::Lock {
+                lock: &lock,
+                selection: &selection,
+                checkout: Some(&checkout),
+            },
+        ];
+        let recover = |source: DesiredSource<'_>| {
+            let row = BufferedRow::Pending {
+                kind: PendingCache {
+                    entry: wanted.clone(),
+                    intent: MaterializationIntent::Publish(PublishKind::Materialize, None),
+                    credited: false,
+                },
+                slot: 0,
+            };
+            let mut statuses = [ObjectVerification::Missing];
+            let resolved = source
+                .preview_recovery(&repo, ReconciliationPolicy::TrustState)
+                .resolve(
+                    &repo.resolved_cache_root().unwrap().preview_client(),
+                    &[row],
+                    &[wanted.oid],
+                    &mut statuses,
+                    &mut CollectPlanSink::default(),
+                );
+            resolved.map(|()| statuses[0])
+        };
+        for source in sources {
+            assert_eq!(recover(source).unwrap(), ObjectVerification::Valid);
+        }
+
+        gat_io::state_test_support::replace_raw_materialized_oid(
+            &tmp.path().join(".gat/state/state.sqlite3"),
+            "z",
+            &[0u8; 31],
+        );
+        for source in sources {
+            assert_eq!(
+                recover(source).unwrap_err().kind(),
+                &crate::SyncErrorKind::State(crate::StateFailureKind::Corrupt)
+            );
+        }
+    }
+
     #[test]
     fn owned_desired_path_moves_into_the_planned_action() {
         let tmp = git_repo();
@@ -1091,19 +1141,23 @@ mod tests {
         let path = GatPath::parse_canonical("data/file.bin").unwrap();
         let allocation = path.as_str().as_ptr();
         let oid = Oid::from_bytes([42; 32]);
-        let mut desired = Some(Cow::Owned(Entry { path, oid }));
+        let mut desired = Some(Entry { path, oid });
         let mut sink = CollectPlanSink::default();
 
         merge_desired_with_prior(
             &repo,
-            Validation::TrustState.into(),
+            false,
             &mut || Ok(desired.take()),
             &mut || Ok(None),
             &mut MergeBuffer::new(
-                NonZeroUsize::new(1).unwrap(),
+                &cache,
+                NonZeroUsize::MIN,
                 &mut sink.target(),
-                WorktreeValidation::trusted(&cache),
-            ),
+                ReconciliationPolicy::default(),
+                None,
+                Pass::Retry,
+            )
+            .unwrap(),
         )
         .unwrap();
 
@@ -1116,9 +1170,9 @@ mod tests {
         assert_eq!(path.as_str().as_ptr(), allocation);
     }
 
-    /// One buffer drains two merge windows, each verified across several
-    /// verification windows with repeated OIDs; every row resolves from its
-    /// own deduplicated slot, in merge order, memoized or not.
+    /// One buffer drains two merge windows with repeated OIDs; every row
+    /// resolves from its own deduplicated slot, in merge order, memoized or
+    /// not.
     #[test]
     fn verification_slots_preserve_mixed_results_across_reused_windows() {
         let tmp = git_repo();
@@ -1129,17 +1183,22 @@ mod tests {
         let root = repo.resolved_cache_root().unwrap();
         root.make_object_writable_for_test(&corrupt).unwrap();
         std::fs::write(root.object_path_for_test(&corrupt), b"changed").unwrap();
-        let _window = gat_io::cache_object_test_support::with_verify_window(2);
         for unmemoized in [false, true] {
             let cache = root.open_client();
             let mut sink = CollectPlanSink::default();
             let mut expected = Vec::new();
             let mut target = sink.target();
             let mut buffer = MergeBuffer::new(
+                &cache,
                 NonZeroUsize::new(5).unwrap(),
                 &mut target,
-                WorktreeValidation::begin(&cache, None, RecoveryMode::Preview, unmemoized).unwrap(),
-            );
+                ReconciliationPolicy::Validate {
+                    rematerialize: unmemoized,
+                },
+                None,
+                Pass::Retry,
+            )
+            .unwrap();
             for (round, oids) in [
                 [valid, missing, corrupt, valid],
                 [corrupt, valid, missing, corrupt],
@@ -1166,7 +1225,7 @@ mod tests {
                         })
                     });
                     buffer
-                        .push_pending(PendingCache::new(
+                        .push_pending(pending(
                             Entry { path, oid },
                             MaterializationIntent::Publish(PublishKind::Materialize, None),
                         ))
@@ -1182,57 +1241,6 @@ mod tests {
             drop(buffer);
             assert_eq!(sink.actions, expected);
         }
-    }
-
-    #[test]
-    fn dirty_planning_uses_batch_results_without_point_lookups() {
-        let tmp = git_repo();
-        let repo = repository(tmp.path());
-        let valid = ingest(&repo, b"valid".as_slice()).oid;
-        let missing = Oid::from_bytes([42; 32]);
-        let path = |text: &str| GatPath::parse_canonical(text).unwrap();
-        let rows = [
-            ("a.bin", Some(valid), None),
-            ("b.bin", Some(valid), Some(missing)),
-            ("c.bin", Some(missing), None),
-            ("d.bin", None, Some(valid)),
-            ("noop.bin", None, None),
-        ]
-        .into_iter()
-        .map(|(name, desired, materialized)| DirtyRow {
-            path: path(name),
-            desired,
-            materialized,
-        })
-        .collect();
-        let cache = repo.resolved_cache_root().unwrap().open_client();
-        let mut sink = CollectPlanSink::default();
-        let before = gat_io::cache_proof_test_support::snapshot();
-        plan_from_dirty_rows(&cache, rows, &mut sink.target()).unwrap();
-        let after = gat_io::cache_proof_test_support::snapshot();
-        assert_eq!(
-            sink.actions,
-            [
-                SyncAction::materialize(Entry {
-                    path: path("a.bin"),
-                    oid: valid
-                }),
-                SyncAction::replace(Entry {
-                    path: path("b.bin"),
-                    oid: valid
-                }),
-                SyncAction::Unresolved(Unresolved::MissingObject {
-                    path: path("c.bin"),
-                    oid: missing
-                }),
-                SyncAction::remove(path("d.bin")),
-            ]
-        );
-        assert_eq!(after.fs_verifications - before.fs_verifications, 2);
-        assert_eq!(after.memo_hits - before.memo_hits, 0);
-        let mut sink = CollectPlanSink::default();
-        plan_from_dirty_rows(&cache, Vec::new(), &mut sink.target()).unwrap();
-        assert!(sink.actions.is_empty());
     }
 
     /// Rewriting the file during a read invalidates both a preview hash
@@ -1270,8 +1278,8 @@ mod tests {
     }
 
     /// A sharded `gat.lock` concatenates shard-local sorted entries in
-    /// shard-*filename* order (`load_sharded()`), which is deterministic
-    /// but not globally sorted by path. The merge in `plan_with_store()`
+    /// shard-*filename* order, which is deterministic
+    /// but not globally sorted by path. The checkout merge
     /// requires both sides sorted by path, so this exercises `shard_levels`
     /// values where two paths' shard order is the reverse of their lexical
     /// path order, and asserts the merge still classifies them correctly
@@ -1291,7 +1299,7 @@ mod tests {
                 let rel_b = &hash_b.as_bytes()[..level_count];
                 if rel_a > rel_b {
                     // `a` sorts first lexically but its shard sorts after
-                    // `b`'s shard, so `load_sharded()` yields `b` before
+                    // `b`'s shard, so the lock yields `b` before
                     // `a`.
                     return (a.clone(), b.clone());
                 }
@@ -1322,7 +1330,7 @@ mod tests {
             std::fs::write(tmp.path().join(&path_a), b"content-a").unwrap();
             std::fs::write(tmp.path().join(&path_b), b"content-b").unwrap();
 
-            let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
+            let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
             assert_eq!(
                 planned.actions,
                 Vec::new(),
@@ -1334,7 +1342,7 @@ mod tests {
         }
     }
 
-    /// Structural regression test: a `Validation::Validate` sync-plan pass
+    /// Structural regression test: a `ReconciliationPolicy::Validate` sync-plan pass
     /// over an already-synced, unmodified file must not hex-encode its oid
     /// at all. A valid stat proof lets `check_known_oid` return `Proven`
     /// without ever inspecting the expected oid, so the desired row (a
@@ -1347,7 +1355,7 @@ mod tests {
         sync(&repo, &SyncOptions::default()).unwrap();
 
         gat_core::oid::test_support::take_to_hex_calls();
-        let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
+        let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
         let to_hex_calls = gat_core::oid::test_support::take_to_hex_calls();
 
         assert_eq!(planned.actions, Vec::new());
@@ -1380,7 +1388,7 @@ mod tests {
         std::fs::write(tmp.path().join("a.bin"), b"locally modified").unwrap();
 
         let before = test_support::snapshot();
-        let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
+        let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
         let after = test_support::snapshot();
 
         assert!(matches!(
@@ -1402,7 +1410,7 @@ mod tests {
 
     /// The normal (non-dirty-row) streaming merge -- `merge_desired_with_prior`,
     /// exercised here via `plan()` -- must batch its cache proof lookups
-    /// too, not just `plan_from_dirty_rows`: many distinct desired-only
+    /// too: many distinct desired-only
     /// oids with no materialized row collapse into one set-based
     /// `exact_many` proof lookup rather than one point lookup per oid.
     #[test]
@@ -1418,9 +1426,11 @@ mod tests {
                 format!("content {i}").as_bytes(),
             );
         }
+        // Record the proofs that the measured plan looks up.
+        plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
 
         let before = test_support::snapshot();
-        let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
+        let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
         let after = test_support::snapshot();
 
         assert_eq!(planned.actions.len(), 16);
@@ -1432,7 +1442,7 @@ mod tests {
             })
         )));
         // 16 distinct desired-only oids, one logical request, and --
-        // since 16 is far below the SQLite bind budget (32766, see
+        // since 16 is far below the bind budget of one statement (see
         // `SQL_BIND_BUDGET`) -- a single physical `SELECT ... IN (...)`
         // statement, never 16 point lookups.
         assert_eq!(
@@ -1509,7 +1519,7 @@ mod tests {
         // tree under `Validate`: a pre-existing conflicting
         // file must be reported as a conflict, not silently overwritten,
         // regardless of the materialization mode that wrote it.
-        let validation = Validation::Validate;
+        let policy = ReconciliationPolicy::default();
         for link in ["copy", "hardlink", "symlink"] {
             let tmp = git_repo();
             let repo = repository(tmp.path());
@@ -1523,7 +1533,7 @@ mod tests {
             let outcome = sync(
                 &repo,
                 &SyncOptions {
-                    policy: validation.into(),
+                    policy,
                     ..Default::default()
                 },
             )
@@ -1532,12 +1542,12 @@ mod tests {
             assert_eq!(
                 outcome.conflicts,
                 vec!["a.bin".to_string()],
-                "link={link} validation={validation:?}"
+                "link={link} policy={policy:?}"
             );
             assert_eq!(
                 std::fs::read(tmp.path().join("a.bin")).unwrap(),
                 b"pre-existing, different content",
-                "link={link} validation={validation:?}: existing file must not be overwritten"
+                "link={link} policy={policy:?}: existing file must not be overwritten"
             );
         }
     }
@@ -1647,6 +1657,40 @@ mod tests {
         assert!(sync(&repo, &SyncOptions::default()).is_err());
     }
 
+    #[test]
+    fn a_git_directory_row_fails_the_sync_before_any_file_changes() {
+        for reserved in [".git/hooks/post-merge", "vendor/git~1/hooks/post-merge"] {
+            let tmp = git_repo();
+            let repo = repository(tmp.path());
+            let first = track(&repo, "-first.bin", b"first");
+            let mut lock = gat_core::lock::Lock::default();
+            lock.upsert(first.path, first.oid);
+            lock.upsert(GatPath::parse_canonical(reserved).unwrap(), first.oid);
+            gat_io::lock_test_support::write_lock_externally(
+                repo.layout(),
+                &lock,
+                gat_core::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
+
+            let limits = crate::limits::ExecutionLimits::for_test(1, 1, 1, 1);
+            let error = sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap_err();
+
+            assert!(
+                matches!(
+                    error.kind(),
+                    crate::workspace::sync::SyncErrorKind::WorktreePath {
+                        kind: crate::workspace::sync::WorktreePathFailureKind::InfrastructurePath,
+                        path,
+                    } if path == reserved
+                ),
+                "{error:?}"
+            );
+            assert!(!tmp.path().join("-first.bin").exists());
+            assert!(!tmp.path().join(reserved).exists());
+        }
+    }
+
     /// A malformed row discovered part-way through the streaming
     /// materialized-state cursor must fail the whole `plan()` call rather
     /// than silently returning whatever partial plan had been built
@@ -1671,7 +1715,7 @@ mod tests {
             .num_threads(1)
             .build()
             .unwrap();
-        let limits = crate::limits::ExecutionLimits::for_test(1, 1, 1, 1, 1);
+        let limits = crate::limits::ExecutionLimits::for_test(1, 1, 1, 1);
         let err = worker
             .install(|| sync_with_limits(&repo, &opts, limits))
             .unwrap_err();
@@ -1701,7 +1745,7 @@ mod tests {
             &[0u8; 31],
         );
 
-        let result = plan(&repo, &Selection::root(), Validation::TrustState);
+        let result = plan(&repo, &Selection::root(), ReconciliationPolicy::TrustState);
         assert!(
             result.is_err(),
             "a malformed materialized row must fail planning, not silently truncate it"
@@ -1784,67 +1828,16 @@ mod tests {
         sync(&repo, &SyncOptions::default()).unwrap();
         std::fs::remove_file(tmp.path().join("a.bin")).unwrap();
 
-        let planned = plan(&repo, &Selection::root(), Validation::TrustState).unwrap();
+        let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::TrustState).unwrap();
 
         assert!(planned.actions.is_empty());
     }
 
-    #[test]
-    fn trust_state_with_existing_destination_succeeds_regardless_of_link_mode() {
-        // Regression test: with Validation::TrustState and an existing local file at
-        // the desired path, sync must succeed and materialize the file rather
-        // than producing a link-mode-dependent "delete then fail" error.
-        // Under Validation::TrustState the planner emits Materialize without probing
-        // the filesystem. All strategies prepare their output privately before
-        // publication, leaving a pre-existing destination intact on failure.
-        let tmp = git_repo();
-        let repo = repository(tmp.path());
-        let ingested = ingest(&repo, &b"desired content"[..]);
-        let mut lock = Lock::default();
-        // Each strategy gets a new unmaterialized path while sharing only the
-        // immutable desired object and already validated earlier rows.
-        for link in ["hardlink", "symlink", "copy"] {
-            let path = format!("{link}.bin");
-            set_strategy(&repo, link);
-            lock.upsert(GatPath::parse_canonical(&path).unwrap(), ingested.oid);
-            repo.publish_lock_fixture(&lock).unwrap();
-            // Write a pre-existing file at the destination (never synced/not
-            // in materialized state) before running sync.
-            std::fs::write(tmp.path().join(&path), b"pre-existing content").unwrap();
-
-            let outcome = sync(
-                &repo,
-                &SyncOptions {
-                    policy: crate::ReconciliationPolicy::TrustState,
-                    ..Default::default()
-                },
-            )
-            .unwrap_or_else(|e| {
-                panic!("link={link}: sync returned an error: {e}");
-            });
-
-            assert_eq!(
-                outcome.conflicts,
-                Vec::<String>::new(),
-                "link={link}: expected no conflicts"
-            );
-            assert_eq!(
-                outcome.materialized, 1,
-                "link={link}: expected 1 materialized"
-            );
-            assert_eq!(
-                std::fs::read(tmp.path().join(&path)).unwrap(),
-                b"desired content",
-                "link={link}: file content should be updated to desired content"
-            );
-        }
-    }
-
     /// Plans the whole repository and counts the worktree status probes
     /// planning made on this thread.
-    fn plan_counting_probes(repo: &Repo, validation: Validation) -> (CollectPlanSink, usize) {
+    fn plan_counting_probes(repo: &Repo, policy: ReconciliationPolicy) -> (CollectPlanSink, usize) {
         let before = gat_io::worktree_test_support::status_probes();
-        let planned = plan(repo, &Selection::root(), validation).unwrap();
+        let planned = plan(repo, &Selection::root(), policy).unwrap();
         let probes = gat_io::worktree_test_support::status_probes() - before;
         (planned, probes)
     }
@@ -1860,43 +1853,13 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("tracked")).unwrap();
         std::fs::write(tmp.path().join("tracked/a.bin"), b"hello").unwrap();
 
-        let (trusted, trusted_probes) = plan_counting_probes(&repo, Validation::TrustState);
-        let (validated, validated_probes) = plan_counting_probes(&repo, Validation::Validate);
+        let (trusted, trusted_probes) =
+            plan_counting_probes(&repo, ReconciliationPolicy::TrustState);
+        let (validated, validated_probes) =
+            plan_counting_probes(&repo, ReconciliationPolicy::default());
 
         assert!(trusted.actions.is_empty());
         assert!(validated.actions.is_empty());
-        assert_eq!(trusted_probes, 0, "TrustState must not inspect the path");
-        assert!(validated_probes > 0, "Validate inspects the same path");
-    }
-
-    /// `prior_only_action`'s `TrustState` branch plans the plain removal of
-    /// a materialized-only path (dropped from `gat.lock`) without inspecting
-    /// the working tree, while `Validate` planning of the same state does.
-    #[test]
-    fn prior_only_action_under_trust_state_never_probes_the_worktree() {
-        let tmp = git_repo();
-        let repo = repository(tmp.path());
-        let entry = track(&repo, "tracked/a.bin", b"hello");
-        record_materialized(&repo, std::slice::from_ref(&entry)).unwrap();
-        std::fs::create_dir_all(tmp.path().join("tracked")).unwrap();
-        std::fs::write(tmp.path().join("tracked/a.bin"), b"hello").unwrap();
-
-        // Drop the path from `gat.lock` so it becomes materialized-only.
-        let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        lock.entries.retain(|e| e.path != "tracked/a.bin");
-        repo.publish_lock_fixture(&lock).unwrap();
-
-        let (trusted, trusted_probes) = plan_counting_probes(&repo, Validation::TrustState);
-        let (validated, validated_probes) = plan_counting_probes(&repo, Validation::Validate);
-
-        let removal = vec![SyncAction::remove(
-            gat_core::lexical_path::GatPath::parse_canonical("tracked/a.bin").unwrap(),
-        )];
-        assert_eq!(trusted.actions, removal);
-        assert!(matches!(
-            validated.actions.as_slice(),
-            [SyncAction::Remove { path, guard: Some(_) }] if path == "tracked/a.bin"
-        ));
         assert_eq!(trusted_probes, 0, "TrustState must not inspect the path");
         assert!(validated_probes > 0, "Validate inspects the same path");
     }
@@ -1944,12 +1907,12 @@ mod tests {
         // c.bin is gone, b.bin is new and sorts strictly between the two
         // materialized rows a.bin and c.bin.
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        lock.remove_prefix(&gat_core::lexical_path::GatPath::parse_canonical("c.bin").unwrap());
+        lock.entries.retain(|entry| entry.path != "c.bin");
         let ingested = ingest(&repo, &b"b"[..]);
         lock.upsert(GatPath::parse_canonical("b.bin").unwrap(), ingested.oid);
         repo.publish_lock_fixture(&lock).unwrap();
 
-        let planned = plan(&repo, &Selection::root(), Validation::Validate).unwrap();
+        let planned = plan(&repo, &Selection::root(), ReconciliationPolicy::default()).unwrap();
         let paths: Vec<&str> = planned
             .actions
             .iter()
@@ -2010,18 +1973,15 @@ mod tests {
     /// window's worth of distinct oids for a `--rematerialize` run with
     /// many more unique oids than that, rather than retaining every
     /// verified oid for the rest of the operation
-    /// (`MergeBuffer::flush` uses `verify_windows_unmemoized`). Overrides `VERIFY_WINDOW` down to a small value
-    /// (rather than needing a many-thousand-object fixture) to exercise
-    /// the same bounded-memo code path deterministically.
+    /// (`MergeBuffer::flush` verifies without the memo).
     #[test]
     fn rematerialize_keeps_the_cache_verification_memo_bounded_across_many_unique_oids() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        let verify_window = 4;
-        let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
+        let merge_window = 4;
         let mut limits = crate::limits::ExecutionLimits::tiny();
-        limits.sync.merge_window = std::num::NonZeroUsize::new(verify_window).unwrap();
-        let count = verify_window * 5 + 3;
+        limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
+        let count = merge_window * 5 + 3;
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
         for i in 0..count {
             let content = format!("unique-{i}").into_bytes();
@@ -2041,7 +2001,7 @@ mod tests {
         let outcome = sync_with_limits(
             &repo,
             &SyncOptions {
-                policy: crate::ReconciliationPolicy::Validate {
+                policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
                 ..Default::default()
@@ -2053,9 +2013,9 @@ mod tests {
         assert_eq!(outcome.rematerialized, count);
         let high_water = gat_io::cache_object_test_support::memo_high_water();
         assert!(
-            high_water <= verify_window,
+            high_water <= merge_window,
             "expected the cache-verification memo to stay bounded near one verification \
-             window ({verify_window}) even though --rematerialize enqueued {count} unique \
+             window ({merge_window}) even though --rematerialize enqueued {count} unique \
              oids, got {high_water}"
         );
     }
@@ -2063,7 +2023,7 @@ mod tests {
     /// Companion to the high-water test above: many *paths* referencing
     /// the same handful of distinct oids must still be verified
     /// efficiently -- the merge window's own within-window dedup
-    /// (`verify_windows_unmemoized`'s `seen` set) means a shared oid is
+    /// means a shared oid is
     /// only ever actually filesystem-verified once per window it appears
     /// in, not once per path.
     #[test]
@@ -2072,13 +2032,12 @@ mod tests {
 
         let tmp = git_repo();
         let repo = repository(tmp.path());
-        let verify_window = 8;
-        let _guard = gat_io::cache_object_test_support::with_verify_window(verify_window);
+        let merge_window = 8;
         let mut limits = crate::limits::ExecutionLimits::tiny();
-        limits.sync.merge_window = std::num::NonZeroUsize::new(verify_window).unwrap();
+        limits.sync.merge_window = std::num::NonZeroUsize::new(merge_window).unwrap();
         let ingested = ingest(&repo, b"shared content".as_slice());
         let mut lock = gat_io::LockStore::load_repository(repo.layout()).unwrap();
-        let path_count = verify_window * 2;
+        let path_count = merge_window * 2;
         for i in 0..path_count {
             lock.upsert(
                 GatPath::parse_canonical(&format!("file-{i:06}.bin")).unwrap(),
@@ -2092,7 +2051,7 @@ mod tests {
         let outcome = sync_with_limits(
             &repo,
             &SyncOptions {
-                policy: crate::ReconciliationPolicy::Validate {
+                policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
                 ..Default::default()
@@ -2106,7 +2065,7 @@ mod tests {
         // One distinct oid per merge window (at most `path_count /
         // merge_window` windows, rounded up) -- never one filesystem
         // verification per path.
-        let max_windows = path_count.div_ceil(verify_window);
+        let max_windows = path_count.div_ceil(merge_window);
         assert!(
             after.fs_verifications - before.fs_verifications <= max_windows,
             "expected at most {max_windows} filesystem verifications for {path_count} paths \
@@ -2117,8 +2076,7 @@ mod tests {
 
     /// Ordinary non-`--rematerialize` sync must keep
     /// benefiting from cross-window memoization -- `MergeBuffer::flush`
-    /// uses [`gat_io::CacheClient::verify_windows`] (not
-    /// `_unmemoized`) whenever `policy.rematerialize() == false`, so a
+    /// verifies through the memo whenever `policy.rematerialize() == false`, so a
     /// shared oid that reappears in a later merge window is resolved
     /// from the memo instead of triggering another filesystem
     /// verification. Spans more than 3 merge windows so an accidental
@@ -2238,7 +2196,7 @@ mod tests {
     /// classification (`Materialize`/`Replace`/conflict), and a
     /// `FileStatus::Matches` row with `rematerialize == false` is pushed
     /// as a cache-free ready row instead -- so `MergeBuffer::flush` never
-    /// even calls into `CacheClient::verify_windows` for these paths.
+    /// even calls into cache verification for these paths.
     #[test]
     fn ordinary_warm_no_op_sync_performs_no_cache_verification() {
         use gat_io::cache_proof_test_support as cache_state_test_support;
@@ -2276,7 +2234,7 @@ mod tests {
     /// another conflicting path in the same operation must not trigger a
     /// second filesystem verification: conflicts are cache-dependent
     /// (`MaterializationIntent::Protect`) exactly like `Replace` rows,
-    /// so they go through the same memoized `verify_windows` path under
+    /// so they go through the same memoized verification path under
     /// ordinary sync.
     #[test]
     fn ordinary_sync_force_resolves_conflicts_sharing_an_oid_with_one_verification() {
@@ -2332,8 +2290,8 @@ mod tests {
     }
 
     /// `--rematerialize --dry-run` must stay
-    /// bounded exactly like a real `--rematerialize` run -- `plan_dry_run`
-    /// drives the same bounded `MergeBuffer`/`verify_windows_unmemoized`
+    /// bounded exactly like a real `--rematerialize` run -- `PreviewState::plan`
+    /// drives the same bounded `MergeBuffer`/unmemoized verification
     /// machinery through `DryRunPlanSink` instead of first collecting a
     /// complete plan (`plan::CollectPlanSink`) that would retain one
     /// `PublishKind::Rematerialize` per selected clean path. Proves the
@@ -2368,13 +2326,12 @@ mod tests {
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
         let before_calls = crate::workspace::sync::execute::test_support::do_rematerialize_calls();
-        let outcome = sync_with_limits(
+        let outcome = preview_with_limits(
             &repo,
             &SyncOptions {
-                policy: crate::ReconciliationPolicy::Validate {
+                policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
-                dry_run: true,
                 ..Default::default()
             },
             limits,
@@ -2421,13 +2378,12 @@ mod tests {
         repo.publish_lock_fixture(&lock).unwrap();
         sync_with_limits(&repo, &SyncOptions::default(), limits).unwrap();
 
-        let dry_run_outcome = sync_with_limits(
+        let dry_run_outcome = preview_with_limits(
             &repo,
             &SyncOptions {
-                policy: crate::ReconciliationPolicy::Validate {
+                policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
-                dry_run: true,
                 ..Default::default()
             },
             limits,
@@ -2436,7 +2392,7 @@ mod tests {
         let real_outcome = sync_with_limits(
             &repo,
             &SyncOptions {
-                policy: crate::ReconciliationPolicy::Validate {
+                policy: ReconciliationPolicy::Validate {
                     rematerialize: true,
                 },
                 ..Default::default()

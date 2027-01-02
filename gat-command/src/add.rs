@@ -1,4 +1,4 @@
-use crate::ownership::{OwnershipError, assert_root_owned};
+use crate::ownership::{OwnershipError, assert_root_file};
 use gat_core::git_ignore::GitIgnoreRule;
 use gat_core::globs::{GatGlobPattern, GlobError};
 use gat_core::lexical_path::{GatPath, GatPathRef, GatSubpath, LexicalPathError};
@@ -9,9 +9,9 @@ use gat_core::progress::{
     ProgressUnit,
 };
 use gat_engine::{
-    AddExclusion, DesiredState, EntryKind, MaterializationSession, MaterializedEntry,
-    MountOwnership, PathPolicyError, Repository, RepositoryMutationError, RepositoryStateError,
-    WorktreePathError,
+    AddExclusion, AddPreparation, EntryKind, MaterializationSession, MaterializedEntry,
+    MountFileOwnership, MountOwnership, PathPolicyError, Repository, RepositoryMutationError,
+    RepositoryStateError, WorktreePathError,
 };
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
@@ -126,8 +126,9 @@ fn add_with_limits(
     limits: &AddLimits,
 ) -> Result<AddOutcome> {
     repo.with_add_state(request.force, progress, |cfg, desired| {
+        let ownership = MountOwnership::new(&cfg.mounts)?;
         let mut selection = AddSelection {
-            policy: MountOwnership::new(&cfg.mounts)?,
+            policy: ownership.for_file_writes(),
             directories: HashSet::new(),
             proposed: Vec::new(),
             exclusions: Vec::new(),
@@ -138,7 +139,7 @@ fn add_with_limits(
             ProgressUnit::Files,
             None,
         ));
-        let (added, rows) = {
+        let (added, rows, added_count) = {
             let mut context = AddContext {
                 progress: adding.handle(),
                 batch_started: Instant::now(),
@@ -149,6 +150,7 @@ fn add_with_limits(
                 // selectors need a second copy of every path.
                 seen: (request.paths.len() > 1).then(HashSet::new),
                 pending: Vec::new(),
+                prepared: 0,
                 added: Vec::new(),
                 rows: Vec::new(),
             };
@@ -156,9 +158,11 @@ fn add_with_limits(
             context
                 .progress
                 .set_activity(ProgressActivity::ClassifyingSelectors);
-            let classified = add_selectors(&mut context, &mut selection, &request.paths);
-            // Earlier candidates must finish before reporting a later selector error.
-            let prepared = context.flush_candidates();
+            // Storing content is the expensive part, so every argument is
+            // checked before the first one is prepared.
+            let selectors = classify(&desired, &selection.policy, &request.paths)?;
+            let prepared = add_selectors(&mut context, &mut selection, &selectors)
+                .and_then(|()| Ok(context.flush_candidates()?));
             if let Some(strategy) = context.materialization.used_strategy() {
                 observe(Surface::ConfigValue {
                     key: "cache.ingest_strategy",
@@ -166,8 +170,7 @@ fn add_with_limits(
                 });
             }
             prepared?;
-            classified?;
-            (context.added, context.rows)
+            (context.added, context.rows, context.prepared)
         };
         let AddSelection {
             proposed,
@@ -175,8 +178,7 @@ fn add_with_limits(
             ..
         } = selection;
         exclusions.sort_unstable_by_key(|item| item.reason);
-        let added_count = added.len();
-        if added.is_empty() {
+        if added_count == 0 {
             return Ok(AddOutcome {
                 rows,
                 added_count,
@@ -184,11 +186,13 @@ fn add_with_limits(
             });
         }
 
-        let mut desired = desired.into_mutation()?;
-        adding.set_activity(ProgressActivity::PublishingDesiredState);
-        let published = desired.publish_upserts(added)?;
-        adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
-        desired.reconcile_gitignore(published, &proposed)?;
+        desired.with_mutation(|confirmed, desired| -> Result<()> {
+            adding.set_activity(ProgressActivity::PublishingDesiredState);
+            let published = desired.publish_upserts(confirmed, added)?;
+            adding.set_activity(ProgressActivity::ReconcilingGitIgnore);
+            desired.reconcile_gitignore(published, &proposed)?;
+            Ok(())
+        })?;
         adding.finish();
 
         Ok(AddOutcome {
@@ -200,7 +204,7 @@ fn add_with_limits(
 }
 
 struct AddSelection<'a> {
-    policy: MountOwnership,
+    policy: MountFileOwnership<'a>,
     directories: HashSet<Option<GatPathRef<'a>>>,
     // Each argument proposes the Git rule that covers it. Reconciliation
     // keeps only the rules that cover a tracked path.
@@ -212,11 +216,13 @@ struct AddContext<'a, 'repo, 'config, 'materialization> {
     limits: &'a AddLimits,
     seen: Option<HashSet<GatPath>>,
     pending: Vec<GatPath>,
+    /// Files prepared so far. `added` holds the ones left to record.
+    prepared: usize,
     added: Vec<MaterializedEntry>,
     rows: Vec<AddedRow>,
     progress: ProgressHandle,
     batch_started: Instant,
-    desired: &'materialization DesiredState<'repo, 'config>,
+    desired: &'materialization AddPreparation<'repo, 'config>,
     materialization: MaterializationSession<'materialization, 'repo, 'config>,
 }
 
@@ -253,86 +259,108 @@ impl AddContext<'_, '_, '_, '_> {
         count == self.limits.candidates
             || (count.is_multiple_of(SAMPLE)
                 && self.progress.is_enabled()
-                && (self.added.is_empty() || self.batch_started.elapsed() >= MAX_WALK))
+                && (self.prepared == 0 || self.batch_started.elapsed() >= MAX_WALK))
     }
 
     fn flush_candidates(&mut self) -> Result<(), RepositoryStateError> {
         if self.pending.is_empty() {
             return Ok(());
         }
-        self.limits.observe(self.pending.len());
+        let count = self.pending.len();
+        self.limits.observe(count);
         self.progress.set_activity(ProgressActivity::Working);
         let prepared = self
             .materialization
             .prepare(std::mem::take(&mut self.pending), &self.progress)?;
+        self.prepared += count;
         self.added.extend(prepared);
         self.batch_started = Instant::now();
         Ok(())
     }
 }
 
-/// Queue each argument in order, stopping at the first error.
-fn add_selectors<'a>(
-    context: &mut AddContext<'a, '_, '_, '_>,
-    selection: &mut AddSelection<'a>,
+/// What one argument selects.
+enum AddSelector<'a> {
+    File(&'a GatPath),
+    Directory(&'a GatSubpath),
+    /// `pattern` is the argument as resolved, which reports progress and a miss.
+    Glob {
+        pattern: &'a GatPath,
+        glob: GatGlobPattern,
+    },
+}
+
+/// Classify each distinct argument in order. Only walking a pattern can show
+/// that it matches nothing.
+fn classify<'a>(
+    desired: &AddPreparation<'_, '_>,
+    policy: &MountFileOwnership<'_>,
     paths: &'a [Pathspec],
-) -> Result<()> {
-    let mut selectors = HashSet::new();
+) -> Result<Vec<AddSelector<'a>>> {
+    let mut seen = HashSet::new();
+    let mut selectors = Vec::with_capacity(paths.len());
     for spec in paths {
         let path = spec.path().as_path();
-        if !selectors.insert(path) {
+        if !seen.insert(path) {
             continue;
         }
         // The root is a directory that needs no inspecting.
         let Some(path) = path else {
-            add_directory(context, selection, spec.path())?;
+            selectors.push(AddSelector::Directory(spec.path()));
             continue;
         };
-        let kind = context.desired.inspect_add_path(path)?;
-        match kind {
+        selectors.push(match desired.inspect_add_path(path)? {
             EntryKind::Symlink => {
                 return Err(AddError::Path(WorktreePathError::UnsupportedLeafSymlink {
                     path: path.to_string(),
                 }));
             }
-            EntryKind::Directory => {
-                add_directory(context, selection, spec.path())?;
-            }
+            EntryKind::Directory => AddSelector::Directory(spec.path()),
             EntryKind::File => {
-                assert_addable(context, &selection.policy, path)?;
-                if context.desired.is_git_tracked(path)? {
+                assert_root_file(policy, path)?;
+                if desired.is_gatignored(path) {
+                    return Err(AddError::IgnoredByGatignore { path: path.clone() });
+                }
+                if desired.is_git_tracked(path)? {
                     return Err(AddError::AlreadyGitTracked { path: path.clone() });
                 }
-                context.queue_candidate(path.clone(), true)?;
-                // Reconciliation gives an uncovered file its own rule. Proposing
-                // it here would only defeat the proof for an unchanged one.
+                AddSelector::File(path)
             }
             EntryKind::Other => {
                 return Err(AddError::UnsupportedFileType { path: path.clone() });
             }
-            EntryKind::Missing => match spec.wildcard()? {
-                Some(glob) => {
-                    add_glob(context, selection, path, &glob)?;
-                }
-                None => {
+            EntryKind::Missing => {
+                let Some(glob) = spec.wildcard()? else {
                     return Err(AddError::NoMatch {
                         pattern: path.clone(),
                     });
+                };
+                AddSelector::Glob {
+                    pattern: path,
+                    glob,
                 }
-            },
-        }
+            }
+        });
     }
-    Ok(())
+    Ok(selectors)
 }
 
-fn assert_addable(
-    context: &AddContext<'_, '_, '_, '_>,
-    policy: &MountOwnership,
-    path: &GatPath,
+/// Queue the files of each selector in order, stopping at the first error.
+fn add_selectors<'a>(
+    context: &mut AddContext<'a, '_, '_, '_>,
+    selection: &mut AddSelection<'a>,
+    selectors: &[AddSelector<'a>],
 ) -> Result<()> {
-    assert_root_owned(policy, path)?;
-    if context.desired.is_gatignored(path) {
-        return Err(AddError::IgnoredByGatignore { path: path.clone() });
+    for selector in selectors {
+        match selector {
+            // Reconciliation gives an uncovered file its own rule. Proposing
+            // it here would only defeat the proof for an unchanged one.
+            AddSelector::File(path) => {
+                context.queue_candidate((*path).clone(), true)?;
+            }
+            AddSelector::Directory(directory) => add_directory(context, selection, directory)?,
+            AddSelector::Glob { pattern, glob } => add_glob(context, selection, pattern, glob)?,
+        }
     }
     Ok(())
 }
@@ -369,8 +397,7 @@ fn add_directory<'a>(
     Ok(())
 }
 
-/// Adds the files matching `glob`; `pattern` is the argument as resolved,
-/// which reports progress and a miss.
+/// Adds the files matching `glob`.
 fn add_glob(
     context: &mut AddContext<'_, '_, '_, '_>,
     selection: &mut AddSelection<'_>,
@@ -425,7 +452,7 @@ impl AddSelection<'_> {
                 Ok(())
             })?;
             for candidate in &candidates {
-                assert_root_owned(&self.policy, candidate)?;
+                assert_root_file(&self.policy, candidate)?;
             }
             for candidate in candidates {
                 queue(candidate)?;

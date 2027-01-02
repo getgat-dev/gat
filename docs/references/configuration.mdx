@@ -47,7 +47,7 @@ use their own commands for inspection and changes.
 
 | Configuration | Command |
 | --- | --- |
-| Cache, sync, lock layout, and Git ignore rules | [gat config](/commands/config) |
+| Cache, sync, network, lock layout, and Git ignore rules | [gat config](/commands/config) |
 | Named storage locations and the default remote | [gat remote](/commands/remote) |
 | Path-to-remote mappings | [gat route](/commands/route) |
 | Imported snapshots | [gat mount](/commands/mount) |
@@ -261,7 +261,7 @@ remotes:
 ### Sync
 
 <ResponseField name="sync.trust_state" type="boolean">
-  Trust recorded materialized state without inspecting the working tree.
+  Trust recorded state for files whose tracked content is unchanged.
 
   **Default:** `false`
 
@@ -306,6 +306,15 @@ remotes:
 </ResponseField>
 
 ### Selections
+
+```yaml
+selections:
+  default: <value>
+  <name>:
+    path: <value>
+    include: <value>
+    exclude: <value>
+```
 
 <ResponseField name="selections.default" type="string">
   Optional default selection name. Inherits independently of named definitions. Without a default, operations select the whole repository. Adding a selection never chooses a default.
@@ -399,7 +408,7 @@ mounts:
 ```
 
 <ResponseField name="mounts.<name>.url" type="Git location">
-  Git repository from which this mount imports tracked rows.
+  Git repository from which this mount imports tracked rows. Relative local paths start at the destination repository root.
 
   **Set with:** [`gat mount add`](/commands/mount#gat-mount-add)
 
@@ -436,7 +445,7 @@ mounts:
 <ResponseField name="mounts.<name>.rev" type="string">
   Git revision the mount tracks.
 
-  **Default:** `source repository default branch`
+  **Default:** `source repository HEAD`
 
   **Set with:** [`gat mount add`](/commands/mount#gat-mount-add)
 
@@ -571,7 +580,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.operation_timeout_seconds" type="integer">
-  Timeout in seconds for one backend operation attempt, not an entire transfer.
+  Timeout in seconds for one attempt to look up a single remote object. `network.io_timeout_seconds` limits every other request.
 
   **Default:** `30`
 
@@ -586,7 +595,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.io_timeout_seconds" type="integer">
-  Timeout in seconds for one read, write, or body operation.
+  Timeout in seconds for a remote to answer one request, and then for each read of the response body, not for an entire transfer. A request that sends data gets one more second per 16 KiB. Object lookups use `network.operation_timeout_seconds` instead.
 
   **Default:** `60`
 
@@ -601,7 +610,7 @@ routes:
 </ResponseField>
 
 <ResponseField name="network.request_concurrency" type="integer">
-  Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.
+  Maximum simultaneous physical network requests per operation. Memory limits can keep transfers below it: at most 63 downloads run at once per remote and 127 overall.
 
   **Default:** `256`
 

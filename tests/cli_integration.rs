@@ -35,6 +35,8 @@ mod lifecycle_notices;
 mod path_arguments;
 #[path = "cli_integration/process_boundary.rs"]
 mod process_boundary;
+#[path = "cli_integration/read_only.rs"]
+mod read_only;
 #[path = "cli_integration/release_artifact.rs"]
 mod release_artifact;
 #[path = "cli_integration/remote_file_backend.rs"]

@@ -1,8 +1,8 @@
 //! Machine-readable record output: complete, unstyled rows encoded from
 //! validated domain values, never from presentation text.
 
-use super::{Output, ReportPaths, WriteFailure};
-use gat_core::lock::Entry;
+use super::{Output, WriteFailure};
+use gat_core::lock::EntryRef;
 use std::io::{self, Write};
 
 /// A record encoding for tracked files.
@@ -15,58 +15,20 @@ pub enum RecordFormat {
     Jsonl,
 }
 
-/// The tracked files selected by `gat ls-files`, shaped for their destination:
-/// a bounded human report or complete machine-readable records.
-#[derive(Debug)]
-pub enum FileListing {
-    Report(ReportPaths),
-    Records {
-        format: RecordFormat,
-        entries: Vec<Entry>,
-    },
-}
-
-impl FileListing {
-    /// An empty human report, bounded unless `full_output`.
-    #[must_use]
-    pub const fn report(full_output: bool) -> Self {
-        Self::Report(ReportPaths::new(full_output))
-    }
-
-    /// An empty, unbounded record listing.
-    #[must_use]
-    pub const fn records(format: RecordFormat) -> Self {
-        Self::Records {
-            format,
-            entries: Vec::new(),
-        }
-    }
-
-    /// Record the next entry in repository order.
-    pub fn push(&mut self, entry: Entry) {
-        match self {
-            Self::Report(paths) => paths.push(entry.path),
-            Self::Records { entries, .. } => entries.push(entry),
-        }
+impl RecordFormat {
+    /// Encode only after the entire listing has passed snapshot validation.
+    pub(super) fn render<'a>(
+        self,
+        output: &mut Output<'_>,
+        mut entries: impl Iterator<Item = EntryRef<'a>>,
+    ) -> Result<(), WriteFailure> {
+        output.stdout_records(|out| entries.try_for_each(|entry| write_record(out, self, entry)))
     }
 }
 
-/// Write every entry to stdout in `format`, with no headings, limits, or color.
-pub(super) fn render_records(
-    output: &mut Output<'_>,
-    format: RecordFormat,
-    entries: &[Entry],
-) -> Result<(), WriteFailure> {
-    output.stdout_records(|out| {
-        entries
-            .iter()
-            .try_for_each(|entry| write_record(out, format, entry))
-    })
-}
-
-fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) -> io::Result<()> {
+fn write_record(out: &mut impl Write, format: RecordFormat, entry: EntryRef<'_>) -> io::Result<()> {
     match format {
-        RecordFormat::Raw => gat_core::lock::encoding::write_row(&mut out, entry),
+        RecordFormat::Raw => gat_core::lock::encoding::write_row(out, entry),
         RecordFormat::Jsonl => {
             out.write_all(br#"{"path":""#)?;
             write_json_string_body(out, entry.path.as_str())?;
@@ -79,7 +41,7 @@ fn write_record(mut out: &mut dyn Write, format: RecordFormat, entry: &Entry) ->
 /// requires, every character that could alter a terminal's layout is written
 /// as `\uXXXX` escapes (UTF-16 units, as JSON specifies), so a record printed
 /// to a terminal is as inert as a report row.
-fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
+fn write_json_string_body(out: &mut impl Write, text: &str) -> io::Result<()> {
     // Most paths are printable ASCII and need no escaping.
     if text
         .bytes()
@@ -109,6 +71,7 @@ fn write_json_string_body(out: &mut dyn Write, text: &str) -> io::Result<()> {
 mod tests {
     use super::*;
     use gat_core::lexical_path::GatPath;
+    use gat_core::lock::{Entry, test_probes};
     use gat_core::oid::Oid;
 
     fn entry(path: &str, byte: u8) -> Entry {
@@ -121,7 +84,14 @@ mod tests {
     fn rendered(format: RecordFormat, entries: &[Entry]) -> String {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
-        render_records(&mut Output::new(&mut stdout, &mut stderr), format, entries).unwrap();
+        let before = test_probes::owned_entries();
+        format
+            .render(
+                &mut Output::new(&mut stdout, &mut stderr),
+                entries.iter().map(Entry::as_borrowed),
+            )
+            .unwrap();
+        assert_eq!(test_probes::owned_entries(), before);
         assert!(stderr.is_empty());
         String::from_utf8(stdout).unwrap()
     }
@@ -139,8 +109,9 @@ mod tests {
 
     #[test]
     fn raw_records_are_the_rows_of_a_canonical_lock() {
-        let mut lock = gat_core::lock::Lock::default();
-        lock.upsert_many(hostile_entries());
+        let lock = gat_core::lock::Lock {
+            entries: hostile_entries(),
+        };
         let mut header = Vec::new();
         gat_core::lock::encoding::write_header(&mut header).unwrap();
         let rows = rendered(RecordFormat::Raw, &lock.entries);

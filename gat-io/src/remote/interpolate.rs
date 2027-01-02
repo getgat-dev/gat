@@ -24,6 +24,10 @@ pub enum InterpolateError {
     /// secret content from elsewhere in the input.
     #[error("environment variable `{name}` is not set")]
     MissingVariable { name: crate::EnvironmentName },
+    /// A referenced environment variable has several values, under names the
+    /// platform does not distinguish.
+    #[error("environment variable `{name}` is ambiguous")]
+    AmbiguousVariable { name: crate::EnvironmentName },
     /// A referenced environment variable's value is not valid Unicode.
     #[error("environment variable is not Unicode")]
     NonUnicodeVariable { name: crate::EnvironmentName },
@@ -156,7 +160,6 @@ mod tests {
     fn nested_endpoint_and_sas_token_preserve_their_own_url_syntax() {
         use opendal::{Configurator, OperatorUri, services::AzblobConfig};
 
-        // hygiene-ok: parser-only fixture; no operator or network request is created.
         let endpoint = "https://account.blob.core.windows.net?first=a+b&second=%2F";
         let token = "sv=2026-01-01&sig=a+b%2F&sp=rl";
         let expanded = interpolate_with(

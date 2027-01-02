@@ -5,24 +5,25 @@
 //! this separate from process bootstrap means every command can be
 //! exercised end-to-end (dispatch included) without going through real
 //! bootstrap (opendal registry init, a Tokio runtime, actual argv), and
-//! it's the one place command-selection policy -- which commands sync
-//! `.gitignore` first, which suppress routine sync output, how
-//! `gat sync`'s validation/fetch defaults are resolved -- lives, instead
-//! of being spread across process adapters and individual commands.
+//! it's the one place command-selection policy -- which commands stay
+//! silent, recover a pending mount first or offer the integration hint --
+//! lives, instead of being spread across process adapters and individual
+//! commands.
 //! Process adapters render an `Outcome` through `output::render` and obtain
 //! its completion status through `exit_code`. Dispatch never prints.
 
 use crate::cli::{
     Cli, Command, HistoryArgs, MountAction, MountRecovery, RemoteAction, RepositorySelectionArgs,
-    RouteAction, SelectionAction, SelectionArgs, SystemAction, SystemScope as CliSystemScope,
+    RouteAction, SelectionAction, SelectionArgs,
 };
 use crate::error::Failure;
-use crate::lifecycle::{Lifecycle, LifecycleObserve};
+use crate::lifecycle::Lifecycle;
 use gat_command::{
-    AddRequest, DiffRequest, DiffTarget, GcRequest, LsFilesRequest, MountAddRequest, MountRequest,
-    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RouteRequest, StatusRequest,
-    SyncRequest, TransferRequest,
+    AddRequest, DiffRequest, DiffTarget, GcRequest, MountAddRequest, MountRequest,
+    MountUpdateRequest, MoveRequest, RemoteRequest, RemoveRequest, RemovedFiles,
+    RequestedSelection, RouteRequest, SyncRequest, TransferRequest,
 };
+use gat_core::config_keys::ResourceField;
 use gat_core::endpoint::RemoteUrlTemplate;
 use gat_core::git::GitRevisionSpec;
 use gat_core::globs::GatGlobPattern;
@@ -30,7 +31,7 @@ use gat_core::history::{
     HistoryRequest, HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow,
 };
 use gat_core::lexical_path::GatSubpath;
-use gat_core::name::RemoteName;
+use gat_core::name::{MountName, RemoteName};
 use gat_core::pathspec::{Pathspec, PathspecBase};
 use gat_core::progress::{NoopProgress, ProgressReporter};
 use gat_core::selection::Selection;
@@ -39,52 +40,11 @@ use gat_engine::{DefaultAction, Repository, parse_cli_date};
 /// Every dispatch/policy function in this module returns this alias
 /// rather than spelling out `Failure` everywhere: every typed subsystem
 /// command error propagates through it via `?` (each has its own
-/// `From<SubsystemError> for Failure` in `crate::error::map`), while this
-/// module's own app-level policy errors ([`AppError`]) construct a typed
-/// [`Failure`] directly instead of ever formatting an anonymous error
-/// string.
+/// `From<SubsystemError> for Failure` in `crate::error::map`).
 type Result<T> = std::result::Result<T, Failure>;
-
-/// Typed application-level policy errors: cross-flag/cross-command policy
-/// decisions `app::run`'s dispatch enforces itself, independent of any
-/// subsystem command, kept separately constructible/testable from the
-/// full CLI dispatch path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppError {
-    /// `gat status` was given a history-selection flag
-    /// (`--rev`/`--branches`/`--tags`/`--all-history`/`--ancestors`/
-    /// `--depth`/`--since`/`--until`/`--first-parent`/`--exclude-rev`)
-    /// without `--remote`: history only has meaning when comparing
-    /// against a remote's history, not the local working tree.
-    HistoryRequiresRemote,
-    /// `gat sync --dry-run --fetch`: dry-run's whole point is "touch
-    /// nothing", so an explicit `--fetch` alongside it is a contradiction,
-    /// not a stricter request.
-    DryRunConflictsWithFetch,
-    /// `gat sync --dry-run --repair`, for the same reason.
-    DryRunConflictsWithRepair,
-}
-
-/// Rejects `gat sync --dry-run` combined with an explicit `--fetch`/
-/// `--repair`.
-/// Kept as app-level policy (not a `commands::sync` concern) since it's a
-/// cross-flag contradiction, not anything about executing a sync;
-/// `AppError`'s variants make it independently testable without going
-/// through the full CLI dispatch path.
-fn reject_dry_run_conflicts(dry_run: bool, fetch: bool, repair: bool) -> Result<()> {
-    if dry_run && fetch {
-        return Err(AppError::DryRunConflictsWithFetch.into());
-    }
-    if dry_run && repair {
-        return Err(AppError::DryRunConflictsWithRepair.into());
-    }
-    Ok(())
-}
 
 /// Resolve an explicit repository selection: `--path` against the current
 /// directory (the root when omitted), with patterns relative to it.
-/// Repository commands preserve omission through `resolve_default_selection`
-/// until their configuration is available.
 fn resolve_selection(args: &SelectionArgs, base: &PathspecBase) -> Result<Selection> {
     let scope = resolve_scope(args, base)?;
     let include = selection_globs(args.include_globs())?;
@@ -109,29 +69,28 @@ fn resolve_scope(args: &SelectionArgs, base: &PathspecBase) -> Result<GatSubpath
         .unwrap_or_default())
 }
 
-/// Preserve omission until the command's effective configuration is available.
-fn resolve_default_selection(
-    repo: &Repository,
+fn resolve_requested_selection(
     args: RepositorySelectionArgs,
-) -> Result<Option<Selection>> {
+    base: &PathspecBase,
+) -> Result<RequestedSelection> {
     if let Some(name) = args.name {
-        return Ok(Some(gat_command::named_selection(repo, &name.into())?));
+        return Ok(RequestedSelection::Named(name.into()));
     }
-    args.inline
-        .is_explicit()
-        .then(|| resolve_selection(&args.inline, repo.pathspec_base()))
-        .transpose()
+    if args.inline.is_explicit() {
+        return Ok(resolve_selection(&args.inline, base)?.into());
+    }
+    Ok(RequestedSelection::Configured)
 }
 
 /// The objects and remote a `push`/`fetch`/`pull` invocation selects.
 fn resolve_transfer_request(
-    repo: &Repository,
     selection: RepositorySelectionArgs,
+    base: &PathspecBase,
     remote: Option<String>,
     history: HistoryArgs,
 ) -> Result<TransferRequest> {
     Ok(TransferRequest {
-        selection: resolve_default_selection(repo, selection)?,
+        selection: resolve_requested_selection(selection, base)?,
         remote: remote.map(RemoteName::from_string),
         history: resolve_history_selection(history)?,
     })
@@ -243,40 +202,6 @@ fn resolve_remote_request(action: RemoteAction) -> RemoteRequest {
     }
 }
 
-fn resolve_system_scope(scope: Option<CliSystemScope>) -> gat_command::SystemScope {
-    match scope.unwrap_or(CliSystemScope::All) {
-        CliSystemScope::Lock => gat_command::SystemScope::Lock,
-        CliSystemScope::State => gat_command::SystemScope::State,
-        CliSystemScope::Cache => gat_command::SystemScope::Cache,
-        CliSystemScope::Git => gat_command::SystemScope::Git,
-        CliSystemScope::All => gat_command::SystemScope::All,
-    }
-}
-
-fn resolve_system_request(action: SystemAction) -> gat_command::SystemRequest {
-    match action {
-        SystemAction::Inspect(args) => gat_command::SystemRequest::Inspect {
-            scope: resolve_system_scope(args.scope),
-        },
-        SystemAction::Repair(args) => gat_command::SystemRequest::Repair {
-            scope: resolve_system_scope(args.scope),
-            transaction: args.transaction,
-            recovery: if args.restore_backup {
-                Some(gat_command::RecoveryChoice::RestoreBackup)
-            } else if args.promote_staged {
-                Some(gat_command::RecoveryChoice::PromoteStaged)
-            } else {
-                None
-            },
-        },
-        SystemAction::Clean(args) => gat_command::SystemRequest::Clean {
-            scope: resolve_system_scope(args.scope),
-            purge_temporary: args.purge_temporary,
-            purge_objects: args.purge_objects,
-        },
-    }
-}
-
 fn resolve_route_request(action: RouteAction, base: &PathspecBase) -> Result<RouteRequest> {
     use gat_core::name::RouteName;
 
@@ -314,20 +239,27 @@ fn resolve_route_request(action: RouteAction, base: &PathspecBase) -> Result<Rou
     })
 }
 
+/// An `--include`/`--exclude` pattern given for a mount is not a glob.
+#[derive(Debug)]
+pub(crate) struct InvalidMountGlob {
+    pub(crate) name: MountName,
+    pub(crate) field: ResourceField,
+    pub(crate) pattern: String,
+}
+
 fn mount_globs(
-    name: &gat_core::name::MountName,
-    field: &'static str,
+    name: &MountName,
+    field: ResourceField,
     patterns: &[String],
 ) -> Result<Vec<GatGlobPattern>> {
     patterns
         .iter()
         .map(|pattern| {
-            GatGlobPattern::parse(pattern).map_err(|source| {
-                gat_core::config::ConfigError::InvalidMountGlobPattern {
-                    name: name.to_string(),
+            GatGlobPattern::parse(pattern).map_err(|_| {
+                InvalidMountGlob {
+                    name: name.clone(),
                     field,
                     pattern: pattern.clone(),
-                    source: Box::new(source),
                 }
                 .into()
             })
@@ -339,7 +271,6 @@ fn mount_globs(
 /// directory; `--path` names a location inside the source repository.
 fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<MountRequest> {
     use gat_core::git_location::GitLocationSpec;
-    use gat_core::name::MountName;
 
     Ok(match action {
         MountAction::List => MountRequest::List,
@@ -370,8 +301,16 @@ fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<Mou
                 revision: rev.map(GitRevisionSpec::from_string),
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
-                include: mount_globs(&name, "include", selection.include_globs())?,
-                exclude: mount_globs(&name, "exclude", selection.exclude_globs())?,
+                include: mount_globs(
+                    &name,
+                    ResourceField::MountInclude,
+                    selection.include_globs(),
+                )?,
+                exclude: mount_globs(
+                    &name,
+                    ResourceField::MountExclude,
+                    selection.exclude_globs(),
+                )?,
                 scope: scope.resolve(),
             })
         }
@@ -399,10 +338,10 @@ fn resolve_mount_request(action: MountAction, base: &PathspecBase) -> Result<Mou
                 remote: remote.map(RemoteName::from_string),
                 no_setup,
                 include: replacement_list(clear_include, &include, |values| {
-                    mount_globs(&name, "include", values)
+                    mount_globs(&name, ResourceField::MountInclude, values)
                 })?,
                 exclude: replacement_list(clear_exclude, &exclude, |values| {
-                    mount_globs(&name, "exclude", values)
+                    mount_globs(&name, ResourceField::MountExclude, values)
                 })?,
                 scope: scope.resolve(),
             })
@@ -560,20 +499,11 @@ pub enum Outcome {
     Diff(gat_command::DiffOutcome),
     ListedFiles {
         scope: gat_command::SelectionScope,
-        /// Tracked files in repository order, shaped for the output format.
-        listing: crate::output::FileListing,
+        entries: gat_engine::TrackedEntries,
+        format: Option<crate::output::RecordFormat>,
     },
     Pushed(gat_command::PushOutcome),
-    /// `fetch` (standalone, or the implicit fetch inside `sync`) pulled
-    /// `count` objects; rendered as the "sync complete" summary line.
-    Fetched {
-        scope: gat_command::SelectionScope,
-        count: usize,
-        /// Whether an explicit historical selection may be incomplete
-        /// because the repository is a shallow clone. Always `false` for
-        /// no-history fetch and the implicit fetch inside `sync`.
-        shallow: bool,
-    },
+    Fetched(gat_command::FetchOutcome),
     Pulled(gat_command::SyncOutcome),
     Synced(gat_command::SyncOutcome),
     Hooked(gat_command::SyncOutcome),
@@ -655,11 +585,19 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             progress,
             &|surface| lifecycle_sink.observe(surface),
         )?)),
-        Command::Rm { paths, cached } => Ok(Outcome::Removed(gat_command::remove(
+        Command::Rm {
+            paths,
+            cached,
+            force,
+        } => Ok(Outcome::Removed(gat_command::remove(
             repo,
             RemoveRequest {
                 paths: resolve_pathspecs(&paths, repo.pathspec_base())?,
-                cached,
+                files: match (cached, force) {
+                    (true, _) => RemovedFiles::Keep,
+                    (false, false) => RemovedFiles::Delete,
+                    (false, true) => RemovedFiles::ForceDelete,
+                },
             },
             progress,
         )?)),
@@ -701,23 +639,17 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             remote,
             history,
         } => {
-            let history_selection = resolve_history_selection(history)?;
-            if remote.is_none() && history_selection.is_some() {
-                return Err(AppError::HistoryRequiresRemote.into());
-            }
-            let selection = resolve_default_selection(repo, selection)?;
+            let selection = resolve_requested_selection(selection, repo.pathspec_base())?;
             match remote {
                 None => Ok(Outcome::Status(gat_command::status(
-                    repo,
-                    StatusRequest { selection },
-                    progress,
+                    repo, &selection, progress,
                 )?)),
                 Some(remote) => Ok(Outcome::RemoteStatus(gat_command::remote_status(
                     repo,
                     TransferRequest {
                         selection,
                         remote: remote.map(RemoteName::from_string),
-                        history: history_selection,
+                        history: resolve_history_selection(history.selection)?,
                     },
                     progress,
                 )?)),
@@ -738,18 +670,20 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             let request = DiffRequest {
                 from,
                 to,
-                selection: resolve_default_selection(repo, selection)?,
+                selection: resolve_requested_selection(selection, repo.pathspec_base())?,
             };
             Ok(Outcome::Diff(gat_command::diff(repo, request, progress)?))
         }
         Command::LsFiles { format, selection } => {
-            let request = LsFilesRequest {
-                selection: resolve_default_selection(repo, selection)?,
-            };
-            let mut listing = format.listing(cli.full_output);
-            let scope =
-                gat_command::visit_ls_files(repo, request, progress, |entry| listing.push(entry))?;
-            Ok(Outcome::ListedFiles { scope, listing })
+            let selection = resolve_requested_selection(selection, repo.pathspec_base())?;
+            let format = format.record_format();
+            let limit = crate::output::report_limit(cli.full_output || format.is_some());
+            let (scope, entries) = gat_command::ls_files(repo, &selection, progress, limit)?;
+            Ok(Outcome::ListedFiles {
+                scope,
+                entries,
+                format,
+            })
         }
         Command::Push {
             selection,
@@ -757,32 +691,25 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             history,
         } => Ok(Outcome::Pushed(gat_command::push(
             repo,
-            resolve_transfer_request(repo, selection, remote, history)?,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
             progress,
         )?)),
         Command::Fetch {
             selection,
             remote,
             history,
-        } => {
-            let outcome = gat_command::fetch(
-                repo,
-                resolve_transfer_request(repo, selection, remote, history)?,
-                progress,
-            )?;
-            Ok(Outcome::Fetched {
-                scope: outcome.scope,
-                count: outcome.fetched,
-                shallow: outcome.shallow,
-            })
-        }
+        } => Ok(Outcome::Fetched(gat_command::fetch(
+            repo,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
+            progress,
+        )?)),
         Command::Pull {
             selection,
             remote,
             history,
         } => Ok(Outcome::Pulled(gat_command::pull(
             repo,
-            resolve_transfer_request(repo, selection, remote, history)?,
+            resolve_transfer_request(selection, repo.pathspec_base(), remote, history)?,
             progress,
         )?)),
         Command::Sync {
@@ -794,35 +721,28 @@ pub fn run(cli: Cli, context: &Context, progress: &dyn ProgressReporter) -> Resu
             repair,
             remote,
             rematerialize,
-        } => {
-            reject_dry_run_conflicts(dry_run, fetch, repair)?;
-            Ok(Outcome::Synced(gat_command::sync(
-                repo,
-                SyncRequest {
-                    selection: resolve_default_selection(repo, selection)?,
-                    force,
-                    dry_run,
-                    trust_state,
-                    fetch,
-                    repair,
-                    remote: remote.map(RemoteName::from_string),
-                    rematerialize,
-                },
-                progress,
-            )?))
-        }
-        Command::System { action } => Ok(Outcome::System(gat_command::system(
+        } => Ok(Outcome::Synced(gat_command::sync(
             repo,
-            resolve_system_request(action),
+            SyncRequest {
+                selection: resolve_requested_selection(selection, repo.pathspec_base())?,
+                force,
+                dry_run,
+                trust_state,
+                fetch,
+                repair,
+                remote: remote.map(RemoteName::from_string),
+                rematerialize,
+            },
             progress,
         )?)),
-        Command::Hook { name, args: _ } => {
-            if name == "post-rewrite" {
-                // Git pipes the rewritten-commit list to this hook. Drain it so
-                // Git never sees a broken pipe; its content is not needed and
-                // a read failure must not fail the hook.
-                let _ = std::io::copy(&mut std::io::stdin().lock(), &mut std::io::sink());
-            }
+        Command::System { action } => Ok(Outcome::System(gat_command::system(
+            repo,
+            action.into(),
+            progress,
+        )?)),
+        // Git pipes the rewritten commits to `post-rewrite`. They are left for
+        // the user's code in the same hook; Git tolerates an unread pipe.
+        Command::Hook { name: _, args: _ } => {
             Ok(Outcome::Hooked(gat_command::hook(repo, progress)?))
         }
         Command::MergeDriver {
@@ -890,7 +810,24 @@ pub fn exit_code(outcome: &Outcome) -> u8 {
         Outcome::Pushed(outcome) => u8::from(!outcome.is_complete()),
         Outcome::System(outcome) => u8::from(!outcome.is_complete()),
         Outcome::Pulled(outcome) | Outcome::Synced(outcome) => u8::from(!outcome.is_clean()),
-        _ => 0,
+        // Listed so that a new outcome has to state how it can be incomplete.
+        Outcome::Hooked(_)
+        | Outcome::Initialized(_)
+        | Outcome::Added(_)
+        | Outcome::Removed(_)
+        | Outcome::Remote(_)
+        | Outcome::Selection(_)
+        | Outcome::Configured(_)
+        | Outcome::Status(_)
+        | Outcome::RemoteStatus(_)
+        | Outcome::Diff(_)
+        | Outcome::ListedFiles { .. }
+        | Outcome::Fetched(_)
+        | Outcome::MergeDriverApplied
+        | Outcome::GarbageCollected(_)
+        | Outcome::Moved(_)
+        | Outcome::Mount(_)
+        | Outcome::Route(_) => 0,
     }
 }
 
@@ -898,7 +835,6 @@ pub fn exit_code(outcome: &Outcome) -> u8 {
 mod tests {
     use super::*;
     use crate::cli::Cli;
-    use crate::error::ErrorCode;
     use clap::Parser;
     use gat_core::progress::NoopProgress;
     use test_support::{git_repo_with_initial_commit as test_repo, remote_add_with_default};
@@ -980,10 +916,11 @@ mod tests {
                         unreachable!()
                     };
                     assert_eq!(
-                        resolve_default_selection(&repo(), selection)
-                            .unwrap()
-                            .is_some(),
-                        !selectors.is_empty(),
+                        matches!(
+                            resolve_requested_selection(selection, &root()).unwrap(),
+                            RequestedSelection::Configured
+                        ),
+                        selectors.is_empty(),
                         "{command} {selectors:?}"
                     );
                 }
@@ -992,11 +929,10 @@ mod tests {
             let Command::Fetch { selection, .. } = parsed.command else {
                 unreachable!()
             };
-            assert!(
-                resolve_default_selection(&repo(), selection)
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(matches!(
+                resolve_requested_selection(selection, &root()).unwrap(),
+                RequestedSelection::Configured
+            ));
         }
 
         #[test]
@@ -1022,10 +958,6 @@ mod tests {
             PathspecBase::at_root(PathBuf::from("repo"))
         }
 
-        fn repo() -> Repository {
-            ::test_support::repository(&std::env::temp_dir())
-        }
-
         #[test]
         fn explicit_paths_resolve_against_the_current_directory_but_omission_is_the_root() {
             let repo = PathBuf::from(if cfg!(windows) { r"C:\repo" } else { "/repo" });
@@ -1049,8 +981,8 @@ mod tests {
 
             let failure = resolve_selection(&args("../..", &[], &[]), &base).unwrap_err();
             assert_eq!(
-                failure.diagnostic().code(),
-                ErrorCode::PathOutsideRepository
+                failure.diagnostic().summary(),
+                "This path is outside the repository"
             );
             assert_eq!(failure.diagnostic().subject(), Some("../.."));
         }
@@ -1060,16 +992,15 @@ mod tests {
             let failure = resolve_selection(&args("../escape", &["["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("../escape"));
             assert_eq!(
-                failure.diagnostic().code(),
-                ErrorCode::PathOutsideRepository
+                failure.diagnostic().summary(),
+                "This path is outside the repository"
             );
         }
 
         #[test]
-        fn preserves_invalid_glob_context_and_source_chain() {
+        fn preserves_invalid_glob_context() {
             let failure = resolve_selection(&args(".", &["data/["], &[]), &root()).unwrap_err();
             assert_eq!(failure.diagnostic().subject(), Some("data/["));
-            assert!(failure.technical_source().is_some());
         }
 
         #[cfg(unix)]
@@ -1086,365 +1017,118 @@ mod tests {
                 &root(),
             )
             .unwrap_err();
-            assert_eq!(failure.diagnostic().code(), ErrorCode::InvalidPath);
+            assert_eq!(
+                failure.diagnostic().summary(),
+                "This path contains non-UTF-8 characters"
+            );
         }
     }
 
     mod history_selection {
         use super::*;
-        use crate::cli::HistoryArgs;
-        use gat_core::history::{HistoryRoot, HistoryTraversal, ParentMode};
-        use std::num::NonZeroUsize;
+        use gat_core::history::HistoryRoot::{AllRefs, Branches, Head, Revision, Tags};
+        use gat_core::history::HistoryTraversal::Tips;
 
-        fn args() -> HistoryArgs {
-            HistoryArgs::default()
+        fn resolve(command: &str, flags: &str) -> Result<Option<HistorySelection>> {
+            let args: Vec<_> = std::iter::once(command)
+                .chain(flags.split_whitespace())
+                .collect();
+            let (Command::Push { history, .. }
+            | Command::Fetch { history, .. }
+            | Command::Pull { history, .. }
+            | Command::Gc { history, .. }) = parse(&args).command
+            else {
+                unreachable!()
+            };
+            resolve_history_selection(history)
+        }
+
+        /// A tip alone selects just that commit. Every other flag walks, from
+        /// HEAD unless a tip is named.
+        #[test]
+        fn flags_choose_the_roots_and_how_far_to_walk() {
+            let walk = |per_root| HistoryTraversal::Ancestors {
+                per_root: std::num::NonZeroUsize::new(per_root),
+            };
+            for (flags, roots, traversal) in [
+                ("--rev v1", vec![Revision("v1".into())], Tips),
+                (
+                    "--rev v1 --rev v2",
+                    vec![Revision("v1".into()), Revision("v2".into())],
+                    Tips,
+                ),
+                ("--branches", vec![Branches], Tips),
+                ("--tags", vec![Tags], Tips),
+                (
+                    "--rev v1 --branches --tags",
+                    vec![Branches, Tags, Revision("v1".into())],
+                    Tips,
+                ),
+                ("--rev v1 --ancestors", vec![Revision("v1".into())], walk(0)),
+                ("--rev v1 --depth 3", vec![Revision("v1".into())], walk(3)),
+                ("--branches --depth 5", vec![Branches], walk(5)),
+                ("--tags --depth 2", vec![Tags], walk(2)),
+                ("--all-history", vec![AllRefs], walk(0)),
+                // A depth limits every ref here rather than conflicting.
+                ("--all-history --depth 5", vec![AllRefs], walk(5)),
+                ("--ancestors", vec![Head], walk(0)),
+                ("--depth 5", vec![Head], walk(5)),
+                ("--since 2020-01-01", vec![Head], walk(0)),
+                ("--until 2030-01-01", vec![Head], walk(0)),
+                ("--first-parent", vec![Head], walk(0)),
+                ("--exclude-rev v1", vec![Head], walk(0)),
+                (
+                    "--rev v1 --since 2020-01-01",
+                    vec![Revision("v1".into())],
+                    walk(0),
+                ),
+            ] {
+                let selection = resolve("fetch", flags).unwrap().unwrap();
+                assert_eq!(selection.roots, roots, "{flags}");
+                assert_eq!(selection.traversal, traversal, "{flags}");
+                assert_eq!(selection.time.since().is_some(), flags.contains("--since"));
+                assert_eq!(selection.time.until().is_some(), flags.contains("--until"));
+                assert_eq!(
+                    selection.parents == ParentMode::First,
+                    flags.contains("--first-parent")
+                );
+                let excluded: &[GitRevisionSpec] = if flags.contains("--exclude-rev") {
+                    &["v1".into()]
+                } else {
+                    &[]
+                };
+                assert_eq!(selection.excluded, excluded);
+            }
         }
 
         #[test]
-        fn no_history_flags_returns_none() {
-            assert!(resolve_history_selection(args()).unwrap().is_none());
-        }
-
-        #[test]
-        fn rev_alone_selects_exactly_that_revision_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD~1".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![HistoryRoot::Revision("HEAD~1".into())]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn repeated_rev_selects_both_roots_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD~1".to_string(), "HEAD~2".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![
-                    HistoryRoot::Revision("HEAD~1".into()),
-                    HistoryRoot::Revision("HEAD~2".into())
-                ]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn branches_alone_selects_branch_tips_only() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Branches]);
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn tags_alone_selects_tagged_commits_only() {
-            let selection = resolve_history_selection(HistoryArgs {
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Tags]);
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn branches_and_tags_selects_both_root_kinds_via_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.roots,
-                vec![HistoryRoot::Branches, HistoryRoot::Tags]
-            );
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
-        }
-
-        #[test]
-        fn rev_with_depth_walks_ancestors_limited_to_depth() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                depth: NonZeroUsize::new(3),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(3)
-                }
-            );
-        }
-
-        #[test]
-        fn branches_with_depth_walks_ancestors_limited_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                branches: true,
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Branches]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
-        }
-
-        #[test]
-        fn tags_with_depth_walks_ancestors_limited_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                tags: true,
-                depth: NonZeroUsize::new(2),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Tags]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(2)
-                }
-            );
-        }
-
-        #[test]
-        fn rev_with_ancestors_walks_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                ancestors: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        #[test]
-        fn all_history_selects_every_ref_with_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                all_history: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::AllRefs]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        /// Deliberately preserved combination: `--all-history --depth N`
-        /// means "up to N ancestors from every ref", not a conflict --
-        /// `--depth` still narrows whatever roots were selected, exactly
-        /// like `--branches --depth N` does.
-        #[test]
-        fn all_history_with_depth_narrows_ancestry_to_depth_per_root() {
-            let selection = resolve_history_selection(HistoryArgs {
-                all_history: true,
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::AllRefs]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
+        fn every_history_command_accepts_the_flags_and_may_omit_them() {
+            for command in ["push", "fetch", "pull", "gc"] {
+                assert!(resolve(command, "").unwrap().is_none(), "{command}");
+                let selection = resolve(command, "--rev v1").unwrap().unwrap();
+                assert_eq!(selection.roots, [Revision("v1".into())], "{command}");
+            }
         }
 
         #[test]
         fn history_dates_reject_reversed_bounds_and_accept_equal_instants() {
-            let error = resolve_history_selection(HistoryArgs {
-                since: Some("2025-01-01T00:00:00Z".to_string()),
-                until: Some("2024-01-01T00:00:00Z".to_string()),
-                ..args()
-            })
+            let error = resolve(
+                "fetch",
+                "--since 2025-01-01T00:00:00Z --until 2024-01-01T00:00:00Z",
+            )
             .unwrap_err();
             assert_eq!(
-                error.diagnostic().code(),
-                crate::error::ErrorCode::InvalidArgumentValue
+                error.diagnostic().summary(),
+                "The history start date must not be later than the end date"
             );
-            assert!(
-                error
-                    .technical_source()
-                    .unwrap()
-                    .is::<gat_core::history::ReversedTimeWindow>()
-            );
-
-            let selection = resolve_history_selection(HistoryArgs {
-                since: Some("2025-01-01T00:00:00Z".to_string()),
-                until: Some("2025-01-01T01:00:00+01:00".to_string()),
-                ..args()
-            })
+            let selection = resolve(
+                "fetch",
+                "--since 2025-01-01T00:00:00Z --until 2025-01-01T01:00:00+01:00",
+            )
             .unwrap()
             .unwrap();
             assert_eq!(selection.time.since(), selection.time.until());
             assert!(selection.time.contains(selection.time.since().unwrap()));
-        }
-
-        #[test]
-        fn since_alone_defaults_to_head_and_walks_ancestors() {
-            let selection = resolve_history_selection(HistoryArgs {
-                since: Some("2020-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.since().is_some());
-        }
-
-        #[test]
-        fn until_alone_defaults_to_head_and_walks_ancestors() {
-            let selection = resolve_history_selection(HistoryArgs {
-                until: Some("2030-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.until().is_some());
-        }
-
-        /// `--depth` alone (no scope selector) must default its root to
-        /// `HEAD`, not to every ref -- only `--all-history` implies that
-        /// broader root set.
-        #[test]
-        fn depth_alone_defaults_to_head_and_bounds_its_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                depth: NonZeroUsize::new(5),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors {
-                    per_root: NonZeroUsize::new(5)
-                }
-            );
-        }
-
-        /// `--ancestors` alone (no scope selector) must default its root
-        /// to `HEAD`, not to every ref.
-        #[test]
-        fn ancestors_alone_defaults_to_head_and_walks_unbounded_ancestry() {
-            let selection = resolve_history_selection(HistoryArgs {
-                ancestors: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-        }
-
-        #[test]
-        fn rev_with_since_walks_ancestors_from_that_root_with_the_time_filter() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                since: Some("2020-01-01".to_string()),
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Revision("HEAD".into())]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert!(selection.time.since().is_some());
-        }
-
-        #[test]
-        fn first_parent_alone_defaults_to_head_ancestors_and_first_parent_mode() {
-            let selection = resolve_history_selection(HistoryArgs {
-                first_parent: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert_eq!(selection.parents, ParentMode::First);
-        }
-
-        #[test]
-        fn exclude_rev_alone_defaults_to_head_ancestors_and_hides_the_excluded_revision() {
-            let selection = resolve_history_selection(HistoryArgs {
-                exclude_rev: vec!["HEAD~1".to_string()],
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.roots, vec![HistoryRoot::Head]);
-            assert_eq!(
-                selection.traversal,
-                HistoryTraversal::Ancestors { per_root: None }
-            );
-            assert_eq!(selection.excluded, vec!["HEAD~1".into()]);
-        }
-
-        /// A pure scope selection (`--rev`/`--branches`/`--tags` alone or
-        /// combined) must never accidentally become ancestor traversal
-        /// just because more than one scope selector was given.
-        #[test]
-        fn combined_scope_only_selectors_stay_tips() {
-            let selection = resolve_history_selection(HistoryArgs {
-                rev: vec!["HEAD".to_string()],
-                branches: true,
-                tags: true,
-                ..args()
-            })
-            .unwrap()
-            .unwrap();
-            assert_eq!(selection.traversal, HistoryTraversal::Tips);
         }
     }
 
@@ -1472,14 +1156,15 @@ mod tests {
             let full = cli.full_output;
             let outcome = run(cli, &context, &NoopProgress).unwrap();
             let Outcome::ListedFiles {
-                listing: crate::output::FileListing::Report(paths),
+                entries,
+                format: None,
                 ..
             } = &outcome
             else {
                 panic!("expected a listed-files report");
             };
-            assert_eq!((paths.total(), paths.retained().len()), (25, retained));
-            let paths = paths.retained();
+            let paths: Vec<_> = entries.entries().map(|row| row.path).collect();
+            assert_eq!((entries.total(), paths.len()), (25, retained));
             assert_eq!(paths[0].as_str(), "data-00.bin");
             assert_eq!(
                 paths[retained - 1].as_str(),
@@ -1548,12 +1233,12 @@ mod tests {
         commit_all(tmp.path(), "add a.bin");
 
         let remote_dir = tempfile::tempdir().unwrap();
-        let url = gat_io::remote_file_url_for_test(remote_dir.path());
+        let url = test_support_git::file_remote_url(remote_dir.path());
         remote_add_with_default(&repo, "origin", url).unwrap();
         gat_command::push(
             &repo,
             TransferRequest {
-                selection: Some(Selection::root()),
+                selection: Selection::root().into(),
                 ..TransferRequest::default()
             },
             &NoopProgress,
@@ -1573,61 +1258,6 @@ mod tests {
              sync, and any implicit repair) must load effective config \
              exactly once"
         );
-    }
-
-    /// Every [`AppError`] variant converts to a [`Failure`] whose
-    /// diagnostic is specific, stable, and mentions no low-level/
-    /// third-party text (there is none to mention -- `AppError` carries
-    /// no technical source at all), directly, without going through the
-    /// full CLI dispatch path.
-    #[test]
-    fn every_app_error_variant_converts_to_a_specific_diagnostic() {
-        let history: Failure = AppError::HistoryRequiresRemote.into();
-        assert_eq!(
-            history.diagnostic().summary(),
-            "History flags require `--remote`"
-        );
-        assert!(!history.diagnostic().detail_lines().is_empty());
-        assert_eq!(history.diagnostic().hint_lines().len(), 1);
-
-        let fetch: Failure = AppError::DryRunConflictsWithFetch.into();
-        assert!(fetch.diagnostic().summary().contains("--dry-run"));
-        assert!(fetch.diagnostic().summary().contains("--fetch"));
-
-        let repair: Failure = AppError::DryRunConflictsWithRepair.into();
-        assert!(repair.diagnostic().summary().contains("--dry-run"));
-        assert!(repair.diagnostic().summary().contains("--repair"));
-    }
-
-    /// Every `Failure` produced from an `AppError` still exits `1`, same
-    /// as any other application failure: app-level policy
-    /// errors don't get their own exit-code carve-out.
-    #[test]
-    fn app_error_failures_still_exit_code_one() {
-        let failure: Failure = AppError::HistoryRequiresRemote.into();
-        assert_eq!(failure.exit_code(), 1);
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_allows_every_non_conflicting_combination() {
-        assert!(reject_dry_run_conflicts(false, false, false).is_ok());
-        assert!(reject_dry_run_conflicts(true, false, false).is_ok());
-        assert!(reject_dry_run_conflicts(false, true, false).is_ok());
-        assert!(reject_dry_run_conflicts(false, false, true).is_ok());
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_rejects_dry_run_with_fetch() {
-        let err = reject_dry_run_conflicts(true, true, false).unwrap_err();
-        assert_eq!(err.exit_code(), 1);
-        assert!(err.diagnostic().summary().contains("--fetch"));
-    }
-
-    #[test]
-    fn reject_dry_run_conflicts_rejects_dry_run_with_repair() {
-        let err = reject_dry_run_conflicts(true, false, true).unwrap_err();
-        assert_eq!(err.exit_code(), 1);
-        assert!(err.diagnostic().summary().contains("--repair"));
     }
 
     #[test]

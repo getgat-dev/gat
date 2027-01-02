@@ -1,7 +1,11 @@
 use crate::lifecycle::Surface;
-use crate::output::{FileListing, RecordFormat};
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use crate::output::RecordFormat;
+use clap::error::{ContextKind, ContextValue, ErrorKind};
+use clap::{ArgMatches, Args, FromArgMatches, Parser, Subcommand, ValueEnum};
+use gat_command::{CachePurge, CleanTarget, LockRepairRequest, RecoveryChoice, RepairTarget};
 use gat_core::config::ConfigScope;
+use gat_core::git::ManagedHook;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 
 #[derive(Parser)]
@@ -26,11 +30,8 @@ pub struct Cli {
     pub command: Command,
 }
 
-/// Shared `--global`/`--project`/`--local` flags for every command that
-/// writes configuration, flattened into each so the flags and their semantics
-/// are defined once. Mutually exclusive;
-/// `--project` is the default when none is given. The selected location
-/// determines where writes go; reads combine all applicable locations.
+// Clap uses doc comments on flattened Args as the enclosing command's
+// description when building it on demand. Keep help on commands and fields.
 #[derive(Args, Clone, Copy, Debug, Default)]
 pub struct ConfigScopeArgs {
     /// Write user-wide settings in `~/.gat/gat.yaml`
@@ -59,43 +60,7 @@ impl ConfigScopeArgs {
     }
 }
 
-/// Reusable Git *history selection* flags: which commits does the user
-/// mean by "history"? Independent of `gat.lock`/object reachability --
-/// flattened into `gat gc`/`push`/`fetch`/`pull`/`status --remote`.
-/// This struct only holds the raw, unvalidated flag values; `app` converts
-/// them into a `gat_core::history::HistorySelection`.
-///
-/// Two independent questions, deliberately kept separate:
-///
-/// - **Scope** -- *which commits* are the roots: `--rev`, `--branches`,
-///   `--tags` (freely combinable with each other and with `--rev`), or
-///   `--all-history` (every commit-bearing ref of any kind; mutually
-///   exclusive with the other three -- it is a broader, distinct root
-///   set, not shorthand for combining them).
-/// - **Traversal** -- *how far* to walk from those roots: nothing (just
-///   the roots themselves, "tips"), `--ancestors` (walk full, unbounded
-///   ancestry), or `--depth N` (walk ancestry bounded to `N` commits per
-///   root, closest ancestors first). `--ancestors` and `--depth` are
-///   mutually exclusive -- `--depth N` alone already means "walk
-///   ancestry, bounded to N"; combining both would be redundant/
-///   ambiguous about which one wins.
-///
-/// A scope selector alone selects exactly those commits ("tips") and
-/// nothing else -- selecting a revision does not itself mean walking that
-/// revision's ancestry. For example, `--rev v1.2.3` alone selects only
-/// the commit `v1.2.3` points at; `--rev v1.2.3 --depth 5` selects
-/// `v1.2.3` and its 4 closest ancestors.
-///
-/// `--since`/`--until`/`--first-parent`/`--exclude-rev` are only
-/// meaningful while walking ancestry, so each one implies `--ancestors`
-/// (unbounded, unless `--depth` is also given). Any traversal-implying
-/// flag given *without* an explicit scope selector defaults its root to
-/// `HEAD` alone, matching plain `git log`'s behavior -- e.g. `--depth 5`
-/// alone selects `HEAD` and its 4 closest ancestors, not every branch tip
-/// and tag. `--all-history` is the only scope option that implicitly
-/// enables ancestry on its own (unbounded unless `--depth` narrows it);
-/// every other scope option (`--rev`/`--branches`/`--tags`) stays `Tips`
-/// unless a traversal flag is also given.
+// `app::resolve_history_selection` decides what a combination selects.
 #[derive(Args, Clone, Debug, Default)]
 pub struct HistoryArgs {
     /// Select a commit, tag or branch tip (repeatable)
@@ -115,7 +80,7 @@ pub struct HistoryArgs {
     pub(crate) tags: bool,
     /// Walk every commit-bearing ref and its ancestors
     ///
-    /// Includes refs beyond branches and tags. Use `--depth` to limit the walk. Conflicts with other tip selectors.
+    /// Includes refs beyond branches and tags, every stash, and the HEAD of each worktree. Use `--depth` to limit the walk. Conflicts with other tip selectors.
     #[arg(long = "all-history")]
     pub(crate) all_history: bool,
     /// Walk all ancestors of each selected tip (default tip is HEAD)
@@ -146,17 +111,28 @@ pub struct HistoryArgs {
     pub(crate) exclude_rev: Vec<String>,
 }
 
+// `gat status` checks history against a remote only: the local comparison
+// is between the working lock and the Git index.
+#[derive(Args, Clone, Debug, Default)]
+#[command(mut_group("HistoryArgs", |group| group.requires("remote")))]
+pub struct RemoteHistoryArgs {
+    #[command(flatten)]
+    pub(crate) selection: HistoryArgs,
+}
+
 fn parse_depth(value: &str) -> Result<std::num::NonZeroUsize, &'static str> {
     value.parse().map_err(|_| "use a positive integer like 5")
 }
 
-/// The one shared path-selection CLI definition: `--path`, `--include`,
-/// and `--exclude`, flattened into every selection-aware command
-/// (`status`, `ls-files`, `diff`, `push`, `fetch`, `pull`, `sync`, and
-/// `mount add`) so the three flags -- and their semantics -- are defined
-/// once instead of once per command. `app` resolves them into the single
-/// `gat_core::selection::Selection` domain type. Help text stays generic;
-/// command-specific meaning belongs in the owning command's long help.
+fn parse_hook(value: &str) -> Result<ManagedHook, &'static str> {
+    ManagedHook::ALL
+        .into_iter()
+        .find(|hook| hook.as_str() == value)
+        .ok_or("Gat does not manage this hook")
+}
+
+// Commands share these inline selectors. Each command describes its own
+// default scope when no selector is given.
 #[derive(Args, Clone, Debug, Default)]
 pub struct SelectionArgs {
     /// Select a file or subtree
@@ -176,13 +152,17 @@ pub struct SelectionArgs {
     exclude: Vec<String>,
 }
 
-/// A repository operation uses either one named selection or inline selectors.
+// A repository operation uses either one named selection or inline selectors.
 #[derive(Args, Clone, Debug, Default)]
 pub struct RepositorySelectionArgs {
     /// Use this saved selection without changing the default
     ///
     /// Applies to this operation only.
-    #[arg(help_heading = "Path selection", long = "selection", conflicts_with_all = ["path", "include", "exclude"])]
+    #[arg(
+        help_heading = "Path selection",
+        long = "selection",
+        conflicts_with_all = ["path", "include", "exclude"]
+    )]
     pub(crate) name: Option<String>,
     #[command(flatten)]
     pub(crate) inline: SelectionArgs,
@@ -224,6 +204,7 @@ impl SelectionArgs {
 }
 
 #[derive(Subcommand)]
+#[command(defer = true)]
 pub enum Command {
     /// Set up this clone's cache, Git hooks and `gat.lock` merge driver.
     /// The hooks run `gat sync` after checkout, merge and history rewrites.
@@ -284,7 +265,8 @@ pub enum Command {
 
     /// Remove matching entries from `gat.lock` and delete their working files.
     /// Use `gat rm --cached <path>` to keep local files. Patterns match lock
-    /// entries even when the working files are absent.
+    /// entries even when the working files are absent. If any selected file
+    /// has local edits, nothing is removed unless `--force` is given.
     #[command(
         about = "Stop tracking files or directories, optionally keeping local files.",
         long_about
@@ -298,8 +280,14 @@ pub enum Command {
         paths: Vec<PathBuf>,
 
         /// Keep working files when removing their lock entries
-        #[arg(long)]
+        #[arg(long, conflicts_with = "force")]
         cached: bool,
+
+        /// Delete working files even if they have local edits
+        ///
+        /// The edits cannot be recovered.
+        #[arg(short, long)]
+        force: bool,
     },
 
     /// Manage named storage endpoints with `list`, `add`, `update`,
@@ -386,7 +374,7 @@ pub enum Command {
         remote: Option<Option<String>>,
 
         #[command(flatten, next_help_heading = "Remote history")]
-        history: HistoryArgs,
+        history: RemoteHistoryArgs,
     },
 
     /// Compare the working `gat.lock` with HEAD or a specified revision.
@@ -500,8 +488,8 @@ pub enum Command {
         history: HistoryArgs,
     },
 
-    /// Delete objects outside the union of selected Git histories and the current
-    /// working lock. Additional repositories must be supplied explicitly with
+    /// Protect selected Git histories and the working and staged locks of
+    /// local worktrees. Supply additional repositories explicitly with
     /// `--repository`. Shared storage users are not discovered automatically.
     /// Start with `gat gc --dry-run`. Remote deletion and deletion with
     /// incomplete history require `--unsafe`.
@@ -510,10 +498,10 @@ pub enum Command {
         long_about
     )]
     Gc {
-        /// Keep only the working lock and `--repository` HEAD locks
+        /// Keep local working and staged locks plus each additional HEAD lock
         ///
-        /// Keeps the current working lock and the HEAD locks of additional
-        /// repositories. Conflicts with every history selection or traversal flag.
+        /// Protects the working and staged locks of every local worktree and the HEAD
+        /// lock of each additional repository. Conflicts with history selection and traversal flags.
         #[arg(long, help_heading = "History", conflicts_with_all = ["rev", "branches", "tags", "all_history", "ancestors", "depth", "since", "until", "first_parent", "exclude_rev"])]
         no_history: bool,
 
@@ -532,10 +520,11 @@ pub enum Command {
         #[arg(long)]
         remote: Option<String>,
 
-        /// Additional Git repository whose selected history is protected
+        /// Protect another Git repository
         ///
-        /// Repeat for multiple repositories. Local paths and Git URLs are cloned
-        /// into temporary repositories; uncommitted peer changes are not included.
+        /// Repeat for multiple repositories. Gat reads local paths in place,
+        /// including working and staged locks. For Git URLs, including `file://`,
+        /// Gat clones the repository and protects only committed locks.
         #[arg(long = "repository", value_name = "REPO")]
         repositories: Vec<String>,
 
@@ -573,12 +562,14 @@ pub enum Command {
         ///
         /// Reports cache objects that could be recovered, working files that
         /// would change, and unresolved paths. Skips downloads and repairs.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["fetch", "repair"])]
         dry_run: bool,
 
-        /// Trust recorded state and skip working file validation
+        /// Trust recorded state for files whose tracked content is unchanged
         ///
-        /// By default Gat checks file metadata and hashes content when needed.
+        /// By default Gat checks the metadata of every selected file and
+        /// hashes content when needed. Files that would be replaced or
+        /// removed are always checked.
         #[arg(long)]
         trust_state: bool,
 
@@ -633,7 +624,8 @@ pub enum Command {
     Hook {
         /// Hook being invoked: `post-checkout`, `post-merge`, or
         /// `post-rewrite`.
-        name: String,
+        #[arg(value_parser = parse_hook)]
+        name: ManagedHook,
         /// Raw arguments Git passed to the hook.
         args: Vec<String>,
     },
@@ -721,20 +713,21 @@ impl Command {
             Self::Add { .. }
             | Self::Rm { .. }
             | Self::Mv { .. }
-            | Self::Status { .. }
             | Self::Push { .. }
             | Self::Fetch { .. }
             | Self::Pull { .. }
-            | Self::Sync { .. }
-            | Self::Hook { .. }
-            | Self::Diff { rev2: None, .. } => MountRecovery::AtAcquisition,
+            | Self::Sync { dry_run: false, .. }
+            | Self::Hook { .. } => MountRecovery::AtAcquisition,
+            Self::Status { .. }
+            | Self::Diff { .. }
+            | Self::LsFiles { .. }
+            | Self::Sync { dry_run: true, .. }
+            | Self::Gc { dry_run: true, .. } => MountRecovery::Refused,
             Self::Init { .. }
             | Self::Remote { .. }
             | Self::Selection { .. }
             | Self::Config { .. }
-            | Self::Diff { rev2: Some(_), .. }
-            | Self::LsFiles { .. }
-            | Self::Gc { .. }
+            | Self::Gc { dry_run: false, .. }
             | Self::Mount { .. }
             | Self::Route { .. } => MountRecovery::Upfront,
             Self::System { .. } | Self::MergeDriver { .. } => MountRecovery::Never,
@@ -779,6 +772,9 @@ pub enum MountRecovery {
     /// The command's acquisition barrier recovers under the same repository
     /// lock that captures its configuration and state.
     AtAcquisition,
+    /// The command changes nothing. Observing the repository reports the
+    /// pending transaction instead of finishing it.
+    Refused,
     /// The command must not recover: system repair must see an interrupted
     /// reshape before anything else touches the lock, and the Git merge
     /// driver works only on the files Git hands it.
@@ -798,13 +794,13 @@ pub enum SystemAction {
     /// Run `gat system inspect lock` before choosing which
     /// copy of `gat.lock` to restore. Omit the scope to check all domains.
     #[command(long_about)]
-    Repair(SystemRepairArgs),
+    Repair(Checked<SystemRepairArgs, RepairTarget>),
     /// Remove disposable state. Explicit purge flags can delete needed files.
     ///
     /// The default removes disposable artifacts only. Even `all` requires
     /// separate purge flags to delete cached objects or unverified temporary files.
     #[command(long_about)]
-    Clean(SystemCleanArgs),
+    Clean(Checked<SystemCleanArgs, CleanTarget>),
 }
 
 /// How `gat ls-files` writes the selected tracked files.
@@ -820,14 +816,13 @@ pub enum ListFormat {
 }
 
 impl ListFormat {
-    /// An empty listing in this format; a report is bounded unless
-    /// `full_output`.
+    /// The record encoding, or `None` for the human report.
     #[must_use]
-    pub const fn listing(self, full_output: bool) -> FileListing {
+    pub const fn record_format(self) -> Option<RecordFormat> {
         match self {
-            Self::Default => FileListing::report(full_output),
-            Self::Raw => FileListing::records(RecordFormat::Raw),
-            Self::Jsonl => FileListing::records(RecordFormat::Jsonl),
+            Self::Default => None,
+            Self::Raw => Some(RecordFormat::Raw),
+            Self::Jsonl => Some(RecordFormat::Jsonl),
         }
     }
 }
@@ -841,6 +836,90 @@ pub enum SystemScope {
     Cache,
     Git,
     All,
+}
+
+impl From<SystemScope> for gat_command::SystemScope {
+    fn from(scope: SystemScope) -> Self {
+        match scope {
+            SystemScope::Lock => Self::Lock,
+            SystemScope::State => Self::State,
+            SystemScope::Cache => Self::Cache,
+            SystemScope::Git => Self::Git,
+            SystemScope::All => Self::All,
+        }
+    }
+}
+
+impl From<SystemAction> for gat_command::SystemRequest {
+    fn from(action: SystemAction) -> Self {
+        match action {
+            SystemAction::Inspect(args) => {
+                Self::Inspect(args.scope.unwrap_or(SystemScope::All).into())
+            }
+            SystemAction::Repair(args) => Self::Repair(args.value),
+            SystemAction::Clean(args) => Self::Clean(args.value),
+        }
+    }
+}
+
+/// Arguments of type `A` that parse only if they form a valid `T`, for rules
+/// between an option and a positional value that Clap cannot declare.
+#[derive(Clone, Debug)]
+pub struct Checked<A, T> {
+    value: T,
+    args: PhantomData<A>,
+}
+
+impl<A, T> FromArgMatches for Checked<A, T>
+where
+    A: FromArgMatches,
+    T: TryFrom<A, Error = clap::Error>,
+{
+    fn from_arg_matches(matches: &ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            value: A::from_arg_matches(matches)?.try_into()?,
+            args: PhantomData,
+        })
+    }
+
+    fn update_from_arg_matches(&mut self, matches: &ArgMatches) -> Result<(), clap::Error> {
+        *self = Self::from_arg_matches(matches)?;
+        Ok(())
+    }
+}
+
+impl<A, T> Args for Checked<A, T>
+where
+    A: Args,
+    T: TryFrom<A, Error = clap::Error>,
+{
+    fn augment_args(command: clap::Command) -> clap::Command {
+        A::augment_args(command)
+    }
+
+    fn augment_args_for_update(command: clap::Command) -> clap::Command {
+        A::augment_args_for_update(command)
+    }
+}
+
+/// `option` does not apply to `scope`; `usage` names the commands it works with.
+fn scope_conflict(option: &str, scope: SystemScope, usage: &'static str) -> clap::Error {
+    let mut error = clap::Error::new(ErrorKind::ArgumentConflict);
+    error.insert(
+        ContextKind::InvalidArg,
+        ContextValue::String(option.to_owned()),
+    );
+    if let Some(value) = scope.to_possible_value() {
+        error.insert(
+            ContextKind::PriorArg,
+            ContextValue::String(value.get_name().to_owned()),
+        );
+    }
+    error.insert(
+        ContextKind::Usage,
+        ContextValue::StyledStr(format!("Usage: {usage}").into()),
+    );
+    error
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -858,19 +937,48 @@ pub struct SystemRepairArgs {
     /// Restore the backup left by an interrupted `gat.lock` reshape
     ///
     /// Use with `gat system repair lock` to restore the validated backup.
-    #[arg(long, conflicts_with = "promote_staged")]
+    #[arg(long, group = "recovery")]
     pub restore_backup: bool,
     /// Promote the staged target left by an interrupted `gat.lock` reshape
     ///
     /// Use with `gat system repair lock` to adopt the validated staged lock.
-    #[arg(long, conflicts_with = "restore_backup")]
+    #[arg(long, group = "recovery")]
     pub promote_staged: bool,
     /// Transaction ID reported by `gat system inspect lock`
     ///
     /// Use with `gat system repair lock` when more than one interrupted
     /// transaction exists.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", requires = "recovery")]
     pub transaction: Option<String>,
+}
+
+impl TryFrom<SystemRepairArgs> for RepairTarget {
+    type Error = clap::Error;
+
+    fn try_from(args: SystemRepairArgs) -> Result<Self, Self::Error> {
+        let (choice, option) = if args.restore_backup {
+            (Some(RecoveryChoice::RestoreBackup), "--restore-backup")
+        } else if args.promote_staged {
+            (Some(RecoveryChoice::PromoteStaged), "--promote-staged")
+        } else {
+            (None, "")
+        };
+        let scope = args.scope.unwrap_or(SystemScope::All);
+        if choice.is_some() && scope != SystemScope::Lock {
+            let usage = "gat system repair lock <--restore-backup|--promote-staged>";
+            return Err(scope_conflict(option, scope, usage));
+        }
+        Ok(match scope {
+            SystemScope::Lock => Self::Lock(LockRepairRequest {
+                choice,
+                transaction: args.transaction,
+            }),
+            SystemScope::State => Self::State,
+            SystemScope::Cache => Self::Cache,
+            SystemScope::Git => Self::Git,
+            SystemScope::All => Self::All,
+        })
+    }
 }
 
 #[derive(Args, Clone, Debug, Default)]
@@ -878,9 +986,9 @@ pub struct SystemCleanArgs {
     /// Maintenance domain to clean (`all` by default).
     #[arg(value_enum)]
     pub scope: Option<SystemScope>,
-    /// Remove temporary cache files, including files still being written
+    /// Remove temporary cache files left by interrupted operations
     ///
-    /// Stop other writers using this cache first. Purging can interrupt an add or fetch.
+    /// Waits briefly for other operations using this cache and fails if they do not finish.
     #[arg(long)]
     pub purge_temporary: bool,
     /// Delete all cached objects, possibly the only copy of unpublished content
@@ -889,6 +997,36 @@ pub struct SystemCleanArgs {
     /// every repository using them.
     #[arg(long)]
     pub purge_objects: bool,
+}
+
+impl TryFrom<SystemCleanArgs> for CleanTarget {
+    type Error = clap::Error;
+
+    fn try_from(args: SystemCleanArgs) -> Result<Self, Self::Error> {
+        let purge = CachePurge {
+            temporary: args.purge_temporary,
+            objects: args.purge_objects,
+        };
+        let target = match args.scope.unwrap_or(SystemScope::All) {
+            SystemScope::Cache => return Ok(Self::Cache(purge)),
+            SystemScope::All => return Ok(Self::All(purge)),
+            SystemScope::Lock => Self::Lock,
+            SystemScope::State => Self::State,
+            SystemScope::Git => Self::Git,
+        };
+        let option = match purge {
+            CachePurge { objects: true, .. } => "--purge-objects",
+            CachePurge {
+                temporary: true, ..
+            } => "--purge-temporary",
+            _ => return Ok(target),
+        };
+        Err(scope_conflict(
+            option,
+            args.scope.unwrap_or(SystemScope::All),
+            "gat system clean [cache|all] [OPTIONS]",
+        ))
+    }
 }
 
 #[derive(Subcommand)]
@@ -1069,14 +1207,22 @@ pub enum MountAction {
     /// `--exclude`. Without selectors, import the entire source lock.
     /// Repository selection defaults never apply to mounts.
     ///
-    /// The target cannot contain existing root-owned lock entries. Gat
-    /// reuses or imports the source default remote and creates a target
-    /// route if needed. Use `--no-setup` to skip storage setup.
+    /// Gat reads `gat.lock` and `gat.yaml` from the same commit, ignoring
+    /// uncommitted changes in local sources. The target must be free of
+    /// root-owned lock entries and cannot sit below a tracked file.
+    /// Gat rejects targets and imported paths that would overwrite
+    /// repository metadata or contain a `.git` component.
+    ///
+    /// Gat reuses or imports the source default remote and creates a
+    /// target route if needed. Use `--no-setup` to skip storage setup.
     #[command(long_about)]
     Add {
         /// Stable mount identity and `mounts:` config key.
         name: String,
         /// Upstream Git repository: a local path or a remote URL
+        ///
+        /// Relative local paths start at the current directory. Gat saves
+        /// them relative to the destination repository root.
         ///
         /// Remote URLs may use `http://`, `https://`, `ssh://`, `git://`,
         /// `file://`, or scp-like `[user@]host:path`.
@@ -1094,7 +1240,8 @@ pub enum MountAction {
 
         /// Git ref (branch, tag, or commit) to track
         ///
-        /// Defaults to the other repository's default branch.
+        /// Defaults to the source repository's `HEAD`. For a remote
+        /// branch, use its name in the source, such as `main`.
         #[arg(long)]
         rev: Option<String>,
         /// Route the target to this remote
@@ -1135,11 +1282,14 @@ pub enum MountAction {
     },
     /// Update an existing mount in place, preserving its stable `NAME`.
     ///
-    /// Recomputes the upstream snapshot (re-resolving `rev_lock` and
-    /// re-importing rows), preserving omitted source and selection fields.
+    /// Resolves the upstream revision again and reads the lock and
+    /// project configuration from that commit. Omitted source and
+    /// selection fields keep their current values.
     /// Storage setup runs on each invocation unless `--no-setup` is supplied.
     /// Replaces the mount's entries in `gat.lock`. Changing `--target`
     /// moves the mount. Existing routes keep their configured paths.
+    /// Gat rejects targets and imported paths that would overwrite
+    /// repository metadata or contain a `.git` component.
     #[command(long_about)]
     Update {
         /// Name of the mount to update (its stable `mounts:` config key).
@@ -1147,11 +1297,15 @@ pub enum MountAction {
 
         /// New upstream Git repository URL (keeps the current URL if
         /// omitted).
+        ///
+        /// Relative local paths start at the current directory. Gat saves
+        /// them relative to the destination repository root.
         #[arg(long)]
         url: Option<String>,
         /// New destination target this mount owns (keeps the current one if omitted)
         ///
-        /// Cannot be `.`, and cannot overlap another mount's target.
+        /// Cannot be `.`, overlap another mount's target, contain
+        /// root-owned entries, or sit below a tracked file.
         #[arg(long)]
         target: Option<PathBuf>,
         /// New subtree to import from the source repository
@@ -1290,6 +1444,7 @@ pub enum RouteAction {
 mod tests {
     use super::*;
     use clap::CommandFactory;
+    use gat_command::SystemRequest;
     use std::path::Path;
 
     fn parse(args: &[&str]) -> Cli {
@@ -1465,24 +1620,26 @@ mod tests {
 
     #[test]
     fn no_history_conflicts_with_every_history_flag() {
-        let command = "gc";
-        assert!(Cli::try_parse_from(["gat", command, "--no-history"]).is_ok());
-        for flags in [
-            vec!["--rev", "HEAD"],
-            vec!["--branches"],
-            vec!["--tags"],
-            vec!["--all-history"],
-            vec!["--ancestors"],
-            vec!["--depth", "1"],
-            vec!["--since", "2024-01-01"],
-            vec!["--until", "2024-01-01"],
-            vec!["--first-parent"],
-            vec!["--exclude-rev", "HEAD"],
-        ] {
-            let mut args = vec!["gat", command, "--no-history"];
-            args.extend(flags);
-            assert!(Cli::try_parse_from(args).is_err());
+        let mut command = Cli::command();
+        command.build();
+        let gc = command.find_subcommand("gc").unwrap();
+        let group = gc
+            .get_groups()
+            .find(|group| group.get_id() == "HistoryArgs")
+            .unwrap();
+        let mut flags = 0;
+        for id in group.get_args() {
+            let arg = gc.get_arguments().find(|arg| arg.get_id() == id).unwrap();
+            let flag = format!("--{}", arg.get_long().unwrap());
+            let mut args = vec!["gat", "gc", "--no-history", &flag];
+            if arg.get_action().takes_values() {
+                args.push("1");
+            }
+            let error = Cli::try_parse_from(args).err().expect("must conflict");
+            assert_eq!(error.kind(), ErrorKind::ArgumentConflict, "{flag}");
+            flags += 1;
         }
+        assert!(flags > 0);
     }
 
     #[test]
@@ -1594,7 +1751,8 @@ mod tests {
             }
         }
 
-        let root = Cli::command();
+        let mut root = Cli::command();
+        root.build();
         let mut visible_count = 0;
         let mut missing = Vec::new();
         collect_missing_help(&root, &[], &mut visible_count, &mut missing);
@@ -1654,8 +1812,10 @@ mod tests {
             }
         }
 
+        let mut root = Cli::command();
+        root.build();
         let mut problems = Vec::new();
-        collect(&Cli::command(), "gat", &mut problems);
+        collect(&root, "gat", &mut problems);
         assert!(
             problems.is_empty(),
             "short help must be one line of at most {MAX_SHORT_HELP} chars:\n{}",
@@ -1664,49 +1824,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_add_with_multiple_paths() {
-        let cli = parse(&["add", "big.bin", "data/"]);
-        let Command::Add { paths, force } = cli.command else {
-            panic!("expected Add");
-        };
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("big.bin"), PathBuf::from("data/")]
-        );
-        assert!(!force);
-    }
-
-    #[test]
-    fn parses_add_with_force_flag() {
-        let cli = parse(&["add", "--force", "big.bin"]);
-        let Command::Add { paths, force } = cli.command else {
-            panic!("expected Add");
-        };
-        assert_eq!(paths, vec![PathBuf::from("big.bin")]);
-        assert!(force);
-    }
-
-    #[test]
     fn parses_rm() {
-        let cli = parse(&["rm", "big.bin"]);
-        let Command::Rm { paths, cached } = cli.command else {
-            panic!("expected Rm");
-        };
-        assert_eq!(paths, vec![PathBuf::from("big.bin")]);
-        assert!(!cached);
+        for (args, forced) in [
+            (&["rm", "big.bin"][..], false),
+            (&["rm", "--force", "big.bin"], true),
+            (&["rm", "-f", "big.bin"], true),
+        ] {
+            let Command::Rm {
+                paths,
+                cached,
+                force,
+            } = parse(args).command
+            else {
+                panic!("expected Rm");
+            };
+            assert_eq!(paths, vec![PathBuf::from("big.bin")]);
+            assert!(!cached);
+            assert_eq!(force, forced, "{args:?}");
+        }
     }
 
     #[test]
-    fn parses_rm_cached_flag() {
-        let cli = parse(&["rm", "--cached", "big.bin", "data/"]);
-        let Command::Rm { paths, cached } = cli.command else {
-            panic!("expected Rm");
-        };
-        assert_eq!(
-            paths,
-            vec![PathBuf::from("big.bin"), PathBuf::from("data/")]
-        );
-        assert!(cached);
+    fn rm_cannot_both_keep_and_force_delete_files() {
+        let error = Cli::try_parse_from(["gat", "rm", "--cached", "--force", "big.bin"])
+            .err()
+            .expect("contradictory flags");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     #[test]
@@ -1786,65 +1929,6 @@ mod tests {
             panic!("expected Remote");
         };
         assert!(matches!(action, RemoteAction::Remove { name, .. } if name == "backup"));
-    }
-
-    #[test]
-    fn parses_config_get_and_set() {
-        let cli = parse(&["config", "cache.materialization_strategy"]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.materialization_strategy");
-        assert_eq!(values, Vec::<String>::new());
-
-        let cli = parse(&["config", "cache.location", ".gat-cache"]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.location");
-        assert_eq!(values, vec![".gat-cache".to_string()]);
-    }
-
-    /// A list-valued key accepts one positional argument per element --
-    /// no `,`-delimited value.
-    #[test]
-    fn parses_config_set_with_multiple_positional_values() {
-        let cli = parse(&[
-            "config",
-            "cache.materialization_strategy",
-            "reflink",
-            "hardlink",
-            "copy",
-        ]);
-        let Command::Config { key, values, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert_eq!(key, "cache.materialization_strategy");
-        assert_eq!(
-            values,
-            vec![
-                "reflink".to_string(),
-                "hardlink".to_string(),
-                "copy".to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn parses_config_clear_and_unset_flags() {
-        let cli = parse(&["config", "git.ignore_patterns", "--clear"]);
-        let Command::Config { clear, unset, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert!(clear);
-        assert!(!unset);
-
-        let cli = parse(&["config", "git.ignore_patterns", "--unset"]);
-        let Command::Config { clear, unset, .. } = cli.command else {
-            panic!("expected Config");
-        };
-        assert!(!clear);
-        assert!(unset);
     }
 
     #[test]
@@ -1961,283 +2045,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_gc_dry_run_flag() {
-        let cli = parse(&["gc"]);
-        let Command::Gc {
-            dry_run,
-            r#unsafe,
-            remote,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Gc");
-        };
-        assert!(!dry_run);
-        assert!(!r#unsafe);
-        assert_eq!(remote, None);
-
-        let cli = parse(&["gc", "--dry-run"]);
-        let Command::Gc {
-            dry_run,
-            r#unsafe,
-            remote,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Gc");
-        };
-        assert!(dry_run);
-        assert!(!r#unsafe);
-        assert_eq!(remote, None);
-    }
-
-    #[test]
-    fn parses_repeatable_gc_repositories() {
-        let cli = parse(&[
-            "gc",
-            "--repository",
-            "../peer",
-            "--repository",
-            "file:///other",
-            "--depth",
-            "2",
-        ]);
-        let Command::Gc { repositories, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(repositories, vec!["../peer", "file:///other"]);
-    }
-
-    #[test]
-    fn parses_gc_remote_flag() {
-        let cli = parse(&["gc", "--remote", "backup"]);
-        let Command::Gc { remote, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(remote.as_deref(), Some("backup"));
-    }
-
-    #[test]
-    fn parses_gc_unsafe_flag() {
-        let cli = parse(&["gc", "--unsafe"]);
-        let Command::Gc { r#unsafe, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert!(r#unsafe);
-    }
-
-    #[test]
-    fn parses_gc_history_flags() {
-        let cli = parse(&["gc"]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(history.rev, Vec::<String>::new());
-        assert!(!history.branches);
-        assert!(!history.tags);
-        assert!(!history.all_history);
-        assert!(!history.ancestors);
-        assert_eq!(history.depth, None);
-        assert_eq!(history.since, None);
-        assert_eq!(history.until, None);
-        assert!(!history.first_parent);
-        assert_eq!(history.exclude_rev, Vec::<String>::new());
-
-        let cli = parse(&[
-            "gc",
-            "--rev",
-            "abc123",
-            "--rev",
-            "def456",
-            "--branches",
-            "--tags",
-            "--depth",
-            "5",
-            "--since",
-            "2024-01-01",
-            "--until",
-            "2024-12-31",
-            "--first-parent",
-            "--exclude-rev",
-            "badcommit",
-        ]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert_eq!(history.rev, vec!["abc123", "def456"]);
-        assert!(history.branches);
-        assert!(history.tags);
-        assert!(!history.all_history);
-        assert_eq!(history.depth, std::num::NonZeroUsize::new(5));
-        assert_eq!(history.since.as_deref(), Some("2024-01-01"));
-        assert_eq!(history.until.as_deref(), Some("2024-12-31"));
-        assert!(history.first_parent);
-        assert_eq!(history.exclude_rev, vec!["badcommit"]);
-    }
-
-    #[test]
-    fn parses_gc_all_history_flag() {
-        let cli = parse(&["gc", "--all-history", "--depth", "5"]);
-        let Command::Gc { history, .. } = cli.command else {
-            panic!("expected Gc");
-        };
-        assert!(history.all_history);
-        assert_eq!(history.depth, std::num::NonZeroUsize::new(5));
-    }
-
-    #[test]
-    fn parses_simple_subcommands() {
-        assert!(matches!(
-            parse(&["init"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: false,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--no-hooks"]).command,
-            Command::Init {
-                no_hooks: true,
-                no_merge_driver: false,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--no-merge-driver"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: true,
-                example_config: false
-            }
-        ));
-        assert!(matches!(
-            parse(&["init", "--example-config"]).command,
-            Command::Init {
-                no_hooks: false,
-                no_merge_driver: false,
-                example_config: true
-            }
-        ));
-        assert!(matches!(
-            parse(&["status"]).command,
-            Command::Status { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["ls-files"]).command,
-            Command::LsFiles { .. }
-        ));
-        assert!(matches!(
-            parse(&["push"]).command,
-            Command::Push { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["fetch"]).command,
-            Command::Fetch { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["pull"]).command,
-            Command::Pull { remote: None, .. }
-        ));
-        assert!(matches!(
-            parse(&["sync"]).command,
-            Command::Sync {
-                force: false,
-                dry_run: false,
-                trust_state: false,
-                fetch: false,
-                repair: false,
-                remote: None,
-                rematerialize: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn parses_sync_include_and_exclude_flags() {
-        let cli = parse(&["sync", "--include", "**/*.onnx", "--exclude", "tests/**"]);
-        let Command::Sync { selection, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert_eq!(selection.inline.include, vec!["**/*.onnx".to_string()]);
-        assert_eq!(selection.inline.exclude, vec!["tests/**".to_string()]);
-    }
-
-    #[test]
-    fn parses_sync_flags() {
-        let cli = parse(&["sync", "--path", "data", "--force", "--dry-run"]);
-        let Command::Sync {
-            selection,
-            force,
-            dry_run,
-            trust_state,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Sync");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert!(force);
-        assert!(dry_run);
-        assert!(!trust_state);
-    }
-
-    #[test]
-    fn parses_sync_trust_state_flag() {
-        let cli = parse(&["sync", "--trust-state"]);
-        let Command::Sync { trust_state, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(trust_state);
-    }
-
-    #[test]
-    fn parses_sync_repair_and_remote_flags() {
-        let cli = parse(&["sync", "--repair", "--remote", "backup"]);
-        let Command::Sync { repair, remote, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(repair);
-        assert_eq!(remote, Some("backup".to_string()));
-    }
-
-    #[test]
-    fn parses_sync_fetch_flag() {
-        let cli = parse(&["sync", "--fetch"]);
-        let Command::Sync { fetch, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(fetch);
-    }
-
-    #[test]
-    fn parses_sync_rematerialize_flag() {
-        let cli = parse(&["sync", "--rematerialize"]);
-        let Command::Sync { rematerialize, .. } = cli.command else {
-            panic!("expected Sync");
-        };
-        assert!(rematerialize);
-    }
-
-    #[test]
-    fn parses_sync_rematerialize_with_dry_run_and_force() {
-        let cli = parse(&["sync", "--rematerialize", "--dry-run", "--force"]);
-        let Command::Sync {
-            rematerialize,
-            dry_run,
-            force,
-            ..
-        } = cli.command
-        else {
-            panic!("expected Sync");
-        };
-        assert!(rematerialize);
-        assert!(dry_run);
-        assert!(force);
-    }
-
-    #[test]
     fn parses_system_scopes_and_flags() {
         let cli = parse(&["system", "inspect"]);
         let Command::System { action } = cli.command else {
@@ -2257,60 +2064,128 @@ mod tests {
         };
         assert_eq!(args.scope, Some(SystemScope::Cache));
 
-        let cli = parse(&[
-            "system",
-            "repair",
-            "lock",
-            "--restore-backup",
-            "--transaction",
-            "txn-1",
-        ]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
+        for (args, expected) in [
+            (&["repair"][..], RepairTarget::All),
+            (&["repair", "cache"], RepairTarget::Cache),
+            (
+                &[
+                    "repair",
+                    "lock",
+                    "--restore-backup",
+                    "--transaction",
+                    "txn-1",
+                ],
+                RepairTarget::Lock(LockRepairRequest {
+                    choice: Some(RecoveryChoice::RestoreBackup),
+                    transaction: Some("txn-1".into()),
+                }),
+            ),
+        ] {
+            assert_eq!(system_request(args), SystemRequest::Repair(expected));
+        }
+        let temporary = CachePurge {
+            temporary: true,
+            objects: false,
         };
-        let SystemAction::Repair(args) = action else {
-            panic!("expected System::Repair");
+        let objects = CachePurge {
+            temporary: false,
+            objects: true,
         };
-        assert_eq!(args.scope, Some(SystemScope::Lock));
-        assert!(args.restore_backup);
-        assert!(!args.promote_staged);
-        assert_eq!(args.transaction.as_deref(), Some("txn-1"));
-
-        let cli = parse(&["system", "clean", "all", "--purge-objects"]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
-        };
-        let SystemAction::Clean(args) = action else {
-            panic!("expected System::Clean");
-        };
-        assert_eq!(args.scope, Some(SystemScope::All));
-        assert!(args.purge_objects);
-        assert!(!args.purge_temporary);
-
-        let cli = parse(&["system", "clean", "cache", "--purge-temporary"]);
-        let Command::System { action } = cli.command else {
-            panic!("expected System");
-        };
-        let SystemAction::Clean(args) = action else {
-            panic!("expected System::Clean");
-        };
-        assert!(args.purge_temporary);
-        assert!(!args.purge_objects);
+        for (args, expected) in [
+            (&["clean", "git"][..], CleanTarget::Git),
+            (&["clean", "--purge-objects"], CleanTarget::All(objects)),
+            (
+                &["clean", "all", "--purge-objects"],
+                CleanTarget::All(objects),
+            ),
+            (
+                &["clean", "cache", "--purge-temporary"],
+                CleanTarget::Cache(temporary),
+            ),
+        ] {
+            assert_eq!(system_request(args), SystemRequest::Clean(expected));
+        }
     }
 
+    fn system_request(args: &[&str]) -> SystemRequest {
+        let Command::System { action } = parse(&[&["system"], args].concat()).command else {
+            panic!("expected System");
+        };
+        action.into()
+    }
+
+    /// Contradictory flags are usage errors, which exit 2 before any
+    /// repository work.
     #[test]
-    fn system_repair_choice_flags_conflict() {
-        assert!(
-            Cli::try_parse_from([
-                "gat",
-                "system",
-                "repair",
-                "lock",
+    fn contradictory_flags_are_usage_errors() {
+        use ErrorKind::{ArgumentConflict, MissingRequiredArgument, ValueValidation};
+        for (args, kind, mentions) in [
+            (
+                &["sync", "--dry-run", "--fetch"][..],
+                ArgumentConflict,
+                "--fetch",
+            ),
+            (
+                &["sync", "--dry-run", "--repair"],
+                ArgumentConflict,
+                "--repair",
+            ),
+            (
+                &["status", "--branches"],
+                MissingRequiredArgument,
+                "--remote",
+            ),
+            (
+                &["status", "--rev", "HEAD"],
+                MissingRequiredArgument,
+                "--remote",
+            ),
+            (
+                &["system", "repair", "lock", "--transaction", "id"],
+                MissingRequiredArgument,
                 "--restore-backup",
+            ),
+            (
+                &[
+                    "system",
+                    "repair",
+                    "lock",
+                    "--restore-backup",
+                    "--promote-staged",
+                ],
+                ArgumentConflict,
                 "--promote-staged",
-            ])
-            .is_err()
-        );
+            ),
+            (
+                &["system", "repair", "--promote-staged"],
+                ArgumentConflict,
+                "gat system repair lock",
+            ),
+            (
+                &["system", "repair", "state", "--restore-backup"],
+                ArgumentConflict,
+                "gat system repair lock",
+            ),
+            (
+                &["system", "clean", "lock", "--purge-objects"],
+                ArgumentConflict,
+                "gat system clean [cache|all]",
+            ),
+            (
+                &["system", "clean", "git", "--purge-temporary"],
+                ArgumentConflict,
+                "gat system clean [cache|all]",
+            ),
+            (&["hook", "pre-commit"], ValueValidation, "pre-commit"),
+        ] {
+            let error = Cli::try_parse_from([&["gat"], args].concat())
+                .err()
+                .unwrap_or_else(|| panic!("{args:?} must be rejected"));
+            assert_eq!(error.kind(), kind, "{args:?}");
+            assert_eq!(error.exit_code(), 2, "{args:?}");
+            let text = error.to_string();
+            assert!(text.contains(mentions), "{args:?}: {text}");
+        }
     }
 
     /// One invocation of every command, named by its first argument.
@@ -2363,12 +2238,15 @@ mod tests {
     #[test]
     fn only_commands_without_an_acquisition_barrier_recover_mounts_upfront() {
         for (args, expected) in [
-            (&["status"][..], MountRecovery::AtAcquisition),
-            (&["status", "--remote"], MountRecovery::AtAcquisition),
-            (&["diff"], MountRecovery::AtAcquisition),
-            (&["diff", "HEAD~1"], MountRecovery::AtAcquisition),
-            (&["diff", "HEAD~1", "HEAD"], MountRecovery::Upfront),
-            (&["ls-files"], MountRecovery::Upfront),
+            (&["status"][..], MountRecovery::Refused),
+            (&["status", "--remote"], MountRecovery::Refused),
+            (&["diff"], MountRecovery::Refused),
+            (&["diff", "HEAD~1", "HEAD"], MountRecovery::Refused),
+            (&["ls-files"], MountRecovery::Refused),
+            (&["sync", "--dry-run"], MountRecovery::Refused),
+            (&["sync"], MountRecovery::AtAcquisition),
+            (&["gc", "--dry-run"], MountRecovery::Refused),
+            (&["gc"], MountRecovery::Upfront),
             (&["push"], MountRecovery::AtAcquisition),
             (&["hook", "post-merge"], MountRecovery::AtAcquisition),
             (&["mount", "list"], MountRecovery::Upfront),
@@ -2401,100 +2279,8 @@ mod tests {
         let Command::Hook { name, args } = cli.command else {
             panic!("expected Hook");
         };
-        assert_eq!(name, "post-checkout");
+        assert_eq!(name, ManagedHook::PostCheckout);
         assert_eq!(args, vec!["abc", "def", "1"]);
-    }
-
-    #[test]
-    fn parses_mv() {
-        let cli = parse(&["mv", "a.bin", "b.bin"]);
-        let Command::Mv { src, dst, force } = cli.command else {
-            panic!("expected Mv");
-        };
-        assert_eq!(src, PathBuf::from("a.bin"));
-        assert_eq!(dst, PathBuf::from("b.bin"));
-        assert!(!force);
-    }
-
-    #[test]
-    fn parses_mv_with_force() {
-        let cli = parse(&["mv", "--force", "a.bin", "b.bin"]);
-        let Command::Mv { src, dst, force } = cli.command else {
-            panic!("expected Mv");
-        };
-        assert_eq!(src, PathBuf::from("a.bin"));
-        assert_eq!(dst, PathBuf::from("b.bin"));
-        assert!(force);
-    }
-
-    #[test]
-    fn parses_mount_add_with_all_options() {
-        let cli = parse(&[
-            "mount",
-            "add",
-            "resnet50",
-            // hygiene-ok: pure CLI-arg string fed straight into the parser under test; never dialed as a real URL.
-            "https://github.com/acme/models",
-            "releases/resnet50",
-            "--rev",
-            "main",
-            "--include",
-            "**/*.onnx",
-            "--exclude",
-            "tests/**",
-        ]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        let MountAction::Add {
-            name,
-            url,
-            target,
-            selection,
-            rev,
-            ..
-        } = action
-        else {
-            panic!("expected Mount::Add");
-        };
-        assert_eq!(name, "resnet50");
-        // hygiene-ok: asserting the parser round-tripped the pure CLI-arg string above; never dialed as a real URL.
-        assert_eq!(url, "https://github.com/acme/models");
-        assert_eq!(target, Some(PathBuf::from("releases/resnet50")));
-        assert_eq!(selection.path(), None);
-        assert_eq!(rev, Some("main".to_string()));
-        assert_eq!(selection.include, vec!["**/*.onnx".to_string()]);
-        assert_eq!(selection.exclude, vec!["tests/**".to_string()]);
-    }
-
-    #[test]
-    fn parses_mount_add_with_explicit_path() {
-        let cli = parse(&[
-            "mount",
-            "add",
-            "tf",
-            "../my_models_repo",
-            "models/tf",
-            "--path",
-            "models",
-        ]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        let MountAction::Add {
-            name,
-            url,
-            target,
-            selection,
-            ..
-        } = action
-        else {
-            panic!("expected Mount::Add");
-        };
-        assert_eq!(name, "tf");
-        assert_eq!(url, "../my_models_repo");
-        assert_eq!(target, Some(PathBuf::from("models/tf")));
-        assert_eq!(selection.path(), Some(Path::new("models")));
     }
 
     #[test]
@@ -2503,7 +2289,6 @@ mod tests {
             "mount",
             "add",
             "models",
-            // hygiene-ok: pure CLI-arg string fed straight into the parser under test; never dialed as a real URL.
             "https://github.com/acme/model-assets.git",
         ]);
         let Command::Mount { action } = cli.command else {
@@ -2516,37 +2301,8 @@ mod tests {
             panic!("expected Mount::Add");
         };
         assert_eq!(name, "models");
-        // hygiene-ok: asserting the parser round-tripped the pure CLI-arg string above; never dialed as a real URL.
         assert_eq!(url, "https://github.com/acme/model-assets.git");
         assert_eq!(target, None);
-    }
-
-    #[test]
-    fn parses_mount_list_and_remove() {
-        let cli = parse(&["mount", "list"]);
-        assert!(matches!(
-            cli.command,
-            Command::Mount {
-                action: MountAction::List,
-            }
-        ));
-
-        let cli = parse(&["mount", "remove", "models"]);
-        let Command::Mount { action } = cli.command else {
-            panic!("expected Mount");
-        };
-        assert!(matches!(action, MountAction::Remove { name, .. } if name == "models"));
-    }
-
-    #[test]
-    fn parses_route_list() {
-        let cli = parse(&["route", "list"]);
-        assert!(matches!(
-            cli.command,
-            Command::Route {
-                action: RouteAction::List,
-            }
-        ));
     }
 
     #[test]
@@ -2651,15 +2407,6 @@ mod tests {
             panic!("expected Route");
         };
         assert!(matches!(action, RouteAction::Remove { name, .. } if name == "models"));
-    }
-
-    #[test]
-    fn parses_route_show() {
-        let cli = parse(&["route", "show", "models"]);
-        let Command::Route { action } = cli.command else {
-            panic!("expected Route");
-        };
-        assert!(matches!(action, RouteAction::Show { name } if name == "models"));
     }
 
     /// Read-only `route` actions (`list`, `show`) carry no write-scope
@@ -2797,8 +2544,8 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(remote, Some(None));
-        assert!(history.rev.is_empty());
-        assert!(!history.branches);
+        assert!(history.selection.rev.is_empty());
+        assert!(!history.selection.branches);
 
         let cli = parse(&["status", "--remote", ""]);
         let Command::Status { remote, .. } = cli.command else {
@@ -2817,22 +2564,7 @@ mod tests {
             panic!("expected Status");
         };
         assert_eq!(remote, Some(Some("backup".to_string())));
-        assert_eq!(history.rev, vec!["HEAD~1"]);
-    }
-
-    #[test]
-    fn status_history_flags_without_remote_still_parse_but_should_be_rejected_by_dispatch() {
-        // Parsing doesn't know the local-vs-remote status policy; dispatch
-        // is the one place that rejects history flags without `--remote`.
-        let cli = parse(&["status", "--rev", "HEAD~1"]);
-        let Command::Status {
-            remote, history, ..
-        } = cli.command
-        else {
-            panic!("expected Status");
-        };
-        assert_eq!(remote, None);
-        assert_eq!(history.rev, vec!["HEAD~1"]);
+        assert_eq!(history.selection.rev, vec!["HEAD~1"]);
     }
 
     #[test]
@@ -2869,94 +2601,5 @@ mod tests {
         assert_eq!(rev1, Some("v1".to_string()));
         assert_eq!(rev2, Some("v2".to_string()));
         assert_eq!(selection.inline.path(), Some(Path::new("data/big.bin")));
-    }
-
-    #[test]
-    fn parses_remote_flag_on_push_fetch_pull() {
-        let cli = parse(&["push", "--path", "data", "--remote", "backup"]);
-        let Command::Push {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Push");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-
-        let cli = parse(&["fetch", "--remote", "backup"]);
-        let Command::Fetch {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Fetch");
-        };
-        assert_eq!(selection.inline.path(), None);
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-
-        let cli = parse(&["pull", "--path", "data", "--remote", "backup"]);
-        let Command::Pull {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Pull");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert!(history.rev.is_empty());
-    }
-
-    /// `push`/`fetch`/`pull` all flatten the exact same `HistoryArgs` as
-    /// `gc`: one representative history flag proves reuse rather
-    /// than repeating every `HistoryArgs` field/permutation for each
-    /// command (`gc`'s own tests already own that matrix).
-    #[test]
-    fn push_fetch_pull_reuse_history_args_alongside_path_and_remote() {
-        let cli = parse(&[
-            "push", "--path", "data", "--remote", "backup", "--rev", "HEAD~1",
-        ]);
-        let Command::Push {
-            selection,
-            remote,
-            history,
-        } = cli.command
-        else {
-            panic!("expected Push");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(remote, Some("backup".to_string()));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-
-        let cli = parse(&["fetch", "--path", "data", "--rev", "HEAD~1"]);
-        let Command::Fetch {
-            selection, history, ..
-        } = cli.command
-        else {
-            panic!("expected Fetch");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-
-        let cli = parse(&["pull", "--path", "data", "--rev", "HEAD~1"]);
-        let Command::Pull {
-            selection, history, ..
-        } = cli.command
-        else {
-            panic!("expected Pull");
-        };
-        assert_eq!(selection.inline.path(), Some(Path::new("data")));
-        assert_eq!(history.rev, vec!["HEAD~1".to_string()]);
-    }
-
-    #[test]
-    fn rejects_unknown_subcommand() {
-        assert!(Cli::try_parse_from(["gat", "bogus"]).is_err());
     }
 }

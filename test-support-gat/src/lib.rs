@@ -9,15 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use std::time::Duration;
 
+pub use gat_engine::test_support::repository;
+pub use test_support_git::file_remote_url;
 use test_support_git::run_git;
-
-/// A freshly initialized Git repository fixture.
-/// # Panics
-/// Panics if the temporary directory cannot be created or Git initialization fails.
-#[must_use]
-pub fn empty_git_repo() -> TestRepo {
-    TestRepo::empty_git_repo()
-}
 
 /// A Git repository fixture with one initial commit.
 #[must_use]
@@ -54,7 +48,7 @@ pub fn sync(
     gat_command::sync(
         repo,
         gat_command::SyncRequest {
-            selection: Some(gat_core::selection::Selection::root()),
+            selection: gat_core::selection::Selection::root().into(),
             force: false,
             dry_run: false,
             trust_state: false,
@@ -128,14 +122,31 @@ pub fn remove(
     paths: &[PathBuf],
     cached: bool,
 ) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
+    remove_with_progress(repo, paths, cached, &gat_core::progress::NoopProgress)
+}
+
+/// As [`remove`], reporting to `progress`.
+pub fn remove_with_progress(
+    repo: &gat_engine::Repository,
+    paths: &[PathBuf],
+    cached: bool,
+    progress: &dyn gat_core::progress::ProgressReporter,
+) -> Result<gat_command::RemoveOutcome, gat_command::RemoveError> {
     let paths = paths
         .iter()
         .map(|path| repo.pathspec_base().pathspec(path))
         .collect::<Result<Vec<_>, _>>()?;
     gat_command::remove(
         repo,
-        gat_command::RemoveRequest { paths, cached },
-        &gat_core::progress::NoopProgress,
+        gat_command::RemoveRequest {
+            paths,
+            files: if cached {
+                gat_command::RemovedFiles::Keep
+            } else {
+                gat_command::RemovedFiles::Delete
+            },
+        },
+        progress,
     )
 }
 
@@ -169,25 +180,13 @@ pub struct TestRepo {
     cache_dir: Option<String>,
 }
 
-/// Opens the repository at `root` through an invocation built from explicit
-/// empty inputs, never from the ambient process environment.
-///
-/// # Panics
-/// Panics if the empty invocation inputs are rejected.
-#[must_use]
-pub fn repository(root: &Path) -> gat_engine::Repository {
-    gat_engine::Invocation::from_pairs([] as [(&str, &str); 0])
-        .expect("empty invocation inputs are valid")
-        .repository_at(root.to_path_buf())
-}
-
 /// Initializes a fixture using exactly the same explicit invocation path as production.
 fn run_gat_init(repo: &TestRepo) -> String {
     let repo = repository(repo.path());
     gat_command::init(&repo, gat_command::InitRequest::default())
         .expect("gat init in TestRepo fixture")
         .cache_location
-        .display_path()
+        .as_path()
         .display()
         .to_string()
 }
@@ -317,8 +316,6 @@ impl TestRepo {
         file_remote_url(self.path())
     }
 }
-
-pub use test_support_git::file_remote_url;
 
 /// Parses `args` (without the leading `argv[0]` program name, which this
 /// prepends as a fixed `"gat"`) into a [`gat::cli::Cli`] the same way

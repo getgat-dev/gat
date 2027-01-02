@@ -1,6 +1,8 @@
 //! A folded spelling is a search key. Only the filesystem can establish
 //! that the two paths name the very same directory entry.
 
+#[cfg(unix)]
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -51,9 +53,9 @@ pub struct WorktreeCheckout<'root> {
     parents: BTreeMap<PathBuf, Option<PathBuf>>,
     pub(super) spellings: Option<&'root crate::CheckoutSpellings<'root>>,
     #[cfg(unix)]
-    links: Vec<DirectoryLinks>,
+    links: RefCell<Vec<DirectoryLinks>>,
     #[cfg(all(unix, test))]
-    scans: usize,
+    scans: std::cell::Cell<usize>,
 }
 
 impl<'root> WorktreeCheckout<'root> {
@@ -63,9 +65,9 @@ impl<'root> WorktreeCheckout<'root> {
             parents: BTreeMap::new(),
             spellings: None,
             #[cfg(unix)]
-            links: Vec::new(),
+            links: RefCell::new(Vec::new()),
             #[cfg(all(unix, test))]
-            scans: 0,
+            scans: std::cell::Cell::new(0),
         }
     }
 
@@ -104,32 +106,24 @@ impl<'root> WorktreeCheckout<'root> {
             let Some(to) = destination else {
                 continue;
             };
-            let Some(relative) = to
-                .strip_prefix(self.root)
-                .ok()
-                .and_then(|path| super::GatPath::normalize(path).ok())
-            else {
+            let relative = |path: &Path| {
+                let path = path.strip_prefix(self.root).ok()?;
+                super::GatPath::normalize(path).ok()
+            };
+            let (Some(source), Some(target)) = (relative(&from), relative(&to)) else {
                 continue;
             };
-            if super::check_ancestors(self.root, &from, super::Access::Mutate)?
+            if super::check_ancestors(self.root, &source, super::Access::Mutate)?
                 != super::Ancestry::Directories
-                || super::entry_kind(&from)? != super::EntryKind::Directory
+                || super::entry_kind(&from, &source)? != super::EntryKind::Directory
                 || !same_directory(&from, &to).unwrap_or(false)
-                || !super::directory_matches::<E>(&from, relative.as_str(), &mut |path, kind| {
+                || !super::directory_matches::<E>(&from, &target, &mut |path, kind| {
                     Ok(spellings.owns_child(committed, path, kind.is_dir())?)
                 })?
             {
                 continue;
             }
-            fs::rename(&from, &to).map_err(|source| super::WorktreeMutationError::Io {
-                operation: "renaming",
-                path: from
-                    .strip_prefix(self.root)
-                    .unwrap_or(&from)
-                    .display()
-                    .to_string(),
-                source,
-            })?;
+            super::moves::rename_spelling(&from, &to, &source)?;
         }
         Ok(())
     }
@@ -143,44 +137,137 @@ impl<'root> WorktreeCheckout<'root> {
         }
     }
 
-    /// `selected` is already confined. Descend into `candidate` only for as
-    /// long as its parents are the very same directories. An unrelated subtree
-    /// may be inaccessible, unselected, or contain a symlink.
-    pub(super) fn same_physical_entry(
-        &mut self,
-        selected: &Path,
-        candidate: &Path,
-    ) -> io::Result<bool> {
-        if selected.parent() != candidate.parent() {
-            let (Some(left), Some(right)) = (selected.parent(), candidate.parent()) else {
-                return Ok(false);
-            };
-            if !same_directory(left, right)? {
-                return Ok(false);
-            }
-        }
-        // A folded spelling is often absent on a case-sensitive volume.
-        // Rule it out before opening the selected file again.
-        let Some(right) = entry(candidate)? else {
-            return Ok(false);
-        };
-        let Some(left) = entry(selected)? else {
-            return Ok(false);
-        };
-        if left.kind.is_dir() || left.kind != right.kind || left.id != right.id {
-            return Ok(false);
-        }
-        if left.links == 1 || selected.file_name() == candidate.file_name() {
-            return Ok(true);
-        }
-        #[cfg(windows)]
-        {
-            // Windows returns the normalized spelling of the opened hard link.
-            Ok(fs::canonicalize(selected)? == fs::canonicalize(candidate)?)
-        }
-        #[cfg(unix)]
-        self.same_link(selected, candidate, left.id.1)
+    /// The location of `other` if it names the very entry at `path`, which
+    /// is already confined. Descend into `other` only for as long as its
+    /// parents are the very same directories. An unrelated subtree may be
+    /// inaccessible, unselected, or contain a symlink.
+    pub(super) fn alias(
+        &self,
+        path: &super::GatPath,
+        other: &super::GatPath,
+    ) -> super::PathResult<Option<PathBuf>> {
+        let selected = super::resolve_worktree_path(self.root, path)?;
+        let candidate = super::resolve_worktree_path(self.root, other)?;
+        let same = compare_entries(&selected, &candidate).and_then(|comparison| match comparison {
+            Comparison::Distinct => Ok(false),
+            Comparison::Same => Ok(true),
+            #[cfg(windows)]
+            Comparison::Linked => same_link(&selected, &candidate),
+            #[cfg(unix)]
+            Comparison::Linked { inode } => self.same_link(&selected, &candidate, inode),
+        });
+        Ok(same.map_err(comparison_failed(path))?.then_some(candidate))
     }
+
+    /// Whether `other` is a different spelling of the very entry at `path`,
+    /// be it a file, a symlink or a directory, so that renaming one to the
+    /// other replaces nothing. Both paths are already confined.
+    pub(super) fn respells(
+        &self,
+        path: &super::GatPath,
+        other: &super::GatPath,
+    ) -> super::PathResult<bool> {
+        // Hard links are only told apart among equivalent spellings.
+        if path == other || spelling_key(path.as_str()) != spelling_key(other.as_str()) {
+            return Ok(false);
+        }
+        let selected = super::resolve_worktree_path(self.root, path)?;
+        let candidate = super::resolve_worktree_path(self.root, other)?;
+        Ok(
+            same_directory(&selected, &candidate).map_err(comparison_failed(path))?
+                || self.alias(path, other)?.is_some(),
+        )
+    }
+
+    /// A child move cannot rename a shared ancestor. Only inspect the
+    /// physical spelling when both names actually reach the same directory.
+    pub(super) fn changes_parent_spelling(
+        &self,
+        src: &super::GatPath,
+        dst: &super::GatPath,
+    ) -> super::PathResult<bool> {
+        fn parents(path: &super::GatPath) -> impl Iterator<Item = &str> {
+            let mut parts = path.as_str().split('/');
+            parts.next_back();
+            parts
+        }
+
+        let mut parent = self.root.to_owned();
+        for (old, new) in parents(src).zip(parents(dst)) {
+            if old != new {
+                if spelling_key(old) != spelling_key(new)
+                    || !same_directory_entry(&parent.join(old), &parent.join(new))
+                        .map_err(comparison_failed(dst))?
+                {
+                    break;
+                }
+                if !lists_name(&parent, new).map_err(comparison_failed(dst))? {
+                    return Ok(true);
+                }
+            }
+            parent.push(new);
+        }
+        Ok(false)
+    }
+}
+
+fn comparison_failed(
+    path: &super::GatPath,
+) -> impl FnOnce(io::Error) -> super::WorktreePathError + '_ {
+    |source| super::WorktreePathError::Io {
+        operation: "comparing directory entries for",
+        path: path.clone(),
+        source,
+    }
+}
+
+/// What the identities of two names establish.
+enum Comparison {
+    Distinct,
+    Same,
+    /// One file under differently spelled names, which may be separate links.
+    #[cfg(windows)]
+    Linked,
+    #[cfg(unix)]
+    Linked {
+        inode: u64,
+    },
+}
+
+fn compare_entries(selected: &Path, candidate: &Path) -> io::Result<Comparison> {
+    if selected.parent() != candidate.parent() {
+        let (Some(left), Some(right)) = (selected.parent(), candidate.parent()) else {
+            return Ok(Comparison::Distinct);
+        };
+        if !same_directory(left, right)? {
+            return Ok(Comparison::Distinct);
+        }
+    }
+    // A folded spelling is often absent on a case-sensitive volume.
+    // Rule it out before opening the selected file again.
+    let Some(right) = entry(candidate)? else {
+        return Ok(Comparison::Distinct);
+    };
+    let Some(left) = entry(selected)? else {
+        return Ok(Comparison::Distinct);
+    };
+    if left.kind.is_dir() || left.kind != right.kind || left.id != right.id {
+        return Ok(Comparison::Distinct);
+    }
+    if left.links == 1 || selected.file_name() == candidate.file_name() {
+        return Ok(Comparison::Same);
+    }
+    #[cfg(windows)]
+    let linked = Comparison::Linked;
+    #[cfg(unix)]
+    let linked = Comparison::Linked { inode: left.id.1 };
+    Ok(linked)
+}
+
+/// Windows returns the normalized spelling of the opened hard link.
+#[cfg(windows)]
+fn same_link(selected: &Path, candidate: &Path) -> io::Result<bool> {
+    Ok(fs::canonicalize(selected)? == fs::canonicalize(candidate)?)
 }
 
 fn same_directory(left: &Path, right: &Path) -> io::Result<bool> {
@@ -192,16 +279,27 @@ fn same_directory(left: &Path, right: &Path) -> io::Result<bool> {
     for (a, b) in left.iter().zip(right.iter()) {
         parent.push(a);
         other.push(b);
-        if a != b {
-            let (Some(one), Some(two)) = (entry(&parent)?, entry(&other)?) else {
-                return Ok(false);
-            };
-            if !one.kind.is_dir() || !two.kind.is_dir() || one.id != two.id {
-                return Ok(false);
-            }
+        if a != b && !same_directory_entry(&parent, &other)? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn same_directory_entry(left: &Path, right: &Path) -> io::Result<bool> {
+    let (Some(one), Some(two)) = (entry(left)?, entry(right)?) else {
+        return Ok(false);
+    };
+    Ok(one.kind.is_dir() && two.kind.is_dir() && one.id == two.id)
+}
+
+fn lists_name(parent: &Path, name: &str) -> io::Result<bool> {
+    for item in fs::read_dir(parent)? {
+        if item?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct Identity {
@@ -377,29 +475,30 @@ fn leaf(path: &Path) -> &str {
 pub(super) enum LinkChange<'a> {
     Removed,
     Renamed(&'a Path),
-    Published(Option<&'a fs::Metadata>),
+    Published(&'a fs::Metadata),
+}
+
+/// Path order interleaves files with entire child subtrees. Keep the
+/// listings on the active branch so returning to a parent costs no scan.
+#[cfg(unix)]
+fn enter(listings: &mut Vec<DirectoryLinks>, parent: &Path) {
+    while listings
+        .last()
+        .is_some_and(|links| !parent.starts_with(&links.parent))
+    {
+        listings.pop();
+    }
 }
 
 #[cfg(unix)]
 impl WorktreeCheckout<'_> {
-    /// Path order interleaves files with entire child subtrees. Keep the
-    /// listings on the active branch so returning to a parent costs no scan.
-    fn enter(&mut self, parent: &Path) {
-        while self
-            .links
-            .last()
-            .is_some_and(|links| !parent.starts_with(&links.parent))
-        {
-            self.links.pop();
-        }
-    }
-
-    fn same_link(&mut self, a: &Path, b: &Path, inode: u64) -> io::Result<bool> {
+    fn same_link(&self, a: &Path, b: &Path, inode: u64) -> io::Result<bool> {
         let parent = a.parent().expect("worktree paths have a parent");
-        self.enter(parent);
+        let mut listings = self.links.borrow_mut();
+        enter(&mut listings, parent);
         let stamp = DirectoryStamp::read(parent)?;
         let key = spelling_key(leaf(a));
-        if let Some(links) = self.links.last()
+        if let Some(links) = listings.last()
             && links.parent == parent
         {
             if links.stamp == stamp
@@ -408,42 +507,42 @@ impl WorktreeCheckout<'_> {
             {
                 return links.same_link(leaf(a), leaf(b), inode);
             }
-            self.links.pop();
+            listings.pop();
         }
         #[cfg(test)]
-        {
-            self.scans += 1;
-        }
+        self.scans.set(self.scans.get() + 1);
         let candidates = self.spellings.and_then(|spellings| {
             let relative = parent.strip_prefix(self.root).ok()?.to_str()?;
             Some(spellings.retiring_leaves(relative, &key))
         });
         let links = DirectoryLinks::read(parent, stamp, &key, inode, candidates)?;
         let same = links.same_link(leaf(a), leaf(b), inode);
-        self.links.push(links);
+        listings.push(links);
         same
     }
 
     /// Do not attribute an intervening directory change to our own write.
-    pub(super) fn before_mutation(&mut self, path: &Path) {
-        if self.links.is_empty() {
+    pub(super) fn before_mutation(&self, path: &Path) {
+        let mut listings = self.links.borrow_mut();
+        if listings.is_empty() {
             return;
         }
         let parent = path.parent().expect("worktree paths have a parent");
-        self.enter(parent);
-        if let Some(links) = self.links.last()
+        enter(&mut listings, parent);
+        if let Some(links) = listings.last()
             && parent == links.parent
             && !DirectoryStamp::read(&links.parent).is_ok_and(|stamp| stamp == links.stamp)
         {
-            self.links.pop();
+            listings.pop();
         }
     }
 
-    /// Patch only an unambiguous name in the original directory. A missing
-    /// post-write observation or uncertain spelling forces a fresh listing.
-    pub(super) fn update_link(&mut self, old: &Path, change: LinkChange<'_>) {
+    /// Patch only an unambiguous name in the original directory. An uncertain
+    /// spelling forces a fresh listing.
+    pub(super) fn update_link(&self, old: &Path, change: LinkChange<'_>) {
         use std::os::unix::fs::MetadataExt;
-        let Some(links) = self.links.last_mut() else {
+        let mut listings = self.links.borrow_mut();
+        let Some(links) = listings.last_mut() else {
             return;
         };
         if old.parent() != Some(&links.parent) {
@@ -465,18 +564,18 @@ impl WorktreeCheckout<'_> {
                 (LinkChange::Renamed(new), Some(index)) => {
                     leaf(new).clone_into(&mut names[index].1);
                 }
-                (LinkChange::Published(Some(meta)), Some(index)) => names[index].0 = meta.ino(),
-                (LinkChange::Published(Some(meta)), None) if names.is_empty() => {
+                (LinkChange::Published(meta), Some(index)) => names[index].0 = meta.ino(),
+                (LinkChange::Published(meta), None) if names.is_empty() => {
                     names.push((meta.ino(), name.to_owned()));
                 }
                 _ => {
-                    self.links.pop();
+                    listings.pop();
                     return;
                 }
             }
             links.stamp = stamp;
         } else {
-            self.links.pop();
+            listings.pop();
         }
     }
 }
@@ -519,9 +618,10 @@ mod tests {
             .unwrap();
         let names = crate::CheckoutSpellings::new(&store, None);
         names.desired(&old.path).unwrap();
-        let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
+        let checkout = layout.worktree_client().checkout().with_spellings(&names);
         assert!(!checkout.same_entry(&old.path, &path("data/m")).unwrap());
-        let links = checkout.links.last().unwrap();
+        let listings = checkout.links.borrow();
+        let links = listings.last().unwrap();
         assert_eq!(links.names.len(), 1);
         assert_eq!(links.names["m"].len(), 2);
     }
@@ -556,12 +656,12 @@ mod tests {
             .unwrap();
         let names = crate::CheckoutSpellings::new(&store, None);
         names.desired(&path("ALPHA")).unwrap();
-        let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
+        let checkout = layout.worktree_client().checkout().with_spellings(&names);
         for (old, kept) in [("ALPHA", "alpha"), ("BETA", "beta")] {
             assert!(!checkout.same_entry(&path(old), &path(kept)).unwrap());
         }
-        assert_eq!(checkout.scans, 1);
-        assert_eq!(checkout.links.last().unwrap().names.len(), 2);
+        assert_eq!(checkout.scans.get(), 1);
+        assert_eq!(checkout.links.borrow().last().unwrap().names.len(), 2);
     }
 
     #[test]
@@ -611,7 +711,7 @@ mod tests {
         let names = crate::CheckoutSpellings::new(&store, None);
         let mut checkout = layout.worktree_client().checkout().with_spellings(&names);
         for (old, new) in pairs {
-            let retired = checkout.retire(&client, &entry(&old).path, None).unwrap();
+            let retired = checkout.retire(&entry(&old).path, None).unwrap();
             assert!(matches!(
                 retired,
                 super::super::Retirement::Retired(Some(_))
@@ -631,7 +731,7 @@ mod tests {
             ));
             assert_eq!(fs::read(&new).unwrap(), b"new");
         }
-        assert_eq!(checkout.scans, 1);
+        assert_eq!(checkout.scans.get(), 1);
     }
 
     #[test]
@@ -655,15 +755,15 @@ mod tests {
                 pairs.push((old, kept));
             }
         }
-        let mut checkout = WorktreeCheckout::new(root.path());
+        let checkout = WorktreeCheckout::new(root.path());
         for (old, kept) in pairs {
             assert!(!checkout.same_link(&old, &kept, inode).unwrap());
             checkout.before_mutation(&old);
             fs::remove_file(&old).unwrap();
             checkout.update_link(&old, LinkChange::Removed);
-            assert!(checkout.links.len() <= 2);
+            assert!(checkout.links.borrow().len() <= 2);
         }
-        assert_eq!(checkout.scans, 17);
+        assert_eq!(checkout.scans.get(), 17);
     }
 
     #[test]
@@ -674,13 +774,13 @@ mod tests {
         let leaf = dir.join("a");
         fs::write(&leaf, b"old").unwrap();
         let inode = fs::symlink_metadata(&leaf).unwrap().ino();
-        let mut checkout = WorktreeCheckout::new(root.path());
+        let checkout = WorktreeCheckout::new(root.path());
         assert!(checkout.same_link(&leaf, &dir.join("A"), inode).unwrap());
         // A directory swap is observable even on coarse timestamp filesystems.
         fs::rename(&dir, root.path().join("old")).unwrap();
         fs::create_dir(&dir).unwrap();
         checkout.before_mutation(&leaf);
-        assert!(checkout.links.is_empty());
+        assert!(checkout.links.borrow().is_empty());
     }
 
     #[test]
@@ -696,7 +796,7 @@ mod tests {
         fs::hard_link(&old, root.path().join("STRASSE.bin")).unwrap();
         // Simulate the spelling returned by a case-insensitive mount even
         // on a case-sensitive test volume.
-        let mut aliases = WorktreeCheckout::new(root.path());
+        let aliases = WorktreeCheckout::new(root.path());
         assert!(!aliases.same_link(&old, &new, inode).unwrap());
         assert!(!aliases.same_link(&new, &old, inode).unwrap());
         assert!(

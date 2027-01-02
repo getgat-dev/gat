@@ -4,7 +4,7 @@
 //! only be characterized at the real process boundary.
 
 use crate::common::{
-    assert_failure_code, assert_ok, assert_success, commit_all, gat, git, init_repo, stderr, stdout,
+    assert_failure_code, assert_ok, commit_all, gat, git, init_repo, stderr, stdout,
 };
 
 #[test]
@@ -91,7 +91,7 @@ fn worktree_style_git_file_is_recognized_as_a_repo_marker() {
     );
 
     let out = gat(&wt_path, &["status"]);
-    assert_success(&wt_path, &["status"], &out);
+    assert_ok(&out, "status in a linked worktree");
 }
 
 #[test]

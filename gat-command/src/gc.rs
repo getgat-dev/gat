@@ -6,7 +6,7 @@ use gat_core::progress::ProgressReporter;
 use gat_engine::{GcOptions, Repository};
 
 pub use gat_engine::{
-    GcError as GcEngineError, GcFailure, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
+    GcError, GcFailure, GcFailureKind, GcRepositoryFailureKind, GcRepositoryIssue,
 };
 
 #[derive(Clone, Debug)]
@@ -24,12 +24,6 @@ pub struct GcOutcome {
     /// None selects the local object cache.
     pub remote: Option<RemoteName>,
     pub report: gat_engine::GcReport,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum GcError {
-    #[error(transparent)]
-    Engine(#[from] GcEngineError),
 }
 
 pub fn gc(

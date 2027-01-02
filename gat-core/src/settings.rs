@@ -3,22 +3,21 @@
 
 use crate::cache_location::CacheLocation;
 use crate::config::{
-    CacheConfig, Config, ConfigError, GitConfig, IngestStrategy, LockConfig,
-    MaterializationStrategy, SyncConfig,
+    CacheConfig, Config, GitConfig, IngestStrategy, LockConfig, MaterializationStrategy, SyncConfig,
 };
 use crate::config_keys::{
     ConfigDocValue, ConfigElementSpec, ConfigSection, ConfigValueSpec, EmptyListPolicy,
     ValueCardinality,
 };
-use crate::git_ignore::GitIgnorePattern;
+use crate::git_ignore::{GitIgnorePattern, GitIgnorePatternError};
 use crate::lock::LockShardLevels;
 use serde::{Deserialize, Serialize};
 
 /// Safe value-validation reason. Never contains the rejected input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum SettingValueError {
-    #[error("expected exactly one value")]
-    ScalarRequired,
+    #[error("expected exactly one value (got {got})")]
+    ScalarRequired { got: usize },
     #[error("invalid setting value")]
     InvalidValue,
     #[error("value is outside the supported range")]
@@ -27,6 +26,23 @@ pub enum SettingValueError {
     InvalidBoolean,
     #[error("path must not be empty")]
     EmptyPath,
+    #[error("list must not be empty")]
+    EmptyList,
+    #[error("list contains the same value more than once")]
+    DuplicateElement,
+}
+
+/// Why the values given for one setting were rejected.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SettingError {
+    #[error("invalid setting {key}: {reason}")]
+    InvalidValue {
+        key: SettingKey,
+        reason: SettingValueError,
+    },
+    /// Unlike other rejected values, a rejected pattern is safe to show.
+    #[error(transparent)]
+    IgnorePattern(#[from] GitIgnorePatternError),
 }
 
 macro_rules! bounded {
@@ -71,18 +87,12 @@ macro_rules! bounded {
         }
         impl SettingDomain for $name {
             const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
-                min: Some(1),
-                max: Some(Self::MAX as u64),
+                min: 1,
+                max: Self::MAX as u64,
             };
-            fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-                let text = scalar(key, values)?;
-                let value = if !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()) {
-                    text.parse::<u32>().ok()
-                } else {
-                    None
-                };
-                value
-                    .and_then(|n| Self::new(n).ok())
+            fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+                whole_number(scalar(key, values)?)
+                    .and_then(|value| Self::new(value).ok())
                     .ok_or_else(|| invalid(key, SettingValueError::OutOfRange))
             }
         }
@@ -171,7 +181,7 @@ macro_rules! settings {
             pub(crate) const fn examples(self) -> &'static [ConfigDocValue] {
                 match self { $( Self::$key => &[$( $example ),*], )* }
             }
-            pub fn parse_values(self, values: &[String]) -> Result<SettingAssignment, ConfigError> {
+            pub fn parse_values(self, values: &[String]) -> Result<SettingAssignment, SettingError> {
                 match self { $( Self::$key => <$ty as SettingDomain>::parse(self, values).map(SettingAssignment::$key), )* }
             }
             #[must_use]
@@ -256,11 +266,11 @@ settings! {
     CacheMaterializationStrategy, materialization: MaterializationStrategy => cache.materialization_strategy, required(MaterializationStrategy::default()),
         "Ordered fallback modes used to materialize cached objects into the working tree.",
         [ConfigDocValue::List(&["reflink", "copy"])];
-    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, required(crate::config::DEFAULT_INGEST_STRATEGY),
+    CacheIngestStrategy, ingest: IngestStrategy => cache.ingest_strategy, required(IngestStrategy::Safe),
         "Copy-and-hash strategy used when publishing local files into the content-addressed cache.",
         [ConfigDocValue::String("safe")];
     SyncTrustState, trust_state: bool => sync.trust_state, required(false),
-        "Trust recorded materialized state without inspecting the working tree.",
+        "Trust recorded state for files whose tracked content is unchanged.",
         [ConfigDocValue::Boolean(true)];
     SyncAutoFetch, auto_fetch: bool => sync.auto_fetch, required(false),
         "Download the objects sync needs but the local cache lacks, then write their files.",
@@ -281,13 +291,13 @@ settings! {
         "Total budget in seconds for establishing remote readiness.",
         [ConfigDocValue::Unsigned(5)];
     NetworkOperationTimeout, operation: TimeoutSeconds => network.operation_timeout_seconds, required(const { TimeoutSeconds::checked_default(30) }),
-        "Timeout in seconds for one backend operation attempt, not an entire transfer.",
+        "Timeout in seconds for one attempt to look up a single remote object. `network.io_timeout_seconds` limits every other request.",
         [ConfigDocValue::Unsigned(60)];
     NetworkIoTimeout, io: TimeoutSeconds => network.io_timeout_seconds, required(const { TimeoutSeconds::checked_default(60) }),
-        "Timeout in seconds for one read, write, or body operation.",
+        "Timeout in seconds for a remote to answer one request, and then for each read of the response body, not for an entire transfer. A request that sends data gets one more second per 16 KiB. Object lookups use `network.operation_timeout_seconds` instead.",
         [ConfigDocValue::Unsigned(60)];
     NetworkRequestConcurrency, requests: ConcurrencyLimit => network.request_concurrency, required(const { ConcurrencyLimit::checked_default(256) }),
-        "Maximum simultaneous physical network requests per operation; logical scheduling is derived internally.",
+        "Maximum simultaneous physical network requests per operation. Memory limits can keep transfers below it: at most 63 downloads run at once per remote and 127 overall.",
         [ConfigDocValue::Unsigned(256)];
 }
 
@@ -372,8 +382,8 @@ impl GitConfig {
             .unwrap_or_else(defaults::manage_gitignore)
     }
 
-    #[must_use]
     /// The configured patterns, or the catalog default (no patterns) when unset.
+    #[must_use]
     pub fn effective_ignore_patterns(&self) -> &[GitIgnorePattern] {
         self.ignore_patterns.as_deref().unwrap_or_default()
     }
@@ -387,20 +397,29 @@ impl Default for NetworkOptions {
 
 trait SettingDomain: Sized {
     const SPEC: ConfigValueSpec;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError>;
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError>;
 }
-const fn invalid(key: SettingKey, reason: SettingValueError) -> ConfigError {
-    ConfigError::InvalidSettingValue { key, reason }
+const fn invalid(key: SettingKey, reason: SettingValueError) -> SettingError {
+    SettingError::InvalidValue { key, reason }
 }
-fn scalar(key: SettingKey, values: &[String]) -> Result<&str, ConfigError> {
+fn scalar(key: SettingKey, values: &[String]) -> Result<&str, SettingError> {
     match values {
         [value] => Ok(value),
-        _ => Err(invalid(key, SettingValueError::ScalarRequired)),
+        _ => Err(invalid(
+            key,
+            SettingValueError::ScalarRequired { got: values.len() },
+        )),
     }
+}
+/// Plain ASCII digits only: `u32::from_str` also accepts a leading `+`.
+fn whole_number(text: &str) -> Option<u32> {
+    (!text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
 }
 impl SettingDomain for bool {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Boolean;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         match scalar(key, values)? {
             "true" => Ok(true),
             "false" => Ok(false),
@@ -410,7 +429,7 @@ impl SettingDomain for bool {
 }
 impl SettingDomain for CacheLocation {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Path;
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
         Self::try_from_path(std::path::PathBuf::from(scalar(key, values)?))
             .map_err(|reason| invalid(key, reason))
     }
@@ -419,8 +438,10 @@ impl SettingDomain for IngestStrategy {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Enum {
         values: crate::config::INGEST_STRATEGIES,
     };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        scalar(key, values)?.parse()
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+        scalar(key, values)?
+            .parse()
+            .map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for MaterializationStrategy {
@@ -430,17 +451,20 @@ impl SettingDomain for MaterializationStrategy {
         ordered: true,
         unique: true,
     };
-    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        Self::from_values(values)
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+        Self::from_values(values).map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for LockShardLevels {
     const SPEC: ConfigValueSpec = ConfigValueSpec::Unsigned {
-        min: Some(0),
-        max: Some(crate::config::MAX_SHARD_LEVELS as u64),
+        min: 0,
+        max: crate::config::MAX_SHARD_LEVELS as u64,
     };
-    fn parse(key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        crate::config::parse_shard_levels(scalar(key, values)?)
+    fn parse(key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+        whole_number(scalar(key, values)?)
+            .ok_or(SettingValueError::OutOfRange)
+            .and_then(crate::config::validate_shard_levels)
+            .map_err(|reason| invalid(key, reason))
     }
 }
 impl SettingDomain for Vec<GitIgnorePattern> {
@@ -450,8 +474,11 @@ impl SettingDomain for Vec<GitIgnorePattern> {
         ordered: true,
         unique: false,
     };
-    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, ConfigError> {
-        crate::config::validate_ignore_patterns(values.to_vec())
+    fn parse(_key: SettingKey, values: &[String]) -> Result<Self, SettingError> {
+        Ok(values
+            .iter()
+            .map(GitIgnorePattern::parse)
+            .collect::<Result<_, _>>()?)
     }
 }
 
@@ -473,6 +500,29 @@ pub enum SettingSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shard_levels_accept_only_plain_supported_numbers() {
+        let parse = |text: &str| SettingKey::LockShardLevels.parse_values(&[text.to_owned()]);
+        for (text, levels) in [("0", 0), ("2", 2)] {
+            assert_eq!(
+                parse(text).unwrap(),
+                SettingAssignment::LockShardLevels(LockShardLevels::new(levels).unwrap())
+            );
+        }
+        for text in ["", "3", "300", "-1", "+1", "1.0", "many"] {
+            assert!(
+                matches!(
+                    parse(text),
+                    Err(SettingError::InvalidValue {
+                        key: SettingKey::LockShardLevels,
+                        reason: SettingValueError::OutOfRange,
+                    })
+                ),
+                "{text:?}"
+            );
+        }
+    }
 
     /// `GitConfig::effective_ignore_patterns` falls back to an empty slice
     /// without consulting the catalog; this keeps the two in agreement.

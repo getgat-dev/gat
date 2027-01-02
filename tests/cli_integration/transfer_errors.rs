@@ -9,81 +9,30 @@
 #[cfg(unix)]
 use crate::common::git;
 use crate::common::{
-    add_default_file_remote, assert_no_low_level_error_leak, assert_no_secret_leak, assert_ok,
-    commit_all, gat, init_repo, stderr,
+    add_default_file_remote, assert_failure_code, assert_no_low_level_error_leak,
+    assert_no_secret_leak, assert_ok, assert_stderr_contains, commit_all, gat, init_repo, stderr,
 };
-use test_support::file_remote_url;
 
-/// A remote root nested underneath what is, on disk, actually a *file*
-/// (not a directory) can never be reached: the parent path segment itself
-/// isn't a directory, so no amount of retrying makes it valid. This is
-/// the "unreachable file remote" scenario, characterized here at `remote
-/// add` time, whose validation rejects this eagerly, before any
-/// push/fetch is ever attempted.
+/// A regular file at the remote root, or above it, can never become a
+/// directory, so no amount of retrying makes the remote valid. Configuring it
+/// touches no storage, so the first transfer reports it.
 #[test]
-fn adding_an_unreachable_file_remote_fails_cleanly() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    let remote_parent = tempfile::tempdir().unwrap();
-    let blocking_file = remote_parent.path().join("not_a_directory");
-    std::fs::write(&blocking_file, b"i am a file, not a directory").unwrap();
-    let unreachable_root = blocking_file.join("remote_root");
+fn pushing_to_a_file_remote_blocked_by_a_regular_file_fails_cleanly() {
+    for root in ["blocker", "blocker/remote_root"] {
+        let tmp = init_repo();
+        let dir = tmp.path();
+        let storage = tempfile::tempdir().unwrap();
+        std::fs::write(storage.path().join("blocker"), b"not a directory").unwrap();
 
-    let out = gat(
-        dir,
-        &[
-            "remote",
-            "add",
-            "origin",
-            &file_remote_url(&unreachable_root),
-        ],
-    );
-    assert!(
-        !out.status.success(),
-        "adding an unreachable file remote must fail"
-    );
-    assert!(
-        !stderr(&out).is_empty(),
-        "expected an error message on stderr"
-    );
-    assert_no_low_level_error_leak(&out, &[]);
-}
+        add_default_file_remote(dir, &storage.path().join(root));
+        std::fs::write(dir.join("big.bin"), b"payload").unwrap();
+        assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
 
-/// A remote that was configured and reachable, then had its entire
-/// backing directory removed before the transfer runs, characterizes an
-/// "unavailable remote": distinct from "unreachable" (which was never
-/// valid to begin with) in that the remote genuinely stopped being usable
-/// between configuration and use.
-#[test]
-fn push_to_since_removed_remote_directory_fails_cleanly() {
-    let tmp = init_repo();
-    let dir = tmp.path();
-    let remote_dir = tempfile::tempdir().unwrap();
-
-    add_default_file_remote(dir, remote_dir.path());
-
-    std::fs::write(dir.join("big.bin"), b"payload").unwrap();
-    assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
-    commit_all(dir, "add big.bin");
-
-    // The remote becomes unavailable after configuration, before the
-    // transfer that needs it: its directory is removed and replaced with
-    // a plain file at the exact same path, so even a backend that
-    // auto-vivifies missing directories on write cannot silently recover
-    // -- that path segment can never become a directory again.
-    std::fs::remove_dir_all(remote_dir.path()).unwrap();
-    std::fs::write(remote_dir.path(), b"the remote is gone").unwrap();
-
-    let out = gat(dir, &["push"]);
-    assert!(
-        !out.status.success(),
-        "push to a since-removed remote directory must fail"
-    );
-    assert!(
-        !stderr(&out).is_empty(),
-        "expected an error message on stderr"
-    );
-    assert_no_low_level_error_leak(&out, &[]);
+        let out = gat(dir, &["push"]);
+        assert_failure_code(dir, &["push"], &out, 1);
+        assert_stderr_contains(dir, &["push"], &out, "Could not open remote `origin`");
+        assert_no_low_level_error_leak(&out, &[]);
+    }
 }
 
 /// A remote directory that exists but denies write access characterizes
@@ -118,14 +67,14 @@ fn push_to_permission_denied_remote_fails_cleanly() {
     // cleaned up by its `Drop` impl regardless of the assertions below.
     std::fs::set_permissions(remote_dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(
-        !out.status.success(),
-        "push to a permission-denied remote must fail"
+    assert_failure_code(dir, &["push"], &out, 1);
+    assert_stderr_contains(
+        dir,
+        &["push"],
+        &out,
+        "Could not publish the file upload to remote `origin`: `big.bin`",
     );
-    assert!(
-        !stderr(&out).is_empty(),
-        "expected an error message on stderr"
-    );
+    assert_stderr_contains(dir, &["push"], &out, "Permission denied.");
     assert_no_low_level_error_leak(&out, &[]);
 }
 
@@ -238,8 +187,10 @@ fn fetch_with_unwritable_local_cache_fails_cleanly() {
     // config before the clone, so it's inherited here -- re-adding it
     // would be rejected as a duplicate remote.
 
+    // Let fetch take a shared lease so it reaches the failed object write.
+    let cache = crate::common::layout(clone_dir).resolve_cache_root(None);
+    drop(cache.lease().unwrap());
     let objects_dir = clone_dir.join(".gat/objects");
-    std::fs::create_dir_all(&objects_dir).unwrap();
     std::fs::set_permissions(&objects_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
 
     let out = gat(clone_dir, &["fetch"]);
@@ -247,14 +198,14 @@ fn fetch_with_unwritable_local_cache_fails_cleanly() {
     // Restore permissions unconditionally so cleanup can proceed.
     std::fs::set_permissions(&objects_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-    assert!(
-        !out.status.success(),
-        "fetch with an unwritable local cache directory must fail"
+    assert_failure_code(clone_dir, &["fetch"], &out, 1);
+    assert_stderr_contains(
+        clone_dir,
+        &["fetch"],
+        &out,
+        "Could not store the downloaded object: `big.bin`",
     );
-    assert!(
-        !stderr(&out).is_empty(),
-        "expected an error message on stderr"
-    );
+    assert_stderr_contains(clone_dir, &["fetch"], &out, "Permission denied.");
     assert_no_low_level_error_leak(&out, &[]);
 }
 

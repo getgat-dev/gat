@@ -1,8 +1,8 @@
+use std::collections::BTreeMap;
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Arc, Mutex};
 
 use gat_core::cache_location::CacheLocation;
 use gat_core::endpoint::RemoteUrlTemplate;
@@ -13,10 +13,8 @@ use gat_core::lexical_path::GatPath;
 use gat_core::lock::LockShardLevels;
 use gat_core::name::RemoteName;
 use gat_core::oid::Oid;
-use gat_core::progress::{
-    ActivityBackend, NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter,
-    ProgressSpec, ProgressTask,
-};
+use gat_core::progress::test_support::RecordingProgress;
+use gat_core::progress::{NoopProgress, ProgressActivity, ProgressOperation, ProgressReporter};
 use gat_engine::test_support::repository;
 use gat_engine::{GcDecision, GcError, GcOptions, GcRepositoryFailureKind, Repository};
 use gat_io::{CacheRoot, LockStore, RemoteClient, RepositoryLayout, object_key_oid};
@@ -53,9 +51,10 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
         let second_repo = repository(second.path());
         let second_oid = track(&second_repo, second.path(), "second.bin", b"second");
         commit_all(second.path(), "second");
+        let unseen = track(&second_repo, second.path(), "unseen.bin", b"unseen");
         let remote = remote_name.as_ref().map(|_| remote_for(&repo));
         // Reuse the repository history, restoring the swept inventory before
-        // each selection so every mode starts with the same five objects.
+        // each selection so every mode starts with the same six objects.
         for mode in ["no-history", "tips", "all-history"] {
             let full_history = mode == "all-history";
             for (oid, bytes) in [
@@ -64,9 +63,10 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                 (tip, b"tip"),
                 (uncommitted, b"uncommitted"),
                 (second_oid, b"second"),
+                (unseen, b"unseen"),
             ] {
                 if let Some(remote) = &remote {
-                    remote.write(&object_key_oid(&oid), bytes.to_vec()).unwrap();
+                    remote.write(&object_key_oid(&oid), bytes).unwrap();
                 } else {
                     assert_eq!(
                         cache_root(&repo)
@@ -83,16 +83,12 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
             let repositories = [
                 peer_location.clone(),
                 peer_location,
-                GitLocationSpec::from_string(gat_io::remote_file_url_for_test(second.path())),
+                GitLocationSpec::from_string(test_support_git::file_remote_url(second.path())),
             ];
             let history = if full_history {
                 HistorySelection::conservative_default()
             } else {
-                HistorySelection {
-                    roots: vec![HistoryRoot::Head],
-                    traversal: HistoryTraversal::Tips,
-                    ..Default::default()
-                }
+                HistorySelection::new(vec![HistoryRoot::Head], HistoryTraversal::Tips)
             };
             let report = repo
                 .garbage_collect(
@@ -111,8 +107,9 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                 (current_oid, true),
                 (old, full_history),
                 (tip, true),
-                (uncommitted, false),
+                (uncommitted, true),
                 (second_oid, true),
+                (unseen, false),
             ] {
                 let present = if let Some(remote) = &remote {
                     remote.exists(&object_key_oid(&oid)).unwrap()
@@ -125,6 +122,46 @@ fn explicit_repository_union_and_history_selection_match_for_both_targets() {
                 );
             }
         }
+    }
+}
+
+/// An interrupted push leaves a staging file that no lock can reference, so
+/// collection reclaims it independently of the keep set.
+#[test]
+fn remote_gc_reclaims_abandoned_uploads_only_when_deleting() {
+    gat_engine::initialize_backends();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _guard = runtime.enter();
+    let storage = tempfile::tempdir().unwrap();
+    let current = test_repo();
+    let repo = repository(current.path());
+    let name = use_remote(&repo, storage.path());
+    let shard = storage.path().join("blake3/00/00");
+    std::fs::create_dir_all(&shard).unwrap();
+    let abandoned = shard.join(".gat-upload-abandoned");
+    let month = std::time::Duration::from_hours(30 * 24);
+    std::fs::File::create(&abandoned)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - month)
+        .unwrap();
+    let live = shard.join(".gat-upload-live");
+    std::fs::write(&live, b"partial").unwrap();
+    for dry_run in [true, false] {
+        let report = repo
+            .garbage_collect(
+                &GcOptions {
+                    repositories: &[],
+                    dry_run,
+                    unsafe_override: true,
+                    remote: Some(&name),
+                    history: None,
+                },
+                &NoopProgress,
+            )
+            .unwrap();
+        assert_eq!((report.candidates, report.abandoned_uploads), (0, 1));
+        assert_eq!(abandoned.exists(), dry_run);
+        assert!(live.exists());
     }
 }
 
@@ -146,9 +183,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
             .oid;
         let remote = remote_name.as_ref().map(|_| remote_for(&repo));
         if let Some(remote) = &remote {
-            remote
-                .write(&object_key_oid(&orphan), b"orphan".to_vec())
-                .unwrap();
+            remote.write(&object_key_oid(&orphan), b"orphan").unwrap();
         }
         let missing =
             GitLocationSpec::from_string(current.path().join("missing").display().to_string());
@@ -166,7 +201,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         assert_eq!(report.decision(), GcDecision::ProtectUncertain);
         assert_eq!(
             report.incomplete_repositories,
-            [GcRepositoryFailureKind::CloneFailed]
+            [GcRepositoryFailureKind::Unavailable]
         );
         options.dry_run = false;
         let error = repo.garbage_collect(&options, &NoopProgress).unwrap_err();
@@ -187,7 +222,7 @@ fn explicit_repository_failures_are_deduplicated_and_dry_runs_are_uncertain() {
         assert_eq!(report.decision(), GcDecision::DeleteUncertain);
         assert_eq!(
             report.incomplete_repositories,
-            [GcRepositoryFailureKind::CloneFailed]
+            [GcRepositoryFailureKind::Unavailable]
         );
     }
 }
@@ -242,9 +277,9 @@ fn untrack(repo: &Repository, root: &Path, path: &str) {
     let _ = std::fs::remove_file(root.join(path.as_str()));
 }
 
-fn head(dir: &Path) -> gat_core::git::GitCommitId {
-    let layout = RepositoryLayout::at(dir.to_path_buf());
-    gat_io::resolve_commit(&layout, &GitRevisionSpec::from("HEAD")).expect("resolve HEAD")
+fn head(dir: &Path) -> String {
+    let output = test_support_git::run_git(dir, &["rev-parse", "HEAD"]);
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
 }
 
 fn collect(
@@ -285,7 +320,7 @@ fn use_remote(repo: &Repository, remote_root: &Path) -> RemoteName {
     config.remotes.default = Some(name.clone());
     config.remotes.by_name.insert(
         name.clone(),
-        RemoteUrlTemplate::from_string(gat_io::remote_file_url_for_test(remote_root)).into(),
+        RemoteUrlTemplate::from_string(test_support_git::file_remote_url(remote_root)).into(),
     );
     repo.write_scoped_config_fixture(&config, gat_core::config::ConfigScope::Project)
         .expect("save project config");
@@ -296,14 +331,7 @@ fn remote_for(repo: &Repository) -> RemoteClient {
     let config = repo.load_config().expect("load effective config");
     let name = config.remotes.default.as_ref().expect("default remote");
     let remote = config.remotes.by_name.get(name).expect("configured remote");
-    RemoteClient::open(
-        remote.url.as_template_str(),
-        &gat_io::InvocationInputs::from_pairs([] as [(&str, &str); 0])
-            .unwrap()
-            .templates(),
-        gat_core::settings::NetworkOptions::default(),
-    )
-    .expect("open remote")
+    RemoteClient::open_for_test(remote.url.as_template_str()).expect("open remote")
 }
 
 #[test]
@@ -318,17 +346,16 @@ fn tips_and_depth_bound_the_history_kept_by_gc() {
     commit_all(temp.path(), "add middle");
     let newest = track(&repo, temp.path(), "newest.bin", b"newest");
     commit_all(temp.path(), "add newest");
-    let revision = GitRevisionSpec::from(head(temp.path()).to_string());
+    let revision = GitRevisionSpec::from(head(temp.path()));
 
     collect(
         &repo,
-        &HistorySelection {
-            roots: vec![HistoryRoot::Revision(revision.clone())],
-            traversal: HistoryTraversal::Ancestors {
+        &HistorySelection::new(
+            vec![HistoryRoot::Revision(revision.clone())],
+            HistoryTraversal::Ancestors {
                 per_root: NonZeroUsize::new(2),
             },
-            ..Default::default()
-        },
+        ),
         false,
         false,
         None,
@@ -348,11 +375,10 @@ fn tips_and_depth_bound_the_history_kept_by_gc() {
         .oid;
     collect(
         &repo,
-        &HistorySelection {
-            roots: vec![HistoryRoot::Revision(revision)],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        },
+        &HistorySelection::new(
+            vec![HistoryRoot::Revision(revision)],
+            HistoryTraversal::Tips,
+        ),
         false,
         false,
         None,
@@ -376,14 +402,15 @@ fn depth_is_consumed_before_time_filtering() {
     collect(
         &repo,
         &HistorySelection {
-            roots: vec![HistoryRoot::Revision(GitRevisionSpec::from(
-                head(temp.path()).to_string(),
-            ))],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(900)), None).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Revision(GitRevisionSpec::from(head(
+                    temp.path(),
+                )))],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         },
         false,
         false,
@@ -408,9 +435,9 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
     let custom_tip = head(temp.path());
     git(
         temp.path(),
-        &["update-ref", "refs/custom/kept", &custom_tip.to_string()],
+        &["update-ref", "refs/custom/kept", &custom_tip],
     );
-    git(temp.path(), &["reset", "--hard", &branch_tip.to_string()]);
+    git(temp.path(), &["reset", "--hard", &branch_tip]);
     let mut child =
         test_support_git::GitCommand::new(temp.path(), &["hash-object", "-w", "--stdin"])
             .into_command()
@@ -435,14 +462,13 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
             .contains(&custom_oid.to_string())
     );
 
-    let selection = HistorySelection {
-        roots: vec![HistoryRoot::AllRefs],
-        traversal: HistoryTraversal::Ancestors { per_root: None },
-        ..Default::default()
-    };
+    let selection = HistorySelection::new(
+        vec![HistoryRoot::AllRefs],
+        HistoryTraversal::Ancestors { per_root: None },
+    );
     let mut historical = Vec::new();
-    repo.visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, oid| {
-        historical.push(oid);
+    repo.visit_history_lock_files::<Box<dyn std::error::Error>>(&selection, |file| {
+        historical.extend(file.oids());
         Ok(())
     })
     .unwrap();
@@ -452,6 +478,314 @@ fn all_refs_keeps_custom_commit_refs_and_ignores_blob_refs() {
 
     assert!(cache_root(&repo).presence().contains(&branch_oid));
     assert!(cache_root(&repo).presence().contains(&custom_oid));
+}
+
+/// Every file below `dir` with its contents.
+fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(self::files(&path));
+        } else {
+            let contents = std::fs::read(&path).unwrap();
+            files.insert(path, contents);
+        }
+    }
+    files
+}
+
+#[test]
+fn default_history_keeps_snapshots_that_no_branch_reaches() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let repo = repository(root);
+    use_shared_cache(&repo, shared.path());
+    commit_all(root, "configure");
+    let mut kept = Vec::new();
+
+    let base = head(root);
+    kept.push(track(&repo, root, "tracking.bin", b"tracking"));
+    commit_all(root, "remote-tracking branch only");
+    git(root, &["update-ref", "refs/remotes/origin/topic", "HEAD"]);
+    git(root, &["reset", "-q", "--hard", &base]);
+
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("linked");
+    let path = linked.to_str().unwrap();
+    git(root, &["worktree", "add", "-q", "--detach", path]);
+    let linked_repo = repository(&linked);
+    for (checkout, checkout_root) in [(&repo, root), (&linked_repo, linked.as_path())] {
+        git(checkout_root, &["checkout", "-q", "--detach"]);
+        let name = if checkout_root == root {
+            "main"
+        } else {
+            "linked"
+        };
+        kept.push(track(checkout, checkout_root, "old.bin", name.as_bytes()));
+        commit_all(checkout_root, "detached");
+        untrack(checkout, checkout_root, "old.bin");
+        commit_all(checkout_root, "detached tip");
+    }
+
+    for name in ["first.bin", "second.bin"] {
+        kept.push(track(&repo, root, name, name.as_bytes()));
+        git(root, &["stash", "-q", "--include-untracked"]);
+    }
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let history = HistorySelection::conservative_default();
+    let before = files(&root.join(".git"));
+    for (repo, repositories) in [(&repo, &[][..]), (&collector_repo, &peers)] {
+        let (orphan, _) = cache_root(repo)
+            .writer()
+            .ingest(std::io::Cursor::new(b"orphan"))
+            .unwrap();
+        let report = repo
+            .garbage_collect(
+                &GcOptions {
+                    repositories,
+                    dry_run: false,
+                    unsafe_override: false,
+                    remote: None,
+                    history: Some(&history),
+                },
+                &NoopProgress,
+            )
+            .unwrap();
+        assert_eq!(report.deleted(), 1);
+        let present = cache_root(repo).presence();
+        assert!(!present.contains(&orphan.oid));
+        for oid in &kept {
+            assert!(present.contains(oid), "{oid} was deleted");
+        }
+    }
+    assert!(
+        before == files(&root.join(".git")),
+        "collection wrote to Git"
+    );
+}
+
+#[test]
+fn working_locks_of_every_local_worktree_are_kept_or_stop_the_collection() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "configure");
+    let linked_parent = tempfile::tempdir().unwrap();
+    let add = |name: &str| {
+        let path = linked_parent.path().join(name);
+        let text = path.to_str().unwrap();
+        git(root, &["worktree", "add", "-q", "--detach", text]);
+        path
+    };
+    let (linked, _without_lock, gone) = (add("linked"), add("without-lock"), add("gone"));
+    let gone_repo = repository(&gone);
+    let committed = track(&gone_repo, &gone, "committed.bin", b"committed");
+    commit_all(&gone, "reachable from a worktree HEAD only");
+    std::fs::rename(&gone, linked_parent.path().join("moved")).unwrap();
+    let linked_repo = repository(&linked);
+    let kept = [
+        track(&main, root, "main.bin", b"main"),
+        track(&linked_repo, &linked, "linked.bin", b"linked"),
+        committed,
+    ];
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let history = HistorySelection::conservative_default();
+    let gc = |repo: &Repository, repositories, history| {
+        repo.garbage_collect(
+            &GcOptions {
+                repositories,
+                dry_run: false,
+                unsafe_override: false,
+                remote: None,
+                history,
+            },
+            &NoopProgress,
+        )
+    };
+    let collections = [
+        (&main, &[][..]),
+        (&linked_repo, &[][..]),
+        (&collector_repo, &peers[..]),
+    ];
+    let before = (files(root), files(linked_parent.path()));
+    for (repo, repositories) in collections {
+        assert_eq!(gc(repo, repositories, Some(&history)).unwrap().deleted(), 0);
+    }
+    assert!(
+        before == (files(root), files(linked_parent.path())),
+        "gc wrote to a worktree"
+    );
+
+    for (broken, others) in [
+        (linked.as_path(), [collections[0], collections[2]]),
+        (root, [collections[1], collections[2]]),
+    ] {
+        let lock = broken.join("gat.lock");
+        let valid = std::fs::read(&lock).unwrap();
+        std::fs::write(&lock, "<<<<<<< ours\n").unwrap();
+        for (repo, repositories) in others {
+            match gc(repo, repositories, None).unwrap_err() {
+                GcError::WorktreeLock(error) => {
+                    assert!(repositories.is_empty());
+                    assert_eq!(
+                        error.root.canonicalize().unwrap(),
+                        broken.canonicalize().unwrap()
+                    );
+                }
+                GcError::IncompleteKeepSet { issues, .. } => {
+                    assert!(!repositories.is_empty());
+                    assert_eq!(issues[0].kind(), GcRepositoryFailureKind::Inspection);
+                }
+                error => panic!("unexpected failure: {error:?}"),
+            }
+        }
+        std::fs::write(&lock, valid).unwrap();
+    }
+    let present = cache_root(&main).presence();
+    assert!(kept.iter().all(|oid| present.contains(oid)));
+
+    // Without history, only the working locks and the indexes count. Git keeps
+    // the index of a worktree whose directory is gone until it is pruned.
+    assert_eq!(gc(&linked_repo, &[], None).unwrap().deleted(), 0);
+    git(root, &["worktree", "prune"]);
+    assert_eq!(gc(&linked_repo, &[], None).unwrap().deleted(), 1);
+    let present = cache_root(&main).presence();
+    assert_eq!(kept.map(|oid| present.contains(&oid)), [true, true, false]);
+}
+
+/// A removable drive can be unmounted while its empty mount point remains.
+#[test]
+fn an_unavailable_locked_worktree_protects_its_unstaged_objects() {
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    let shared = tempfile::tempdir().unwrap();
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "share cache");
+    let drive = tempfile::tempdir().unwrap();
+    let linked = drive.path().join("checkout");
+    git(
+        root,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--lock",
+            "--detach",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let oid = track(&repository(&linked), &linked, "new.bin", b"unstaged");
+    let history = HistorySelection::conservative_default();
+    let gc = || collect(&main, &history, false, false, None, &NoopProgress);
+    assert_eq!(gc().unwrap().deleted(), 0);
+
+    std::fs::rename(&linked, drive.path().join("offline")).unwrap();
+    std::fs::create_dir(&linked).unwrap();
+    assert!(matches!(gc(), Err(GcError::History(error)) if
+        error.kind() == gat_engine::HistoryErrorKind::UnavailableWorktree));
+    assert!(cache_root(&main).presence().contains(&oid));
+}
+
+/// A commit would record the staged version, not the working one.
+#[test]
+fn versions_recorded_only_in_an_index_are_kept_or_stop_the_collection() {
+    let shared = tempfile::tempdir().unwrap();
+    let source = test_repo();
+    let root = source.path();
+    let main = repository(root);
+    use_shared_cache(&main, shared.path());
+    commit_all(root, "configure");
+    let linked_parent = tempfile::tempdir().unwrap();
+    let linked = linked_parent.path().join("linked");
+    let path = linked.to_str().unwrap();
+    git(root, &["worktree", "add", "-q", "--detach", path]);
+    let linked_repo = repository(&linked);
+
+    let mut kept = Vec::new();
+    for (name, bytes) in [("base", b"base"), ("ours", b"ours"), ("them", b"them")] {
+        kept.push(track(&main, root, "a.bin", bytes));
+        git(root, &["add", "gat.lock"]);
+        git(root, &["commit", "-q", "-m", name]);
+        git(root, &["tag", name]);
+    }
+    // Leave all three only in the index, as the stages of a conflict.
+    git(root, &["read-tree", "--empty"]);
+    git(root, &["read-tree", "-i", "-m", "base", "ours", "them"]);
+    kept.push(track(&main, root, "a.bin", b"working"));
+    kept.push(track(&linked_repo, &linked, "a.bin", b"staged"));
+    git(&linked, &["add", "gat.lock"]);
+    kept.push(track(&linked_repo, &linked, "a.bin", b"edited"));
+
+    let collector = test_repo();
+    let collector_repo = repository(collector.path());
+    use_shared_cache(&collector_repo, shared.path());
+    let peers = [GitLocationSpec::from_string(root.display().to_string())];
+    let gc = |repo: &Repository, repositories| {
+        repo.garbage_collect(
+            &GcOptions {
+                repositories,
+                dry_run: false,
+                unsafe_override: false,
+                remote: None,
+                history: None,
+            },
+            &NoopProgress,
+        )
+    };
+    let collections = [
+        (&main, &[][..]),
+        (&linked_repo, &[][..]),
+        (&collector_repo, &peers[..]),
+    ];
+    for (repo, repositories) in collections {
+        let orphan = cache_root(repo)
+            .writer()
+            .ingest(std::io::Cursor::new(b"orphan"))
+            .unwrap()
+            .0
+            .oid;
+        assert_eq!(gc(repo, repositories).unwrap().deleted(), 1);
+        let present = cache_root(repo).presence();
+        assert!(!present.contains(&orphan));
+        assert!(kept.iter().all(|oid| present.contains(oid)));
+    }
+
+    std::fs::write(root.join(".git/index"), "not an index").unwrap();
+    for (repo, repositories) in collections {
+        match gc(repo, repositories).unwrap_err() {
+            GcError::WorktreeLock(error) => {
+                assert!(repositories.is_empty());
+                assert!(matches!(
+                    error.source,
+                    gat_engine::WorktreeLockFailure::Index(_)
+                ));
+                assert_eq!(
+                    error.root.canonicalize().unwrap(),
+                    root.canonicalize().unwrap()
+                );
+            }
+            GcError::IncompleteKeepSet { issues, .. } => {
+                assert!(!repositories.is_empty());
+                assert_eq!(issues[0].kind(), GcRepositoryFailureKind::Inspection);
+            }
+            error => panic!("unexpected failure: {error:?}"),
+        }
+    }
+    let present = cache_root(&main).presence();
+    assert!(kept.iter().all(|oid| present.contains(oid)));
 }
 
 #[test]
@@ -480,7 +814,7 @@ fn dangling_ref_aborts_before_any_object_is_deleted() {
     )
     .unwrap_err();
     assert!(
-        matches!(&error, GcError::History(failure) if failure.kind() == gat_engine::HistoryErrorKind::Traversal),
+        matches!(&error, GcError::History(failure) if failure.kind() == gat_engine::HistoryErrorKind::UnreadableRef),
         "an unresolvable ref must fail keep-set marking, not a later phase: {error:?}"
     );
     assert!(cache_root(&repo).presence().contains(&kept));
@@ -505,13 +839,12 @@ fn current_lock_is_always_kept_across_flat_and_sharded_history() {
 
     collect(
         &repo,
-        &HistorySelection {
-            roots: vec![HistoryRoot::Revision(GitRevisionSpec::from(
-                head(temp.path()).to_string(),
-            ))],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        },
+        &HistorySelection::new(
+            vec![HistoryRoot::Revision(GitRevisionSpec::from(head(
+                temp.path(),
+            )))],
+            HistoryTraversal::Tips,
+        ),
         false,
         false,
         None,
@@ -545,7 +878,7 @@ fn previews_preserve_shallow_history_and_peer_failures_for_each_target() {
             "-q",
             "--depth",
             "1",
-            &gat_io::remote_file_url_for_test(source.path()),
+            &test_support_git::file_remote_url(source.path()),
             clone.to_str().unwrap(),
         ],
     );
@@ -553,9 +886,7 @@ fn previews_preserve_shallow_history_and_peer_failures_for_each_target() {
     let storage = tempfile::tempdir().unwrap();
     let name = use_remote(&repo, storage.path());
     let remote = remote_for(&repo);
-    remote
-        .write(&object_key_oid(&old), b"old".to_vec())
-        .unwrap();
+    remote.write(&object_key_oid(&old), b"old").unwrap();
     cache_root(&repo)
         .writer()
         .ingest(std::io::Cursor::new(b"old"))
@@ -614,7 +945,7 @@ fn shallow_clone_with_crlf_lock_fails_closed() {
 
     let clone_parent = tempfile::tempdir().unwrap();
     let clone = clone_parent.path().join("clone");
-    let source_url = gat_io::remote_file_url_for_test(source.path());
+    let source_url = test_support_git::file_remote_url(source.path());
     test_support_git::run_git(
         source.path(),
         &[
@@ -646,57 +977,6 @@ fn shallow_clone_with_crlf_lock_fails_closed() {
     ));
 }
 
-#[derive(Default)]
-struct ProgressState {
-    operations: Vec<ProgressOperation>,
-    positions: Vec<u64>,
-    totals: Vec<Option<u64>>,
-    activities: Vec<ProgressActivity>,
-    active: usize,
-    max_active: usize,
-}
-
-struct RecordingBackend {
-    state: Arc<Mutex<ProgressState>>,
-    index: usize,
-}
-
-impl ActivityBackend for RecordingBackend {
-    fn inc(&self, delta: u64) {
-        self.state.lock().unwrap().positions[self.index] += delta;
-    }
-
-    fn set_activity(&self, activity: &ProgressActivity) {
-        self.state.lock().unwrap().activities.push(activity.clone());
-    }
-
-    fn finish(&self) {
-        self.state.lock().unwrap().active -= 1;
-    }
-}
-
-#[derive(Default)]
-struct RecordingProgress {
-    state: Arc<Mutex<ProgressState>>,
-}
-
-impl ProgressReporter for RecordingProgress {
-    fn begin(&self, spec: ProgressSpec) -> ProgressTask {
-        let mut state = self.state.lock().unwrap();
-        let index = state.operations.len();
-        state.operations.push(spec.operation());
-        state.positions.push(0);
-        state.totals.push(spec.total());
-        state.active += 1;
-        state.max_active = state.max_active.max(state.active);
-        drop(state);
-        ProgressTask::from_backend(Arc::new(RecordingBackend {
-            state: Arc::clone(&self.state),
-            index,
-        }))
-    }
-}
-
 #[test]
 fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
     gat_engine::initialize_backends();
@@ -710,9 +990,7 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
     let first_oid = track(&first_repo, first.path(), "first.bin", b"first");
     commit_all(first.path(), "first");
     let remote = remote_for(&first_repo);
-    remote
-        .write(&object_key_oid(&first_oid), b"first".to_vec())
-        .unwrap();
+    remote.write(&object_key_oid(&first_oid), b"first").unwrap();
 
     let second = test_repo();
     let second_repo = repository(second.path());
@@ -721,13 +999,11 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
     commit_all(second.path(), "second");
     let second_remote = remote_for(&second_repo);
     second_remote
-        .write(&object_key_oid(&second_oid), b"second".to_vec())
+        .write(&object_key_oid(&second_oid), b"second")
         .unwrap();
 
     let orphan = Oid::from_hex(&"f".repeat(64)).unwrap();
-    remote
-        .write(&object_key_oid(&orphan), b"orphan".to_vec())
-        .unwrap();
+    remote.write(&object_key_oid(&orphan), b"orphan").unwrap();
     let progress = RecordingProgress::default();
 
     let repositories = [GitLocationSpec::from_string(
@@ -751,29 +1027,25 @@ fn remote_gc_keeps_explicit_peer_and_reuses_one_listing_pass() {
     assert!(remote.exists(&object_key_oid(&first_oid)).unwrap());
     assert!(remote.exists(&object_key_oid(&second_oid)).unwrap());
     assert!(!remote.exists(&object_key_oid(&orphan)).unwrap());
-    let state = progress.state.lock().unwrap();
     assert_eq!(
-        state.operations,
-        vec![
+        progress.operations(),
+        [
             ProgressOperation::ComputingReachability,
             ProgressOperation::GarbageCollecting,
         ]
     );
-    assert_eq!(state.max_active, 1);
-    assert!(
-        state
-            .activities
-            .contains(&ProgressActivity::ListingRemoteObjects)
-    );
+    assert_eq!(progress.max_active_tasks(), 1);
+    let reachability = progress.only(ProgressOperation::ComputingReachability);
+    assert_eq!((reachability.position, reachability.total), (0, None));
+    let sweep = progress.only(ProgressOperation::GarbageCollecting);
     // Two retained objects and one deletion share one inventory counter.
-    assert_eq!(state.positions, [0, 3]);
-    assert_eq!(state.totals, [None, None]);
-    assert!(
-        state
-            .activities
-            .iter()
-            .any(|activity| matches!(activity, ProgressActivity::DeletingRemoteObjects))
-    );
+    assert_eq!((sweep.position, sweep.total), (3, None));
+    for activity in [
+        ProgressActivity::ListingRemoteObjects,
+        ProgressActivity::DeletingRemoteObjects,
+    ] {
+        assert!(sweep.activities.contains(&activity), "{activity:?}");
+    }
 }
 
 #[test]
@@ -796,10 +1068,7 @@ fn no_history_gc_rejects_malformed_current_lock() {
             )
             .unwrap_err();
         assert!(
-            matches!(
-                &error,
-                GcError::Repository(gat_engine::RepoError::Access(_))
-            ),
+            matches!(&error, GcError::Snapshot(_)),
             "dry_run={dry_run}: a malformed current lock must fail keep-set marking: {error:?}"
         );
         assert!(cache_root(&repo).presence().contains(&orphan));

@@ -60,15 +60,15 @@ function Invoke-WebRequest {
   }
 }
 
-function Invoke-RestMethod {
-  param([string]$Uri, [int]$TimeoutSec)
-  if ($TimeoutSec -ne 120) { throw 'request timeout missing' }
-  if ($Uri -cne 'https://api.github.com/repos/getgat-dev/gat/releases/latest') { throw "unexpected API: $Uri" }
+function Resolve-FixtureUrl {
+  param([string]$Uri)
+  $releases = 'https://github.com/getgat-dev/gat/releases'
+  if ($Uri -cne "$releases/latest") { throw "unexpected lookup: $Uri" }
   $fixtureState.Requests++
   if ($env:FIXTURE_SCENARIO -eq 'latest_failure') { throw 'latest request failed' }
-  if ($env:FIXTURE_SCENARIO -eq 'latest_missing') { return @{ id = 1 } }
-  # Compact JSON with a preceding property must not affect latest resolution.
-  return ('{"id":1,"tag_name":"v0.1.0+build.1"}' | ConvertFrom-Json)
+  # GitHub redirects to the release list when there is no release.
+  if ($env:FIXTURE_SCENARIO -eq 'latest_missing') { return $releases }
+  return "$releases/tag/v0.1.0+build.1"
 }
 
 function Start-Sleep {
@@ -107,7 +107,7 @@ function Remove-Item {
 }
 
 # Replace the transport boundary in a parsed copy; real transport tests below
-# exercise network deadlines independently of the release fixtures.
+# exercise network stalls independently of the release fixtures.
 $tokens = $null
 $parseErrors = $null
 $installerAst = [Management.Automation.Language.Parser]::ParseFile($installer, [ref]$tokens, [ref]$parseErrors)
@@ -119,7 +119,7 @@ $mockTransport = @'
 function Invoke-ReleaseRequest {
   param([string]$Uri, [string]$OutFile)
   if ($OutFile) { Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile -TimeoutSec 120 }
-  else { Invoke-RestMethod -Uri $Uri -TimeoutSec 120 }
+  else { Resolve-FixtureUrl -Uri $Uri }
 }
 '@
 $installerText = [IO.File]::ReadAllText($installer)
@@ -386,6 +386,8 @@ class Fixture {
         if ($fixtureState.Requests -ne 0 -or $failure.Exception.Message -notmatch 'installation directory is blocked|must be a filesystem directory') { throw 'invalid directory reached the network' }
         if ($scenario -ne 'non_filesystem' -and [IO.File]::ReadAllText($blocked) -cne 'keep this file') { throw 'blocked path was modified' }
       }
+      if ($scenario -eq 'latest_missing' -and
+          ($fixtureState.Requests -ne 1 -or $failure.Exception.Message -notmatch 'could not resolve the latest gat release')) { throw $failure }
       if ($scenario -eq 'temp_dir_failure') {
         if ($fixtureState.Requests -ne 0 -or $failure.Exception.Message -notmatch 'could not create a temporary directory') { throw 'temporary-directory failure lost context or reached downloads' }
         if ([IO.File]::ReadAllText($blockedTemp) -cne 'keep this file') { throw 'temporary-directory blocker was modified' }

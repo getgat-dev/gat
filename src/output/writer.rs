@@ -3,6 +3,9 @@
 use std::fmt;
 use std::io::{self, Write};
 
+/// Batches a full report or listing into few system calls.
+pub(super) const BUFFER_CAPACITY: usize = 64 * 1024;
+
 /// The destination whose write or flush failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stream {
@@ -29,10 +32,11 @@ pub struct WriteFailure {
 
 /// Writers borrowed for one rendering pass. No operation is executed here.
 ///
-/// Flushing policy: stderr is flushed after every line. Stdout may be a
-/// buffered writer and is flushed only before the next stderr line or record
-/// batch (so the two streams keep their written order) and at the end of a
-/// rendering pass, so buffered destination failures still reach the caller.
+/// Flushing policy: stderr is flushed after every `Output::line` and once
+/// after each `Output::lines` block. Stdout may be a buffered writer and is
+/// flushed only before the next stderr output or record batch (so the two
+/// streams keep their written order) and at the end of a rendering pass, so
+/// buffered destination failures still reach the caller.
 /// A renderer stops on its first failure, including a broken pipe. The process
 /// boundary decides the exit status. A failed write may leave a partial prefix.
 /// Subsequent rendering passes abandon that stream without retrying its buffer.
@@ -41,8 +45,8 @@ pub struct Output<'a> {
     stderr: &'a mut dyn Write,
     records: Option<&'a mut dyn Write>,
     layouts: [super::OutputLayout; 2],
-    /// Stdout holds written but unflushed presentation lines.
-    stdout_pending: bool,
+    /// Streams holding written but unflushed presentation lines.
+    pending: [bool; 2],
     states: [StreamState; 2],
 }
 
@@ -53,7 +57,7 @@ impl<'a> Output<'a> {
             stderr,
             records: None,
             layouts: [super::OutputLayout::default(); 2],
-            stdout_pending: false,
+            pending: [false; 2],
             states: [StreamState::Empty; 2],
         }
     }
@@ -92,12 +96,23 @@ impl<'a> Output<'a> {
 
     /// Flush presentation lines written to stdout since the last flush.
     pub(crate) fn flush_stdout(&mut self) -> Result<(), WriteFailure> {
-        if !std::mem::take(&mut self.stdout_pending) {
+        self.flush(Stream::Stdout)
+    }
+
+    fn flush(&mut self, stream: Stream) -> Result<(), WriteFailure> {
+        if !std::mem::take(&mut self.pending[stream as usize]) {
             return Ok(());
         }
-        self.stdout
+        self.writer(stream)
             .flush()
-            .map_err(|source| self.failure(Stream::Stdout, source))
+            .map_err(|source| self.failure(stream, source))
+    }
+
+    const fn writer(&mut self, stream: Stream) -> &mut (dyn Write + 'a) {
+        match stream {
+            Stream::Stdout => self.stdout,
+            Stream::Stderr => self.stderr,
+        }
     }
 
     fn failure(&mut self, stream: Stream, source: io::Error) -> WriteFailure {
@@ -136,45 +151,46 @@ impl<'a> Output<'a> {
         stream: Stream,
         args: fmt::Arguments<'_>,
     ) -> Result<(), WriteFailure> {
+        self.lines(stream, |lines| lines.line(args))
+    }
+
+    /// Write consecutive lines to one stream and flush stderr once behind them,
+    /// also when `write` stops early. `write` can reach no other stream, so the
+    /// two streams keep their written order.
+    pub(crate) fn lines(
+        &mut self,
+        stream: Stream,
+        write: impl FnOnce(&mut Lines<'_, 'a>) -> Result<(), WriteFailure>,
+    ) -> Result<(), WriteFailure> {
         if stream == Stream::Stderr {
             self.flush_stdout()?;
         }
-        self.check_stream(stream)?;
-        let separator = if matches!(self.states[stream as usize], StreamState::SeparatorPending) {
-            "\n"
-        } else {
-            ""
+        let written = write(&mut Lines {
+            output: self,
+            stream,
+        });
+        let flushed = match stream {
+            Stream::Stdout => Ok(()),
+            Stream::Stderr => self.flush(stream),
         };
-        let line = format_args!("{separator}{args}\n");
-        let result = match stream {
-            Stream::Stdout => {
-                let result = self.stdout.write_fmt(line);
-                self.stdout_pending = result.is_ok();
-                result
-            }
-            Stream::Stderr => self
-                .stderr
-                .write_fmt(line)
-                .and_then(|()| self.stderr.flush()),
-        };
-        result.map_err(|source| self.failure(stream, source))?;
-        self.states[stream as usize] = StreamState::Content;
-        Ok(())
+        written.and(flushed)
     }
 
-    /// Write machine-readable records to standard output through one buffered
-    /// pass, bypassing layout: records are data, not presentation.
+    /// Deliver a complete listing in one buffered pass without terminal layout.
     pub(crate) fn stdout_records(
         &mut self,
-        write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+        encode: impl FnOnce(&mut io::BufWriter<&mut dyn Write>) -> io::Result<()>,
     ) -> Result<(), WriteFailure> {
         self.check_stream(Stream::Stdout)?;
         self.flush_stdout()?;
-        let destination = self.records.as_deref_mut().unwrap_or(&mut *self.stdout);
-        let mut buffered = io::BufWriter::new(destination);
-        let result = write(&mut buffered).and_then(|()| buffered.flush());
-        // A normal drop would retry any bytes left by a failed write.
-        drop(buffered.into_parts());
+        let destination: &mut dyn Write = match &mut self.records {
+            Some(records) => &mut **records,
+            None => self.stdout,
+        };
+        let mut writer = io::BufWriter::with_capacity(BUFFER_CAPACITY, destination);
+        let result = encode(&mut writer).and_then(|()| writer.flush());
+        // Dropping a buffered writer would retry bytes after a write failure.
+        drop(writer.into_parts());
         result.map_err(|source| self.failure(Stream::Stdout, source))
     }
 
@@ -183,11 +199,41 @@ impl<'a> Output<'a> {
     }
 }
 
+/// The one stream that an [`Output::lines`] block writes to.
+pub(crate) struct Lines<'o, 'a> {
+    output: &'o mut Output<'a>,
+    stream: Stream,
+}
+
+impl Lines<'_, '_> {
+    pub(crate) fn line(&mut self, args: fmt::Arguments<'_>) -> Result<(), WriteFailure> {
+        let Self { output, stream } = self;
+        let stream = *stream;
+        output.check_stream(stream)?;
+        let separator = if matches!(
+            output.states[stream as usize],
+            StreamState::SeparatorPending
+        ) {
+            "\n"
+        } else {
+            ""
+        };
+        let result = output
+            .writer(stream)
+            .write_fmt(format_args!("{separator}{args}\n"));
+        // A failed write may leave buffered bytes, which no flush may retry.
+        output.pending[stream as usize] = result.is_ok();
+        result.map_err(|source| output.failure(stream, source))?;
+        output.states[stream as usize] = StreamState::Content;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::app::Outcome;
-    use crate::error::{Diagnostic, ErrorCode};
+    use crate::error::Diagnostic;
 
     struct FailingWriter {
         bytes: Vec<u8>,
@@ -316,6 +362,33 @@ mod tests {
     }
 
     #[test]
+    fn a_block_of_stderr_lines_is_flushed_once_even_when_it_stops_early() {
+        for stops_early in [false, true] {
+            let journal = std::cell::RefCell::new(Vec::new());
+            let mut stdout = Journal(&journal, "out");
+            let mut stderr = Journal(&journal, "err");
+            let mut output = Output::new(&mut stdout, &mut stderr);
+            output.line(Stream::Stdout, format_args!("a")).unwrap();
+            let result = output.lines(Stream::Stderr, |lines| {
+                lines.line(format_args!("b"))?;
+                lines.line(format_args!("c"))?;
+                if stops_early {
+                    return Err(WriteFailure {
+                        stream: Stream::Stdout,
+                        source: io::ErrorKind::Other.into(),
+                    });
+                }
+                Ok(())
+            });
+            assert_eq!(result.is_err(), stops_early);
+            assert_eq!(
+                journal.into_inner(),
+                ["out a", "out flush", "err b", "err c", "err flush"]
+            );
+        }
+    }
+
+    #[test]
     fn outcome_reports_immediate_partial_and_broken_pipe_writes() {
         let mut expected = Vec::new();
         crate::output::render::render(&mut Output::new(&mut expected, &mut Vec::new()), status())
@@ -391,8 +464,7 @@ mod tests {
 
     #[test]
     fn failed_error_rendering_stops_at_the_partial_prefix() {
-        let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Safe summary")
-            .with_hint_for_test("Safe hint");
+        let diagnostic = Diagnostic::new_for_test("Safe summary").with_hint_for_test("Safe hint");
         let mut expected = Vec::new();
         crate::output::error::render(
             &mut Output::new(&mut Vec::new(), &mut expected),
@@ -422,7 +494,7 @@ mod tests {
 
     #[test]
     fn notice_failure_stops_writing_and_drains_observations() {
-        use crate::lifecycle::{Lifecycle, LifecycleObserve, Surface};
+        use crate::lifecycle::{Lifecycle, Surface};
         let notices = || {
             let lifecycle = Lifecycle::new();
             lifecycle.observe(Surface::Command("gc"));
@@ -457,7 +529,7 @@ mod tests {
 
     #[test]
     fn a_closed_notice_pipe_is_not_retried_by_a_later_diagnostic() {
-        use crate::lifecycle::{Lifecycle, LifecycleObserve, Surface};
+        use crate::lifecycle::{Lifecycle, Surface};
         let lifecycle = Lifecycle::new();
         lifecycle.observe(Surface::Command("gc"));
         let mut writer = io::BufWriter::new(FailingWriter {
@@ -475,7 +547,7 @@ mod tests {
         // The process treats a closed pipe as an early reader exit. The other
         // stream remains usable even when the command has its own diagnostic.
         crate::output::render::render(&mut output, status()).unwrap();
-        let diagnostic = Diagnostic::new_for_test(ErrorCode::Internal, "Safe summary");
+        let diagnostic = Diagnostic::new_for_test("Safe summary");
         let failure = crate::output::error::render(&mut output, &diagnostic).unwrap_err();
         assert!(!stdout.is_empty());
         assert_eq!(failure.stream, Stream::Stderr);
@@ -512,6 +584,31 @@ mod tests {
                 output.line(Stream::Stderr, format_args!("next")).unwrap();
             }
             assert_eq!(writer.bytes, b"safe\n");
+        }
+    }
+
+    #[test]
+    fn a_failed_stderr_row_is_not_followed_by_a_flush_or_another_row() {
+        for (remaining, fail_flush, failures) in [(5, false, 1), (usize::MAX, true, 0)] {
+            let mut writer = FailingWriter {
+                bytes: Vec::new(),
+                remaining,
+                kind: io::ErrorKind::Other,
+                fail_flush,
+                failures: 0,
+            };
+            let mut unused = Vec::new();
+            let mut output = Output::new(&mut unused, &mut writer);
+            let failure = output
+                .lines(Stream::Stderr, |lines| {
+                    lines.line(format_args!("safe"))?;
+                    lines.line(format_args!("next"))
+                })
+                .unwrap_err();
+            assert_eq!(failure.stream, Stream::Stderr);
+            assert!(output.stderr(format_args!("later")).is_err());
+            assert_eq!(writer.bytes, b"safe\nnext\n"[..remaining.min(10)]);
+            assert_eq!(writer.failures, failures);
         }
     }
 }

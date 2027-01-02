@@ -67,9 +67,6 @@ impl GitIgnoreError {
                     GitIgnoreFailureKind::Filesystem(classify_atomic_filesystem(source))
                 }
                 GitIgnoreFileError::ConcurrentModification { .. } => GitIgnoreFailureKind::Conflict,
-                GitIgnoreFileError::FileState(_) => {
-                    GitIgnoreFailureKind::Filesystem(FilesystemFailureKind::Unavailable)
-                }
             },
         }
     }

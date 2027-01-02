@@ -2,6 +2,7 @@ use super::{
     Schema, StateResultExt, StateSqlError, StateSqlErrorKind, StateStore, StateStoreError,
 };
 use crate::RepositoryLayout;
+use crate::database_health::{DatabaseUnreadable, DbErrorSource, DbIntegrityFailure};
 use rusqlite::{Connection, OpenFlags};
 use std::path::{Path, PathBuf};
 
@@ -11,16 +12,7 @@ pub enum StateDatabaseHealth {
     Healthy { validation_required: bool },
     Outdated(i64),
     NewerVersion(i64),
-    Unreadable(StateDatabaseUnreadable),
-}
-
-#[derive(Debug)]
-pub enum StateDatabaseUnreadable {
-    NotARegularFile,
-    OpenFailed(Box<dyn std::error::Error + Send + Sync>),
-    SchemaVersionUnreadable(Box<dyn std::error::Error + Send + Sync>),
-    IntegrityCheckFailed(String),
-    IntegrityCheckUnrunnable(Box<dyn std::error::Error + Send + Sync>),
+    Unreadable(DatabaseUnreadable),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -61,40 +53,80 @@ fn confirmed_corruption(
     if source.kind() == StateSqlErrorKind::Corrupt {
         return Ok(Box::new(source));
     }
-    Err(StateStoreError::QueryFailed {
+    Err(inspection_failed(source))
+}
+
+fn inspection_failed(source: StateSqlError) -> StateMaintenanceError {
+    StateStoreError::QueryFailed {
         operation: "inspecting repository state".to_owned(),
         source,
     }
-    .into())
+    .into()
 }
 
+/// Check the database without creating or changing any file.
+///
+/// # Errors
+/// Returns an error if the database cannot be reached or keeps changing during
+/// the inspection. Damage is a finding, not an error.
 pub fn inspect_database(
     repository: &RepositoryLayout,
 ) -> Result<StateDatabaseHealth, StateMaintenanceError> {
-    let db_path = repository.materialized_db_path();
-    let path = db_path.as_path();
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(StateDatabaseHealth::Absent);
-        }
-        Err(source) => return Err(StateMaintenanceError::io(path, source)),
-    };
-    if !meta.is_file() {
-        return Ok(StateDatabaseHealth::Unreadable(
-            StateDatabaseUnreadable::NotARegularFile,
-        ));
+    let path = repository.materialized_db_path();
+    if let Some(health) = inspect_file(&path)? {
+        return Ok(health);
     }
-    // A read-only connection may still create WAL coordination files.
+    crate::sql::inspect_without_writing(&path, inspect_opened, |health| {
+        matches!(health, Ok(health) if !matches!(health, StateDatabaseHealth::Unreadable(_)))
+    })
+    .unwrap_or_else(|busy| Err(inspection_failed(StateSqlError::from_sqlite(busy))))
+}
+
+/// As [`inspect_database`], for the holder of the repository lock. `SQLite` may
+/// create the files it needs to read a log that an interrupted process left.
+///
+/// # Errors
+/// Returns an error if repository storage cannot be prepared or the database
+/// cannot be reached.
+pub fn inspect_database_for_repair(
+    repository: &RepositoryLayout,
+) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    let path = repository.materialized_db_path();
+    if let Some(health) = inspect_file(&path)? {
+        return Ok(health);
+    }
     repository
         .local_directory()
         .ensure()
         .map_err(|error| StateMaintenanceError::io(error.path, error.source))?;
-    let mut conn = match Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY) {
+    inspect_opened(Connection::open_with_flags(
+        &path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    ))
+}
+
+/// The finding, if there is no regular file to open.
+fn inspect_file(path: &Path) -> Result<Option<StateDatabaseHealth>, StateMaintenanceError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Some(StateDatabaseHealth::Absent));
+        }
+        Err(source) => return Err(StateMaintenanceError::io(path, source)),
+    };
+    Ok((!meta.is_file()).then_some(StateDatabaseHealth::Unreadable(
+        DatabaseUnreadable::NotARegularFile,
+    )))
+}
+
+fn inspect_opened(
+    conn: rusqlite::Result<Connection>,
+) -> Result<StateDatabaseHealth, StateMaintenanceError> {
+    let mut conn = match conn {
         Ok(conn) => conn,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::OpenFailed(confirmed_corruption(err)?),
+                DatabaseUnreadable::OpenFailed(DbErrorSource::new(confirmed_corruption(err)?)),
             ));
         }
     };
@@ -111,7 +143,9 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
         Ok(version) => version,
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::SchemaVersionUnreadable(confirmed_corruption(err)?),
+                DatabaseUnreadable::SchemaVersionUnreadable(DbErrorSource::new(
+                    confirmed_corruption(err)?,
+                )),
             ));
         }
     };
@@ -125,12 +159,14 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
         Ok(result) if result == "ok" => {}
         Ok(result) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::IntegrityCheckFailed(result),
+                DatabaseUnreadable::IntegrityCheckFailed(DbIntegrityFailure::new(result)),
             ));
         }
         Err(err) => {
             return Ok(StateDatabaseHealth::Unreadable(
-                StateDatabaseUnreadable::IntegrityCheckUnrunnable(confirmed_corruption(err)?),
+                DatabaseUnreadable::IntegrityCheckUnrunnable(DbErrorSource::new(
+                    confirmed_corruption(err)?,
+                )),
             ));
         }
     }
@@ -139,29 +175,35 @@ fn inspect_connection(conn: &mut Connection) -> Result<StateDatabaseHealth, Stat
             validation_required: checkpoint.validation_required,
         }),
         Err(StateStoreError::InvalidRow { detail }) => Ok(StateDatabaseHealth::Unreadable(
-            StateDatabaseUnreadable::IntegrityCheckFailed(detail),
+            DatabaseUnreadable::IntegrityCheckFailed(DbIntegrityFailure::new(detail)),
         )),
         // An access failure is not evidence that the database needs rebuilding.
         Err(error) => Err(error.into()),
     }
 }
 
+/// Count the sidecars of a missing database and the files of replacements
+/// whose rebuild was interrupted.
 pub fn count_stale_sidecars(repository: &RepositoryLayout) -> Result<usize, StateMaintenanceError> {
-    Ok(stale_sidecars(&repository.materialized_db_path())?.len())
+    Ok(stale_files(&repository.materialized_db_path())?.len())
 }
 
+/// Remove what [`count_stale_sidecars`] counts. The caller holds the
+/// repository lock, so no rebuild is using these files.
 pub fn remove_stale_sidecars(
     repository: &RepositoryLayout,
 ) -> Result<usize, StateMaintenanceError> {
-    let sidecars = stale_sidecars(&repository.materialized_db_path())?;
-    for path in &sidecars {
+    let stale = stale_files(&repository.materialized_db_path())?;
+    for path in &stale {
         remove_file_if_exists(path)?;
     }
-    Ok(sidecars.len())
+    Ok(stale.len())
 }
 
 /// Rebuild the database without touching the live path until a complete,
-/// checkpointed replacement is ready to publish.
+/// checkpointed replacement is staged. A failure or crash after that point
+/// can leave the state absent, which costs only the time to derive it again.
+/// The caller holds the repository lock.
 #[allow(
     clippy::missing_panics_doc,
     reason = "Repository database paths are constructed with a parent directory"
@@ -176,8 +218,11 @@ pub fn rebuild_atomically(repository: &RepositoryLayout) -> Result<(), StateMain
         .parent()
         .expect("materialized database path has a parent");
     std::fs::create_dir_all(dir).map_err(|source| StateMaintenanceError::io(dir, source))?;
+    for path in abandoned_replacements(dir)? {
+        remove_file_if_exists(&path)?;
+    }
     let tmp = tempfile::Builder::new()
-        .prefix("state-repair-")
+        .prefix(REPLACEMENT_PREFIX)
         .suffix(".sqlite3")
         .tempfile_in(dir)
         .map_err(|source| StateMaintenanceError::io(dir, source))?;
@@ -192,23 +237,61 @@ pub fn rebuild_atomically(repository: &RepositoryLayout) -> Result<(), StateMain
     for path in sidecar_paths(&tmp_path) {
         remove_file_if_exists(&path)?;
     }
-    crate::atomic::persist_with_retry(tmp, &db_path).map_err(|source| {
-        StateMaintenanceError::PersistFailed {
-            path: db_path.clone(),
-            source,
-        }
-    })?;
-    for path in sidecar_paths(&db_path) {
-        remove_file_if_exists(&path)?;
-    }
-    Ok(())
+    publish_replacement(tmp, &db_path)
 }
 
-fn stale_sidecars(db_path: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
-    if entry_exists(db_path)? {
-        return Ok(Vec::new());
+/// SQLite trusts a write-ahead log by the checksums in its own header, so a
+/// log left from the damaged database would be replayed into the replacement.
+/// Retire the old database before its log: the reverse order could expose an
+/// earlier checkpoint that looks healthy.
+fn publish_replacement(
+    replacement: tempfile::NamedTempFile,
+    db_path: &Path,
+) -> Result<(), StateMaintenanceError> {
+    remove_file_if_exists(db_path)?;
+    for path in sidecar_paths(db_path) {
+        remove_file_if_exists(&path)?;
     }
+    crate::atomic::persist_with_retry(replacement, db_path)
+        .map(drop)
+        .map_err(|source| StateMaintenanceError::PersistFailed {
+            path: db_path.to_path_buf(),
+            source,
+        })
+}
+
+/// Begins the name of a replacement database and of its sidecars.
+const REPLACEMENT_PREFIX: &str = "state-repair-";
+
+/// The files of every replacement database in `dir`. Under the repository
+/// lock no rebuild is running, so a killed one left them.
+fn abandoned_replacements(dir: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
+    let failed = |source| StateMaintenanceError::io(dir, source);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(failed(error)),
+    };
     let mut found = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(failed)?;
+        let name = entry.file_name();
+        if name
+            .as_encoded_bytes()
+            .starts_with(REPLACEMENT_PREFIX.as_bytes())
+        {
+            found.push(entry.path());
+        }
+    }
+    Ok(found)
+}
+
+fn stale_files(db_path: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError> {
+    let dir = db_path.parent().expect("a database path has a parent");
+    let mut found = abandoned_replacements(dir)?;
+    if entry_exists(db_path)? {
+        return Ok(found);
+    }
     for path in sidecar_paths(db_path) {
         if entry_exists(&path)? {
             found.push(path);
@@ -220,11 +303,8 @@ fn stale_sidecars(db_path: &Path) -> Result<Vec<PathBuf>, StateMaintenanceError>
 // Cleanup requires the database entry itself to be absent. A dangling link
 // is an existing obstruction, and orphaned sidecar links must still be found.
 fn entry_exists(path: &Path) -> Result<bool, StateMaintenanceError> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(StateMaintenanceError::io(path, source)),
-    }
+    crate::local_directory::entry_exists(path)
+        .map_err(|source| StateMaintenanceError::io(path, source))
 }
 
 fn sidecar_paths(db_path: &Path) -> [PathBuf; 2] {
@@ -238,11 +318,9 @@ fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), StateMaintenanceError> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(StateMaintenanceError::io(path, source)),
-    }
+    crate::local_directory::remove_file_if_present(path)
+        .map(drop)
+        .map_err(|source| StateMaintenanceError::io(path, source))
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -292,37 +370,55 @@ pub fn create_stale_sidecar_for_test(
     std::fs::write(&path, []).map_err(|source| StateMaintenanceError::io(path, source))
 }
 
-#[cfg(any(test, feature = "test-support"))]
-#[allow(
-    clippy::missing_panics_doc,
-    reason = "Repository database paths are constructed with a parent directory"
-)]
-pub fn repair_temp_count_for_test(
-    layout: &RepositoryLayout,
-) -> Result<usize, StateMaintenanceError> {
-    let db_path = layout.materialized_db_path();
-    let dir = db_path
-        .parent()
-        .expect("materialized database path has a parent");
-    let entries =
-        std::fs::read_dir(dir).map_err(|source| StateMaintenanceError::io(dir, source))?;
-    let mut count = 0;
-    for entry in entries {
-        let entry = entry.map_err(|source| StateMaintenanceError::io(dir, source))?;
-        if entry
-            .file_name()
-            .to_string_lossy()
-            .starts_with("state-repair-")
-        {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged database whose intact log still holds committed pages.
+    fn damaged_store_with_log() -> (tempfile::TempDir, RepositoryLayout) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(tmp.path().to_path_buf());
+        let db_path = layout.materialized_db_path();
+        let store = StateStore::open(&layout).unwrap();
+        // Keep a real log: closing the last connection would remove it.
+        let wal = std::fs::read(sidecar_path(&db_path, "-wal")).unwrap();
+        assert!(!wal.is_empty());
+        drop(store);
+        std::fs::write(&db_path, b"not a database").unwrap();
+        std::fs::write(sidecar_path(&db_path, "-wal"), wal).unwrap();
+        (tmp, layout)
+    }
+
+    #[test]
+    fn a_rebuild_never_replays_the_log_of_the_damaged_database() {
+        let (_tmp, layout) = damaged_store_with_log();
+        rebuild_atomically(&layout).unwrap();
+        assert!(matches!(
+            inspect_database(&layout).unwrap(),
+            StateDatabaseHealth::Healthy {
+                validation_required: true
+            }
+        ));
+    }
+
+    #[test]
+    fn a_failed_publication_leaves_no_log_for_the_next_database() {
+        let (_tmp, layout) = damaged_store_with_log();
+        let db_path = layout.materialized_db_path();
+        let replacement = tempfile::NamedTempFile::new_in(db_path.parent().unwrap()).unwrap();
+        std::fs::remove_file(replacement.path()).unwrap();
+        assert!(matches!(
+            publish_replacement(replacement, &db_path),
+            Err(StateMaintenanceError::PersistFailed { .. })
+        ));
+        for path in sidecar_paths(&db_path) {
+            assert!(!entry_exists(&path).unwrap());
+        }
+        assert!(matches!(
+            inspect_database(&layout).unwrap(),
+            StateDatabaseHealth::Absent
+        ));
+    }
 
     #[test]
     fn a_busy_version_read_cannot_authorize_a_rebuild() {

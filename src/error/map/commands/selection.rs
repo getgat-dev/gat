@@ -1,6 +1,6 @@
 //! `Failure` mapping for saved-selection and resource-scope errors.
 
-use crate::error::{Diagnostic, ErrorCode, Failure};
+use crate::error::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::{ResourceKind, ResourceScopeError, SavedSelectionError};
 
@@ -24,15 +24,12 @@ impl From<ResourceScopeError> for Failure {
                 " with `update` or `remove` to change the effective definition. To add a separate definition, choose a different name.",
             )
         };
-        Self::expected(
-            Diagnostic::new(
-                ErrorCode::InvalidConfig,
-                match error.kind {
-                    ResourceKind::Remote => "Conflicting scope for remote",
-                    ResourceKind::Route => "Conflicting scope for route",
-                    ResourceKind::Selection => "Conflicting scope for selection",
-                },
-            )
+        Self::new(
+            Diagnostic::new(match error.kind {
+                ResourceKind::Remote => "Conflicting scope for remote",
+                ResourceKind::Route => "Conflicting scope for route",
+                ResourceKind::Selection => "Conflicting scope for selection",
+            })
             .with_subject(UserLine::identifier(&error.name))
             .with_detail(super::definition_scope(error.actual, Some(error.requested)))
             .with_hint(hint),
@@ -43,24 +40,21 @@ impl From<ResourceScopeError> for Failure {
 impl From<SavedSelectionError> for Failure {
     fn from(error: SavedSelectionError) -> Self {
         match error {
-            SavedSelectionError::DefaultWouldDangle { name, chosen_in } => Self::expected(
-                Diagnostic::new(
-                    ErrorCode::InvalidConfig,
-                    "Removal would leave the default selection undefined",
-                )
-                .with_subject(UserLine::identifier(name.as_str()))
-                .with_hint(super::default_removal_hint(
-                    "gat selection default --unset",
-                    chosen_in,
-                )),
+            SavedSelectionError::DefaultWouldDangle { name, chosen_in } => Self::new(
+                Diagnostic::new("Removal would leave the default selection undefined")
+                    .with_subject(UserLine::identifier(name.as_str()))
+                    .with_hint(super::default_removal_hint(
+                        "gat selection default --unset",
+                        chosen_in,
+                    )),
             ),
-            SavedSelectionError::ReservedName => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Reserved selection name")
+            SavedSelectionError::ReservedName => Self::new(
+                Diagnostic::new("Reserved selection name")
                     .with_subject("default")
                     .with_hint("Choose a different name."),
             ),
-            SavedSelectionError::AlreadyExists { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate selection name")
+            SavedSelectionError::AlreadyExists { name } => Self::new(
+                Diagnostic::new("Duplicate selection name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint(
                         "gat selection update --help",
@@ -68,7 +62,7 @@ impl From<SavedSelectionError> for Failure {
                     )),
             ),
             SavedSelectionError::NotFound { name } => {
-                Self::expected(super::super::config::unknown_selection(name.as_str()))
+                Self::new(super::super::config::unknown_selection(name.as_str()))
             }
             SavedSelectionError::Scope(source) => source.into(),
             SavedSelectionError::Repository(source) => source.into(),

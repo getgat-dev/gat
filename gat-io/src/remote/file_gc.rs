@@ -1,5 +1,6 @@
 //! Bounded synchronous file inventory/deletion, driven by admitted GC workers.
 
+use super::file::UPLOAD_PREFIX;
 use super::{RemoteClient, RemoteError, classify_file_io_error};
 use crate::cache::layout::{ObjectFanout, parse_fanout_segment, set_object_path};
 use gat_core::oid::Oid;
@@ -8,13 +9,26 @@ use std::{
     fs::ReadDir,
     io,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 
 const FILE_GC_BATCH_SIZE: usize = 128;
 
+/// How long an upload's staging file must go unmodified before it counts as
+/// abandoned. Generous, because a live upload on another host is known only by
+/// its writes, and clocks can differ.
+const ABANDONED_UPLOAD_AGE: Duration = Duration::from_hours(7 * 24);
+
 pub struct FileObjectScan {
     state: ScanState,
+    now: SystemTime,
+    abandoned: Vec<PathBuf>,
 }
+
+/// Staging files left behind by interrupted pushes. No object refers to them,
+/// so they can be deleted whatever the keep set.
+#[derive(Default)]
+pub struct AbandonedUploads(Vec<PathBuf>);
 
 enum ScanState {
     Pending(PathBuf),
@@ -35,6 +49,7 @@ pub struct FileDeleteBatch {
     oids: Vec<Oid>,
 }
 
+#[derive(Default)]
 pub struct FileDeleteOutcome {
     pub confirmed: usize,
     pub error: Option<RemoteError>,
@@ -53,8 +68,8 @@ pub struct FileGc {
 impl RemoteClient {
     #[must_use]
     pub fn file_gc(&self) -> Option<FileGc> {
-        self.backend.file_root.as_ref().map(|root| FileGc {
-            root: Arc::clone(root),
+        self.file().map(|file| FileGc {
+            root: Arc::clone(&file.root),
         })
     }
 }
@@ -64,6 +79,8 @@ impl FileGc {
     pub fn listing(&self) -> FileObjectScan {
         FileObjectScan {
             state: ScanState::Pending(self.root.join(crate::cache::OBJECT_HASH_NAMESPACE)),
+            now: SystemTime::now(),
+            abandoned: Vec::new(),
         }
     }
 
@@ -82,12 +99,19 @@ impl FileGc {
 }
 
 impl FileObjectScan {
-    /// No object stats, timestamps or content opens. Only canonical fan-out
+    /// No object stats, timestamps or content opens; only staging files are
+    /// checked for their age. Only canonical fan-out
     /// directories are traversed; symlinks and non-object names are ignored.
     /// Parent substitution by another process remains outside the contract.
     /// An empty batch is not EOF: invalid entries also consume the work budget.
     pub fn next_batch(&mut self) -> Result<Option<Vec<Oid>>, RemoteError> {
         self.read_batch().map_err(remote_error)
+    }
+
+    /// The abandoned uploads seen by the batches read so far.
+    #[must_use]
+    pub fn into_abandoned_uploads(self) -> AbandonedUploads {
+        AbandonedUploads(self.abandoned)
     }
 
     fn read_batch(&mut self) -> io::Result<Option<Vec<Oid>>> {
@@ -137,6 +161,8 @@ impl FileObjectScan {
                             objects.reserve_exact(FILE_GC_BATCH_SIZE);
                         }
                         objects.push(oid);
+                    } else if name.starts_with(UPLOAD_PREFIX) && is_abandoned(&entry, self.now) {
+                        self.abandoned.push(entry.path());
                     }
                     None
                 }
@@ -154,32 +180,72 @@ impl FileObjectScan {
     }
 }
 
+/// A file that vanished or whose age is unknown is left alone.
+fn is_abandoned(entry: &std::fs::DirEntry, now: SystemTime) -> bool {
+    entry
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| {
+            now.duration_since(modified)
+                .is_ok_and(|age| age > ABANDONED_UPLOAD_AGE)
+        })
+}
+
+impl AbandonedUploads {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Stops at the first failure, like [`FileDeleteBatch::delete`].
+    #[must_use]
+    pub fn delete(self) -> FileDeleteOutcome {
+        let mut outcome = FileDeleteOutcome::default();
+        for path in self.0 {
+            if !outcome.unlink(&path) {
+                break;
+            }
+        }
+        outcome
+    }
+}
+
+impl FileDeleteOutcome {
+    /// Whether `path` is confirmed gone; a failure is recorded.
+    fn unlink(&mut self, path: &Path) -> bool {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                self.error = Some(remote_error(error));
+                false
+            }
+            _ => {
+                self.confirmed += 1;
+                true
+            }
+        }
+    }
+}
+
 impl FileDeleteBatch {
     /// Each successful unlink (or already-missing object) is confirmed. The
     /// first failure stops the batch; later paths are untouched. `remove_file`
     /// cannot recursively remove a directory and never follows a leaf symlink.
     #[must_use]
     pub fn delete(self) -> FileDeleteOutcome {
-        let mut confirmed = 0;
+        let mut outcome = FileDeleteOutcome::default();
         let mut path = PathBuf::new();
         for oid in self.oids {
             set_object_path(&mut path, &self.root, &oid);
-            match std::fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return FileDeleteOutcome {
-                        confirmed,
-                        error: Some(remote_error(error)),
-                    };
-                }
+            if !outcome.unlink(&path) {
+                break;
             }
-            confirmed += 1;
         }
-        FileDeleteOutcome {
-            confirmed,
-            error: None,
-        }
+        outcome
     }
 }
 
@@ -188,12 +254,9 @@ mod tests {
     use super::*;
 
     fn fixture() -> (tempfile::TempDir, RemoteClient) {
-        super::super::initialize_backends();
-        let runtime = tokio::runtime::Runtime::new().unwrap();
         let root = tempfile::tempdir().unwrap();
-        let client = runtime.block_on(async {
-            RemoteClient::open_for_test(&super::super::file_url(root.path())).unwrap()
-        });
+        let client =
+            RemoteClient::open_for_test(&test_support_git::file_remote_url(root.path())).unwrap();
         (root, client)
     }
 
@@ -271,6 +334,37 @@ mod tests {
         assert_eq!(seen, expected);
         assert!(matches!(&scan.state, ScanState::Active(stack) if stack.is_empty()));
         assert!(scan.next_batch().unwrap().is_none());
+    }
+
+    #[test]
+    fn only_old_staging_files_are_reclaimed_as_abandoned_uploads() {
+        let (root, client) = fixture();
+        let kept = object(root.path(), 1);
+        let shard = kept.parent().unwrap();
+        let now = SystemTime::now();
+        let age = |name: &str, age: Duration| {
+            let path = shard.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(now - age).unwrap();
+            path
+        };
+        let old = 2 * ABANDONED_UPLOAD_AGE;
+        let abandoned = age(".gat-upload-old", old);
+        let others = [
+            age(".gat-upload-live", Duration::ZERO),
+            age(".gat-upload-paused", ABANDONED_UPLOAD_AGE / 2),
+            age("unrelated", old),
+            kept.clone(),
+        ];
+        let mut scan = client.file_gc().unwrap().listing();
+        while scan.next_batch().unwrap().is_some() {}
+        let uploads = scan.into_abandoned_uploads();
+        assert_eq!(uploads.0, std::slice::from_ref(&abandoned));
+        let outcome = uploads.delete();
+        assert_eq!(outcome.confirmed, 1);
+        assert!(outcome.error.is_none());
+        assert!(!abandoned.exists());
+        assert!(others.iter().all(|path| path.exists()));
     }
 
     #[test]

@@ -4,10 +4,11 @@
 use std::path::{Path, PathBuf};
 
 use gat_core::managed_block::{self, Edit};
+use gat_core::newline;
 
 use crate::RepositoryLayout;
 use crate::atomic::AtomicError;
-use crate::file_state::{FileStateError, StatProof};
+use crate::file_state::{CoherentObservation, FileStateError, StatProof};
 use crate::state::GitIgnoreRecord;
 
 const CONCURRENT_MODIFICATION_RETRIES: u32 = 3;
@@ -19,7 +20,7 @@ pub struct GitIgnoreUpdate {
     proof: Option<StatProof>,
     // Keep the bytes we just observed or published until the caller records
     // the update. Maintenance only needs `changed` and never hashes them.
-    contents: Option<String>,
+    contents: Option<Vec<u8>>,
 }
 
 impl GitIgnoreUpdate {
@@ -38,11 +39,11 @@ impl GitIgnoreUpdate {
     }
 
     #[cfg(test)]
-    pub(crate) fn for_test(proof: Option<StatProof>, body: &str) -> Self {
+    pub(crate) fn for_test(proof: Option<StatProof>, body: Option<&str>) -> Self {
         Self {
             changed: true,
             proof,
-            contents: Some(managed_block::upsert("", body)),
+            contents: Some(body.map_or_else(Vec::new, |body| managed_block::upsert(b"", body, 0))),
         }
     }
 }
@@ -59,6 +60,15 @@ pub(crate) enum GitIgnoreVerification {
 
 /// One coherent read of `.gitignore`, or of its absence.
 pub struct GitIgnoreObservation(Source);
+
+impl GitIgnoreObservation {
+    /// Reuse an observed stale file when planning a read-only reconciliation.
+    /// As in a mutation, a missing file starts with an empty body.
+    #[must_use]
+    pub fn into_contents(self) -> Vec<u8> {
+        self.0.into_contents().unwrap_or_default()
+    }
+}
 
 /// Physical failures while observing or publishing `.gitignore`.
 #[derive(Debug, thiserror::Error)]
@@ -88,27 +98,33 @@ pub enum GitIgnoreFileError {
         path.display()
     )]
     ConcurrentModification { path: PathBuf, attempts: u32 },
+}
 
-    #[error(transparent)]
-    FileState(#[from] FileStateError),
+impl GitIgnoreFileError {
+    fn concurrent_modification(path: &Path) -> Self {
+        Self::ConcurrentModification {
+            path: path.to_path_buf(),
+            attempts: CONCURRENT_MODIFICATION_RETRIES,
+        }
+    }
 }
 
 enum Source {
     Missing,
-    Present(crate::file_state::CoherentObservation<String>),
+    Present(CoherentObservation<Vec<u8>>),
 }
 
 impl Source {
-    fn into_contents(self) -> Option<String> {
+    fn into_contents(self) -> Option<Vec<u8>> {
         match self {
             Self::Missing => None,
             Self::Present(observation) => Some(observation.value),
         }
     }
 
-    fn contents(&self) -> &str {
+    fn contents(&self) -> &[u8] {
         match self {
-            Self::Missing => "",
+            Self::Missing => &[],
             Self::Present(observation) => &observation.value,
         }
     }
@@ -122,8 +138,18 @@ impl Source {
 }
 
 fn acquire(path: &Path) -> Result<Source, GitIgnoreFileError> {
+    for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
+        if let Some(source) = try_acquire(path)? {
+            return Ok(source);
+        }
+    }
+    Err(GitIgnoreFileError::concurrent_modification(path))
+}
+
+/// Reads the file once, returning `None` when it changed during the read.
+fn try_acquire(path: &Path) -> Result<Option<Source>, GitIgnoreFileError> {
     match std::fs::symlink_metadata(path) {
-        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Source::Missing),
+        Err(source) if source.kind() == std::io::ErrorKind::NotFound => Ok(Some(Source::Missing)),
         Err(source) => Err(GitIgnoreFileError::Read {
             path: path.to_path_buf(),
             source,
@@ -132,18 +158,23 @@ fn acquire(path: &Path) -> Result<Source, GitIgnoreFileError> {
             path: path.to_path_buf(),
         }),
         Ok(_) => {
-            let observation = crate::file_state::coherent_observation(path, |_| {
+            let observed = crate::file_state::coherent_observation(path, |_| {
                 #[cfg(any(test, feature = "test-support"))]
                 {
                     test_support::record_content_read();
                     test_support::fire_before_read(path);
                 }
-                std::fs::read_to_string(path).map_err(|source| GitIgnoreFileError::Read {
-                    path: path.to_path_buf(),
-                    source,
-                })
+                Ok::<_, FileStateError>(std::fs::read(path))
+            });
+            // Whatever replaced the file, the next attempt inspects it anew.
+            let Ok(CoherentObservation { value, proof }) = observed else {
+                return Ok(None);
+            };
+            let value = value.map_err(|source| GitIgnoreFileError::Read {
+                path: path.to_path_buf(),
+                source,
             })?;
-            Ok(Source::Present(observation))
+            Ok(Some(Source::Present(CoherentObservation { value, proof })))
         }
     }
 }
@@ -164,20 +195,20 @@ fn source_is_current(path: &Path, source: &Source) -> bool {
 /// # Errors
 ///
 /// Returns [`GitIgnoreFileError`] when the path is not a regular file or the
-/// file changes while it is read.
-pub fn read_gitignore(layout: &RepositoryLayout) -> Result<Option<String>, GitIgnoreFileError> {
+/// file keeps changing while it is read.
+pub fn read_gitignore(layout: &RepositoryLayout) -> Result<Option<Vec<u8>>, GitIgnoreFileError> {
     Ok(acquire(&layout.gitignore_path())?.into_contents())
 }
 
 /// Hash the canonical LF body. A complete block always terminates its
 /// final line, so the common LF case can hash the entire slice at once.
-fn block_identity(body: &str) -> [u8; 32] {
-    if !body.contains('\r') {
-        return *blake3::hash(body.as_bytes()).as_bytes();
+fn block_identity(body: &[u8]) -> [u8; 32] {
+    if !body.contains(&b'\r') {
+        return *blake3::hash(body).as_bytes();
     }
     let mut hasher = blake3::Hasher::new();
-    for line in body.lines() {
-        hasher.update(line.as_bytes());
+    for line in newline::lines(body) {
+        hasher.update(line);
         hasher.update(b"\n");
     }
     *hasher.finalize().as_bytes()
@@ -193,7 +224,7 @@ pub(crate) fn verify_gitignore(
     record: &GitIgnoreRecord,
 ) -> Result<GitIgnoreVerification, GitIgnoreFileError> {
     let path = layout.gitignore_path();
-    if let Some(prior) = record.proof()
+    if let Some(prior) = record.proof
         && let Some(current) = crate::file_state::observe_regular_file_no_follow(&path)
         && current.matches(&prior)
     {
@@ -205,8 +236,8 @@ pub(crate) fn verify_gitignore(
     // A union merge can prepend a fragment while leaving the complete
     // block identical. Only reconciliation can decide which lines it owns.
     if let Some(body) = body
-        && !before.lines().any(|line| line == managed_block::BEGIN)
-        && Some(block_identity(body)) == record.block_identity()
+        && !newline::lines(before).any(|line| line == managed_block::BEGIN.as_bytes())
+        && Some(block_identity(body)) == record.block
     {
         Ok(GitIgnoreVerification::Current(source.proof()))
     } else {
@@ -228,21 +259,17 @@ pub(crate) fn verify_gitignore(
 pub fn mutate_gitignore<T, E: From<GitIgnoreFileError>>(
     layout: &RepositoryLayout,
     observed: Option<GitIgnoreObservation>,
-    derive: impl FnMut(&str) -> Result<(Edit, T), E>,
+    mut derive: impl FnMut(&[u8]) -> Result<(Edit, T), E>,
 ) -> Result<(GitIgnoreUpdate, T), E> {
-    mutate_at(layout.gitignore_path(), observed, derive)
-}
-
-pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
-    path: PathBuf,
-    observed: Option<GitIgnoreObservation>,
-    mut derive: impl FnMut(&str) -> Result<(Edit, T), E>,
-) -> Result<(GitIgnoreUpdate, T), E> {
+    let path = layout.gitignore_path();
     let mut observed = observed.map(|observation| observation.0);
     for _ in 0..CONCURRENT_MODIFICATION_RETRIES {
         let source = match observed.take() {
             Some(source) => source,
-            None => acquire(&path)?,
+            None => match try_acquire(&path)? {
+                Some(source) => source,
+                None => continue,
+            },
         };
         let (edit, derived) = derive(source.contents())?;
         let replacement = match edit {
@@ -265,11 +292,11 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
         }
 
         let update = if let Some(contents) = replacement {
-            let written = crate::atomic::write_atomic_with_proof(&path, &contents)
+            let proof = crate::atomic::write_atomic_with_proof(&path, &contents)
                 .map_err(GitIgnoreFileError::from)?;
             GitIgnoreUpdate {
                 changed: true,
-                proof: Some(written.proof),
+                proof: Some(proof),
                 contents: Some(contents),
             }
         } else {
@@ -285,11 +312,7 @@ pub(super) fn mutate_at<T, E: From<GitIgnoreFileError>>(
         };
         return Ok((update, derived));
     }
-    Err(GitIgnoreFileError::ConcurrentModification {
-        path,
-        attempts: CONCURRENT_MODIFICATION_RETRIES,
-    }
-    .into())
+    Err(GitIgnoreFileError::concurrent_modification(&path).into())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -363,9 +386,9 @@ mod tests {
 
     #[test]
     fn block_identity_normalizes_line_endings_but_preserves_embedded_cr() {
-        let expected = block_identity("/one\n/two\n");
-        assert_eq!(block_identity("/one\r\n/two\r\n"), expected);
-        assert_eq!(block_identity("/one\r\n/two\n"), expected);
-        assert_ne!(block_identity("/one\n/t\rwo\n"), expected);
+        let expected = block_identity(b"/one\n/two\n");
+        assert_eq!(block_identity(b"/one\r\n/two\r\n"), expected);
+        assert_eq!(block_identity(b"/one\r\n/two\n"), expected);
+        assert_ne!(block_identity(b"/one\n/t\rwo\n"), expected);
     }
 }

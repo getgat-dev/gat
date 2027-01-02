@@ -16,7 +16,7 @@ test-support-git.workspace = true
 gat.workspace = true
 gat-core.workspace = true
 gat-command = { workspace = true, features = ["test-support"] }
-gat-engine.workspace = true
+gat-engine = { workspace = true, features = ["test-support"] }
 
 [lints]
 workspace = true

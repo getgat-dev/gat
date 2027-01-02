@@ -16,8 +16,6 @@ error before retrying.
 <Warning>
 Purging cached objects can remove your only copy of unpublished content.
 Upload or back up needed objects before using `--purge-objects`.
-Wait for other operations using this cache to finish before purging
-temporary files.
 </Warning>
 
 Use `gat system repair cache` to rebuild cache metadata when needed and look

@@ -1,10 +1,5 @@
 //! Pure, three-way semantic merge of `gat.lock` content, keyed by canonical
-//! tracked path instead of by text line/hunk. This module
-//! has no knowledge of Git, files, or the merge-driver protocol at all --
-//! it only implements the merge *rule* over already-parsed [`Lock`]
-//! values, so it can be unit-tested directly and reused by both the
-//! flat-file and sharded on-disk shapes (each shard file is itself a
-//! self-contained lock document, so the same rule applies unchanged).
+//! tracked path, of a flat lock or one self-contained shard.
 //!
 //! For every path in the union of `ancestor`/`ours`/`theirs`, a value is
 //! the optional `oid` (`None` meaning "not tracked at this path in this
@@ -26,10 +21,13 @@
 //! file/directory-prefix conflicts. Success certifies single-file invariants;
 //! shard placement and cross-shard validation remain the caller's responsibility.
 
-use super::{Entry, Lock};
-use crate::lexical_path::GatPath;
+use super::codec::validate_sorted_paths;
+use super::reader::ValidatedLockFile;
+use super::{Entry, Lock, LockDomainError};
+use crate::lexical_path::{GatPath, GatPathRef};
 use crate::oid::Oid;
 use std::cmp::Ordering;
+use std::iter::Peekable;
 
 /// A same-path change that can't be resolved automatically: both sides
 /// changed `path` relative to the ancestor, to different values (including
@@ -56,27 +54,29 @@ pub enum MergeConflict {
     },
 }
 
-/// Resolve per-path changes, then certify the combined single-file map.
+/// Resolve per-path changes between validated single-file stages, then certify
+/// the combined map. A missing stage represents the empty map.
 ///
 /// Success returns unique, strictly path-ordered entries with no tracked
 /// file/directory-prefix overlap. Same-path conflicts take precedence over
-/// prefix conflicts; otherwise the first prefix conflict in path order is returned.
-/// Inputs must have unique canonical paths; their entry order is immaterial.
-/// This does not validate shard placement or conflicts with other files.
-pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock, MergeConflict> {
+/// prefix conflicts; of those, the one with the first descendant in path order
+/// is returned. This does not validate shard placement or conflicts with other
+/// files.
+pub fn merge_validated_files(
+    ancestor: Option<ValidatedLockFile<'_>>,
+    ours: Option<ValidatedLockFile<'_>>,
+    theirs: Option<ValidatedLockFile<'_>>,
+) -> Result<Lock, MergeConflict> {
+    let rows =
+        [&ancestor, &ours, &theirs].map(|stage| stage.iter().flat_map(ValidatedLockFile::rows));
+    let [mut base, mut left, mut right] = rows.map(Iterator::peekable);
     let mut entries = Vec::new();
     let mut conflicts = Vec::new();
-    let [mut base, mut left, mut right] = [ancestor, ours, theirs].map(|mut lock| {
-        if !lock.entries.is_sorted_by(|a, b| a.path <= b.path) {
-            lock.entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-        }
-        lock.entries.into_iter().peekable()
-    });
 
     // Paths present only in the ancestor were deleted by both sides.
-    // Walk the union of the two tips and move one path into each result.
+    // Walk the union of the two tips, retaining one path per result.
     while let Some((path, ov, tv)) = next_path(&mut left, &mut right) {
-        let av = ancestor_oid(&mut base, &path);
+        let av = ancestor_oid(&mut base, path);
         let resolved = if ov == tv {
             ov
         } else if ov == av {
@@ -88,7 +88,7 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
             // already retained while still collecting every conflict.
             entries.clear();
             conflicts.push(Conflict {
-                path,
+                path: path.into(),
                 ancestor: av,
                 ours: ov,
                 theirs: tv,
@@ -100,91 +100,65 @@ pub fn merge_three_way(ancestor: Lock, ours: Lock, theirs: Lock) -> Result<Lock,
         if conflicts.is_empty()
             && let Some(oid) = resolved
         {
-            entries.push(Entry { path, oid });
+            entries.push(Entry {
+                path: path.into(),
+                oid,
+            });
         }
     }
 
     if !conflicts.is_empty() {
         return Err(MergeConflict::Paths(conflicts));
     }
-    if let Some((ancestor, descendant)) = directory_prefix_conflict(&entries) {
-        return Err(MergeConflict::DirectoryPrefix {
-            ancestor: ancestor.to_owned(),
-            descendant: descendant.to_owned(),
-        });
+    match validate_sorted_paths(entries.iter().map(|entry| entry.path.as_str())) {
+        Ok(()) => Ok(Lock { entries }),
+        Err(LockDomainError::DirectoryPrefixConflict {
+            ancestor,
+            descendant,
+        }) => Err(MergeConflict::DirectoryPrefix {
+            ancestor,
+            descendant,
+        }),
+        Err(error) => unreachable!("the union of ordered stages is ordered: {error}"),
     }
-    Ok(Lock { entries })
 }
 
-type Entries = std::iter::Peekable<std::vec::IntoIter<Entry>>;
-
-fn ancestor_oid(base: &mut Entries, path: &GatPath) -> Option<Oid> {
+fn ancestor_oid<'a>(
+    base: &mut Peekable<impl Iterator<Item = (GatPathRef<'a>, Oid)>>,
+    path: GatPathRef<'_>,
+) -> Option<Oid> {
     loop {
-        match base.peek()?.path.cmp(path) {
+        match base.peek()?.0.as_str().cmp(path.as_str()) {
             Ordering::Less => {
                 base.next();
             }
-            Ordering::Equal => return base.next().map(|entry| entry.oid),
+            Ordering::Equal => return base.next().map(|(_, oid)| oid),
             Ordering::Greater => return None,
         }
     }
 }
 
-fn next_path(
-    left: &mut Entries,
-    right: &mut Entries,
-) -> Option<(GatPath, Option<Oid>, Option<Oid>)> {
+type UnionRow<'a> = (GatPathRef<'a>, Option<Oid>, Option<Oid>);
+
+fn next_path<'a, I: Iterator<Item = (GatPathRef<'a>, Oid)>>(
+    left: &mut Peekable<I>,
+    right: &mut Peekable<I>,
+) -> Option<UnionRow<'a>> {
     let order = match (left.peek(), right.peek()) {
-        (Some(l), Some(r)) => l.path.cmp(&r.path),
+        (Some((l, _)), Some((r, _))) => l.cmp(r),
         (Some(_), None) => Ordering::Less,
         (None, Some(_)) => Ordering::Greater,
         (None, None) => return None,
     };
     match order {
-        Ordering::Less => left.next().map(|l| (l.path, Some(l.oid), None)),
-        Ordering::Greater => right.next().map(|r| (r.path, None, Some(r.oid))),
+        Ordering::Less => left.next().map(|(path, oid)| (path, Some(oid), None)),
+        Ordering::Greater => right.next().map(|(path, oid)| (path, None, Some(oid))),
         Ordering::Equal => {
-            let l = left.next()?;
-            Some((l.path, Some(l.oid), Some(right.next()?.oid)))
+            let (path, ours) = left.next()?;
+            let (_, theirs) = right.next()?;
+            Some((path, Some(ours), Some(theirs)))
         }
     }
-}
-
-/// Search the sorted result without an auxiliary index or allocated bound strings.
-/// The first key at or above `path + '/'` is its first possible descendant;
-/// punctuation siblings such as `foo.bar` can separate it from the tracked file.
-fn directory_prefix_conflict(entries: &[Entry]) -> Option<(&str, &str)> {
-    for (index, entry) in entries.iter().enumerate() {
-        let path = entry.path.as_str();
-        let remaining = &entries[index + 1..];
-        // A successor outside the prefix, or past its slash, rules out
-        // all descendants. Only intervening punctuation needs a search.
-        let suffix = |entry: &Entry| {
-            entry
-                .path
-                .as_str()
-                .strip_prefix(path)
-                .and_then(|tail| tail.as_bytes().first().copied())
-        };
-        let Some(first) = remaining.first().and_then(suffix) else {
-            continue;
-        };
-        if first > b'/' {
-            continue;
-        }
-        let next = if first == b'/' {
-            0
-        } else {
-            remaining.partition_point(|entry| suffix(entry).is_some_and(|byte| byte < b'/'))
-        };
-        if let Some(candidate) = remaining.get(next) {
-            let descendant = candidate.path.as_str();
-            if super::codec::is_directory_prefix(path, descendant) {
-                return Some((path, descendant));
-            }
-        }
-    }
-    None
 }
 
 #[cfg(test)]
@@ -203,6 +177,12 @@ mod tests {
         }
     }
 
+    fn merge(ancestor: &Lock, ours: &Lock, theirs: &Lock) -> Result<Lock, MergeConflict> {
+        let [ancestor, ours, theirs] = [ancestor, ours, theirs].map(ToString::to_string);
+        let stage = |text| Some(ValidatedLockFile::parse(text).unwrap());
+        merge_validated_files(stage(&ancestor), stage(&ours), stage(&theirs))
+    }
+
     fn oid(hex: &str) -> Oid {
         Oid::from_hex(hex).unwrap()
     }
@@ -212,85 +192,14 @@ mod tests {
     const OID_C: &str = "ccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccdd";
 
     #[test]
-    fn retained_and_conflicting_paths_move_from_input_rows() {
-        let ours = lock(&[("a", OID_A), ("shared", OID_A)]);
-        let theirs = lock(&[("b", OID_B), ("shared", OID_A)]);
-        let pointers = [
-            ours.entries[0].path.as_str().as_ptr(),
-            theirs.entries[0].path.as_str().as_ptr(),
-            ours.entries[1].path.as_str().as_ptr(),
-        ];
-        let merged = merge_three_way(Lock::default(), ours, theirs).unwrap();
-        assert_eq!(
-            merged
-                .entries
-                .iter()
-                .map(|row| row.path.as_str().as_ptr())
-                .collect::<Vec<_>>(),
-            pointers
-        );
-
-        let ours = lock(&[("conflict", OID_A)]);
-        let pointer = ours.entries[0].path.as_str().as_ptr();
-        let Err(MergeConflict::Paths(conflicts)) =
-            merge_three_way(Lock::default(), ours, lock(&[("conflict", OID_B)]))
-        else {
-            panic!("expected add/add conflict")
-        };
-        assert_eq!(conflicts[0].path.as_str().as_ptr(), pointer);
-    }
-
-    #[test]
     fn ancestor_only_rows_do_not_shift_later_changes() {
         let base = lock(&[("z", OID_C), ("d", OID_A), ("a", OID_B), ("b", OID_A)]);
         let ours = lock(&[("d", OID_B), ("b", OID_A)]);
         let theirs = lock(&[("c", OID_C), ("d", OID_A)]);
         assert_eq!(
-            merge_three_way(base, ours, theirs).unwrap(),
+            merge(&base, &ours, &theirs).unwrap(),
             lock(&[("c", OID_C), ("d", OID_B)])
         );
-    }
-
-    #[test]
-    fn prefix_search_matches_pairwise_reference_for_every_subset() {
-        let mut pool = [
-            "a",
-            "a!",
-            "a!b",
-            "a.b",
-            "a/b",
-            "a/b/c",
-            "a0",
-            "b",
-            "b/c",
-            "é\0",
-            "é\0/child",
-            "é\t",
-            "é\t/child",
-        ];
-        pool.sort_unstable();
-        for mask in 0..(1usize << pool.len()) {
-            let entries: Vec<_> = pool
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| mask & (1 << index) != 0)
-                .map(|(_, path)| (*path, OID_A))
-                .collect();
-            let lock = lock(&entries);
-            let expected = entries.iter().enumerate().find_map(|(i, (path, _))| {
-                entries[i + 1..].iter().find_map(|(descendant, _)| {
-                    descendant
-                        .strip_prefix(path)
-                        .is_some_and(|suffix| suffix.starts_with('/'))
-                        .then_some((*path, *descendant))
-                })
-            });
-            assert_eq!(
-                directory_prefix_conflict(&lock.entries),
-                expected,
-                "subset {mask}"
-            );
-        }
     }
 
     #[test]
@@ -304,7 +213,7 @@ mod tests {
                 (&descendant_side, &file_side),
             ] {
                 assert_eq!(
-                    merge_three_way(ancestor.clone(), ours.clone(), theirs.clone()).unwrap_err(),
+                    merge(&ancestor, ours, theirs).unwrap_err(),
                     MergeConflict::DirectoryPrefix {
                         ancestor: file.to_owned(),
                         descendant: descendant.to_owned(),
@@ -319,7 +228,7 @@ mod tests {
         let ancestor = lock(&[("foo", OID_A)]);
         let ours = lock(&[("foo/bar", OID_B)]);
         let theirs = lock(&[("foo", OID_A), ("foo.bar", OID_C)]);
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert_eq!(
             Lock::parse(&merged.to_string()).unwrap().entries,
             merged.entries
@@ -335,12 +244,38 @@ mod tests {
     }
 
     #[test]
+    fn missing_stages_are_empty_locks() {
+        let text = lock(&[("a", OID_A)]).to_string();
+        let stage = || Some(ValidatedLockFile::parse(&text).unwrap());
+        assert_eq!(
+            merge_validated_files(None, stage(), None).unwrap(),
+            lock(&[("a", OID_A)])
+        );
+        assert_eq!(
+            merge_validated_files(stage(), None, stage()).unwrap(),
+            Lock::default()
+        );
+    }
+
+    #[test]
+    fn the_first_descendant_decides_which_prefix_conflict_is_reported() {
+        let ours = lock(&[("a", OID_A), ("a-", OID_A)]);
+        let theirs = lock(&[("a-/x", OID_B), ("a/b", OID_B)]);
+        assert_eq!(
+            merge(&lock(&[]), &ours, &theirs).unwrap_err(),
+            MergeConflict::DirectoryPrefix {
+                ancestor: "a-".to_owned(),
+                descendant: "a-/x".to_owned(),
+            }
+        );
+    }
+
+    #[test]
     fn same_path_conflicts_take_precedence_over_prefix_conflicts() {
         let ancestor = lock(&[]);
         let ours = lock(&[("a", OID_A), ("foo", OID_A)]);
         let theirs = lock(&[("a", OID_B), ("foo/bar", OID_B)]);
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflict first");
         };
         assert_eq!(conflicts.len(), 1);
@@ -353,7 +288,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_A), ("b.bin", OID_B), ("d.bin", OID_A)]);
         let theirs = lock(&[("a.bin", OID_A), ("c.bin", OID_C), ("d.bin", OID_A)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         let paths: Vec<_> = merged.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["a.bin", "b.bin", "c.bin", "d.bin"]);
     }
@@ -364,7 +299,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B), ("b.bin", OID_A)]);
         let theirs = lock(&[("a.bin", OID_A), ("b.bin", OID_C)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         let mut entries = merged.entries;
         entries.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(entries[0].oid, oid(OID_B));
@@ -377,7 +312,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_A)]);
         let theirs = lock(&[("a.bin", OID_A)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert_eq!(merged.entries.len(), 1);
         assert_eq!(merged.entries[0].oid, oid(OID_A));
     }
@@ -388,7 +323,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B)]);
         let theirs = lock(&[("a.bin", OID_B)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert_eq!(
             merged.entries,
             vec![Entry {
@@ -404,7 +339,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B)]);
         let theirs = lock(&[("a.bin", OID_A)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert_eq!(merged.entries[0].oid, oid(OID_B));
     }
 
@@ -414,7 +349,7 @@ mod tests {
         let ours = lock(&[]);
         let theirs = lock(&[("a.bin", OID_A)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert!(merged.entries.is_empty());
     }
 
@@ -424,7 +359,7 @@ mod tests {
         let ours = lock(&[]);
         let theirs = lock(&[]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         assert!(merged.entries.is_empty());
     }
 
@@ -434,8 +369,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B)]);
         let theirs = lock(&[("a.bin", OID_C)]);
 
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflicts");
         };
         assert_eq!(conflicts.len(), 1);
@@ -451,8 +385,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B)]);
         let theirs = lock(&[("a.bin", OID_C)]);
 
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflicts");
         };
         assert_eq!(conflicts.len(), 1);
@@ -465,8 +398,7 @@ mod tests {
         let ours = lock(&[]);
         let theirs = lock(&[("a.bin", OID_B)]);
 
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflicts");
         };
         assert_eq!(conflicts.len(), 1);
@@ -480,8 +412,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B)]);
         let theirs = lock(&[]);
 
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflicts");
         };
         assert_eq!(conflicts.len(), 1);
@@ -495,7 +426,7 @@ mod tests {
         let ours = lock(&[("z.bin", OID_A), ("a.bin", OID_A)]);
         let theirs = lock(&[("m.bin", OID_A)]);
 
-        let merged = merge_three_way(ancestor, ours, theirs).unwrap();
+        let merged = merge(&ancestor, &ours, &theirs).unwrap();
         let paths: Vec<_> = merged.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, vec!["a.bin", "m.bin", "z.bin"]);
     }
@@ -506,8 +437,7 @@ mod tests {
         let ours = lock(&[("a.bin", OID_B), ("b.bin", OID_B)]);
         let theirs = lock(&[("a.bin", OID_C), ("b.bin", OID_C)]);
 
-        let MergeConflict::Paths(conflicts) = merge_three_way(ancestor, ours, theirs).unwrap_err()
-        else {
+        let MergeConflict::Paths(conflicts) = merge(&ancestor, &ours, &theirs).unwrap_err() else {
             panic!("expected same-path conflicts");
         };
         assert_eq!(conflicts.len(), 2);

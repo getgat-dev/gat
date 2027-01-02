@@ -204,11 +204,18 @@ Choose a writable directory shared by the clones that reuse content:
 `GAT_CACHE_LOCATION` overrides the configured location. Identical bytes share one
 cached object, avoiding repeated storage and downloads.
 
+Gat uses `cache.lock` in the cache directory to coordinate with garbage
+collection. Before sharing a cache as read-only, let Gat populate it while
+the directory is writable. Keep the lock file readable by everyone who
+needs to reuse the objects. If Gat cannot open or create the lock file,
+commands such as `gat add` and `gat sync` can fail.
+
 <Warning>
   Garbage collection does not discover other cache users. Supply every sharing
   repository with `gat gc --repository LOCATION`, repeating the option as needed.
-  Only committed locks from additional repositories are protected; their
-  uncommitted changes are not. See [gat gc](/commands/gc).
+  Use a local path to protect working and staged locks as well as committed
+  history. Git URLs, including `file://` URLs, protect only committed locks.
+  See [gat gc](/commands/gc).
 </Warning>
 
 ## Choose a faster ingest strategy
@@ -229,9 +236,9 @@ cached object, avoiding repeated storage and downloads.
     gat config --local cache.ingest_strategy hybrid
     ```
 
-    Copying and hashing run concurrently. Gat falls back to safe ingest when
-    source metadata changes, but this detection is a heuristic: a same-size
-    rewrite within the filesystem's timestamp resolution can escape detection.
+    Copying and hashing run concurrently. The add fails when source metadata
+    changes, but this detection is a heuristic: a same-size rewrite
+    within the filesystem's timestamp resolution can escape detection.
 
     Use only for completed artifacts whose producer has stopped writing, and
     benchmark against `safe` on your storage.
@@ -273,7 +280,8 @@ gat config --local sync.trust_state true
 
 <Warning>
   When desired and recorded materialized state agree, this mode skips file
-  inspection. It can miss external edits or deletions. Use it only when that
+  inspection. It can miss external edits or deletions. Files that Gat would
+  replace or remove are still checked. Use it only when that
   tradeoff is acceptable, such as <Tooltip tip="Directories treated as read-only after creation, with tools prevented from editing or deleting their files. This is an operating assumption, not a protection enabled by trust-state." cta="Understand validation" href="/concepts/automatic-sync#working-tree-validation">immutable artifact workspaces</Tooltip>.
 </Warning>
 

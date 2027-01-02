@@ -8,13 +8,14 @@ use super::{
     Access, Ancestry, EntryKind, FileIdentity, RecoveryMode, WorktreeBatch, WorktreeCheck,
     WorktreeClient, check_ancestors, entry_kind, resolve_worktree_path,
 };
+use crate::ValidatedLock;
 use crate::cache::object::LocalPublication;
 use crate::cache::{CacheClient, CachePublication, CacheWriter, ObjectVerification, VERIFY_WINDOW};
 use crate::file_state::CoherentObservation;
 use crate::state::ReplacementTargets;
 use crate::{CacheResult, DesiredWalk, MaterializedRow, StateStore, StateStoreError};
 use gat_core::lexical_path::GatPath;
-use gat_core::lock::{Entry, Lock};
+use gat_core::lock::EntryRef;
 use gat_core::oid::Oid;
 use gat_core::selection::Selection;
 use rayon::prelude::*;
@@ -85,13 +86,13 @@ impl WorktreeSource {
             let full = resolve_worktree_path(&self.root, path).ok()?;
             let parent = full.parent()?;
             if occupied.as_deref() == Some(parent) {
-                return (entry_kind(&full).ok()? == EntryKind::Missing)
+                return (entry_kind(&full, path).ok()? == EntryKind::Missing)
                     .then_some(DesiredWalk::Next);
             }
-            let ancestry = check_ancestors(&self.root, &full, Access::Read).ok()?;
+            let ancestry = check_ancestors(&self.root, path, Access::Read).ok()?;
             let directory = match &ancestry {
                 Ancestry::Missing(parent) => parent.as_path(),
-                Ancestry::Directories if entry_kind(&full).ok()? == EntryKind::Missing => {
+                Ancestry::Directories if entry_kind(&full, path).ok()? == EntryKind::Missing => {
                     if parent == self.root.as_ref()
                         || std::fs::read_dir(parent).ok()?.next().is_some()
                     {
@@ -113,16 +114,16 @@ enum Index<'a> {
     // Cache repair already grouped the lock by object. The ledger may
     // disprove a shortcut, but must never exclude a repair source.
     Repair {
-        groups: &'a [&'a [Entry]],
+        groups: &'a [&'a [EntryRef<'a>]],
         prior: Option<&'a StateStore>,
     },
     // A preview cannot refresh a stale mirror. Sort borrowed references
     // lazily, only when an object really needs another source.
     Lock {
-        lock: &'a Lock,
+        lock: &'a ValidatedLock,
         selection: &'a Selection,
         prior: Option<&'a StateStore>,
-        sorted: OnceCell<Vec<&'a Entry>>,
+        sorted: OnceCell<Vec<EntryRef<'a>>>,
     },
 }
 
@@ -494,7 +495,17 @@ impl RecoveryBatch {
                 return Ok(false);
             }
             if search.candidates.is_empty() {
-                sources.fill_page(search, limit, &mut accept);
+                // Other callers can fall back to a transfer or a later retry.
+                // A preview makes its final decision from this lookup.
+                if let Err(error) = sources.fill_page(search, limit, &mut accept)
+                    && self.reader.scope == RecoveryScope::Preview
+                {
+                    return Err(RecoveryFailure {
+                        slot: search.slot,
+                        oid: search.oid,
+                        source: crate::CacheError::WorktreeState(Box::new(error)),
+                    });
+                }
                 // Remember only lookaheads that found another candidate.
                 // A successful search supersedes the miss before the next
                 // checkout window. Unique misses cost no extra storage.
@@ -625,7 +636,8 @@ impl RecoveryBatch {
                     self.pending.push(search);
                     return;
                 }
-                sources.fill_page(&mut search, limit, &mut |_, _| true);
+                // A transfer can proceed without an optional alternate.
+                let _ = sources.fill_page(&mut search, limit, &mut |_, _| true);
                 if !search.candidates.is_empty() {
                     self.pending.push(search);
                     return;
@@ -712,10 +724,23 @@ impl<'a> RecoverySources<'a> {
         )
     }
 
+    /// Preview the same working files as the checkout cursor. The mirror
+    /// already supplies each copy's prior ID in the reverse lookup.
+    #[must_use]
+    pub fn preview_from_store(
+        source: WorktreeSource,
+        store: &'a StateStore,
+        selection: &'a Selection,
+        dirty_only: bool,
+    ) -> Self {
+        let query = crate::state::CopyQuery::new(store, selection).dirty_only(dirty_only);
+        Self::new(source, Index::Store(query), |_| true)
+    }
+
     #[must_use]
     pub fn from_lock(
         source: WorktreeSource,
-        lock: &'a Lock,
+        lock: &'a ValidatedLock,
         selection: &'a Selection,
         prior: Option<&'a StateStore>,
     ) -> Self {
@@ -915,12 +940,25 @@ impl<'a> RecoverySources<'a> {
         validation: &mut WorktreeValidation<'_>,
         on_match: impl Fn() + Sync,
     ) -> WorktreeBatch {
+        self.preview_files_while(checks, validation, on_match, || ())
+            .0
+    }
+
+    /// The coordinator can read the next window while workers verify this one.
+    #[must_use]
+    pub fn preview_files_while<T>(
+        &mut self,
+        checks: &[WorktreeCheck<'_>],
+        validation: &mut WorktreeValidation<'_>,
+        on_match: impl Fn() + Sync,
+        prefetch: impl FnOnce() -> T,
+    ) -> (WorktreeBatch, T) {
         let root = &self.source.root;
         let prior = self
             .observations
             .as_mut()
             .map_or_else(Vec::new, |proofs| proofs.take(root, checks));
-        let (batch, ()) = validation.verify_window(
+        let (batch, next) = validation.verify_window(
             &self.source,
             checks,
             super::verification::WindowProofs {
@@ -928,10 +966,10 @@ impl<'a> RecoverySources<'a> {
                 preview: Some(&self.preview),
             },
             on_match,
-            || (),
+            prefetch,
         );
         self.preview_publications(batch.recovered.iter().copied());
-        batch
+        (batch, next)
     }
 
     fn fill_page(
@@ -939,7 +977,7 @@ impl<'a> RecoverySources<'a> {
         search: &mut Search,
         limit: usize,
         accept: &mut impl FnMut(&Oid, &GatPath) -> bool,
-    ) {
+    ) -> Result<(), StateStoreError> {
         let oid = search.oid;
         let after = search.after.as_ref();
         let page = &mut search.candidates;
@@ -953,58 +991,41 @@ impl<'a> RecoverySources<'a> {
             }
             page.len() < limit && !self.source.is_cancelled()
         };
+        let mut visit_copies = |copies: &[EntryRef<'_>]| {
+            let start = copies.partition_point(|entry| {
+                entry.oid < oid
+                    || (entry.oid == oid
+                        && after.is_some_and(|p| entry.path.as_str() <= p.as_str()))
+            });
+            for entry in &copies[start..] {
+                if entry.oid != oid || !visit(entry.path.to_owned(), None) {
+                    break;
+                }
+            }
+        };
         match &mut self.index {
             Index::Store(query) => {
-                // The main cursor owns selection errors. An unavailable
-                // optional lookup cannot authorize publication or adoption.
-                if query
-                    .visit(oid, search.preferred.as_ref(), after, visit)
-                    .is_err()
-                {
+                if let Err(error) = query.visit(oid, search.preferred.as_ref(), after, visit) {
+                    // A partial page cannot authorize publication or adoption.
                     page.clear();
+                    search.continuation = Continuation::Done;
+                    return Err(error);
                 }
             }
-            Index::Repair { groups, .. } => {
-                let copies = groups[search.slot];
-                let start = copies.partition_point(|entry| after.is_some_and(|p| &entry.path <= p));
-                for entry in &copies[start..] {
-                    if !visit(entry.path.clone(), None) {
-                        break;
-                    }
-                }
-            }
+            Index::Repair { groups, .. } => visit_copies(groups[search.slot]),
             Index::Lock {
                 lock,
                 selection,
                 sorted,
                 ..
-            } => {
-                let entries = sorted.get_or_init(|| {
-                    let mut entries: Vec<_> = lock
-                        .entries
-                        .iter()
-                        .filter(|entry| selection.matches(&entry.path))
-                        .collect();
-                    entries.sort_unstable_by(|a, b| {
-                        a.oid.cmp(&b.oid).then_with(|| a.path.cmp(&b.path))
-                    });
-                    entries
-                });
-                let start = entries.partition_point(|entry| {
-                    entry.oid < oid || (entry.oid == oid && after.is_some_and(|p| &entry.path <= p))
-                });
-                for entry in &entries[start..] {
-                    if entry.oid != oid || !visit(entry.path.clone(), None) {
-                        break;
-                    }
-                }
-            }
+            } => visit_copies(sorted.get_or_init(|| lock.copies_by_oid(Some(selection)))),
         }
         search.continuation = if page.len() == limit {
             Continuation::NextPage
         } else {
             Continuation::Done
         };
+        Ok(())
     }
 }
 
@@ -1100,7 +1121,7 @@ impl CacheClient {
     pub fn repair_files(
         &self,
         source: WorktreeSource,
-        groups: &[&[Entry]],
+        groups: &[&[EntryRef<'_>]],
         prior: Option<&StateStore>,
         on_complete: impl Fn(usize) + Sync,
     ) -> CacheRepairBatch {
@@ -1139,10 +1160,22 @@ impl CacheClient {
         on_complete: impl Fn(usize) + Sync,
         mut report: impl FnMut(usize, CacheResult<bool>),
     ) {
-        let writer = mode.writer(self);
         if matches!(mode, RecoveryMode::Preview | RecoveryMode::PrepareCheckout) {
             sources.observations.get_or_insert_default();
         }
+        // Recheck the root for each window. An empty checkout needs neither
+        // the preview's copy index nor owned paths for recovery workers.
+        if sources.source.empty_checkout() {
+            for (slot, _) in requests {
+                if sources.source.is_cancelled() {
+                    break;
+                }
+                on_complete(slot);
+                report(slot, Ok(false));
+            }
+            return;
+        }
+        let writer = mode.writer(self);
         let scope = match sources.index {
             Index::Repair { .. } => RecoveryScope::Repair,
             _ if mode == RecoveryMode::Preview => RecoveryScope::Preview,
@@ -1188,7 +1221,115 @@ impl CacheClient {
 mod tests {
     use super::*;
     use crate::cache::object::{hash_file_call_count, with_exclusive_hash_file_call_count};
+    use crate::lock::test_support::validated_lock;
     use crate::{MaterializedRow, RepositoryLayout, StateMutation};
+    use gat_core::lock::{Entry, Lock};
+
+    #[test]
+    fn trusted_preview_skips_an_unreadable_clean_proof_before_a_dirty_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let entries = ["a", "b", "z"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
+        let mut store = StateStore::open(&repo).unwrap();
+        store
+            .upsert_desired_for_test(&entries, crate::lock::LockShardLevels::FLAT)
+            .unwrap();
+        store.upsert_many(&entries[1..2]).unwrap();
+        rusqlite::Connection::open(repo.materialized_db_path())
+            .unwrap()
+            .execute(
+                "UPDATE state SET materialized_proof = 'invalid' WHERE path = 'b'",
+                [],
+            )
+            .unwrap();
+        std::fs::write(tmp.path().join("z"), b"payload").unwrap();
+
+        let selection = Selection::root();
+        let root = repo.resolve_cache_root(None);
+        let cache = root.preview_client();
+        let mut sources = RecoverySources::preview_from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            true,
+        );
+        let results =
+            cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, path| {
+                path != &entries[0].path
+            });
+        assert!(matches!(results.as_slice(), [Ok(true)]));
+        assert!(!root.presence().contains(&oid));
+
+        // A checkout's optional recovery lookup still discards a partial page.
+        let mut sources = RecoverySources::from_store(
+            repo.worktree_client().source(),
+            &store,
+            &selection,
+            |_| true,
+        );
+        let results = root.open_client().recover_files(
+            &mut sources,
+            &[oid],
+            RecoveryMode::Publish,
+            |_, _| true,
+        );
+        assert!(matches!(results.as_slice(), [Ok(false)]));
+    }
+
+    #[test]
+    fn an_empty_preview_leaves_copy_lookup_lazy_until_a_later_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).open_client();
+        let oid = Oid::from_bytes(*blake3::hash(b"payload").as_bytes());
+        let lock = validated_lock(&Lock {
+            entries: vec![Entry {
+                path: GatPath::parse_canonical("copy").unwrap(),
+                oid,
+            }],
+        });
+        let selection = Selection::root();
+        let mut sources =
+            RecoverySources::from_lock(repo.worktree_client().source(), &lock, &selection, None);
+        let missing = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| {
+            panic!("an empty checkout cannot offer a candidate")
+        });
+        assert!(matches!(missing.as_slice(), [Ok(false)]));
+        assert!(sources.preview_status(&oid).is_none());
+        assert!(matches!(&sources.index, Index::Lock { sorted, .. } if sorted.get().is_none()));
+
+        std::fs::write(tmp.path().join("copy"), b"payload").unwrap();
+        let found = cache.recover_files(&mut sources, &[oid], RecoveryMode::Preview, |_, _| true);
+        assert!(matches!(found.as_slice(), [Ok(true)]));
+    }
+
+    #[test]
+    fn empty_repair_counts_each_copy_and_checks_cancellation_between_objects() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = RepositoryLayout::at(tmp.path().to_owned());
+        let cache = repo.resolve_cache_root(None).open_client();
+        let entries = [("a", 1), ("b", 1), ("c", 2)].map(|(name, byte)| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid: Oid::from_bytes([byte; 32]),
+        });
+        let copies = entries.each_ref().map(Entry::as_borrowed);
+        let groups = [&copies[..2], &copies[2..]];
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = completed.clone();
+        let source = repo
+            .worktree_client()
+            .source()
+            .with_cancellation(move || progress.load(Ordering::Relaxed) != 0);
+        let batch = cache.repair_files(source, &groups, None, |count| {
+            completed.fetch_add(count, Ordering::Relaxed);
+        });
+        assert!(matches!(batch.results.as_slice(), [Ok(false)]));
+        assert_eq!(completed.load(Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn an_empty_root_covers_more_leaf_names_than_the_seek_limit() {
@@ -1489,7 +1630,7 @@ mod tests {
             );
             let [first, second_reply] = replies;
             assert!(matches!(first, Some(Ok(Some(_)))));
-            let evidence = cache.deferred_client().prepare_checkout(sources);
+            let evidence = cache.open_client().prepare_checkout(sources);
             assert!(!evidence.is_empty());
             if fail {
                 assert!(matches!(
@@ -1540,13 +1681,12 @@ mod tests {
                     }])
                     .unwrap();
             }
-            store
-                .publish_desired_complete::<crate::DesiredPublicationError>(
-                    &repo,
-                    &Lock { entries },
-                    crate::lock::LockShardLevels::FLAT,
-                )
-                .unwrap();
+            StateStore::publish_repository_for_test(
+                &repo,
+                &Lock { entries },
+                crate::lock::LockShardLevels::FLAT,
+            )
+            .unwrap();
             assert!(store.has_dirty().unwrap());
             // A transfer for a alone still makes the same object available
             // to a subsequent checkout of z outside this selection.
@@ -1609,7 +1749,7 @@ mod tests {
                 |_| true,
             );
             let before = status_probes();
-            let visited = crate::state::test_support::snapshot().3;
+            let visited = crate::state::test_support::snapshot().candidate_rows;
             let mut replies = Vec::new();
             sources.recover_selected(
                 &root.writer(),
@@ -1621,7 +1761,7 @@ mod tests {
             );
             assert_eq!(replies, [(17, !winner.is_empty())]);
             assert_eq!(status_probes() - before, probes);
-            let scanned = crate::state::test_support::snapshot().3 - visited;
+            let scanned = crate::state::test_support::snapshot().candidate_rows - visited;
             // The alternate query excludes the representative in SQL.
             assert_eq!(scanned, if winner == "b" { 0 } else { entries.len() - 1 });
         }
@@ -1649,8 +1789,9 @@ mod tests {
                 for entry in &lock.entries {
                     if follow_up && entry.path.as_str() == "c" {
                         let selection = Selection::root();
+                        let snapshot = validated_lock(&lock);
                         let mut sources =
-                            RecoverySources::from_lock(source.clone(), &lock, &selection, None);
+                            RecoverySources::from_lock(source.clone(), &snapshot, &selection, None);
                         let results = cache.recover_files(
                             &mut sources,
                             &[oid],
@@ -1698,9 +1839,10 @@ mod tests {
         }
         let selection = Selection::root();
         let hashes = with_exclusive_hash_file_call_count(|| {
+            let snapshot = validated_lock(&lock);
             let mut sources = RecoverySources::from_lock(
                 repo.worktree_client().source(),
-                &lock,
+                &snapshot,
                 &selection,
                 None,
             );
@@ -1757,9 +1899,9 @@ mod tests {
         )
         .unwrap();
         let repair = || {
-            root.deferred_client().repair_files(
+            root.open_client().repair_files(
                 repo.worktree_client().source(),
-                &[std::slice::from_ref(&entry)],
+                &[&[entry.as_borrowed()]],
                 Some(&store),
                 |_| {},
             )
@@ -1785,7 +1927,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let repo = RepositoryLayout::at(tmp.path().to_owned());
         let mut store = StateStore::open(&repo).unwrap();
-        let cache = repo.resolve_cache_root(None).deferred_client();
+        let cache = repo.resolve_cache_root(None).open_client();
         let oid = |bytes: &[u8]| Oid::from_bytes(*blake3::hash(bytes).as_bytes());
         let entries: Vec<_> = (0..=2 * PRIOR_BATCH)
             .map(|n| {
@@ -1811,7 +1953,8 @@ mod tests {
             MaterializedRow::from_entry(entry, proof)
         });
         store.upsert_rows(&prior).unwrap();
-        let groups: Vec<_> = entries.iter().map(std::slice::from_ref).collect();
+        let copies: Vec<_> = entries.iter().map(Entry::as_borrowed).collect();
+        let groups: Vec<_> = copies.iter().map(std::slice::from_ref).collect();
         let CacheRepairBatch {
             results,
             disproved,
@@ -1868,9 +2011,9 @@ mod tests {
                 }
             });
         let (publication, hashes) = with_exclusive_hash_file_call_count(|| {
-            let batch = root.deferred_client().repair_files(
+            let batch = root.open_client().repair_files(
                 repo.worktree_client().source(),
-                &[&copies],
+                &[&copies.each_ref().map(Entry::as_borrowed)],
                 None,
                 |_| {},
             );

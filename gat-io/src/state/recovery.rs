@@ -155,5 +155,16 @@ mod tests {
         ).unwrap();
         let reopened = StateStore::open(&repo).unwrap();
         assert_eq!(reopened.pending_recovery(), PendingRecovery::Files);
+        reopened
+            .conn
+            .execute(
+                "UPDATE reconciliation_meta SET pending_recovery = 0, pending_replacements = 'text'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            StateStore::open(&repo),
+            Err(StateStoreError::InvalidRow { .. })
+        ));
     }
 }

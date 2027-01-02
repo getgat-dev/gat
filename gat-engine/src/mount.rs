@@ -2,35 +2,42 @@
 //!
 //! Commands retain CLI conversion, scope/ownership/route policy, outcome
 //! construction, and presentation. This module owns the repository mutation
-//! lock and the complete journal -> delete -> config -> replay protocol.
+//! lock and the complete journal -> delete -> config -> replay protocol, which
+//! mutations and recovery share.
 //! Journal codecs and staged files remain in `gat-io`; physical desired-state
 //! shape and `SQLite` coordination remain behind its opaque mount session.
 
-use crate::repository::{Repository, RepositoryError};
-use gat_core::config::{Config, ConfigScope};
+use crate::gitignore::GitIgnoreError;
+use crate::repository::{ConfigLayers, Repository, RepositoryError};
+use crate::resources::defining_scope;
+use gat_core::config::{Config, ConfigScope, MountConfig};
 use gat_core::git::{GitCommitId, GitRevisionSpec};
 use gat_core::git_location::GitLocationSpec;
-use gat_core::lexical_path::GatPath;
+use gat_core::lexical_path::{GatPath, GatSubpath};
 use gat_core::name::MountName;
 use gat_core::progress::{
     ProgressActivity, ProgressHandle, ProgressOperation, ProgressReporter, ProgressSpec,
     ProgressUnit, with_progress,
 };
 use gat_core::selection::Selection;
-use gat_io::{AtomicError, RepoLock};
-use gat_io::{DesiredPublicationError, MountMutationSession, MountReplayResult, StateStoreError};
-use gat_io::{MountJournal, MountJournalError, MountTxnChange, MountTxnPhase, MountTxnRecord};
+use gat_io::{AtomicError, ConfigurationLock};
+use gat_io::{DesiredPublicationError, LockOutcome, MountMutationSession, StateStoreError};
+use gat_io::{MountJournal, MountJournalError, MountTxnChange, MountTxnRecord};
 
 type BoxedSource = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-const MOUNT_DELETE_WINDOW: usize = 4096;
 const MOUNT_IMPORT_WINDOW: std::num::NonZeroUsize = std::num::NonZeroUsize::new(4096).unwrap();
 
 /// A parsed mount source location whose physical Git representation remains
 /// below the command boundary.
-pub struct MountSourceLocation {
-    spec: GitLocationSpec,
+pub(crate) struct MountSourceLocation {
     location: gat_io::GitLocation,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum MountSourceOrigin {
+    Argument,
+    Saved,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -51,11 +58,12 @@ pub enum MountSourceErrorKind {
     CreateTemporary,
     ClonePrepare,
     CloneFetch,
-    CloneCheckout,
     OpenRepository,
     ResolveRevision,
     UnsupportedHashKind,
     LoadConfig,
+    InvalidLock,
+    LoadLock,
     InferredTarget,
 }
 
@@ -85,37 +93,44 @@ impl MountSourceError {
         Self::new(kind, source)
     }
 
-    fn prepare(source: gat_io::PrepareGitWorktreeError) -> Self {
+    fn prepare(source: gat_io::PrepareGitRepositoryError) -> Self {
         let kind = match &source {
-            gat_io::PrepareGitWorktreeError::LocalSourceMissing { .. } => {
+            gat_io::PrepareGitRepositoryError::LocalSourceMissing { .. } => {
                 MountSourceErrorKind::LocalSourceMissing
             }
-            gat_io::PrepareGitWorktreeError::ResolveLocal { .. }
-            | gat_io::PrepareGitWorktreeError::ResolveClone { .. } => {
+            gat_io::PrepareGitRepositoryError::ResolveLocal { .. } => {
                 MountSourceErrorKind::ResolvePath
             }
-            gat_io::PrepareGitWorktreeError::CreateTemporary(_) => {
+            gat_io::PrepareGitRepositoryError::Open(_) => MountSourceErrorKind::OpenRepository,
+            gat_io::PrepareGitRepositoryError::CreateTemporary(_) => {
                 MountSourceErrorKind::CreateTemporary
             }
-            gat_io::PrepareGitWorktreeError::Clone(error) => match error.kind() {
+            gat_io::PrepareGitRepositoryError::Clone(error) => match error.kind() {
                 gat_io::GitCloneErrorKind::Cancelled => MountSourceErrorKind::Cancelled,
                 gat_io::GitCloneErrorKind::PrepareClone => MountSourceErrorKind::ClonePrepare,
                 gat_io::GitCloneErrorKind::Fetch => MountSourceErrorKind::CloneFetch,
-                gat_io::GitCloneErrorKind::Checkout => MountSourceErrorKind::CloneCheckout,
             },
         };
         Self::new(kind, source)
     }
 
-    fn resolve(source: gat_io::ResolveCommitError) -> Self {
-        let kind = match source.kind() {
-            gat_io::ResolveCommitErrorKind::OpenRepository => MountSourceErrorKind::OpenRepository,
-            gat_io::ResolveCommitErrorKind::ResolveRevision => {
-                MountSourceErrorKind::ResolveRevision
+    fn project(source: gat_io::GitProjectError) -> Self {
+        let kind = match &source {
+            gat_io::GitProjectError::Config(_) | gat_io::GitProjectError::InvalidConfigKind => {
+                MountSourceErrorKind::LoadConfig
             }
-            gat_io::ResolveCommitErrorKind::UnsupportedHashKind => {
-                MountSourceErrorKind::UnsupportedHashKind
+            gat_io::GitProjectError::Lock(gat_io::LockSnapshotError::Invalid { .. }) => {
+                MountSourceErrorKind::InvalidLock
             }
+            gat_io::GitProjectError::Lock(_) => MountSourceErrorKind::LoadLock,
+            gat_io::GitProjectError::Resolve(error) => match error.kind() {
+                gat_io::ResolveCommitErrorKind::ResolveRevision => {
+                    MountSourceErrorKind::ResolveRevision
+                }
+                gat_io::ResolveCommitErrorKind::UnsupportedHashKind => {
+                    MountSourceErrorKind::UnsupportedHashKind
+                }
+            },
         };
         Self::new(kind, source)
     }
@@ -131,9 +146,18 @@ impl MountSourceError {
 }
 
 impl MountSourceLocation {
-    pub fn parse(spec: GitLocationSpec) -> Result<Self, MountSourceError> {
-        let location = gat_io::parse_location(&spec).map_err(MountSourceError::location)?;
-        Ok(Self { spec, location })
+    pub fn parse(
+        repo: &Repository,
+        spec: &GitLocationSpec,
+        origin: MountSourceOrigin,
+    ) -> Result<(GitLocationSpec, Self), MountSourceError> {
+        let directory = match origin {
+            MountSourceOrigin::Argument => repo.pathspec_base().working_directory(),
+            MountSourceOrigin::Saved => Some(&GatSubpath::Root),
+        };
+        let (saved, location) = gat_io::GitLocation::for_mount(repo.layout(), spec, directory)
+            .map_err(MountSourceError::location)?;
+        Ok((saved, Self { location }))
     }
 
     pub fn inferred_target(&self) -> Result<GatPath, MountSourceError> {
@@ -145,24 +169,29 @@ impl MountSourceLocation {
             .map_err(|source| MountSourceError::new(MountSourceErrorKind::InferredTarget, source))
     }
 
-    #[must_use]
-    pub const fn spec(&self) -> &GitLocationSpec {
-        &self.spec
-    }
-
     pub fn prepare(
         self,
         revision: Option<&GitRevisionSpec>,
         progress: &dyn ProgressReporter,
         cancellation: &crate::TransferCancellation,
     ) -> Result<PreparedMountSource, MountSourceError> {
-        let worktree = match self.location.kind() {
-            gat_io::GitLocationKind::LocalPath => gat_io::prepare_worktree(
+        // An explicit revision can name any commit, such as `HEAD~2`.
+        let history = if revision.is_some() {
+            gat_io::CloneHistory::Full
+        } else {
+            gat_io::CloneHistory::Head
+        };
+        let prepare = |handle: &ProgressHandle| {
+            gat_io::prepare_git_repository(
                 &self.location,
+                history,
                 cancellation.git_interrupt(),
-                &ProgressHandle::default(),
+                handle,
             )
-            .map_err(MountSourceError::prepare)?,
+            .map_err(MountSourceError::prepare)
+        };
+        let repository = match self.location.kind() {
+            gat_io::GitLocationKind::LocalPath => prepare(&ProgressHandle::default())?,
             gat_io::GitLocationKind::Clone => with_progress(
                 progress,
                 ProgressSpec::items(
@@ -170,67 +199,38 @@ impl MountSourceLocation {
                     ProgressUnit::Objects,
                     None,
                 ),
-                |task| {
-                    gat_io::prepare_worktree(
-                        &self.location,
-                        cancellation.git_interrupt(),
-                        &task.handle(),
-                    )
-                },
-            )
-            .map_err(MountSourceError::prepare)?,
+                |task| prepare(&task.handle()),
+            )?,
         };
-        let default_revision;
-        let revision = if let Some(revision) = revision {
-            revision
-        } else {
-            default_revision = GitRevisionSpec::from("HEAD");
-            &default_revision
-        };
-        let (rev_lock, config) = with_progress(
+        // Finish source I/O before taking the destination mutation lock.
+        // The acquired rows cannot change if a branch moves while we wait.
+        with_progress(
             progress,
             ProgressSpec::indeterminate(ProgressOperation::LoadingState),
             |_| {
-                Ok::<_, MountSourceError>((
-                    worktree
-                        .resolve_commit(revision)
-                        .map_err(MountSourceError::resolve)?,
-                    worktree.load_project_config().map_err(|source| {
-                        MountSourceError::new(MountSourceErrorKind::LoadConfig, source)
-                    })?,
-                ))
+                repository
+                    .project_at(revision)
+                    .map(PreparedMountSource)
+                    .map_err(MountSourceError::project)
             },
-        )?;
-        Ok(PreparedMountSource {
-            rev_lock,
-            config,
-            worktree,
-        })
+        )
     }
 }
 
-/// A prepared upstream repository kept alive for bounded row staging.
-pub struct PreparedMountSource {
-    rev_lock: GitCommitId,
-    config: Config,
-    worktree: gat_io::PreparedGitWorktree,
-}
+pub(crate) struct PreparedMountSource(gat_io::GitProject);
 
 impl PreparedMountSource {
-    #[must_use]
-    pub const fn rev_lock(&self) -> GitCommitId {
-        self.rev_lock
+    pub(crate) const fn rev_lock(&self) -> GitCommitId {
+        self.0.revision
     }
 
-    #[must_use]
-    pub const fn config(&self) -> &Config {
-        &self.config
+    pub(crate) const fn config(&self) -> &Config {
+        &self.0.config
     }
 
-    #[must_use]
-    pub const fn rows(&self, selection: Selection) -> MountRowSource<'_> {
+    pub(crate) fn into_rows(self, selection: Selection) -> MountRowSource {
         MountRowSource {
-            worktree: &self.worktree,
+            lock: self.0.lock,
             selection,
         }
     }
@@ -239,10 +239,14 @@ impl PreparedMountSource {
 /// Engine-owned semantic stages for mount recovery and mutation.
 #[derive(Debug, thiserror::Error)]
 pub enum MountWorkflowError {
+    #[error(transparent)]
+    Path(crate::WorktreePathError),
+    #[error("the lock or configuration conflicts with the pending mount")]
+    RecoveryConflict,
     #[error("could not acquire mount mutation authority")]
     Acquire {
         #[source]
-        source: BoxedSource,
+        source: AtomicError,
     },
     #[error("could not read the pending mount transaction journal")]
     ReadJournal {
@@ -277,7 +281,7 @@ pub enum MountWorkflowError {
     #[error("could not publish mount configuration")]
     PublishConfig {
         #[source]
-        source: BoxedSource,
+        source: Box<RepositoryError>,
     },
     #[error("could not replay the staged mount snapshot")]
     ReplayRows {
@@ -287,7 +291,7 @@ pub enum MountWorkflowError {
     #[error("could not update .gitignore after the mount mutation")]
     ReconcileGitIgnore {
         #[source]
-        source: BoxedSource,
+        source: Box<GitIgnoreError>,
     },
     #[error("could not clean up the completed mount transaction")]
     Cleanup {
@@ -300,10 +304,8 @@ pub enum MountWorkflowError {
 }
 
 impl MountWorkflowError {
-    fn acquire(source: AtomicError) -> Self {
-        Self::Acquire {
-            source: Box::new(source),
-        }
+    const fn acquire(source: AtomicError) -> Self {
+        Self::Acquire { source }
     }
 
     fn read_journal(source: MountJournalError) -> Self {
@@ -325,6 +327,9 @@ impl MountWorkflowError {
     }
 
     fn stage_rows(source: MountJournalError) -> Self {
+        if let MountJournalError::Path(error) = source {
+            return Self::Path(error);
+        }
         Self::StageRows {
             source: Box::new(source),
         }
@@ -336,7 +341,7 @@ impl MountWorkflowError {
         }
     }
 
-    fn delete_rows(source: DesiredPublicationError) -> Self {
+    fn delete_rows(source: impl std::error::Error + Send + Sync + 'static) -> Self {
         Self::DeleteRows {
             source: Box::new(source),
         }
@@ -354,7 +359,7 @@ impl MountWorkflowError {
         }
     }
 
-    fn reconcile_gitignore(source: impl std::error::Error + Send + Sync + 'static) -> Self {
+    fn reconcile_gitignore(source: GitIgnoreError) -> Self {
         Self::ReconcileGitIgnore {
             source: Box::new(source),
         }
@@ -367,124 +372,68 @@ impl MountWorkflowError {
     }
 }
 
-/// An opaque source-lock reader selected by command policy.
-///
-/// The source repository's physical root remains private to engine/I/O.
-pub struct MountRowSource<'source> {
-    worktree: &'source gat_io::PreparedGitWorktree,
+/// A validated source snapshot released as soon as staging is complete.
+pub(crate) struct MountRowSource {
+    lock: gat_io::ValidatedLock,
     selection: Selection,
 }
 
-impl MountRowSource<'_> {
+impl MountRowSource {
     fn stage_selected(
-        &self,
+        self,
         journal: &MountJournal,
         target: &GatPath,
     ) -> Result<usize, MountJournalError> {
-        journal.stage_selected(self.worktree, &self.selection, target, MOUNT_IMPORT_WINDOW)
+        journal.stage_selected(&self.lock, &self.selection, target, MOUNT_IMPORT_WINDOW)
     }
 }
 
-/// A complete add transition. Its shape makes an old target unrepresentable.
-pub(crate) struct MountAdd<'source> {
-    scope: ConfigScope,
-    name: MountName,
-    target: GatPath,
-    pre_config: Config,
-    post_config: Config,
-    post_effective_config: Config,
-    source: MountRowSource<'source>,
+/// One complete change to a mount and the configuration that records it.
+pub(crate) struct MountTransition {
+    pub(crate) scope: ConfigScope,
+    pub(crate) name: MountName,
+    pub(crate) post_config: Config,
+    pub(crate) change: MountChange,
 }
 
-impl<'source> MountAdd<'source> {
-    #[must_use]
-    pub(crate) const fn new(
-        scope: ConfigScope,
-        name: MountName,
+/// The rows a transition deletes and imports.
+pub(crate) enum MountChange {
+    Add {
         target: GatPath,
-        pre_config: Config,
-        post_config: Config,
-        post_effective_config: Config,
-        source: MountRowSource<'source>,
-    ) -> Self {
-        Self {
-            scope,
-            name,
-            target,
-            pre_config,
-            post_config,
-            post_effective_config,
-            source,
-        }
-    }
-}
-
-/// A complete update transition. Both old and new targets are mandatory.
-pub(crate) struct MountUpdate<'source> {
-    scope: ConfigScope,
-    name: MountName,
-    old_target: GatPath,
-    new_target: GatPath,
-    pre_config: Config,
-    post_config: Config,
-    post_effective_config: Config,
-    source: MountRowSource<'source>,
-}
-
-impl<'source> MountUpdate<'source> {
-    #[allow(clippy::too_many_arguments)]
-    #[must_use]
-    pub(crate) const fn new(
-        scope: ConfigScope,
-        name: MountName,
+        source: MountRowSource,
+    },
+    Update {
         old_target: GatPath,
         new_target: GatPath,
-        pre_config: Config,
-        post_config: Config,
-        post_effective_config: Config,
-        source: MountRowSource<'source>,
-    ) -> Self {
-        Self {
-            scope,
-            name,
-            old_target,
-            new_target,
-            pre_config,
-            post_config,
-            post_effective_config,
-            source,
-        }
-    }
-}
-
-/// A destructive remove transition. A new target/source cannot be supplied.
-pub(crate) struct MountRemove {
-    scope: ConfigScope,
-    name: MountName,
-    target: GatPath,
-    pre_config: Config,
-    post_config: Config,
-    post_effective_config: Config,
-}
-
-impl MountRemove {
-    #[must_use]
-    pub(crate) const fn new(
-        scope: ConfigScope,
-        name: MountName,
+        source: MountRowSource,
+    },
+    Remove {
         target: GatPath,
-        pre_config: Config,
-        post_config: Config,
-        post_effective_config: Config,
-    ) -> Self {
-        Self {
-            scope,
-            name,
-            target,
-            pre_config,
-            post_config,
-            post_effective_config,
-        }
+    },
+}
+
+impl MountChange {
+    /// Stages the source rows, which recovery replays without the source.
+    fn stage(self, journal: &MountJournal) -> Result<MountTxnChange, MountJournalError> {
+        Ok(match self {
+            Self::Add { target, source } => MountTxnChange::Add {
+                row_windows: source.stage_selected(journal, &target)?,
+                target,
+            },
+            Self::Update {
+                old_target,
+                new_target,
+                source,
+            } => MountTxnChange::Update {
+                row_windows: source.stage_selected(journal, &new_target)?,
+                old_target,
+                new_target,
+            },
+            Self::Remove { target } => {
+                journal.reset_staged_rows()?;
+                MountTxnChange::Remove { target }
+            }
+        })
     }
 }
 
@@ -493,6 +442,43 @@ impl MountRemove {
 pub struct MountMutationOutcome {
     pub removed: usize,
     pub imported: usize,
+}
+
+// Mutations and recovery both need the definitions hidden by the merged config.
+impl ConfigLayers {
+    pub(crate) fn shadowing_mount_scope(
+        &self,
+        name: &MountName,
+        scope: ConfigScope,
+    ) -> Option<ConfigScope> {
+        defining_scope::<MountConfig>(self, name)
+            .filter(|higher| higher.precedence() > scope.precedence())
+    }
+
+    pub(crate) fn lower_mount_target(
+        &self,
+        name: &MountName,
+        scope: ConfigScope,
+    ) -> Option<(ConfigScope, &GatPath)> {
+        ConfigScope::ALL
+            .into_iter()
+            .rev()
+            .filter(|lower| lower.precedence() < scope.precedence())
+            .find_map(|lower| {
+                let mount = self.scoped(lower).mounts.by_name.get(name)?;
+                Some((lower, &mount.target))
+            })
+    }
+
+    pub(crate) fn revealed_mount_target(
+        &self,
+        name: &MountName,
+        scope: ConfigScope,
+        removed: &GatPath,
+    ) -> Option<(ConfigScope, &GatPath)> {
+        self.lower_mount_target(name, scope)
+            .filter(|(_, target)| *target != removed)
+    }
 }
 
 /// Repository-bound entry point for mount recovery and mutation.
@@ -523,33 +509,43 @@ impl<'repo> MountService<'repo> {
         &self,
         progress: &dyn ProgressReporter,
     ) -> Result<(), MountWorkflowError> {
-        if mount_journal(self.repo).is_absent() {
+        if !self.is_pending() {
             return Ok(());
         }
-        self.lock_recovered(progress).map(drop)
-    }
-
-    pub(crate) fn recover_pending_locked(
-        &self,
-        guard: &RepoLock,
-        progress: &dyn ProgressReporter,
-    ) -> Result<(), MountWorkflowError> {
-        recover_pending_mount_transaction_locked(self.repo, guard, progress)
+        self.lock_recovered(None, progress).map(drop)
     }
 
     /// Acquires repository mutation authority and finishes any pending
     /// transaction with its recorded layout, so a new operation adopts
-    /// current settings rather than reusing that publication session.
+    /// current settings rather than reusing that publication session. The
+    /// caller names the `scope` it will publish itself, if any.
     fn lock_recovered(
         &self,
+        scope: Option<ConfigScope>,
         progress: &dyn ProgressReporter,
-    ) -> Result<RepoLock, MountWorkflowError> {
-        let guard = self
-            .repo
-            .acquire_configuration_lock_with_progress(progress)
-            .map_err(MountWorkflowError::acquire)?;
-        recover_pending_mount_transaction_locked(self.repo, &guard, progress)?;
-        Ok(guard)
+    ) -> Result<ConfigurationLock, MountWorkflowError> {
+        let lock = crate::repo_snapshot::waiting_for_repository(progress, || {
+            self.repo.acquire_configuration_lock()
+        })
+        .and_then(|lock| match scope {
+            Some(scope) => lock.for_scope(scope),
+            None => Ok(lock),
+        })
+        .map_err(MountWorkflowError::acquire)?;
+        recover_pending_locked(self.repo, lock, progress)
+    }
+
+    /// Whether an interrupted mount still has to be completed.
+    pub(crate) fn is_pending(&self) -> bool {
+        !mount_journal(self.repo).is_absent()
+    }
+
+    /// Refuse to read a repository between two halves of a mount change.
+    pub(crate) fn require_settled(&self) -> Result<(), RepositoryError> {
+        if self.is_pending() {
+            return Err(RepositoryError::PendingMount);
+        }
+        Ok(())
     }
 
     /// Run mount policy with one post-recovery configuration snapshot.
@@ -558,41 +554,40 @@ impl<'repo> MountService<'repo> {
     /// a second config read when desired state is opened lazily.
     pub(crate) fn with_locked_config<T, E>(
         &self,
+        scope: ConfigScope,
         progress: &dyn ProgressReporter,
-        operation: impl FnOnce(
-            &mut LockedMount<'repo, '_>,
-            crate::repository::ConfigLayers,
-            Config,
-        ) -> Result<T, E>,
+        operation: impl FnOnce(&mut LockedMount<'repo, '_>, &ConfigLayers, Config) -> Result<T, E>,
     ) -> Result<T, E>
     where
         E: From<MountWorkflowError> + From<RepositoryError>,
     {
-        let _guard = self.lock_recovered(progress)?;
+        let lock = self.lock_recovered(Some(scope), progress)?;
         let layers = self.repo.load_config_layers().map_err(E::from)?;
         let effective = layers.unvalidated_effective();
         let mut locked = LockedMount {
             repo: self.repo,
+            lock: &lock,
             progress,
             state: None,
             levels: effective.lock.shard_levels(),
-            layers: layers.clone(),
+            layers: &layers,
         };
         // Cancellation is safe before a new journaled mutation. Once it starts,
-        // finish journal, config, row replay, and `.gitignore` as one recovery unit.
+        // finish the journal, configuration, rows and `.gitignore`.
         self.repo.check_cancelled().map_err(E::from)?;
-        operation(&mut locked, layers, effective)
+        operation(&mut locked, &layers, effective)
     }
 }
 
 /// Semantic view and authoritative transition executor available only while
 /// [`MountService`] retains repository mutation authority.
-pub(crate) struct LockedMount<'repo, 'progress> {
+pub(crate) struct LockedMount<'repo, 'context> {
     repo: &'repo Repository,
-    progress: &'progress dyn ProgressReporter,
+    lock: &'context ConfigurationLock,
+    progress: &'context dyn ProgressReporter,
     state: Option<MountMutationSession<'repo>>,
     levels: gat_core::lock::LockShardLevels,
-    layers: crate::ConfigLayers,
+    layers: &'context ConfigLayers,
 }
 
 impl<'repo> LockedMount<'repo, '_> {
@@ -625,20 +620,6 @@ impl<'repo> LockedMount<'repo, '_> {
         )
     }
 
-    pub(crate) fn desired_any(&mut self, target: &GatPath) -> Result<bool, MountWorkflowError> {
-        let progress = self.progress;
-        let state = self.state()?;
-        with_progress(
-            progress,
-            ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
-            |_| {
-                state
-                    .desired_any_subtree(target)
-                    .map_err(MountWorkflowError::read_state)
-            },
-        )
-    }
-
     pub(crate) fn has_root_owned_assets(
         &mut self,
         target: &GatPath,
@@ -651,214 +632,81 @@ impl<'repo> LockedMount<'repo, '_> {
             ProgressSpec::indeterminate(ProgressOperation::ResolvingSelection),
             |_| {
                 state
-                    .has_desired_outside(target, exclude_prefix)
+                    .has_mount_conflict(target, exclude_prefix, |_| Ok(false))
                     .map_err(MountWorkflowError::read_state)
             },
         )
     }
 
-    pub(crate) fn add(
+    /// Runs one journaled transition to completion. An error after the journal
+    /// is written leaves it for recovery to roll forward, except for an add
+    /// that published no rows, which is undone.
+    pub(crate) fn apply(
         &mut self,
-        transition: MountAdd<'_>,
+        transition: MountTransition,
     ) -> Result<MountMutationOutcome, MountWorkflowError> {
-        self.state()?;
-        let MountAdd {
+        let MountTransition {
             scope,
             name,
-            target,
-            pre_config,
             post_config,
-            post_effective_config,
-            source,
+            change,
         } = transition;
-        let journal = mount_journal(self.repo);
-        let imported = with_progress(
-            self.progress,
+        let (repo, lock, layers, levels) = (self.repo, self.lock, self.layers, self.levels);
+        let progress = self.progress;
+        let state = self.state()?;
+        let journal = mount_journal(repo);
+        with_progress(
+            progress,
             ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
-            |task| -> Result<usize, MountWorkflowError> {
+            |task| {
                 let handle = task.handle();
                 handle.set_activity(ProgressActivity::StagingRows);
-                let row_windows = source
-                    .stage_selected(&journal, &target)
+                let change = change
+                    .stage(&journal)
                     .map_err(MountWorkflowError::stage_rows)?;
-                mount_fault("add.staged")?;
-                let mut record = MountTxnRecord {
-                    change: MountTxnChange::Add {
-                        target,
-                        row_windows,
-                    },
+                mount_fault("mount.staged")?;
+                let effective = repo
+                    .validate_config_candidate(layers, &post_config, scope)
+                    .map_err(|error| {
+                        // No journal refers to the staged rows yet.
+                        let _ = journal.remove_staged_rows();
+                        MountWorkflowError::publish_config(error)
+                    })?;
+                let record = MountTxnRecord {
+                    change,
                     scope,
                     name,
                     post_config,
-                    pre_config,
-                    shard_levels: self.levels,
-                    phase: MountTxnPhase::Publish,
+                    pre_config: layers.scoped(scope).clone(),
+                    shard_levels: levels,
                 };
-                self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
                 journal
                     .write(&record)
                     .map_err(MountWorkflowError::write_journal)?;
-                mount_fault("add.journaled")?;
-                handle.set_activity(ProgressActivity::PublishingConfig);
-                self.repo
-                    .save_config_scoped(&record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                mount_fault("add.config_published")?;
-                let mut replay = MountReplayResult::default();
-                let replay_result =
-                    replay_record(self.state()?, &journal, &record, &handle, &mut replay);
-                if let Err(error) = replay_result {
-                    // Roll back only when no rows can have landed. If cleanup
-                    // fails, the remaining journal makes recovery roll forward.
-                    if !replay.publication_may_have_landed
-                        && self
-                            .repo
-                            .save_config_scoped(&record.pre_config, record.scope)
-                            .is_ok()
-                    {
-                        let _ = clear_mount_transaction(self.repo);
+                mount_fault("mount.journaled")?;
+
+                // Undoing an add is best effort. If it fails, the remaining
+                // journal makes recovery roll forward instead.
+                let adding = matches!(record.change, MountTxnChange::Add { .. });
+                let removed = delete_rows_and_publish_config(repo, lock, state, &record, &handle)
+                    .inspect_err(|error| {
+                    if adding && matches!(error, MountWorkflowError::PublishConfig { .. }) {
+                        let _ = clear_mount_transaction(repo);
                     }
-                    return Err(error);
-                }
-                mark_published(&journal, &mut record)?;
+                })?;
+                let imported =
+                    replay_record(state, &journal, &record, &handle).map_err(|error| {
+                        if adding && error.lock_outcome() == LockOutcome::Unchanged {
+                            let _ = roll_back_config(repo, lock, &record);
+                        }
+                        MountWorkflowError::replay_rows(error)
+                    })?;
+                finish_mount_transaction(repo, scope)?;
                 handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
-                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
-                Ok(replay.imported)
+                reconcile_mount_gitignore(repo, state, &effective)?;
+                Ok(MountMutationOutcome { removed, imported })
             },
-        )?;
-        clear_mount_transaction(self.repo)?;
-        Ok(MountMutationOutcome {
-            removed: 0,
-            imported,
-        })
-    }
-
-    pub(crate) fn update(
-        &mut self,
-        transition: MountUpdate<'_>,
-    ) -> Result<MountMutationOutcome, MountWorkflowError> {
-        self.state()?;
-        let MountUpdate {
-            scope,
-            name,
-            old_target,
-            new_target,
-            pre_config,
-            post_config,
-            post_effective_config,
-            source,
-        } = transition;
-        let journal = mount_journal(self.repo);
-        let outcome = with_progress(
-            self.progress,
-            ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
-            |task| -> Result<MountMutationOutcome, MountWorkflowError> {
-                let handle = task.handle();
-                handle.set_activity(ProgressActivity::StagingRows);
-                let row_windows = source
-                    .stage_selected(&journal, &new_target)
-                    .map_err(MountWorkflowError::stage_rows)?;
-                mount_fault("update.staged")?;
-                let mut record = MountTxnRecord {
-                    change: MountTxnChange::Update {
-                        old_target,
-                        new_target,
-                        row_windows,
-                    },
-                    scope,
-                    name,
-                    post_config,
-                    pre_config,
-                    shard_levels: self.levels,
-                    phase: MountTxnPhase::Publish,
-                };
-                self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                journal
-                    .write(&record)
-                    .map_err(MountWorkflowError::write_journal)?;
-                mount_fault("update.journaled")?;
-                handle.set_activity(ProgressActivity::DeletingOwnedRows);
-                let removed = delete_record_rows(self.state()?, &record.change)?;
-                mount_fault("update.deleted")?;
-                handle.set_activity(ProgressActivity::PublishingConfig);
-                self.repo
-                    .save_config_scoped(&record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                mount_fault("update.config_published")?;
-                let mut replay = MountReplayResult::default();
-                replay_record(self.state()?, &journal, &record, &handle, &mut replay)?;
-                mark_published(&journal, &mut record)?;
-                handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
-                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
-                Ok(MountMutationOutcome {
-                    removed,
-                    imported: replay.imported,
-                })
-            },
-        )?;
-        clear_mount_transaction(self.repo)?;
-        Ok(outcome)
-    }
-
-    pub(crate) fn remove(
-        &mut self,
-        transition: MountRemove,
-    ) -> Result<MountMutationOutcome, MountWorkflowError> {
-        self.state()?;
-        let MountRemove {
-            scope,
-            name,
-            target,
-            pre_config,
-            post_config,
-            post_effective_config,
-        } = transition;
-        let journal = mount_journal(self.repo);
-        let removed = with_progress(
-            self.progress,
-            ProgressSpec::indeterminate(ProgressOperation::ApplyingChanges),
-            |task| -> Result<usize, MountWorkflowError> {
-                journal
-                    .reset_staged_rows()
-                    .map_err(MountWorkflowError::stage_rows)?;
-                let mut record = MountTxnRecord {
-                    change: MountTxnChange::Remove { target },
-                    scope,
-                    name,
-                    post_config,
-                    pre_config,
-                    shard_levels: self.levels,
-                    phase: MountTxnPhase::Publish,
-                };
-                self.repo
-                    .validate_config_candidate(&self.layers, &record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                journal
-                    .write(&record)
-                    .map_err(MountWorkflowError::write_journal)?;
-                mount_fault("remove.journaled")?;
-                task.set_activity(ProgressActivity::DeletingOwnedRows);
-                let removed = delete_record_rows(self.state()?, &record.change)?;
-                mount_fault("remove.deleted")?;
-                task.set_activity(ProgressActivity::PublishingConfig);
-                self.repo
-                    .save_config_scoped(&record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                mark_published(&journal, &mut record)?;
-                task.set_activity(ProgressActivity::ReconcilingGitIgnore);
-                reconcile_mount_gitignore(self.repo, self.state()?, &post_effective_config)?;
-                Ok(removed)
-            },
-        )?;
-        clear_mount_transaction(self.repo)?;
-        Ok(MountMutationOutcome {
-            removed,
-            imported: 0,
-        })
+        )
     }
 
     /// A detach is exactly one atomic config transition and intentionally
@@ -869,10 +717,10 @@ impl<'repo> LockedMount<'repo, '_> {
         post_config: &Config,
     ) -> Result<(), MountWorkflowError> {
         self.repo
-            .validate_config_candidate(&self.layers, post_config, scope)
+            .validate_config_candidate(self.layers, post_config, scope)
             .map_err(MountWorkflowError::publish_config)?;
         self.repo
-            .save_config_scoped(post_config, scope)
+            .save_config_scoped(self.lock, post_config, scope)
             .map_err(MountWorkflowError::publish_config)
     }
 }
@@ -880,11 +728,7 @@ impl<'repo> LockedMount<'repo, '_> {
 #[derive(Debug, thiserror::Error)]
 enum ReplayIoError {
     #[error(transparent)]
-    State(#[from] StateStoreError),
-    #[error(transparent)]
-    Lock(#[from] gat_io::LockError),
-    #[error(transparent)]
-    Atomic(#[from] AtomicError),
+    Desired(#[from] DesiredPublicationError),
     #[error(transparent)]
     Journal(#[from] MountJournalError),
     #[cfg(any(test, feature = "test-support"))]
@@ -892,70 +736,112 @@ enum ReplayIoError {
     Fault(#[from] gat_core::fault::InjectedFault),
 }
 
+impl From<StateStoreError> for ReplayIoError {
+    fn from(source: StateStoreError) -> Self {
+        Self::Desired(source.into())
+    }
+}
+
+impl ReplayIoError {
+    /// What the failed replay left in `gat.lock`.
+    const fn lock_outcome(&self) -> LockOutcome {
+        match self {
+            Self::Desired(error) => error.lock,
+            // Every staged row is read before the first is published.
+            Self::Journal(_) => LockOutcome::Unchanged,
+            // Injected only between publication and the commit.
+            #[cfg(any(test, feature = "test-support"))]
+            Self::Fault(_) => LockOutcome::Published,
+        }
+    }
+}
+
+/// Imports the staged rows and returns their number.
 fn replay_record(
     state: &mut MountMutationSession<'_>,
     journal: &MountJournal,
     record: &MountTxnRecord,
     handle: &ProgressHandle,
-    result: &mut MountReplayResult,
-) -> Result<(), MountWorkflowError> {
+) -> Result<usize, ReplayIoError> {
     if record.change.row_windows() == 0 {
-        return Ok(());
+        return Ok(0);
     }
     handle.set_activity(ProgressActivity::ReplayingRows);
     let mut windows = journal.validated_staged_windows(record);
-    state
-        .replay_windows::<ReplayIoError>(
-            || {
-                let Some(rows) = windows.next() else {
-                    return Ok(None);
-                };
-                replay_fault("replay.before_publish")?;
-                Ok(Some(rows?))
-            },
-            result,
-            || {
-                replay_fault("replay.after_window")?;
-                Ok(())
-            },
-            || {
-                replay_fault("desired_publish.after_fs_before_commit")?;
-                Ok(())
-            },
-        )
-        .map_err(MountWorkflowError::replay_rows)
+    state.replay_windows(
+        || Ok(windows.next().transpose()?),
+        || replay_fault("mount.rows_published"),
+    )
 }
 
-fn delete_record_rows(
+/// Deletes the rows the change gives up, then publishes its configuration.
+/// Once the new configuration is visible, the old target can be root-owned
+/// again, and recovery no longer deletes anything there. The deletion must
+/// therefore be durable first. Returns the number of deleted rows.
+fn delete_rows_and_publish_config(
+    repo: &Repository,
+    lock: &ConfigurationLock,
     state: &mut MountMutationSession<'_>,
-    change: &MountTxnChange,
+    record: &MountTxnRecord,
+    handle: &ProgressHandle,
 ) -> Result<usize, MountWorkflowError> {
-    match change {
-        MountTxnChange::Add { .. } => Ok(0),
-        MountTxnChange::Update {
-            old_target: target, ..
+    let removed = if let Some(target) = record.change.old_target() {
+        handle.set_activity(ProgressActivity::DeletingOwnedRows);
+        let removed = state
+            .delete_subtree(target)
+            .map_err(MountWorkflowError::delete_rows)?;
+        // An update replaces its files, but a removed mount leaves them behind.
+        // Recovery repeats this even if the rows are already gone.
+        if matches!(record.change, MountTxnChange::Remove { .. }) {
+            state
+                .disown_subtree(target)
+                .map_err(MountWorkflowError::delete_rows)?;
         }
-        | MountTxnChange::Remove { target } => state
-            .delete_subtree_windowed(target, MOUNT_DELETE_WINDOW)
-            .map_err(MountWorkflowError::delete_rows),
-    }
+        gat_io::LockStore::sync_repository(repo.layout())
+            .map_err(MountWorkflowError::delete_rows)?;
+        removed
+    } else {
+        0
+    };
+    mount_fault("mount.deleted")?;
+    handle.set_activity(ProgressActivity::PublishingConfig);
+    repo.save_config_scoped(lock, &record.post_config, record.scope)
+        .map_err(MountWorkflowError::publish_config)?;
+    mount_fault("mount.config_published")?;
+    Ok(removed)
 }
 
-fn mark_published(
-    journal: &MountJournal,
-    record: &mut MountTxnRecord,
+/// Restores the configuration of an add that published no rows.
+fn roll_back_config(
+    repo: &Repository,
+    lock: &ConfigurationLock,
+    record: &MountTxnRecord,
 ) -> Result<(), MountWorkflowError> {
-    record.phase = MountTxnPhase::Regenerate;
-    journal
-        .write(record)
-        .map_err(MountWorkflowError::write_journal)?;
-    mount_fault("mount.published")
+    repo.save_config_scoped(lock, &record.pre_config, record.scope)
+        .and_then(|()| repo.sync_config_scoped(record.scope))
+        .map_err(MountWorkflowError::publish_config)?;
+    clear_mount_transaction(repo)
+}
+
+/// Ends a fully published transaction. Recovery cannot repeat it once the
+/// journal is gone, so its renames must be durable first. The lock and the
+/// configuration can both be on another filesystem than the journal.
+fn finish_mount_transaction(
+    repo: &Repository,
+    scope: ConfigScope,
+) -> Result<(), MountWorkflowError> {
+    gat_io::LockStore::sync_repository(repo.layout()).map_err(MountWorkflowError::replay_rows)?;
+    repo.sync_config_scoped(scope)
+        .map_err(MountWorkflowError::publish_config)?;
+    clear_mount_transaction(repo)
 }
 
 fn mount_journal(repo: &Repository) -> MountJournal {
     MountJournal::open(repo.layout())
 }
 
+/// Brings `.gitignore` in line with a finished transaction. It is derived from
+/// the published state, so the next sync or change repairs it after a failure.
 fn reconcile_mount_gitignore(
     repo: &Repository,
     state: &mut MountMutationSession<'_>,
@@ -972,7 +858,6 @@ fn clear_mount_transaction(repo: &Repository) -> Result<(), MountWorkflowError> 
     journal
         .remove_journal()
         .map_err(MountWorkflowError::cleanup)?;
-    mount_fault("clear.journal_removed")?;
     journal
         .remove_staged_rows()
         .map_err(MountWorkflowError::cleanup)
@@ -1008,15 +893,132 @@ const fn replay_fault(_label: &str) -> Result<(), ReplayIoError> {
     Ok(())
 }
 
-fn recover_pending_mount_transaction_locked(
-    repo: &Repository,
-    _guard: &RepoLock,
-    progress: &dyn ProgressReporter,
+/// A different scope can change ownership even if the scope being published
+/// still matches the journal. Recheck before deleting or importing any rows.
+fn check_recovery_ownership(
+    layers: &ConfigLayers,
+    state: &MountMutationSession<'_>,
+    record: &MountTxnRecord,
+    removing: Option<&GatPath>,
 ) -> Result<(), MountWorkflowError> {
-    let journal = mount_journal(repo);
-    let Some(mut record) = journal.read().map_err(MountWorkflowError::read_journal)? else {
+    let name = &record.name;
+    let scope = record.scope;
+    let matches_target = |config: &Config, target: Option<&GatPath>| {
+        config.mounts.by_name.get(name).map(|mount| &mount.target) == target
+    };
+    if !matches_target(&record.pre_config, record.change.old_target())
+        || !matches_target(&record.post_config, record.change.new_target())
+    {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    if layers.shadowing_mount_scope(name, scope).is_some()
+        || matches!(record.change, MountTxnChange::Add { .. })
+            && layers.lower_mount_target(name, scope).is_some()
+    {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    if let Some(target) = removing {
+        layers
+            .resource_view()
+            .mounts
+            .check_target(name, target)
+            .map_err(|_| MountWorkflowError::RecoveryConflict)?;
+        if matches!(record.change, MountTxnChange::Remove { .. })
+            && let Some((_, revealed)) = layers.revealed_mount_target(name, scope, target)
+            && state
+                .has_mount_conflict(revealed, removing, |_| Ok(false))
+                .map_err(MountWorkflowError::read_state)?
+        {
+            return Err(MountWorkflowError::RecoveryConflict);
+        }
+    }
+    Ok(())
+}
+
+/// A checkout may have changed the lock since the journal was written.
+/// Only an exact subset of staged rows is evidence of a partial replay.
+fn check_recovery_target(
+    state: &MountMutationSession<'_>,
+    journal: &MountJournal,
+    record: &MountTxnRecord,
+    removing: Option<&GatPath>,
+) -> Result<(), MountWorkflowError> {
+    let Some(target) = record.change.new_target() else {
         return Ok(());
     };
+    let mut windows = journal.validated_staged_windows(record);
+    let mut staged = std::vec::IntoIter::<gat_core::lock::Entry>::default();
+    let conflict = state
+        .has_mount_conflict::<ReplayIoError>(target, removing, |current| {
+            // Both inputs are in path order. Skip staged rows in shards
+            // that a previous attempt did not finish publishing.
+            loop {
+                for row in staged.by_ref() {
+                    let row = row.as_borrowed();
+                    if row.path >= current.path {
+                        return Ok(row == current);
+                    }
+                }
+                let Some(rows) = windows.next() else {
+                    return Ok(false);
+                };
+                staged = rows?.into_iter();
+            }
+        })
+        .map_err(MountWorkflowError::replay_rows)?;
+    if conflict {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    Ok(())
+}
+
+fn resume_publication(
+    repo: &Repository,
+    lock: &ConfigurationLock,
+    state: &mut MountMutationSession<'_>,
+    journal: &MountJournal,
+    record: &MountTxnRecord,
+    handle: &ProgressHandle,
+) -> Result<(), MountWorkflowError> {
+    let layers = repo
+        .load_config_layers()
+        .map_err(MountWorkflowError::publish_config)?;
+    let current = layers.scoped(record.scope);
+    // The configuration is published only after deletion, so a published one
+    // means the old target is no longer the mount's to delete.
+    // If the two configs are identical, the old target is still owned.
+    let publish = current == &record.pre_config;
+    if !publish && current != &record.post_config {
+        return Err(MountWorkflowError::RecoveryConflict);
+    }
+    let removing = record.change.old_target().filter(|_| publish);
+    if publish || record.change.row_windows() != 0 {
+        check_recovery_ownership(&layers, state, record, removing)?;
+    }
+    check_recovery_target(state, journal, record, removing)?;
+    repo.validate_config_candidate(&layers, &record.post_config, record.scope)
+        .map_err(MountWorkflowError::publish_config)?;
+    if publish {
+        delete_rows_and_publish_config(repo, lock, state, record, handle)?;
+    }
+    replay_record(state, journal, record, handle)
+        .map(drop)
+        .map_err(MountWorkflowError::replay_rows)
+}
+
+/// Finishes any pending transaction under the caller's `lock`, and returns it.
+pub(crate) fn recover_pending_locked(
+    repo: &Repository,
+    lock: ConfigurationLock,
+    progress: &dyn ProgressReporter,
+) -> Result<ConfigurationLock, MountWorkflowError> {
+    let journal = mount_journal(repo);
+    let Some(record) = journal.read().map_err(MountWorkflowError::read_journal)? else {
+        return Ok(lock);
+    };
+    let lock = lock
+        .for_scope(record.scope)
+        .map_err(MountWorkflowError::acquire)?;
     let levels = record.shard_levels;
     let mut state = with_progress(
         progress,
@@ -1036,28 +1038,16 @@ fn recover_pending_mount_transaction_locked(
         |task| {
             let handle = task.handle();
             handle.set_activity(ProgressActivity::RecoveringInterruptedMount);
-            if record.phase == MountTxnPhase::Publish {
-                handle.set_activity(ProgressActivity::DeletingOwnedRows);
-                delete_record_rows(&mut state, &record.change)?;
-                mount_fault("recover.after_delete")?;
-                handle.set_activity(ProgressActivity::PublishingConfig);
-                repo.save_config_scoped(&record.post_config, record.scope)
-                    .map_err(MountWorkflowError::publish_config)?;
-                mount_fault("recover.after_config")?;
-                let mut replay = MountReplayResult::default();
-                replay_record(&mut state, &journal, &record, &handle, &mut replay)?;
-                mark_published(&journal, &mut record)?;
-            }
+            resume_publication(repo, &lock, &mut state, &journal, &record, &handle)?;
+            finish_mount_transaction(repo, record.scope)?;
             handle.set_activity(ProgressActivity::ReconcilingGitIgnore);
             let effective_config = repo
                 .load_config()
-                .map_err(MountWorkflowError::reconcile_gitignore)?;
-            reconcile_mount_gitignore(repo, &mut state, &effective_config)?;
-            Ok::<_, MountWorkflowError>(())
+                .map_err(|error| MountWorkflowError::reconcile_gitignore(Box::new(error).into()))?;
+            reconcile_mount_gitignore(repo, &mut state, &effective_config)
         },
     )?;
-
-    clear_mount_transaction(repo)
+    Ok(lock)
 }
 
 #[cfg(test)]
@@ -1073,9 +1063,8 @@ mod tests {
         GatPath::parse_canonical(path).unwrap()
     }
 
-    fn mount_config(target: GatPath) -> MountConfig {
+    pub(super) fn mount_config(target: GatPath) -> MountConfig {
         MountConfig {
-            // hygiene-ok: recovery test stores configuration only and never fetches this URL.
             url: "https://example.invalid/source.git".to_string().into(),
             target,
             path: GatSubpath::Root,
@@ -1092,7 +1081,9 @@ mod tests {
         operation: impl FnOnce(&mut LockedMount<'_, '_>) -> Result<T, MountWorkflowError>,
     ) -> Result<T, Box<dyn std::error::Error>> {
         repo.mounts()
-            .with_locked_config(&NoopProgress, |locked, _, _| Ok(operation(locked)?))
+            .with_locked_config(ConfigScope::Project, &NoopProgress, |locked, _, _| {
+                Ok(operation(locked)?)
+            })
     }
 
     fn repository() -> (crate::test_harness::TestRepo, Repository) {
@@ -1101,53 +1092,94 @@ mod tests {
         (dir, repo)
     }
 
-    /// A committed source repository tracking `weights.bin`, prepared as a
-    /// mount source. The returned directory must outlive the source.
-    fn prepared_source(oid_digit: char) -> (crate::test_harness::TestRepo, PreparedMountSource) {
+    /// Drop the source worktree before staging. Recovery must use the
+    /// captured lock and the journal without reopening the source.
+    fn prepared_rows(oid: Oid) -> MountRowSource {
         let (dir, source) = repository();
         source
             .publish_lock_fixture(&Lock {
                 entries: vec![Entry {
                     path: gp("weights.bin"),
-                    oid: Oid::from_hex(&oid_digit.to_string().repeat(64)).unwrap(),
+                    oid,
                 }],
             })
             .unwrap();
         crate::test_harness::commit_all(dir.path(), "source lock");
-        let prepared = MountSourceLocation::parse(GitLocationSpec::from_string(
-            dir.path().display().to_string(),
-        ))
-        .unwrap()
-        .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
+        let url = GitLocationSpec::from_string(dir.path().display().to_string());
+        let (_, location) =
+            MountSourceLocation::parse(&source, &url, MountSourceOrigin::Argument).unwrap();
+        let prepared = location
+            .prepare(None, &NoopProgress, &crate::TransferCancellation::default())
+            .unwrap();
+        prepared.into_rows(Selection::root())
+    }
+
+    #[test]
+    fn recovery_never_deletes_a_target_not_owned_by_the_recorded_mount() {
+        let (_dir, repo) = repository();
+        let mut mounted = Config::default();
+        mounted
+            .mounts
+            .by_name
+            .insert("models".into(), mount_config(gp("models")));
+        repo.write_config_fixture(&mounted).unwrap();
+        let entry = Entry {
+            path: gp("user/file.bin"),
+            oid: Oid::from_bytes([0xee; 32]),
+        };
+        repo.publish_lock_fixture(&Lock {
+            entries: vec![entry.clone()],
+        })
         .unwrap();
-        (dir, prepared)
+        let journal = mount_journal(&repo);
+        journal
+            .write(&MountTxnRecord {
+                change: MountTxnChange::Remove { target: gp("user") },
+                scope: ConfigScope::Project,
+                name: "models".into(),
+                pre_config: mounted.clone(),
+                post_config: Config::default(),
+                shard_levels: gat_core::lock::LockShardLevels::FLAT,
+            })
+            .unwrap();
+
+        assert!(matches!(
+            repo.mounts().recover_pending(&NoopProgress),
+            Err(MountWorkflowError::RecoveryConflict)
+        ));
+        assert!(journal.read().unwrap().is_some());
+        assert_eq!(
+            repo.load_config_scoped(ConfigScope::Project).unwrap(),
+            mounted
+        );
+        let lock = gat_io::LockStore::read_repository(repo.layout()).unwrap();
+        assert!(lock.entries().eq([entry.as_borrowed()]));
     }
 
     #[test]
     fn recovery_finishes_journaled_add_and_reconciles_gitignore() {
-        let (_source_dir, prepared) = prepared_source('a');
+        let source = prepared_rows(Oid::from_bytes([0xaa; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
             .insert(name.clone(), mount_config(target.clone()));
 
         let result = {
-            let _fault = gat_core::fault::armed("add.journaled");
+            let _fault = gat_core::fault::armed("mount.journaled");
             with_locked(&destination, |locked| {
-                locked.add(MountAdd::new(
-                    ConfigScope::Project,
-                    name.clone(),
-                    target.clone(),
-                    pre_config.clone(),
-                    post_config.clone(),
-                    post_config.clone(),
-                    prepared.rows(Selection::root()),
-                ))
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: name.clone(),
+                    post_config: post_config.clone(),
+                    change: MountChange::Add {
+                        target: target.clone(),
+                        source,
+                    },
+                })
             })
         };
         assert!(result.is_err());
@@ -1164,7 +1196,7 @@ mod tests {
             .with_desired_mutation(
                 &NoopProgress,
                 |config, desired| -> std::result::Result<(), Box<dyn std::error::Error>> {
-                    assert!(config.mounts.by_name.contains_key(&name));
+                    assert!(config.config().mounts.by_name.contains_key(&name));
                     assert!(desired.desired_any_subtree(&gp("models/weights.bin"))?);
                     Ok(())
                 },
@@ -1195,18 +1227,13 @@ mod tests {
                 .exists()
         );
 
-        let mounted_config = destination
-            .load_config_scoped(ConfigScope::Project)
-            .unwrap();
         let outcome = with_locked(&destination, |locked| {
-            locked.remove(MountRemove::new(
-                ConfigScope::Project,
+            locked.apply(MountTransition {
+                scope: ConfigScope::Project,
                 name,
-                target,
-                mounted_config,
-                Config::default(),
-                Config::default(),
-            ))
+                post_config: Config::default(),
+                change: MountChange::Remove { target },
+            })
         })
         .unwrap();
         assert_eq!(outcome.removed, 1);
@@ -1216,29 +1243,28 @@ mod tests {
 
     #[test]
     fn interruption_before_journal_publication_never_exposes_mount_state() {
-        let (_source_dir, prepared) = prepared_source('b');
+        let source = prepared_rows(Oid::from_bytes([0xbb; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
             .insert(name.clone(), mount_config(target.clone()));
 
         let result = {
-            let _fault = gat_core::fault::armed("add.staged");
+            let _fault = gat_core::fault::armed("mount.staged");
             with_locked(&destination, |locked| {
-                locked.add(MountAdd::new(
-                    ConfigScope::Project,
-                    name.clone(),
-                    target.clone(),
-                    pre_config.clone(),
-                    post_config.clone(),
-                    post_config.clone(),
-                    prepared.rows(Selection::root()),
-                ))
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: name.clone(),
+                    post_config: post_config.clone(),
+                    change: MountChange::Add {
+                        target: target.clone(),
+                        source,
+                    },
+                })
             })
         };
         assert!(result.is_err());
@@ -1264,35 +1290,34 @@ mod tests {
 
     #[test]
     fn recovery_resumes_after_an_interruption_following_config_publication() {
-        let (_source_dir, prepared) = prepared_source('c');
+        let source = prepared_rows(Oid::from_bytes([0xcc; 32]));
         let (destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let target = gp("models");
-        let pre_config = Config::default();
-        let mut post_config = pre_config.clone();
+        let mut post_config = Config::default();
         post_config
             .mounts
             .by_name
             .insert(name.clone(), mount_config(target.clone()));
 
         {
-            let _fault = gat_core::fault::armed("add.journaled");
+            let _fault = gat_core::fault::armed("mount.journaled");
             let result = with_locked(&destination, |locked| {
-                locked.add(MountAdd::new(
-                    ConfigScope::Project,
-                    name.clone(),
-                    target.clone(),
-                    pre_config.clone(),
-                    post_config.clone(),
-                    post_config.clone(),
-                    prepared.rows(Selection::root()),
-                ))
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: name.clone(),
+                    post_config: post_config.clone(),
+                    change: MountChange::Add {
+                        target: target.clone(),
+                        source,
+                    },
+                })
             });
             assert!(result.is_err());
         }
 
         {
-            let _fault = gat_core::fault::armed("recover.after_config");
+            let _fault = gat_core::fault::armed("mount.config_published");
             assert!(destination.mounts().recover_pending(&NoopProgress).is_err());
         }
         assert!(
@@ -1321,9 +1346,267 @@ mod tests {
         );
     }
 
+    /// The configuration and the lock can be on other filesystems than the
+    /// journal. Recovery takes the new configuration as proof that the old rows
+    /// are gone, so it must not be published before their deletion is durable.
+    #[cfg(unix)]
+    #[test]
+    fn the_journal_outlives_publications_that_are_not_durable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        if !test_support_git::permission_denial_is_enforced() {
+            return;
+        }
+        let config = |target: Option<&str>| {
+            let mut config = Config::default();
+            if let Some(target) = target {
+                let mount = mount_config(gp(target));
+                config.mounts.by_name.insert("models".into(), mount);
+            }
+            config
+        };
+        let source = || prepared_rows(Oid::from_bytes([0xcc; 32]));
+        for (old, new) in [
+            (None, Some("models")),
+            (Some("models"), Some("vendor/models")),
+            (Some("models"), None),
+        ] {
+            for lock_is_unsyncable in [false, true] {
+                let dir = crate::test_harness::git_repo();
+                let home = tempfile::tempdir().unwrap();
+                let repo = crate::test_harness::repository_with_home(dir.path(), home.path());
+                let global = home.path().join(".gat");
+                std::fs::create_dir(&global).unwrap();
+                let apply = |post_config, change| {
+                    with_locked(&repo, |locked| {
+                        locked.apply(MountTransition {
+                            scope: ConfigScope::Global,
+                            name: "models".into(),
+                            post_config,
+                            change,
+                        })
+                    })
+                };
+                if let Some(target) = old {
+                    let change = MountChange::Add {
+                        target: gp(target),
+                        source: source(),
+                    };
+                    apply(config(old), change).unwrap();
+                }
+                let change = match (old.map(gp), new.map(gp)) {
+                    (None, Some(target)) => MountChange::Add {
+                        target,
+                        source: source(),
+                    },
+                    (Some(old_target), Some(new_target)) => MountChange::Update {
+                        old_target,
+                        new_target,
+                        source: source(),
+                    },
+                    (Some(target), None) => MountChange::Remove { target },
+                    (None, None) => unreachable!(),
+                };
+
+                let directory = if lock_is_unsyncable {
+                    dir.path()
+                } else {
+                    &global
+                };
+                let mode = |mode| {
+                    let permissions = std::fs::Permissions::from_mode(mode);
+                    std::fs::set_permissions(directory, permissions).unwrap();
+                };
+                // Files in it can be written and renamed, but it cannot be synced.
+                mode(0o300);
+                let result = apply(config(new), change);
+                mode(0o700);
+
+                assert!(result.is_err(), "{old:?} -> {new:?}");
+                assert!(mount_journal(&repo).read().unwrap().is_some());
+                let published = if lock_is_unsyncable && old.is_some() {
+                    old
+                } else {
+                    new
+                };
+                let current = || repo.load_config_scoped(ConfigScope::Global).unwrap();
+                assert_eq!(current(), config(published), "{old:?} -> {new:?}");
+
+                repo.mounts().recover_pending(&NoopProgress).unwrap();
+                assert!(mount_journal(&repo).is_absent());
+                assert_eq!(current(), config(new));
+            }
+        }
+    }
+
+    /// Adds a mount at `models` after running `before` with the state open.
+    fn add_models(
+        repo: &Repository,
+        scope: ConfigScope,
+        post_config: &Config,
+        before: impl FnOnce(),
+    ) -> Result<MountMutationOutcome, MountWorkflowError> {
+        let source = prepared_rows(Oid::from_bytes([0xaa; 32]));
+        with_locked(repo, |locked| {
+            locked.desired_count(&gp("models"))?;
+            before();
+            locked.apply(MountTransition {
+                scope,
+                name: "models".into(),
+                post_config: post_config.clone(),
+                change: MountChange::Add {
+                    target: gp("models"),
+                    source,
+                },
+            })
+        })
+        .map_err(|error| *error.downcast().unwrap())
+    }
+
+    fn with_models(mut config: Config) -> Config {
+        let mount = mount_config(gp("models"));
+        config.mounts.by_name.insert("models".into(), mount);
+        config
+    }
+
+    fn assert_no_transaction(root: &std::path::Path) {
+        for name in ["mount-transaction.json", "mount-transaction-rows"] {
+            assert!(!root.join(".gat").join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn an_add_that_leaves_the_lock_unchanged_is_undone() {
+        let (dir, repo) = repository();
+        let mut sharded = Config::default();
+        sharded.lock.shard_levels = Some(gat_core::lock::LockShardLevels::new(1).unwrap());
+        repo.write_config_fixture(&sharded).unwrap();
+        let shard = gat_core::lock::LockShardId::for_path(
+            &gp("models/weights.bin"),
+            gat_core::lock::LockShardLevels::new(1).unwrap(),
+        );
+        let blocked = dir.path().join(shard.canonical().as_str());
+
+        let result = add_models(
+            &repo,
+            ConfigScope::Project,
+            &with_models(sharded.clone()),
+            || {
+                std::fs::create_dir_all(&blocked).unwrap();
+            },
+        );
+
+        assert!(matches!(result, Err(MountWorkflowError::ReplayRows { .. })));
+        assert_no_transaction(dir.path());
+        assert_eq!(
+            repo.load_config_scoped(ConfigScope::Project).unwrap(),
+            sharded
+        );
+    }
+
+    #[test]
+    fn an_add_interrupted_after_publishing_its_rows_is_completed() {
+        let (dir, repo) = repository();
+        let post_config = with_models(Config::default());
+        let result = {
+            let _fault = gat_core::fault::armed("mount.rows_published");
+            add_models(&repo, ConfigScope::Project, &post_config, || ())
+        };
+        assert!(result.is_err());
+        let current = || repo.load_config_scoped(ConfigScope::Project).unwrap();
+        assert_eq!(current(), post_config);
+
+        repo.mounts().recover_pending(&NoopProgress).unwrap();
+        assert_no_transaction(dir.path());
+        assert_eq!(current(), post_config);
+        let count = with_locked(&repo, |locked| locked.desired_count(&gp("models")));
+        assert_eq!(count.unwrap(), 1);
+    }
+
+    /// Otherwise a later command would complete the add that was reported to
+    /// have failed.
+    #[cfg(unix)]
+    #[test]
+    fn an_add_whose_configuration_cannot_be_written_leaves_nothing_behind() {
+        let dir = crate::test_harness::git_repo();
+        let home = tempfile::tempdir().unwrap();
+        let repo = crate::test_harness::repository_with_home(dir.path(), home.path());
+        // This reads as a missing directory, but it cannot be created either.
+        std::os::unix::fs::symlink("missing", home.path().join(".gat")).unwrap();
+        let post_config = with_models(Config::default());
+        let result = add_models(&repo, ConfigScope::Global, &post_config, || ());
+
+        assert!(matches!(
+            result,
+            Err(MountWorkflowError::PublishConfig { source })
+                if matches!(*source, RepositoryError::ConfigDirectoryCreate { .. })
+        ));
+        assert_no_transaction(dir.path());
+    }
+
+    #[test]
+    fn a_rejected_configuration_leaves_no_staged_rows() {
+        let (dir, repo) = repository();
+        let mut dangling = with_models(Config::default());
+        dangling.remotes.default = Some("missing".into());
+        let result = add_models(&repo, ConfigScope::Project, &dangling, || ());
+
+        assert!(matches!(
+            result,
+            Err(MountWorkflowError::PublishConfig { source })
+                if matches!(*source, RepositoryError::UndefinedResourceRemote { .. })
+        ));
+        assert_no_transaction(dir.path());
+    }
+
+    /// `.gitignore` is derived, so its failure must not block every later
+    /// command behind an unfinished mount.
+    #[test]
+    fn an_unusable_gitignore_does_not_leave_a_mount_unfinished() {
+        let (dir, repo) = repository();
+        let ignore = dir.path().join(".gitignore");
+        std::fs::create_dir(&ignore).unwrap();
+        let unusable = |error: &MountWorkflowError| {
+            matches!(
+                error.failure_kind(),
+                crate::RepoSnapshotErrorKind::MountGitIgnore(
+                    crate::GitIgnoreFailureKind::UnsupportedFileType
+                )
+            )
+        };
+
+        let post_config = with_models(Config::default());
+        let error = add_models(&repo, ConfigScope::Project, &post_config, || ()).unwrap_err();
+        assert!(unusable(&error), "{error:?}");
+        assert_no_transaction(dir.path());
+        assert_eq!(
+            repo.load_config_scoped(ConfigScope::Project).unwrap(),
+            post_config
+        );
+
+        // Recovery completes the change before it reports the same failure.
+        let result = {
+            let _fault = gat_core::fault::armed("mount.deleted");
+            with_locked(&repo, |locked| {
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: "models".into(),
+                    post_config: Config::default(),
+                    change: MountChange::Remove {
+                        target: gp("models"),
+                    },
+                })
+            })
+        };
+        assert!(result.is_err());
+        let error = repo.mounts().recover_pending(&NoopProgress).unwrap_err();
+        assert!(unusable(&error), "{error:?}");
+        assert_no_transaction(dir.path());
+        repo.mounts().recover_pending(&NoopProgress).unwrap();
+    }
+
     #[test]
     fn update_and_remove_recovery_roll_forward_from_deleted_rows() {
-        let (_source_dir, prepared) = prepared_source('d');
+        let source = prepared_rows(Oid::from_bytes([0xdd; 32]));
         let (_destination_dir, destination) = repository();
         let name = MountName::from_string("models".to_string());
         let old_target = gp("models");
@@ -1335,33 +1618,35 @@ mod tests {
             .by_name
             .insert(name.clone(), mount_config(old_target.clone()));
         with_locked(&destination, |locked| {
-            locked.add(MountAdd::new(
-                ConfigScope::Project,
-                name.clone(),
-                old_target.clone(),
-                empty.clone(),
-                mounted.clone(),
-                mounted.clone(),
-                prepared.rows(Selection::root()),
-            ))
+            locked.apply(MountTransition {
+                scope: ConfigScope::Project,
+                name: name.clone(),
+                post_config: mounted.clone(),
+                change: MountChange::Add {
+                    target: old_target.clone(),
+                    source,
+                },
+            })
         })
         .unwrap();
 
+        let replacement = Oid::from_bytes([0xee; 32]);
+        let source = prepared_rows(replacement);
         let mut updated = mounted.clone();
         updated.mounts.by_name.get_mut(&name).unwrap().target = new_target.clone();
         {
-            let _fault = gat_core::fault::armed("update.deleted");
+            let _fault = gat_core::fault::armed("mount.deleted");
             let result = with_locked(&destination, |locked| {
-                locked.update(MountUpdate::new(
-                    ConfigScope::Project,
-                    name.clone(),
-                    old_target.clone(),
-                    new_target.clone(),
-                    mounted.clone(),
-                    updated.clone(),
-                    updated.clone(),
-                    prepared.rows(Selection::root()),
-                ))
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: name.clone(),
+                    post_config: updated.clone(),
+                    change: MountChange::Update {
+                        old_target: old_target.clone(),
+                        new_target: new_target.clone(),
+                        source,
+                    },
+                })
             });
             assert!(result.is_err());
         }
@@ -1384,17 +1669,24 @@ mod tests {
         })
         .unwrap();
 
+        let expected = Entry {
+            path: gp("vendor/models/weights.bin"),
+            oid: replacement,
+        };
+        let published = gat_io::LockStore::read_repository(destination.layout()).unwrap();
+        assert!(published.entries().eq([expected.as_borrowed()]));
+
         {
-            let _fault = gat_core::fault::armed("remove.deleted");
+            let _fault = gat_core::fault::armed("mount.deleted");
             let result = with_locked(&destination, |locked| {
-                locked.remove(MountRemove::new(
-                    ConfigScope::Project,
-                    name.clone(),
-                    new_target.clone(),
-                    updated.clone(),
-                    empty.clone(),
-                    empty.clone(),
-                ))
+                locked.apply(MountTransition {
+                    scope: ConfigScope::Project,
+                    name: name.clone(),
+                    post_config: empty.clone(),
+                    change: MountChange::Remove {
+                        target: new_target.clone(),
+                    },
+                })
             });
             assert!(result.is_err());
         }
@@ -1421,18 +1713,23 @@ mod publication_tests {
     fn setting_edit_recovers_pending_publication_before_capturing_configuration() {
         let directory = crate::test_harness::git_repo();
         let repo = crate::test_harness::repository(directory.path());
-        let post_config = Config {
+        let mut post_config = Config {
             sync: gat_core::config::SyncConfig {
                 auto_fetch: Some(true),
                 ..Default::default()
             },
             ..Default::default()
         };
+        let target = GatPath::parse_canonical("models").unwrap();
+        post_config
+            .mounts
+            .by_name
+            .insert("models".into(), super::tests::mount_config(target.clone()));
         let journal = mount_journal(&repo);
         journal
             .write(&MountTxnRecord {
                 change: MountTxnChange::Add {
-                    target: GatPath::parse_canonical("models").unwrap(),
+                    target,
                     row_windows: 0,
                 },
                 scope: ConfigScope::Project,
@@ -1440,7 +1737,6 @@ mod publication_tests {
                 post_config,
                 pre_config: Config::default(),
                 shard_levels: gat_core::lock::LockShardLevels::FLAT,
-                phase: MountTxnPhase::Publish,
             })
             .unwrap();
         repo.change_setting(
@@ -1459,58 +1755,23 @@ mod publication_tests {
         assert!(journal.read().unwrap().is_none());
     }
 
-    #[test]
-    fn completed_publication_is_not_replayed_when_environment_or_file_settings_change() {
-        let directory = crate::test_harness::git_repo();
-        let repo = crate::Invocation::from_pairs([("GAT_LOCK_SHARD_LEVELS", "2")])
-            .unwrap()
-            .repository_at(directory.path().to_path_buf());
-        let durable = Config {
-            sync: gat_core::config::SyncConfig {
-                auto_fetch: Some(true),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        repo.save_config(&durable).unwrap();
-        let journal = mount_journal(&repo);
-        journal
-            .write(&MountTxnRecord {
-                change: MountTxnChange::Add {
-                    target: GatPath::parse_canonical("models").unwrap(),
-                    row_windows: 0,
-                },
-                scope: ConfigScope::Project,
-                name: "models".into(),
-                post_config: Config::default(),
-                pre_config: Config::default(),
-                shard_levels: gat_core::lock::LockShardLevels::FLAT,
-                phase: MountTxnPhase::Regenerate,
-            })
-            .unwrap();
-        {
-            let _fault = gat_core::fault::armed("recover.after_config");
-            repo.mounts().recover_pending(&NoopProgress).unwrap();
-        }
-        assert_eq!(
-            repo.load_config_scoped(ConfigScope::Project).unwrap(),
-            durable
-        );
-        assert!(journal.read().unwrap().is_none());
-    }
-
-    fn regenerate_record() -> MountTxnRecord {
+    fn pending_add() -> MountTxnRecord {
+        let target = GatPath::parse_canonical("models").unwrap();
+        let mut post_config = Config::default();
+        post_config
+            .mounts
+            .by_name
+            .insert("models".into(), super::tests::mount_config(target.clone()));
         MountTxnRecord {
             change: MountTxnChange::Add {
-                target: GatPath::parse_canonical("models").unwrap(),
+                target,
                 row_windows: 0,
             },
             scope: ConfigScope::Project,
             name: "models".into(),
-            post_config: Config::default(),
+            post_config,
             pre_config: Config::default(),
             shard_levels: gat_core::lock::LockShardLevels::FLAT,
-            phase: MountTxnPhase::Regenerate,
         }
     }
 
@@ -1603,13 +1864,42 @@ mod publication_tests {
         .unwrap();
     }
 
+    /// The user-wide lock guards publication of the global scope alone, so a
+    /// home that cannot hold it stops neither the snapshot nor the recovery
+    /// that the snapshot finds necessary.
+    #[test]
+    fn an_unusable_home_stops_only_the_publication_of_global_configuration() {
+        let directory = crate::test_harness::git_repo();
+        let home = tempfile::tempdir().unwrap();
+        // Occupied by a directory, the lock file cannot be opened by any user.
+        std::fs::create_dir_all(home.path().join(".gat/configuration.lock")).unwrap();
+        let repo = crate::test_harness::repository_with_home(directory.path(), home.path());
+        let journal = mount_journal(&repo);
+        journal.write(&pending_add()).unwrap();
+        crate::DesiredOperation::acquire(&repo, &NoopProgress).unwrap();
+        assert!(journal.is_absent());
+        assert!(
+            repo.load_config_scoped(ConfigScope::Project)
+                .unwrap()
+                .mounts
+                .by_name
+                .contains_key("models")
+        );
+
+        repo.begin_configuration_edit(ConfigScope::Local).unwrap();
+        assert!(matches!(
+            repo.begin_configuration_edit(ConfigScope::Global),
+            Err(RepositoryError::SettingLock { .. })
+        ));
+    }
+
     #[test]
     fn recovery_with_a_record_waits_for_the_lock_and_then_replays_it() {
         let directory = crate::test_harness::git_repo();
         let home = tempfile::tempdir().unwrap();
         let repo = crate::test_harness::repository_with_home(directory.path(), home.path());
         let journal = mount_journal(&repo);
-        journal.write(&regenerate_record()).unwrap();
+        journal.write(&pending_add()).unwrap();
 
         recover_while_locked(&repo, directory.path(), home.path(), |attempted| {
             assert!(

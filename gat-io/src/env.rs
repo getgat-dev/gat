@@ -26,14 +26,37 @@ pub enum InvocationInputError {
         key: SettingKey,
         reason: InputValueReason,
     },
-    #[error("duplicate environment name")]
-    DuplicateName { name: EnvironmentName },
+    /// A variable gat reads has several values, under names the platform does
+    /// not distinguish.
+    #[error("environment variable `{name}` is ambiguous")]
+    AmbiguousName { name: EnvironmentName },
+}
+
+/// Keyed by [`normalize`]d name.
+type Variables = BTreeMap<String, Variable>;
+
+/// A Windows process can inherit names differing only in case, such as `Path`
+/// and `PATH`. That matters only once gat needs the value.
+enum Variable {
+    Value(OsString),
+    Ambiguous(EnvironmentName),
+}
+
+impl Variable {
+    /// # Errors
+    /// The name of an ambiguous variable.
+    fn value(&self) -> Result<&OsStr, EnvironmentName> {
+        match self {
+            Self::Value(value) => Ok(value),
+            Self::Ambiguous(name) => Err(name.clone()),
+        }
+    }
 }
 
 /// Resolves `${NAME}` references in remote templates against the captured
 /// environment without exposing the variables themselves.
 #[derive(Clone)]
-pub struct TemplateResolver(Arc<BTreeMap<String, OsString>>);
+pub struct TemplateResolver(Arc<Variables>);
 
 impl std::fmt::Debug for TemplateResolver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -49,7 +72,9 @@ impl TemplateResolver {
                 .get(normalize(name.as_str()).as_ref())
                 .ok_or_else(|| crate::InterpolateError::MissingVariable {
                     name: name.clone().into_owned(),
-                })?;
+                })?
+                .value()
+                .map_err(|name| crate::InterpolateError::AmbiguousVariable { name })?;
             value
                 .to_str()
                 .ok_or_else(|| crate::InterpolateError::NonUnicodeVariable {
@@ -89,12 +114,12 @@ impl InvocationInputs {
     ///
     /// # Errors
     ///
-    /// Returns [`InvocationInputError`] when a name appears twice or a
-    /// recognized `GAT_*` setting has an invalid value.
+    /// Returns [`InvocationInputError`] when the home directory or a recognized
+    /// `GAT_*` setting has several values, or a setting has an invalid one.
     pub fn from_pairs<K: Into<OsString>, V: Into<OsString>>(
         pairs: impl IntoIterator<Item = (K, V)>,
     ) -> Result<Self, InvocationInputError> {
-        let mut variables = BTreeMap::new();
+        let mut variables = Variables::new();
         for (key, value) in pairs {
             let key = key.into();
             let Some(key) = key
@@ -105,24 +130,30 @@ impl InvocationInputs {
             };
             match variables.entry(normalize(key.as_str()).into_owned()) {
                 Entry::Vacant(entry) => {
-                    entry.insert(value.into());
+                    entry.insert(Variable::Value(value.into()));
                 }
-                Entry::Occupied(_) => {
-                    return Err(InvocationInputError::DuplicateName {
-                        name: key.into_owned(),
-                    });
+                Entry::Occupied(mut entry) => {
+                    if entry.get().value() != Ok(value.into().as_os_str()) {
+                        entry.insert(Variable::Ambiguous(key.into_owned()));
+                    }
                 }
             }
         }
+        let read = |name: &str| {
+            variables
+                .get(name)
+                .map(Variable::value)
+                .transpose()
+                .map_err(|name| InvocationInputError::AmbiguousName { name })
+        };
         let mut settings = SettingsLayer::default();
         for key in SettingKey::CANONICAL {
-            if let Some(value) = variables.get(&key.environment_name()) {
+            if let Some(value) = read(&key.environment_name())? {
                 settings.set(decode(key, value)?);
             }
         }
         let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-        let home = variables
-            .get(home_name)
+        let home = read(home_name)?
             .filter(|s| !s.is_empty())
             .map(PathBuf::from);
         Ok(Self {
@@ -333,9 +364,6 @@ mod tests {
         );
         let error = InvocationInputs::from_pairs([("GAT_SYNC_AUTO_FETCH", secret)]).unwrap_err();
         assert!(!format!("{error:?} {error}").contains(secret));
-        let duplicate =
-            InvocationInputs::from_pairs([("TOKEN", secret), ("TOKEN", secret)]).unwrap_err();
-        assert!(!format!("{duplicate:?}").contains(secret));
     }
 
     #[test]
@@ -356,9 +384,42 @@ mod tests {
         );
         assert_eq!(inputs.templates.expand("${TOKEN}").is_ok(), cfg!(windows));
         assert_eq!(
-            InvocationInputs::from_pairs([("TOKEN", "a"), ("token", "b")]).is_err(),
+            InvocationInputs::from_pairs([
+                ("GAT_SYNC_AUTO_FETCH", "true"),
+                ("gat_sync_auto_fetch", "false")
+            ])
+            .is_err(),
             cfg!(windows)
         );
+    }
+
+    /// An unused ambiguous variable must not stop gat, whatever a parent
+    /// process passed on.
+    #[test]
+    fn ambiguous_names_fail_only_where_their_value_is_needed() {
+        let secret = "SYNTHETIC-SECRET";
+        let inputs = InvocationInputs::from_pairs([
+            ("PATH", secret),
+            ("PATH", "other"),
+            ("PATH", secret),
+            ("SAME", "value"),
+            ("SAME", "value"),
+        ])
+        .unwrap();
+        let error = inputs.templates.expand("${PATH}").unwrap_err();
+        assert!(!format!("{error:?} {error}").contains(secret));
+        assert!(matches!(
+            error,
+            crate::InterpolateError::AmbiguousVariable { name } if name.as_str() == "PATH"
+        ));
+        assert_eq!(inputs.templates.expand("${SAME}").unwrap(), "value");
+        let home = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+        for name in [home, "GAT_SYNC_AUTO_FETCH"] {
+            assert!(matches!(
+                InvocationInputs::from_pairs([(name, secret), (name, "true")]),
+                Err(InvocationInputError::AmbiguousName { name: found }) if found.as_str() == name
+            ));
+        }
     }
 
     #[cfg(unix)]

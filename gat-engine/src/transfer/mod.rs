@@ -21,6 +21,15 @@ mod upload;
 
 pub(crate) use crate::operation::TransferServices;
 
+/// Objects one worker verifies against the cache together, so cache misses
+/// reach the remote work they need soon.
+const VERIFICATION_BATCH: usize = 128;
+
+/// A batch hashes its objects in parallel but completes only with its slowest
+/// object. A few concurrent batches keep later misses moving behind one large
+/// object while bounding queued hashing work and coordinator commits.
+const MAX_ACTIVE_VERIFICATIONS: usize = 4;
+
 /// How a coordinator's objects resolve to remotes: the path policy and
 /// remote catalog of the operation it borrows.
 #[derive(Clone, Copy)]
@@ -28,6 +37,7 @@ pub struct Routing<'op> {
     pub policy: &'op crate::EffectivePathPolicy,
     pub remotes_catalog: &'op crate::RemoteCatalog,
 }
+pub use crate::path_policy::TransferRoute;
 pub use cache_error::{TransferCacheError, TransferCacheOperation};
 pub use download::{DownloadFailure, DownloadOutcome, Downloader};
 pub use presence::RemotePresenceError;
@@ -37,71 +47,34 @@ pub use receive_error::ReceiveError;
 pub use repair::{RepairResult, repair};
 pub use selection::{CopyRequest, ObjectDemand, TransferFiles};
 #[doc(hidden)]
-pub use selection::{SelectedObject, visit_current_state_objects, visit_history_objects};
-pub use upload::{
-    FileUploadFailure, UploadCacheFailureKind, UploadError, UploadRemoteFailureKind,
-    UploadWriteFailureKind,
-};
+pub use selection::{visit_history_entries, visit_transfer_entries};
+pub use upload::{UploadCacheFailureKind, UploadError, UploadPhase};
 
-/// User-relevant classification of a remote object-read failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveRemoteFailureKind {
-    PermissionDenied,
-    NotFound,
-    Unavailable,
-    OperationFailed,
+/// Classifies a failed local file operation that stands for a remote one.
+const fn remote_io_class(kind: std::io::ErrorKind) -> gat_io::RemoteErrorClass {
+    use gat_io::RemoteErrorClass;
+    use std::io::ErrorKind;
+    match kind {
+        ErrorKind::PermissionDenied => RemoteErrorClass::PermissionDenied,
+        ErrorKind::NotFound => RemoteErrorClass::NotFound,
+        ErrorKind::ConnectionAborted
+        | ErrorKind::ConnectionRefused
+        | ErrorKind::ConnectionReset
+        | ErrorKind::NotConnected
+        | ErrorKind::TimedOut
+        | ErrorKind::UnexpectedEof => RemoteErrorClass::Unavailable,
+        _ => RemoteErrorClass::Failed,
+    }
 }
 
-impl ReceiveRemoteFailureKind {
-    const fn from_remote(source: &gat_io::RemoteError) -> Self {
-        use gat_io::RemoteErrorClass;
-        match source.class() {
-            RemoteErrorClass::PermissionDenied => Self::PermissionDenied,
-            RemoteErrorClass::NotFound => Self::NotFound,
-            RemoteErrorClass::Unavailable => Self::Unavailable,
-            RemoteErrorClass::Failed => Self::OperationFailed,
+fn remote_context(remote_name: &str, route: Option<&TransferRoute>) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| {
+        write!(f, "remote `{remote_name}`")?;
+        if let Some(route) = route {
+            write!(f, " via route `{}` (`{}`)", route.name, route.path)?;
         }
-    }
-
-    const fn from_io(kind: std::io::ErrorKind) -> Self {
-        use std::io::ErrorKind;
-        match kind {
-            ErrorKind::PermissionDenied => Self::PermissionDenied,
-            ErrorKind::NotFound => Self::NotFound,
-            ErrorKind::ConnectionAborted
-            | ErrorKind::ConnectionRefused
-            | ErrorKind::ConnectionReset
-            | ErrorKind::NotConnected
-            | ErrorKind::TimedOut
-            | ErrorKind::UnexpectedEof => Self::Unavailable,
-            _ => Self::OperationFailed,
-        }
-    }
-}
-
-/// The complete route context attached to a transfer failure.
-/// A route always has both its configured name and its canonical path.
-///
-/// ```compile_fail
-/// use gat_engine::TransferRoute;
-/// let route = TransferRoute { name: "assets".into() };
-/// ```
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TransferRoute {
-    pub name: gat_core::name::RouteName,
-    pub path: gat_core::lexical_path::GatPath,
-}
-
-fn write_remote_context(
-    f: &mut std::fmt::Formatter<'_>,
-    remote_name: &str,
-    route: Option<&TransferRoute>,
-) -> std::fmt::Result {
-    write!(f, "remote `{remote_name}`")?;
-    if let Some(route) = route {
-        write!(f, " via route `{}` (`{}`)", route.name, route.path)?;
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn diagnostic_remote(
@@ -109,14 +82,7 @@ fn diagnostic_remote(
     policy: &crate::path_policy::EffectivePathPolicy,
     remote: &crate::path_policy::ResolvedRemote,
 ) -> (std::sync::Arc<str>, Option<TransferRoute>) {
-    let route = remote.route().map(|id| {
-        let descriptor = policy.route_descriptor(id);
-        TransferRoute {
-            name: descriptor.name.clone(),
-            path: descriptor.path.clone(),
-        }
-    });
-    (catalog.name(remote.id()), route)
+    (catalog.name(remote.id()), policy.route(remote).cloned())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -208,8 +174,8 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{RemoteCatalog, RemoteIdentityError, ResolvedRemote};
-    use gat_core::config::{RemoteConfig, RemotesConfig};
+    use crate::ResolvedRemote;
+    use gat_core::config::RemoteConfig;
     use gat_core::lexical_path::GatPath;
     use gat_core::name::RemoteName;
     use gat_core::oid::Oid;
@@ -227,7 +193,7 @@ mod tests {
         let mut config = gat_core::config::Config::default();
         config.remotes.by_name.insert(
             available.clone(),
-            RemoteConfig::from(gat_io::remote_file_url_for_test(file_remote.path())),
+            RemoteConfig::from(test_support_git::file_remote_url(file_remote.path())),
         );
         config.remotes.by_name.insert(
             unavailable.clone(),
@@ -244,7 +210,7 @@ mod tests {
             let oid = Oid::from_bytes([u8::try_from(index).unwrap(); 32]);
             ReceiveObject::new(oid, path.clone(), objects[index])
         });
-        let results = repair(&mut operation, &objects, &ProgressHandle::default());
+        let results = repair(&mut operation, &objects, &ProgressHandle::default()).unwrap();
         assert_eq!(results.len(), objects.len());
         for (index, result) in results.into_iter().enumerate() {
             assert_eq!(
@@ -262,79 +228,5 @@ mod tests {
                 )),
             }
         }
-    }
-
-    #[test]
-    fn foreign_obligations_fail_every_coordinator_before_io() {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
-        let _entered = runtime.enter();
-        let tmp = crate::test_harness::test_repo();
-        let repo = crate::test_harness::repository(tmp.path());
-        let mut operation =
-            crate::acquire_operation_without_desired_state(&repo, &NoopProgress).unwrap();
-        let mut config = RemotesConfig::default();
-        let name = RemoteName::from("foreign");
-        config.by_name.insert(
-            name.clone(),
-            RemoteConfig::from("unsupported://SYNTHETIC-SECRET".to_owned()),
-        );
-        let catalog = RemoteCatalog::from_config(&config).unwrap();
-        let remote = ResolvedRemote::for_test(catalog.id_of(&name).unwrap());
-        let oid = Oid::from_bytes([1; 32]);
-        let path = GatPath::parse_canonical("data").unwrap();
-        let opens = crate::remote_session::test_support::remote_opens();
-
-        assert!(matches!(
-            operation
-                .downloader(ProgressHandle::default())
-                .download(ReceiveObject::new(oid, path.clone(), remote))
-                .map_err(|error| *error),
-            Err(DownloadFailure {
-                completed: super::DownloadOutcome {
-                    recovered: 0,
-                    downloaded: 0
-                },
-                source: ReceiveError::Identity(RemoteIdentityError::ForeignOwner),
-            })
-        ));
-
-        let object = RemoteCopy::new(oid, path.clone(), remote);
-        assert!(matches!(
-            operation
-                .presence_check(ProgressHandle::default())
-                .check(CopyRequest::First(object.clone()), &mut |_, _| panic!(
-                    "foreign object reported"
-                )),
-            Err(RemotePresenceError::Identity(
-                RemoteIdentityError::ForeignOwner
-            ))
-        ));
-
-        assert!(matches!(
-            operation
-                .publisher(ProgressHandle::default())
-                .publish(CopyRequest::First(object), &mut |_, _| panic!(
-                    "foreign object retired"
-                )),
-            Err(PublishError::Presence(RemotePresenceError::Identity(
-                RemoteIdentityError::ForeignOwner
-            )))
-        ));
-
-        let second_oid = Oid::from_bytes([17; 32]);
-        let repairs = vec![
-            ReceiveObject::new(oid, path.clone(), remote),
-            ReceiveObject::new(second_oid, path, remote),
-        ];
-        let outcome = repair(&mut operation, &repairs, &ProgressHandle::default());
-        assert_eq!(
-            outcome.iter().map(|result| result.oid).collect::<Vec<_>>(),
-            [oid, second_oid]
-        );
-        assert!(outcome.iter().all(|result| matches!(
-            result.result,
-            Err(ReceiveError::Identity(RemoteIdentityError::ForeignOwner))
-        )));
-        assert_eq!(crate::remote_session::test_support::remote_opens(), opens);
     }
 }

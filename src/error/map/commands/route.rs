@@ -1,6 +1,6 @@
 //! `Failure` mapping for `gat_command::RouteError`.
 
-use super::super::super::{Diagnostic, ErrorCode, Failure};
+use super::super::super::{Diagnostic, Failure};
 use crate::presentation::UserLine;
 use gat_command::RouteError;
 
@@ -8,14 +8,17 @@ impl From<RouteError> for Failure {
     fn from(err: RouteError) -> Self {
         match err {
             RouteError::Scope(source) => source.into(),
-            RouteError::UnknownRemote { remote } => Self::expected(
+            RouteError::UnknownRemote { remote } => Self::new(
                 super::super::remote_catalog::unknown_remote_diagnostic(remote.as_str()),
             ),
-            RouteError::ReservedName => Self::expected(
-                super::super::config::reserved_route_name().with_hint("Choose a different name."),
+            RouteError::ReservedName => Self::new(
+                Diagnostic::new("Reserved route name")
+                    .with_subject("*")
+                    .with_detail("Gat uses `*` for the default remote.")
+                    .with_hint("Choose a different name."),
             ),
-            RouteError::AlreadyExists { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Duplicate route name")
+            RouteError::AlreadyExists { name } => Self::new(
+                Diagnostic::new("Duplicate route name")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::compose([
                         UserLine::use_hint(
@@ -26,8 +29,8 @@ impl From<RouteError> for Failure {
                         UserLine::authored(" to change the destination."),
                     ])),
             ),
-            RouteError::NotFound { name } => Self::expected(
-                Diagnostic::new(ErrorCode::InvalidConfig, "Unknown route")
+            RouteError::NotFound { name } => Self::new(
+                Diagnostic::new("Unknown route")
                     .with_subject(UserLine::identifier(name.as_str()))
                     .with_hint(UserLine::run_hint("gat route list -o", " to check names.")),
             ),
@@ -38,8 +41,8 @@ impl From<RouteError> for Failure {
 
 #[cfg(test)]
 mod tests {
-    use crate::error::map::assert_sentinel_hidden_but_retained;
-    use crate::error::{ErrorCode, Failure};
+    use crate::error::Failure;
+    use crate::error::map::assert_sentinel_hidden;
 
     const SENTINEL: &str = "SENTINEL-route-technical";
 
@@ -48,15 +51,15 @@ mod tests {
     }
 
     #[test]
-    fn repository_source_hides_its_technical_text_but_retains_it() {
+    fn repository_source_hides_its_technical_text() {
         let failure = Failure::from(gat_command::RouteError::Repository(Box::new(
             gat_engine::RepositoryError::CurrentDirectory(io()),
         )));
         assert_eq!(
-            failure.diagnostic().code(),
-            ErrorCode::FilesystemUnavailable
+            failure.diagnostic().summary(),
+            "Gat could not determine the current directory"
         );
-        assert_sentinel_hidden_but_retained(&failure, SENTINEL);
+        assert_sentinel_hidden(&failure, SENTINEL);
     }
 
     #[test]
@@ -66,7 +69,6 @@ mod tests {
         });
         let expected = super::super::super::remote_catalog::unknown_remote_diagnostic("origin");
         let diagnostic = failure.diagnostic();
-        assert_eq!(diagnostic.code(), expected.code());
         assert_eq!(diagnostic.summary(), expected.summary());
         assert_eq!(diagnostic.subject(), Some("origin"));
         assert_eq!(diagnostic.hints(), expected.hints());

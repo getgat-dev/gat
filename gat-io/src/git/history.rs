@@ -2,16 +2,15 @@
 //!
 //! Repository, ref, walk, commit, tree, blob, and object-ID values remain
 //! private. Callers provide core-owned selection values and receive only
-//! semantic commit IDs, lock entries, and traversal statistics.
+//! validated lock files and the coverage of the visited history.
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::num::NonZeroUsize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use gat_core::git::{GitCommitId, GitRevisionSpec, GitTimestamp};
+use gat_core::git::{GitRevisionSpec, GitTimestamp};
 use gat_core::history::{HistoryRoot, HistorySelection, HistoryTraversal, ParentMode, TimeWindow};
-use gat_core::lexical_path::GatPathRef;
-use gat_core::oid::Oid;
+use gat_core::lock::validated::ValidatedLockFile;
 
 use super::BoxedSource;
 
@@ -21,9 +20,15 @@ pub enum GitHistoryErrorKind {
     OpenRepository,
     InvalidDate,
     RevisionResolution,
+    /// A ref exists, but not what it names.
+    UnreadableRef,
+    /// A locked worktree is missing or does not match its registration.
+    UnavailableWorktree,
+    /// The history needs an object that is not in the repository, as in a
+    /// partial clone.
+    MissingObject,
     Traversal,
     InvalidLockSnapshot,
-    UnsupportedHashKind,
 }
 
 /// Failure to parse or traverse Git history without exposing Gix errors.
@@ -41,16 +46,24 @@ enum HistoryFailure {
         revision: String,
         source: BoxedSource,
     },
+    UnreadableRef {
+        name: String,
+        source: BoxedSource,
+    },
+    UnavailableWorktree {
+        path: PathBuf,
+    },
+    MissingObject {
+        id: String,
+    },
     Traversal {
-        operation: String,
+        operation: &'static str,
         source: BoxedSource,
     },
     InvalidLockSnapshot {
         label: String,
-        detail: String,
         source: BoxedSource,
     },
-    UnsupportedHashKind,
 }
 
 impl GitHistoryError {
@@ -61,40 +74,37 @@ impl GitHistoryError {
             HistoryFailure::OpenRepository(_) => GitHistoryErrorKind::OpenRepository,
             HistoryFailure::InvalidDate { .. } => GitHistoryErrorKind::InvalidDate,
             HistoryFailure::RevisionResolution { .. } => GitHistoryErrorKind::RevisionResolution,
+            HistoryFailure::UnreadableRef { .. } => GitHistoryErrorKind::UnreadableRef,
+            HistoryFailure::UnavailableWorktree { .. } => GitHistoryErrorKind::UnavailableWorktree,
+            HistoryFailure::MissingObject { .. } => GitHistoryErrorKind::MissingObject,
             HistoryFailure::Traversal { .. } => GitHistoryErrorKind::Traversal,
             HistoryFailure::InvalidLockSnapshot { .. } => GitHistoryErrorKind::InvalidLockSnapshot,
-            HistoryFailure::UnsupportedHashKind => GitHistoryErrorKind::UnsupportedHashKind,
         }
     }
 
-    /// Repository root involved in the failure, when applicable.
+    /// The repository or worktree directory involved, when applicable.
     #[must_use]
     pub fn root(&self) -> Option<&Path> {
         match &self.0 {
             HistoryFailure::OpenRepository(source) => Some(source.path()),
+            HistoryFailure::UnavailableWorktree { path } => Some(path),
             _ => None,
         }
     }
 
-    /// Revision, date input, operation, or snapshot label involved.
+    /// Revision, date input, ref, object, operation, or snapshot label
+    /// involved.
     #[must_use]
     pub fn subject(&self) -> &str {
         match &self.0 {
             HistoryFailure::OpenRepository(_) => "opening repository",
             HistoryFailure::InvalidDate { input, .. } => input,
             HistoryFailure::RevisionResolution { revision, .. } => revision,
+            HistoryFailure::UnreadableRef { name, .. } => name,
+            HistoryFailure::UnavailableWorktree { .. } => "listing worktrees",
+            HistoryFailure::MissingObject { id } => id,
             HistoryFailure::Traversal { operation, .. } => operation,
             HistoryFailure::InvalidLockSnapshot { label, .. } => label,
-            HistoryFailure::UnsupportedHashKind => "selected commit",
-        }
-    }
-
-    /// Safe structural detail for an invalid historical lock snapshot.
-    #[must_use]
-    pub fn detail(&self) -> Option<&str> {
-        match &self.0 {
-            HistoryFailure::InvalidLockSnapshot { detail, .. } => Some(detail),
-            _ => None,
         }
     }
 }
@@ -107,12 +117,16 @@ impl std::fmt::Display for GitHistoryError {
             HistoryFailure::RevisionResolution { revision, .. } => {
                 write!(f, "could not resolve revision `{revision}`")
             }
-            HistoryFailure::Traversal { operation, .. } => write!(f, "{operation} failed"),
-            HistoryFailure::InvalidLockSnapshot { label, detail, .. } => {
-                write!(f, "{label} is not a valid gat lock file: {detail}")
+            HistoryFailure::UnreadableRef { name, .. } => write!(f, "could not read ref `{name}`"),
+            HistoryFailure::UnavailableWorktree { path } => {
+                write!(f, "the locked worktree `{}` is unavailable", path.display())
             }
-            HistoryFailure::UnsupportedHashKind => {
-                f.write_str("a selected commit uses an unsupported hash kind")
+            HistoryFailure::MissingObject { id } => {
+                write!(f, "object {id} is not in the repository")
+            }
+            HistoryFailure::Traversal { operation, .. } => write!(f, "{operation} failed"),
+            HistoryFailure::InvalidLockSnapshot { label, .. } => {
+                write!(f, "{label} is not a valid gat lock file")
             }
         }
     }
@@ -124,9 +138,12 @@ impl std::error::Error for GitHistoryError {
             HistoryFailure::OpenRepository(source) => Some(source),
             HistoryFailure::InvalidDate { source, .. }
             | HistoryFailure::RevisionResolution { source, .. }
+            | HistoryFailure::UnreadableRef { source, .. }
             | HistoryFailure::Traversal { source, .. }
             | HistoryFailure::InvalidLockSnapshot { source, .. } => Some(source.as_ref()),
-            HistoryFailure::UnsupportedHashKind => None,
+            HistoryFailure::UnavailableWorktree { .. } | HistoryFailure::MissingObject { .. } => {
+                None
+            }
         }
     }
 }
@@ -138,34 +155,57 @@ impl From<super::GitOpenError> for GitHistoryError {
 }
 
 fn traversal(
-    operation: impl Into<String>,
+    operation: &'static str,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> GitHistoryError {
     GitHistoryError(HistoryFailure::Traversal {
-        operation: operation.into(),
+        operation,
+        source: Box::new(source),
+    })
+}
+
+fn unreadable_ref(reference: &gix::Reference<'_>, source: gix::Error) -> GitHistoryError {
+    GitHistoryError(HistoryFailure::UnreadableRef {
+        name: reference.name().as_bstr().to_string(),
         source: Box::new(source),
     })
 }
 
 fn invalid_snapshot(
-    label: impl Into<String>,
-    detail: impl Into<String>,
+    label: String,
     source: impl std::error::Error + Send + Sync + 'static,
 ) -> GitHistoryError {
     GitHistoryError(HistoryFailure::InvalidLockSnapshot {
-        label: label.into(),
-        detail: detail.into(),
+        label,
         source: Box::new(source),
     })
 }
 
-/// Outcome of visiting a resolved history selection.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct HistoryStats {
-    /// Number of distinct commits visited after deduplication across roots.
-    pub visited: usize,
-    /// Whether history may be incomplete because the repository is shallow.
-    pub shallow: bool,
+/// Reads an object the history refers to. A partial clone lacks some, and Gat
+/// does not fetch them the way Git would.
+fn history_object<'repo>(
+    repo: &'repo gix::Repository,
+    id: gix::ObjectId,
+    operation: &'static str,
+) -> Result<gix::Object<'repo>, GitHistoryError> {
+    repo.try_find_object(id)
+        .map_err(|source| traversal(operation, source))?
+        .ok_or_else(|| GitHistoryError(HistoryFailure::MissingObject { id: id.to_string() }))
+}
+
+/// How much of a selected history the repository could supply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryCoverage {
+    Complete,
+    /// The repository is shallow, so selected ancestors may be missing.
+    Shallow,
+}
+
+impl HistoryCoverage {
+    #[must_use]
+    pub const fn is_shallow(self) -> bool {
+        matches!(self, Self::Shallow)
+    }
 }
 
 struct ResolvedHistory<'repo> {
@@ -175,48 +215,43 @@ struct ResolvedHistory<'repo> {
     traversal: HistoryTraversal,
     time: TimeWindow,
     parents: ParentMode,
-    shallow: bool,
+    coverage: HistoryCoverage,
 }
 
 impl ResolvedHistory<'_> {
-    fn visit_object_ids<E>(
+    #[cfg(test)]
+    fn commits(&self) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        self.select_commits(&|| Ok(()))
+    }
+
+    /// Select each commit once, in ID order. Reading locks newest first took
+    /// up to three times as long on packed histories.
+    fn select_commits<E: From<GitHistoryError>>(
         &self,
-        mut visit: impl FnMut(gix::ObjectId) -> Result<(), E>,
-    ) -> Result<HistoryStats, E>
-    where
-        E: From<GitHistoryError>,
-    {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<gix::ObjectId>, E> {
         let mut selected = BTreeSet::new();
         match self.traversal {
             HistoryTraversal::Ancestors { per_root: None } => {
-                self.walk_ancestors(self.roots.iter().copied(), None, &mut selected)
-                    .map_err(E::from)?;
+                self.walk_ancestors(self.roots.iter().copied(), None, &mut selected, check)?;
             }
             HistoryTraversal::Ancestors {
                 per_root: Some(limit),
             } => {
                 for &root in &self.roots {
-                    self.walk_ancestors([root], Some(limit), &mut selected)
-                        .map_err(E::from)?;
+                    self.walk_ancestors([root], Some(limit), &mut selected, check)?;
                 }
             }
             HistoryTraversal::Tips => {
                 for &root in &self.roots {
-                    if self.time.is_unbounded()
-                        || self.commit_time_in_window(root).map_err(E::from)?
-                    {
+                    check()?;
+                    if self.time.is_unbounded() || self.commit_time_in_window(root)? {
                         selected.insert(root);
                     }
                 }
             }
         }
-        for &id in &selected {
-            visit(id)?;
-        }
-        Ok(HistoryStats {
-            visited: selected.len(),
-            shallow: self.shallow,
-        })
+        Ok(selected.into_iter().collect())
     }
 
     fn commit_time_in_window(&self, id: gix::ObjectId) -> Result<bool, GitHistoryError> {
@@ -230,12 +265,13 @@ impl ResolvedHistory<'_> {
         Ok(self.time.contains(GitTimestamp::from(time.seconds)))
     }
 
-    fn walk_ancestors(
+    fn walk_ancestors<E: From<GitHistoryError>>(
         &self,
         tips: impl IntoIterator<Item = gix::ObjectId>,
         per_root: Option<NonZeroUsize>,
         selected: &mut impl Extend<gix::ObjectId>,
-    ) -> Result<(), GitHistoryError> {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut platform = self.repo.rev_walk(tips);
         if !self.hidden.is_empty() {
             platform = platform.with_hidden(self.hidden.iter().copied());
@@ -249,6 +285,7 @@ impl ResolvedHistory<'_> {
 
         let mut traversed = 0usize;
         for info in walk {
+            check()?;
             let info =
                 info.map_err(|source| traversal("reading commit during history walk", source))?;
             traversed += 1;
@@ -301,9 +338,14 @@ fn resolve_selection<'repo>(
         traversal: selection.traversal,
         time: selection.time,
         parents: selection.parents,
-        shallow: repo
+        coverage: if repo
             .is_shallow()
-            .map_err(|source| traversal("checking for a shallow repository", source))?,
+            .map_err(|source| traversal("checking for a shallow repository", source))?
+        {
+            HistoryCoverage::Shallow
+        } else {
+            HistoryCoverage::Complete
+        },
     })
 }
 
@@ -333,49 +375,45 @@ fn resolve_root(
         )?]),
         HistoryRoot::Revision(revision) => Ok(vec![resolve_commit_strict(repo, revision)?]),
         HistoryRoot::Branches => {
-            let refs = references(repo, "--branches")?;
+            let refs = references(repo)?;
             let mut out = Vec::new();
-            push_peeled_refs(refs.local_branches(), "local branches", &mut out)?;
-            push_peeled_refs(refs.remote_branches(), "remote-tracking branches", &mut out)?;
+            push_peeled_refs(refs.local_branches(), &mut out)?;
+            push_peeled_refs(refs.remote_branches(), &mut out)?;
             Ok(out)
         }
         HistoryRoot::Tags => {
             let mut out = Vec::new();
-            push_peeled_refs(references(repo, "--tags")?.tags(), "tags", &mut out)?;
+            push_peeled_refs(references(repo)?.tags(), &mut out)?;
             Ok(out)
         }
         HistoryRoot::AllRefs => {
             let mut out = Vec::new();
-            push_peeled_refs(
-                references(repo, "--all-history")?.all(),
-                "all refs",
-                &mut out,
-            )?;
+            push_peeled_refs(references(repo)?.all(), &mut out)?;
+            push_worktree_heads(repo, &mut out)?;
+            push_stashes(repo, &mut out)?;
             Ok(out)
         }
     }
 }
 
-fn references<'repo>(
-    repo: &'repo gix::Repository,
-    root_flag: &str,
-) -> Result<gix::reference::iter::Platform<'repo>, GitHistoryError> {
+fn references(
+    repo: &gix::Repository,
+) -> Result<gix::reference::iter::Platform<'_>, GitHistoryError> {
     repo.references()
-        .map_err(|source| traversal(format!("listing refs for {root_flag}"), source))
+        .map_err(|source| traversal("opening the ref store", source))
 }
 
 /// Collects the commit targets of one ref listing, skipping refs that peel to
-/// another object kind. A ref that cannot be read or peeled fails the walk so
-/// history-protecting callers never act on an incomplete root set.
+/// another object kind or name a ref that does not exist. Any other ref that
+/// cannot be read or peeled fails the walk so history-protecting callers never
+/// act on an incomplete root set.
 fn push_peeled_refs(
     refs: gix::Result<gix::reference::iter::Iter<'_, '_>>,
-    listing: &str,
     out: &mut Vec<gix::ObjectId>,
 ) -> Result<(), GitHistoryError> {
-    let refs = refs.map_err(|source| traversal(format!("listing {listing}"), source))?;
+    let refs = refs.map_err(|source| traversal("listing refs", source))?;
     for reference in refs {
-        let reference = reference
-            .map_err(|source| traversal(format!("reading a ref from {listing}"), source))?;
+        let reference = reference.map_err(|source| traversal("reading a listed ref", source))?;
         push_peeled_ref(reference, out)?;
     }
     Ok(())
@@ -385,90 +423,203 @@ fn push_peeled_ref(
     mut reference: gix::Reference<'_>,
     out: &mut Vec<gix::ObjectId>,
 ) -> Result<(), GitHistoryError> {
-    let id = reference.peel_to_id().map_err(|source| {
-        traversal(
-            format!("peeling ref `{}`", reference.name().as_bstr()),
-            source,
-        )
-    })?;
-    let object = id.object().map_err(|source| {
-        traversal(
-            format!("reading ref `{}` target", reference.name().as_bstr()),
-            source,
-        )
-    })?;
-    if object.kind == gix::object::Kind::Commit {
+    // Pruning a renamed default branch leaves `refs/remotes/origin/HEAD`
+    // naming the old one. No commit is reachable through it.
+    if let gix::refs::TargetRef::Symbolic(target) = reference.target()
+        && reference
+            .repo()
+            .try_find_reference(target)
+            .map_err(|source| unreadable_ref(&reference, source))?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let id = reference
+        .peel_to_id()
+        .map_err(|source| unreadable_ref(&reference, source))?;
+    let header = id
+        .header()
+        .map_err(|source| unreadable_ref(&reference, source))?;
+    if header.kind() == gix::object::Kind::Commit {
         out.push(id.detach());
     }
     Ok(())
 }
 
-pub(super) fn visit_history_commits_with<E>(
+/// Collects the `HEAD` commit of the main and every linked worktree. No ref
+/// reaches the commits made on a detached one.
+fn push_worktree_heads(
     repo: &gix::Repository,
-    selection: &HistorySelection,
-    mut visit: impl FnMut(GitCommitId) -> Result<(), E>,
-) -> Result<HistoryStats, E>
-where
-    E: From<GitHistoryError>,
-{
-    let resolved = resolve_selection(repo, selection).map_err(E::from)?;
-    resolved.visit_object_ids(|id| {
-        let id = super::semantic_commit_id(id)
-            .ok_or_else(|| E::from(GitHistoryError(HistoryFailure::UnsupportedHashKind)))?;
-        visit(id)
-    })
+    out: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let failed = |source| traversal("reading worktree heads", source);
+    for worktree in repo.worktrees_including_main().map_err(failed)? {
+        let worktree = worktree.map_err(failed)?;
+        let mut head = worktree.head().map_err(failed)?;
+        if !head.is_unborn() {
+            out.push(head.peel_to_commit().map_err(failed)?.id);
+        }
+    }
+    Ok(())
+}
+
+/// The existing directories of all worktrees but `current`, main and linked.
+/// One that cannot be inspected is listed, so that reading from it fails.
+/// A locked worktree may live on a removable drive. Its mount point can
+/// exist even when the checkout is unavailable.
+pub(super) fn other_worktrees(
+    repo: &gix::Repository,
+    current: &Path,
+) -> Result<Vec<PathBuf>, GitHistoryError> {
+    let failed = |source| traversal("listing worktrees", source);
+    let mut directories = Vec::new();
+    let main = repo.main_repo().map_err(failed)?;
+    if let Some(path) = main.workdir()
+        && path != current
+        && !matches!(path.try_exists(), Ok(false))
+    {
+        directories.push(path.to_path_buf());
+    }
+    for worktree in repo.worktrees().map_err(failed)? {
+        // Read the registration directly. Opening a repository that permits
+        // an inaccessible checkout can silently discard an unreadable path.
+        let path = worktree.base().map_err(failed)?;
+        if worktree.is_locked() {
+            let link = path.join(".git");
+            if !link.symlink_metadata().is_ok_and(|meta| meta.is_file())
+                || !gix::discover::path::from_gitdir_file(&link)
+                    .is_ok_and(|target| crate::worktree::same_object(&target, worktree.git_dir()))
+            {
+                return Err(GitHistoryError(HistoryFailure::UnavailableWorktree {
+                    path,
+                }));
+            }
+        } else if matches!(path.try_exists(), Ok(false)) {
+            continue;
+        }
+        if path != current {
+            directories.push(path);
+        }
+    }
+    Ok(directories)
+}
+
+/// Collects every stash. `refs/stash` names only the latest one; its reflog
+/// holds the others.
+fn push_stashes(
+    repo: &gix::Repository,
+    out: &mut Vec<gix::ObjectId>,
+) -> Result<(), GitHistoryError> {
+    let operation = "reading stashes";
+    let Some(stash) = repo
+        .try_find_reference("refs/stash")
+        .map_err(|source| traversal(operation, source))?
+    else {
+        return Ok(());
+    };
+    let mut log = stash.log_iter();
+    let Some(lines) = log.all().map_err(|source| traversal(operation, source))? else {
+        return Ok(());
+    };
+    for line in lines {
+        let id = line
+            .map_err(|source| traversal(operation, source))?
+            .new_oid();
+        let stash = repo
+            .find_commit(id)
+            .map_err(|source| traversal(operation, source))?;
+        out.push(stash.id);
+    }
+    Ok(())
 }
 
 /// The lock shape is discovered from each commit tree.
-pub(super) fn visit_history_lock_entries_with<E>(
+pub(super) fn visit_lock_files<E>(
     repo: &gix::Repository,
     selection: &HistorySelection,
-    mut visit: impl FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
-) -> Result<HistoryStats, E>
+    seen: &mut SeenLockContent,
+    check: impl Fn() -> Result<(), E>,
+    mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+) -> Result<HistoryCoverage, E>
 where
-    E: From<GitHistoryError> + From<gat_core::lock::LockError>,
+    E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
 {
-    let resolved = resolve_selection(repo, selection).map_err(E::from)?;
-    let mut seen = SeenLockContent::default();
-    resolved.visit_object_ids(|commit_id| {
+    check()?;
+    let resolved = resolve_selection(repo, selection)?;
+    // Both passes can visit an entire history without a single matching row.
+    for commit_id in resolved.select_commits(&check)? {
+        check()?;
         let commit = repo
             .find_commit(commit_id)
-            .map_err(|source| E::from(traversal("reading commit during history walk", source)))?;
-        let tree = commit
-            .tree()
-            .map_err(|source| E::from(traversal("reading commit tree", source)))?;
-        let Some(entry) = tree.find_entry("gat.lock") else {
-            return Ok(());
+            .map_err(|source| traversal("reading commit during history walk", source))?;
+        let tree_id = commit
+            .tree_id()
+            .map_err(|source| traversal("reading commit tree", source))?;
+        let tree = history_object(repo, tree_id.detach(), "reading commit tree")?
+            .try_into_tree()
+            .map_err(|source| traversal("reading commit tree", source))?;
+        let Some(entry) = super::find_unique_entry(&tree, "gat.lock")
+            .map_err(|source| traversal("reading commit tree", source))?
+        else {
+            continue;
         };
         let entry_oid = entry.object_id();
-        if entry.mode().is_blob() && seen.blobs.insert(entry_oid) {
-            visit_lock_blob(repo, entry_oid, &mut visit)?;
-        } else if entry.mode().is_tree() {
-            for oid in seen.unseen_shard_blobs(repo, entry_oid).map_err(E::from)? {
+        if entry.mode().is_tree() {
+            for oid in seen.unseen_shard_blobs(repo, entry_oid, &check)? {
+                check()?;
                 visit_lock_blob(repo, oid, &mut visit)?;
             }
+        } else if seen.record_entry(&entry)? {
+            visit_lock_blob(repo, entry_oid, &mut visit)?;
         }
-        Ok(())
-    })
+    }
+    // The final visitor can cancel even when it consumed the whole file.
+    check()?;
+    Ok(resolved.coverage)
 }
 
-/// Lock content already visited during one history walk. Git objects are
-/// content-addressed, so a seen blob or shard subtree has no new rows.
+/// Lock content already visited. Git objects are content-addressed, so a seen
+/// blob or shard subtree has no new rows.
 #[derive(Default)]
-struct SeenLockContent {
+pub(super) struct SeenLockContent {
     trees: HashSet<gix::ObjectId>,
     blobs: HashSet<gix::ObjectId>,
 }
 
 impl SeenLockContent {
+    /// Whether `blob` has not been visited before.
+    pub(super) fn record_blob(&mut self, blob: gix::ObjectId) -> bool {
+        self.blobs.insert(blob)
+    }
+
+    /// Validate each occurrence before deduplicating. A symlink can point
+    /// to the same Git blob as a previously visited regular file.
+    fn record_entry(
+        &mut self,
+        entry: &gix::object::tree::EntryRef<'_, '_>,
+    ) -> Result<bool, GitHistoryError> {
+        #[derive(Debug, thiserror::Error)]
+        #[error("unsupported Git mode {0:o} in historical gat.lock")]
+        struct UnsupportedMode(gix::object::tree::EntryMode);
+
+        if !entry.mode().is_blob() {
+            return Err(invalid_snapshot(
+                format!("gat.lock object {}", entry.oid()),
+                UnsupportedMode(entry.mode()),
+            ));
+        }
+        Ok(self.record_blob(entry.object_id()))
+    }
+
     /// Return the unseen lock blobs below a sharded `gat.lock` tree in
     /// breadth-first order. The whole tree is read before any blob, so a
     /// malformed tree fails before its rows are visited.
-    fn unseen_shard_blobs(
+    fn unseen_shard_blobs<E: From<GitHistoryError>>(
         &mut self,
         repo: &gix::Repository,
         root: gix::ObjectId,
-    ) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<gix::ObjectId>, E> {
         let mut blobs = Vec::new();
         if !self.trees.insert(root) {
             return Ok(blobs);
@@ -476,10 +627,11 @@ impl SeenLockContent {
         let mut pending = VecDeque::from([root]);
         let mut operation = "reading sharded gat.lock tree";
         while let Some(oid) = pending.pop_front() {
+            check()?;
             #[cfg(test)]
             test_support::record_lock_tree_read();
-            let tree = repo
-                .find_tree(oid)
+            let tree = history_object(repo, oid, operation)?
+                .try_into_tree()
                 .map_err(|source| traversal(operation, source))?;
             operation = "traversing sharded gat.lock tree";
             for entry in tree.iter() {
@@ -489,7 +641,7 @@ impl SeenLockContent {
                     if self.trees.insert(oid) {
                         pending.push_back(oid);
                     }
-                } else if entry.mode().is_blob() && self.blobs.insert(oid) {
+                } else if self.record_entry(&entry)? {
                     blobs.push(oid);
                 }
             }
@@ -501,28 +653,17 @@ impl SeenLockContent {
 fn visit_lock_blob<E>(
     repo: &gix::Repository,
     blob_oid: gix::ObjectId,
-    visit: &mut dyn FnMut(GatPathRef<'_>, Oid) -> Result<(), E>,
+    visit: &mut dyn FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
 ) -> Result<(), E>
 where
-    E: From<GitHistoryError> + From<gat_core::lock::LockError>,
+    E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
 {
     #[cfg(test)]
     test_support::record_lock_blob_read();
-    let blob = repo
-        .find_blob(blob_oid)
-        .map_err(|source| E::from(traversal("reading gat.lock blob", source)))?;
-    let text = std::str::from_utf8(&blob.data).map_err(|source| {
-        E::from(invalid_snapshot(
-            format!("gat.lock blob {blob_oid}"),
-            format!("blob is not valid UTF-8: {source}"),
-            source,
-        ))
-    })?;
-    let view = gat_core::lock::validated::ValidatedLockFile::parse(text)?;
-    for (path, oid) in view.rows() {
-        visit(path, oid)?;
-    }
-    Ok(())
+    let blob = history_object(repo, blob_oid, "reading gat.lock blob")?;
+    let text = std::str::from_utf8(&blob.data)
+        .map_err(|source| invalid_snapshot(format!("gat.lock blob {blob_oid}"), source))?;
+    visit(&ValidatedLockFile::parse(text)?)
 }
 
 #[cfg(test)]
@@ -571,6 +712,14 @@ mod tests {
         crate::GitReader::open_at_path(root).unwrap()
     }
 
+    fn commits(
+        root: &Path,
+        selection: &HistorySelection,
+    ) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        let repo = gix::open(root).unwrap();
+        resolve_selection(&repo, selection)?.commits()
+    }
+
     fn git(root: &Path, args: &[&str]) -> String {
         let output = test_support_git::GitCommand::new(root, args).run();
         String::from_utf8(output.stdout).unwrap().trim().to_string()
@@ -593,44 +742,15 @@ mod tests {
     }
 
     #[test]
-    fn commit_visitor_returns_semantic_ids_in_deterministic_order() {
-        let root = repository();
-        commit(root.path(), "a", b"a", "a");
-        let first = GitCommitId::parse_hex(&git(root.path(), &["rev-parse", "HEAD"])).unwrap();
-        commit(root.path(), "b", b"b", "b");
-        let second = GitCommitId::parse_hex(&git(root.path(), &["rev-parse", "HEAD"])).unwrap();
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
-
-        let mut actual = Vec::new();
-        let stats = reader(root.path())
-            .visit_history_commits::<GitHistoryError>(&selection, |id| {
-                actual.push(id);
-                Ok(())
-            })
-            .unwrap();
-
-        let mut expected = vec![first, second];
-        expected.sort();
-        assert_eq!(actual, expected);
-        assert_eq!(stats.visited, 2);
-    }
-
-    #[test]
     fn explicit_non_commit_revision_fails_strictly() {
         let root = repository();
         let blob = git(root.path(), &["hash-object", "-w", "--stdin"]);
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(blob.into())],
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(blob.into())],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
 
-        let error = reader(root.path())
-            .visit_history_commits::<GitHistoryError>(&selection, |_| Ok(()))
-            .unwrap_err();
+        let error = commits(root.path(), &selection).unwrap_err();
 
         assert_eq!(error.kind(), GitHistoryErrorKind::RevisionResolution);
     }
@@ -648,14 +768,12 @@ mod tests {
         repo.reference(head, blob, gix::refs::transaction::PreviousValue::Any, "")
             .unwrap();
         drop(repo);
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Head],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
 
-        let error = reader(root.path())
-            .visit_history_commits::<GitHistoryError>(&selection, |_| Ok(()))
-            .unwrap_err();
+        let error = commits(root.path(), &selection).unwrap_err();
 
         assert_eq!(error.kind(), GitHistoryErrorKind::RevisionResolution);
     }
@@ -666,22 +784,9 @@ mod tests {
         commit(root.path(), "a", b"a", "a");
         let blob = git(root.path(), &["hash-object", "a"]);
         git(root.path(), &["update-ref", "refs/custom/blob", &blob]);
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::AllRefs],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
 
-        let mut commits = Vec::new();
-        let stats = reader(root.path())
-            .visit_history_commits::<GitHistoryError>(&selection, |id| {
-                commits.push(id);
-                Ok(())
-            })
-            .unwrap();
-
-        assert_eq!(stats.visited, 1);
-        assert_eq!(commits.len(), 1);
+        assert_eq!(commits(root.path(), &selection).unwrap().len(), 1);
     }
 
     #[test]
@@ -698,21 +803,20 @@ mod tests {
             second.as_bytes(),
             "sharded",
         );
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Head],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
 
         let mut paths = BTreeSet::new();
-        let stats = reader(root.path())
-            .visit_history_lock_entries::<HistoryLockTestError>(&selection, |path, _| {
-                paths.insert(path.as_str().to_string());
+        reader(root.path())
+            .recorded_lock_files()
+            .visit_history::<HistoryLockTestError>(&selection, |file| {
+                paths.extend(file.entries().map(|entry| entry.path.as_str().to_owned()));
                 Ok(())
             })
             .unwrap();
 
-        assert_eq!(stats.visited, 2);
         assert_eq!(
             paths,
             BTreeSet::from(["a.bin".to_string(), "b.bin".to_string()])
@@ -724,7 +828,7 @@ mod tests {
         #[error(transparent)]
         History(#[from] GitHistoryError),
         #[error(transparent)]
-        Lock(#[from] gat_core::lock::LockError),
+        Lock(#[from] gat_core::lock::LockDomainError),
     }
 }
 
@@ -811,15 +915,30 @@ mod ownership_tests {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     }
 
-    fn visit_all(history: &ResolvedHistory<'_>) -> (Vec<gix::ObjectId>, HistoryStats) {
-        let mut ids = Vec::new();
-        let stats = history
-            .visit_object_ids(|id| -> Result<(), GitHistoryError> {
-                ids.push(id);
-                Ok(())
-            })
-            .unwrap();
-        (ids, stats)
+    #[test]
+    fn cancellation_stops_the_ancestor_walk_even_without_a_time_match() {
+        let tmp = test_repo();
+        write_commit_at(tmp.path(), "a", "a", "first", 100);
+        write_commit_at(tmp.path(), "b", "b", "second", 200);
+        let repo = open_repo(tmp.path());
+        let selection = HistorySelection {
+            time: TimeWindow::new(None, Some(GitTimestamp::from(50))).unwrap(),
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors { per_root: None },
+            )
+        };
+        let resolved = resolve_selection(&repo, &selection).unwrap();
+        let visited = std::cell::Cell::new(0);
+        let stopped = resolved.select_commits::<Box<dyn std::error::Error>>(&|| {
+            visited.set(visited.get() + 1);
+            if visited.get() == 2 {
+                return Err("interrupted".into());
+            }
+            Ok(())
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), "interrupted");
+        assert_eq!(visited.get(), 2);
     }
 
     #[test]
@@ -834,19 +953,17 @@ mod ownership_tests {
         let branch = current_branch(dir);
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(branch.into())],
-            traversal: HistoryTraversal::Ancestors {
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(branch.into())],
+            HistoryTraversal::Ancestors {
                 per_root: NonZeroUsize::new(3),
             },
-            ..Default::default()
-        };
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 3);
+        let ids = resolved.commits().unwrap();
+        assert_eq!(ids.len(), 3);
 
-        // E, D, C expected (closest ancestors first); order of `visit` is
-        // sorted-by-id so just assert set membership/exclusion.
+        // E, D and C are the closest ancestors.
         let head = repo.head_id().unwrap().detach();
         let head_commit = repo.find_commit(head).unwrap();
         let parent1 = head_commit.parent_ids().next().unwrap().detach();
@@ -879,14 +996,12 @@ mod ownership_tests {
         let repo = open_repo(dir);
         let head = repo.head_id().unwrap().detach();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(branch.into())],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(branch.into())],
+            HistoryTraversal::Tips,
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 1);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![head]);
     }
 
@@ -901,14 +1016,10 @@ mod ownership_tests {
         let main_tip = repo.head_id().unwrap().detach();
         let feature_tip = repo.rev_parse_single("feature").unwrap().detach();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Branches],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Branches], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 2);
+        let ids = resolved.commits().unwrap();
+        assert_eq!(ids.len(), 2);
         assert!(ids.contains(&main_tip));
         assert!(ids.contains(&feature_tip));
     }
@@ -924,14 +1035,9 @@ mod ownership_tests {
         let tagged = repo.rev_parse_single("v1").unwrap().detach();
         let head = repo.head_id().unwrap().detach();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Tags],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Tags], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 1);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![tagged]);
         assert!(!ids.contains(&head));
     }
@@ -945,21 +1051,22 @@ mod ownership_tests {
         write_commit(dir, "b.txt", "b", "B");
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Branches, HistoryRoot::Tags],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Branches, HistoryRoot::Tags],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
         let mut walked = Vec::new();
         resolved
-            .walk_ancestors(resolved.roots.iter().copied(), None, &mut walked)
+            .walk_ancestors(resolved.roots.iter().copied(), None, &mut walked, &|| {
+                Ok::<_, GitHistoryError>(())
+            })
             .unwrap();
         assert_eq!(walked.len(), 3, "shared ancestors must be enumerated once");
-        let (_ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // init + A + B: the full ancestry from the branch tip, plus the
         // tag root contributes nothing new since it's an ancestor of it.
-        assert_eq!(stats.visited, 3);
+        assert_eq!(ids.len(), 3);
     }
 
     /// `HistoryRoot::AllRefs` (`--all-history`) is a genuinely broader
@@ -987,20 +1094,19 @@ mod ownership_tests {
         git(dir, &["reset", "--hard", &head.to_string()]);
         let repo = open_repo(dir);
 
-        let branches_only = HistorySelection {
-            roots: vec![HistoryRoot::Branches],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
-        let (branches_ids, _) = visit_all(&resolve_selection(&repo, &branches_only).unwrap());
+        let branches_only =
+            HistorySelection::new(vec![HistoryRoot::Branches], HistoryTraversal::Tips);
+        let branches_ids = resolve_selection(&repo, &branches_only)
+            .unwrap()
+            .commits()
+            .unwrap();
         assert!(!branches_ids.contains(&custom_tip));
 
-        let all_refs = HistorySelection {
-            roots: vec![HistoryRoot::AllRefs],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
-        let (all_ids, _) = visit_all(&resolve_selection(&repo, &all_refs).unwrap());
+        let all_refs = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
+        let all_ids = resolve_selection(&repo, &all_refs)
+            .unwrap()
+            .commits()
+            .unwrap();
         assert!(all_ids.contains(&custom_tip));
         assert!(all_ids.contains(&head));
     }
@@ -1014,16 +1120,14 @@ mod ownership_tests {
         let head = repo.head_id().unwrap().detach();
         let branch = current_branch(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(branch.into()), HistoryRoot::Head],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(branch.into()), HistoryRoot::Head],
+            HistoryTraversal::Tips,
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Both roots resolve to the same commit id, so this must
         // deduplicate to exactly one visited commit, not two.
-        assert_eq!(stats.visited, 1);
         assert_eq!(ids, vec![head]);
     }
 
@@ -1041,14 +1145,9 @@ mod ownership_tests {
         let repo = open_repo(dir);
         let head = repo.head_id().unwrap().detach();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Head], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 1);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![head]);
     }
 
@@ -1064,21 +1163,19 @@ mod ownership_tests {
         let branch = current_branch(dir);
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![
+        let selection = HistorySelection::new(
+            vec![
                 HistoryRoot::Revision(branch.into()),
                 HistoryRoot::Revision("feature".into()),
             ],
-            traversal: HistoryTraversal::Ancestors {
+            HistoryTraversal::Ancestors {
                 per_root: NonZeroUsize::new(1),
             },
-            ..Default::default()
-        };
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Each root contributes its own single tip commit; no shared
         // ancestor is close enough to collide here, so both are distinct.
-        assert_eq!(stats.visited, 2);
         assert_eq!(ids.len(), 2);
     }
 
@@ -1091,15 +1188,14 @@ mod ownership_tests {
         let head = repo.head_id().unwrap().detach();
         let branch = current_branch(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(branch.into()), HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(branch.into()), HistoryRoot::Head],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // test_repo()'s initial "init" commit + "A".
-        assert_eq!(stats.visited, 2);
+        assert_eq!(ids.len(), 2);
         assert!(ids.contains(&head));
     }
 
@@ -1116,15 +1212,14 @@ mod ownership_tests {
         git(dir, &["merge", "--no-ff", "-m", "merge", "topic"]);
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Head],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (_ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // init + base + topic + main-side + merge
-        assert_eq!(stats.visited, 5);
+        assert_eq!(ids.len(), 5);
     }
 
     #[test]
@@ -1141,15 +1236,16 @@ mod ownership_tests {
         let repo = open_repo(dir);
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
             parents: ParentMode::First,
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors { per_root: None },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (_ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // init, merge, main-side, base -- the topic-only commit is excluded.
-        assert_eq!(stats.visited, 4);
+        assert_eq!(ids.len(), 4);
     }
 
     #[test]
@@ -1170,16 +1266,11 @@ mod ownership_tests {
         );
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Branches],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Branches], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // main, feature, and origin/main all point at the same commit ->
         // one deduplicated root.
-        assert_eq!(stats.visited, 1);
         assert_eq!(ids, vec![head]);
         // The semantic contract is the deduplicated selected commit set;
         // private ref provenance is intentionally not exposed.
@@ -1243,14 +1334,9 @@ mod ownership_tests {
         let repo = open_repo(dir);
         let head = repo.head_id().unwrap().detach();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Tags],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Tags], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 1);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![head]);
     }
 
@@ -1285,18 +1371,13 @@ mod ownership_tests {
         // A normal tag pointing at the commit, as a control.
         git(dir, &["tag", "commit-tag"]);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Tags],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::Tags], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Only `commit-tag` resolves to a commit; the two blob-pointing
         // tags are skipped without error, and don't cause duplicate
         // visits of `head` either.
         assert_eq!(ids, vec![head]);
-        assert_eq!(stats.visited, 1);
     }
 
     /// `--all-history` is likewise commit-only: a custom ref pointing at
@@ -1319,163 +1400,224 @@ mod ownership_tests {
             &["update-ref", "refs/custom/commit-ref", &head.to_string()],
         );
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::AllRefs],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         assert!(ids.contains(&head));
-        assert_eq!(stats.visited, 1);
+        assert_eq!(ids.len(), 1);
     }
 
-    /// `HistorySelection::conservative_default()` (used as `gc`'s
-    /// no-selection-given safety default, and as `--all-history`'s
-    /// underlying root set) is built on `HistoryRoot::AllRefs`, so it
-    /// must inherit the same commit-only behavior: a ref pointing at a
-    /// non-commit object must not cause it to error, and every
-    /// commit-bearing ref -- including ones outside branches/tags --
-    /// must still be walked to its full unbounded ancestry.
     #[test]
-    fn conservative_default_skips_non_commit_refs_but_walks_every_commit_bearing_ref() {
+    fn all_refs_root_includes_every_worktree_head_and_stash() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        write_commit(dir, "b.txt", "b", "B");
-        let repo = open_repo(dir);
-        let head = repo.head_id().unwrap().detach();
-        let parent = repo
-            .find_commit(head)
-            .unwrap()
-            .parent_ids()
-            .next()
-            .unwrap()
-            .detach();
-
-        let blob_sha = write_blob(dir, b"not a commit");
-        git(dir, &["update-ref", "refs/custom/blob-ref", &blob_sha]);
+        git(dir, &["checkout", "-q", "--detach"]);
+        write_commit(dir, "a.txt", "main", "main worktree");
+        let linked_parent = tempfile::tempdir().unwrap();
+        let linked = linked_parent.path().join("linked");
         git(
             dir,
-            &["update-ref", "refs/custom/commit-ref", &head.to_string()],
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.to_str().unwrap(),
+            ],
         );
+        write_commit(&linked, "a.txt", "linked", "linked worktree");
+        for content in ["first", "second"] {
+            std::fs::write(dir.join("a.txt"), content).unwrap();
+            git(dir, &["stash", "-q"]);
+        }
+        let expected =
+            ["HEAD", "stash@{0}", "stash@{1}"].map(|rev| git_stdout(dir, &["rev-parse", rev]));
+        let linked_head = git_stdout(&linked, &["rev-parse", "HEAD"]);
 
+        let selection = HistorySelection::new(vec![HistoryRoot::AllRefs], HistoryTraversal::Tips);
+        // The directory is gone, but nobody ran `git worktree prune`.
+        let moved = linked_parent.path().join("moved");
+        for root in [Some(dir), Some(linked.as_path()), None] {
+            let root = root.unwrap_or_else(|| {
+                std::fs::rename(&linked, &moved).unwrap();
+                dir
+            });
+            let ids: Vec<_> = resolve_selection(&open_repo(root), &selection)
+                .unwrap()
+                .commits()
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect();
+            for id in expected.iter().chain([&linked_head]) {
+                assert!(ids.contains(id), "{id} is missing from {ids:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn all_refs_root_selects_nothing_before_the_first_commit() {
+        let tmp = test_support_git::empty_git_repo();
         let selection = HistorySelection::conservative_default();
+        let repo = open_repo(tmp.path());
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, _stats) = visit_all(&resolved);
-        // The non-commit ref didn't cause an error, and both the
-        // branch-reachable commits are present via full unbounded
-        // ancestry from the commit-bearing refs.
-        assert!(ids.contains(&head));
-        assert!(ids.contains(&parent));
+        assert!(resolved.commits().unwrap().is_empty());
     }
 
-    /// A dangling ref (syntactically valid target OID, but the object
-    /// was never written to the database -- e.g. from a corrupted repo,
-    /// a partial clone, or an interrupted transfer) is fundamentally
-    /// different from a ref that *validly* resolves to a non-commit
-    /// object: `gix` cannot even peel it to find out what kind of
-    /// object it points at. `--branches` must fail closed on this
-    /// rather than silently proceeding as if the ref didn't exist,
-    /// because doing so could make `gc` sweep away content that ref
-    /// was meant to protect.
+    /// A ref to an object that is not in the database may be the only name of
+    /// history `gc` has to keep, so every listing fails closed on it. A ref
+    /// that peels to another kind of object is only skipped.
     #[test]
-    fn branches_root_errors_on_a_dangling_ref() {
+    fn a_ref_to_a_missing_object_fails_every_listing_that_reads_it() {
+        for (root, name) in [
+            (HistoryRoot::Branches, "heads/dangling"),
+            (HistoryRoot::Branches, "remotes/origin/dangling"),
+            (HistoryRoot::Tags, "tags/dangling"),
+            (HistoryRoot::AllRefs, "custom/dangling"),
+        ] {
+            let tmp = test_repo();
+            let dir = tmp.path();
+            write_commit(dir, "a.txt", "a", "A");
+            write_dangling_ref(dir, name);
+            // A symref to it does exist, so it is no way around the failure.
+            git(
+                dir,
+                &["symbolic-ref", "refs/heads/alias", &format!("refs/{name}")],
+            );
+
+            let selection = HistorySelection::new(vec![root], HistoryTraversal::Tips);
+            let Err(error) = resolve_selection(&open_repo(dir), &selection) else {
+                panic!("{name} must fail the listing")
+            };
+            assert_eq!(error.kind(), GitHistoryErrorKind::UnreadableRef);
+            assert!(
+                [format!("refs/{name}").as_str(), "refs/heads/alias"].contains(&error.subject()),
+                "{}",
+                error.subject()
+            );
+        }
+    }
+
+    /// `git remote prune` leaves `refs/remotes/origin/HEAD` behind when the
+    /// default branch it names is renamed.
+    #[test]
+    fn a_symbolic_ref_to_a_ref_that_is_gone_is_skipped() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
-
-        write_dangling_ref(dir, "heads/dangling");
-
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Branches],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling branch ref name in the error, got: {err:#}"
+        let head = git_stdout(dir, &["rev-parse", "HEAD"]);
+        git(
+            dir,
+            &[
+                "symbolic-ref",
+                "refs/remotes/origin/HEAD",
+                "refs/remotes/origin/gone",
+            ],
         );
+        for root in [HistoryRoot::Branches, HistoryRoot::AllRefs] {
+            let selection = HistorySelection::new(vec![root], HistoryTraversal::Tips);
+            let repo = open_repo(dir);
+            let commits = resolve_selection(&repo, &selection)
+                .unwrap()
+                .commits()
+                .unwrap();
+            assert_eq!(commits.len(), 1);
+            assert_eq!(commits[0].to_string(), head);
+        }
     }
 
-    /// Same fail-closed contract as
-    /// `branches_root_errors_on_a_dangling_ref`, but for `--tags`.
     #[test]
-    fn tags_root_errors_on_a_dangling_ref() {
+    fn a_missing_worktree_directory_is_an_error_only_while_it_is_locked() {
         let tmp = test_repo();
         let dir = tmp.path();
         write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
+        let parent = tempfile::tempdir().unwrap();
+        let linked = parent.path().join("linked");
+        let path = linked.to_str().unwrap();
+        git(dir, &["worktree", "add", "-q", "--detach", path]);
+        // Its name still identifies the worktree once the directory is gone.
+        git(dir, &["worktree", "lock", "linked"]);
+        assert_eq!(reader(dir).other_worktrees().unwrap().len(), 1);
 
-        write_dangling_ref(dir, "tags/dangling");
+        std::fs::remove_dir_all(&linked).unwrap();
+        let error = reader(dir).other_worktrees().unwrap_err();
+        assert_eq!(error.kind(), GitHistoryErrorKind::UnavailableWorktree);
+        assert!(error.root().unwrap().ends_with("linked"));
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Tags],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling tag ref name in the error, got: {err:#}"
-        );
+        git(dir, &["worktree", "unlock", "linked"]);
+        assert!(reader(dir).other_worktrees().unwrap().is_empty());
     }
 
-    /// Same fail-closed contract as
-    /// `branches_root_errors_on_a_dangling_ref`, but for `--all-history`,
-    /// exercised via a custom ref outside `refs/heads`/`refs/tags`.
     #[test]
-    fn all_refs_root_errors_on_a_dangling_ref() {
+    fn a_locked_worktree_must_point_back_to_its_own_git_directory() {
         let tmp = test_repo();
-        let dir = tmp.path();
-        write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
-
-        write_dangling_ref(dir, "custom/dangling");
-
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::AllRefs],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling custom ref name in the error, got: {err:#}"
+        let root = tmp.path();
+        git(
+            root,
+            &["worktree", "add", "-q", "--lock", "--detach", "linked"],
         );
+        let linked = root.join("linked");
+        let dot_git = linked.join(".git");
+        let unavailable = || {
+            let error = reader(root).other_worktrees().unwrap_err();
+            assert_eq!(error.kind(), GitHistoryErrorKind::UnavailableWorktree);
+            assert!(error.root().unwrap().ends_with("linked"));
+        };
+
+        std::fs::write(&dot_git, "gitdir: ../.git/worktrees/linked\n").unwrap();
+        assert_eq!(reader(root).other_worktrees().unwrap().len(), 1);
+
+        // An unmounted drive can leave its mount point in place.
+        std::fs::rename(&linked, root.join("offline")).unwrap();
+        std::fs::create_dir(&linked).unwrap();
+        unavailable();
+
+        std::fs::write(&dot_git, "gitdir: ../.git\n").unwrap();
+        unavailable();
     }
 
-    /// `HistorySelection::conservative_default()` is `gc`'s
-    /// no-selection-given safety default. A dangling ref anywhere in the
-    /// repository must make it fail closed (return an error) rather
-    /// than silently compute an incomplete keep-set -- the whole point
-    /// of `conservative_default()` is to never let `gc` sweep away
-    /// content it can't fully account for.
+    /// A partial clone names commits, trees and blobs it does not hold.
     #[test]
-    fn conservative_default_errors_on_a_dangling_ref() {
-        let tmp = test_repo();
-        let dir = tmp.path();
-        write_commit(dir, "a.txt", "a", "A");
-        let repo = open_repo(dir);
+    fn a_lock_missing_from_a_partial_clone_is_a_missing_object() {
+        let origin = test_repo();
+        let lock = format!("{}\n", gat_core::lock::VERSION);
+        write_commit(origin.path(), "gat.lock", &lock, "A");
+        git(origin.path(), &["config", "uploadpack.allowFilter", "true"]);
+        for (filter, object) in [
+            ("--filter=blob:none", "HEAD:gat.lock"),
+            ("--filter=tree:0", "HEAD^{tree}"),
+        ] {
+            let parent = tempfile::tempdir().unwrap();
+            let clone = parent.path().join("clone");
+            git(
+                parent.path(),
+                &[
+                    "clone",
+                    "-q",
+                    "--no-checkout",
+                    filter,
+                    &test_support_git::file_remote_url(origin.path()),
+                    clone.to_str().unwrap(),
+                ],
+            );
 
-        write_dangling_ref(dir, "custom/dangling");
+            let error = reader(&clone)
+                .recorded_lock_files()
+                .visit_history::<Box<dyn std::error::Error + Send + Sync>>(
+                    &HistorySelection::conservative_default(),
+                    |_| Ok(()),
+                )
+                .unwrap_err()
+                .downcast::<GitHistoryError>()
+                .unwrap();
 
-        let selection = HistorySelection::conservative_default();
-        let Err(err) = resolve_selection(&repo, &selection) else {
-            panic!("expected resolve() to fail closed on the dangling ref")
-        };
-        assert!(
-            format!("{err:#}").contains("dangling"),
-            "expected the dangling ref name in the error, got: {err:#}"
-        );
+            assert_eq!(error.kind(), GitHistoryErrorKind::MissingObject, "{filter}");
+            assert_eq!(
+                error.subject(),
+                git_stdout(origin.path(), &["rev-parse", object])
+            );
+        }
     }
 
     #[test]
@@ -1491,18 +1633,18 @@ mod ownership_tests {
         let mid_time = head_commit.time().unwrap().seconds;
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
             time: TimeWindow::new(Some(GitTimestamp::from(mid_time)), None).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors { per_root: None },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Only the most recent commit was committed at/after `mid_time`
         // in this fast, same-second test run; assert it's at least
         // present and older commits authored strictly before are absent.
         assert!(ids.contains(&head));
-        assert_eq!(stats.visited, ids.len());
     }
 
     /// `--depth N` bounds how many commits are *traversed*, not how many
@@ -1530,20 +1672,20 @@ mod ownership_tests {
             .detach();
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(900)), None).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Traversal visits C (t=1500, in range) then B (t=500, out of
         // range) and stops there -- A (t=1000, in range) is never
         // reached because the depth-2 budget was already spent on B.
         assert_eq!(ids, vec![head_c]);
-        assert_eq!(stats.visited, 1);
         assert!(!ids.contains(&parent_b));
     }
 
@@ -1564,17 +1706,17 @@ mod ownership_tests {
         let head_c = repo.head_id().unwrap().detach();
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(None, Some(GitTimestamp::from(900))).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![head_c]);
-        assert_eq!(stats.visited, 1);
     }
 
     /// If none of the first `N` traversed commits satisfy the time
@@ -1590,17 +1732,17 @@ mod ownership_tests {
         let repo = open_repo(dir);
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(10_000)), None).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         assert!(ids.is_empty());
-        assert_eq!(stats.visited, 0);
     }
 
     /// Depth-before-time evaluation is independent per root: two
@@ -1630,18 +1772,19 @@ mod ownership_tests {
         let feature_tip = repo.rev_parse_single("feature").unwrap().detach();
 
         let selection = HistorySelection {
-            roots: vec![
-                HistoryRoot::Revision(base_branch.into()),
-                HistoryRoot::Revision("feature".into()),
-            ],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(900)), None).unwrap(),
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![
+                    HistoryRoot::Revision(base_branch.into()),
+                    HistoryRoot::Revision("feature".into()),
+                ],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, _stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // Base branch: both traversed commits (tip + parent) are in
         // range, so both are selected.
         assert_eq!(ids.len(), 3);
@@ -1675,22 +1818,22 @@ mod ownership_tests {
         let merge = repo.head_id().unwrap().detach();
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(900)), None).unwrap(),
             parents: ParentMode::First,
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // First-parent walk visits merge (t=1500, in range) then
         // main-side (t=500, out of range) and stops -- `topic` (t=1100,
         // in range) is never visited since it's not on the first-parent
         // chain.
         assert_eq!(ids, vec![merge]);
-        assert_eq!(stats.visited, 1);
     }
 
     /// `--exclude-rev` still hides a commit and its ancestors from the
@@ -1730,16 +1873,17 @@ mod ownership_tests {
         let merge = repo.head_id().unwrap().detach();
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors {
-                per_root: NonZeroUsize::new(2),
-            },
             time: TimeWindow::new(Some(GitTimestamp::from(900)), None).unwrap(),
             excluded: vec![topic_tip.to_string().into()],
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors {
+                    per_root: NonZeroUsize::new(2),
+                },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
+        let ids = resolved.commits().unwrap();
         // `topic` is hidden along with its ancestry, so it is never a
         // traversal candidate at all -- the depth-2 budget is spent
         // entirely on the merge commit and its remaining predecessor
@@ -1748,7 +1892,6 @@ mod ownership_tests {
         assert!(ids.contains(&merge));
         assert!(ids.contains(&m1));
         assert!(!ids.contains(&topic_tip));
-        assert_eq!(stats.visited, 2);
     }
 
     #[test]
@@ -1768,14 +1911,14 @@ mod ownership_tests {
             .detach();
 
         let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
             excluded: vec![parent.to_string().into()],
-            ..Default::default()
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors { per_root: None },
+            )
         };
         let resolved = resolve_selection(&repo, &selection).unwrap();
-        let (ids, stats) = visit_all(&resolved);
-        assert_eq!(stats.visited, 1);
+        let ids = resolved.commits().unwrap();
         assert_eq!(ids, vec![head]);
     }
 
@@ -1786,11 +1929,10 @@ mod ownership_tests {
         write_commit(dir, "a.txt", "a", "A");
         let repo = open_repo(dir);
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision("does-not-exist".into())],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision("does-not-exist".into())],
+            HistoryTraversal::Tips,
+        );
         let Err(err) = resolve_selection(&repo, &selection) else {
             panic!("expected an error resolving an unknown revision")
         };
@@ -1815,11 +1957,10 @@ mod ownership_tests {
         let out = git_command(dir, &["hash-object", "-w", "a.txt"]).run();
         let blob_id = String::from_utf8(out.stdout).unwrap().trim().to_string();
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Revision(blob_id.clone().into())],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Revision(blob_id.clone().into())],
+            HistoryTraversal::Tips,
+        );
         let Err(err) = resolve_selection(&repo, &selection) else {
             panic!("expected an error resolving a non-commit revision")
         };
@@ -1865,17 +2006,11 @@ mod ownership_tests {
 
         let selection = HistorySelection::conservative_default();
         let resolved = resolve_selection(&shallow_repo, &selection).unwrap();
-        assert!(resolved.shallow);
-        let (_ids, stats) = visit_all(&resolved);
-        assert!(stats.shallow);
+        assert_eq!(resolved.coverage, HistoryCoverage::Shallow);
     }
 
     fn head_only() -> HistorySelection {
-        HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Tips,
-            ..Default::default()
-        }
+        HistorySelection::new(vec![HistoryRoot::Head], HistoryTraversal::Tips)
     }
 
     #[test]
@@ -1884,7 +2019,7 @@ mod ownership_tests {
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
         lock.upsert(lock_path("data/b.bin"), lock_oid('b'));
-        lock.upsert(lock_path("data/c.bin"), lock_oid('c'));
+        lock.upsert(lock_path("data/c.bin"), lock_oid('b'));
         crate::StateStore::publish_repository_for_test(
             &crate::RepositoryLayout::at(tmp.path().to_path_buf()),
             &lock,
@@ -1895,16 +2030,22 @@ mod ownership_tests {
 
         let before = crate::lock::test_support::file_validation_parses();
         let mut kept = Vec::new();
-        let stats = reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |path, _| {
-                if path.starts_with("data/") {
-                    kept.push(path.to_owned());
+        reader(tmp.path())
+            .recorded_lock_files()
+            .visit_history::<Box<dyn std::error::Error>>(&head_only(), |file| {
+                assert!(
+                    file.oids()
+                        .eq([lock_oid('a'), lock_oid('b'), lock_oid('b')])
+                );
+                for entry in file.entries() {
+                    if entry.path.starts_with("data/") {
+                        kept.push(entry.path.to_owned());
+                    }
                 }
                 Ok(())
             })
             .unwrap();
 
-        assert_eq!(stats.visited, 1);
         assert_eq!(
             crate::lock::test_support::file_validation_parses() - before,
             1,
@@ -1950,8 +2091,9 @@ mod ownership_tests {
             commit_all(tmp.path(), &format!("bad lock {index}"));
 
             let error = reader(tmp.path())
-                .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| {
-                    panic!("invalid history emitted a row")
+                .recorded_lock_files()
+                .visit_history::<Box<dyn std::error::Error>>(&head_only(), |_| {
+                    panic!("invalid history exposed a lock file")
                 })
                 .unwrap_err();
             assert!(
@@ -1972,20 +2114,18 @@ mod ownership_tests {
         commit_all(tmp.path(), "invalid utf8 lock");
 
         let error = reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| Ok(()))
+            .recorded_lock_files()
+            .visit_history::<Box<dyn std::error::Error>>(&head_only(), |_| Ok(()))
             .unwrap_err();
 
-        assert_eq!(
-            error
-                .downcast_ref::<GitHistoryError>()
-                .map(GitHistoryError::kind),
-            Some(GitHistoryErrorKind::InvalidLockSnapshot)
-        );
-        assert!(format!("{error:#}").contains("not valid UTF-8"));
+        let error = error.downcast::<GitHistoryError>().unwrap();
+        assert_eq!(error.kind(), GitHistoryErrorKind::InvalidLockSnapshot);
+        let source = std::error::Error::source(&*error).unwrap();
+        assert!(source.is::<std::str::Utf8Error>());
     }
 
     #[test]
-    fn one_reader_open_is_reused_across_commit_and_lock_history_visits() {
+    fn one_reader_open_is_reused_across_snapshot_and_history_reads() {
         let tmp = test_repo();
         let mut lock = gat_core::lock::Lock::default();
         lock.upsert(lock_path("a.bin"), lock_oid('a'));
@@ -2000,11 +2140,10 @@ mod ownership_tests {
         let before = crate::git::test_support::repository_opens();
         let layout = crate::RepositoryLayout::at(tmp.path().to_path_buf());
         let reader = crate::GitReader::open(&layout).unwrap();
+        reader.staged_lock_snapshot().unwrap();
         reader
-            .visit_history_commits::<GitHistoryError>(&head_only(), |_| Ok(()))
-            .unwrap();
-        reader
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&head_only(), |_, _| Ok(()))
+            .recorded_lock_files()
+            .visit_history::<Box<dyn std::error::Error>>(&head_only(), |_| Ok(()))
             .unwrap();
 
         assert_eq!(crate::git::test_support::repository_opens() - before, 1);
@@ -2025,7 +2164,9 @@ mod ownership_tests {
         .unwrap();
         commit_all(tmp.path(), "persist sharded lock");
         let layout = crate::RepositoryLayout::at(tmp.path().to_path_buf());
-        let initial_shards = crate::LockSnapshot::at_rev(&layout, &GitRevisionSpec::from("HEAD"))
+        let initial_shards = crate::GitReader::open(&layout)
+            .unwrap()
+            .lock_snapshot_at(&GitRevisionSpec::from("HEAD"))
             .unwrap()
             .shards()
             .len();
@@ -2040,15 +2181,15 @@ mod ownership_tests {
         .unwrap();
         commit_all(tmp.path(), "change one lock row");
 
-        let selection = HistorySelection {
-            roots: vec![HistoryRoot::Head],
-            traversal: HistoryTraversal::Ancestors { per_root: None },
-            ..Default::default()
-        };
+        let selection = HistorySelection::new(
+            vec![HistoryRoot::Head],
+            HistoryTraversal::Ancestors { per_root: None },
+        );
         let blobs_before = super::test_support::lock_blob_reads();
         let trees_before = super::test_support::lock_tree_reads();
         reader(tmp.path())
-            .visit_history_lock_entries::<Box<dyn std::error::Error>>(&selection, |_, _| Ok(()))
+            .recorded_lock_files()
+            .visit_history::<Box<dyn std::error::Error>>(&selection, |_| Ok(()))
             .unwrap();
 
         assert_eq!(

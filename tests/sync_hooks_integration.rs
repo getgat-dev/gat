@@ -9,14 +9,13 @@
 
 #[path = "common/mod.rs"]
 mod common;
-use common::{assert_ok, commit_all, count_files, gat, gat_with_env, git, git_with_env};
+use common::{assert_ok, commit_all, count_files, gat, gat_with_env, git, git_with_env, init_repo};
 
 /// A repo with gat initialized (hooks installed) and one committed,
 /// gat-tracked file on `main`.
-fn setup() -> tempfile::TempDir {
-    let tmp = test_support_git::empty_git_repo();
+fn setup() -> test_support::TestRepo {
+    let tmp = init_repo();
     let dir = tmp.path();
-    assert_ok(&gat(dir, &["init"]), "gat init");
     std::fs::write(dir.join("big.bin"), b"main content").unwrap();
     assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
     commit_all(dir, "initial");
@@ -25,7 +24,8 @@ fn setup() -> tempfile::TempDir {
 
 #[test]
 fn init_installs_hooks_that_are_executable() {
-    let tmp = setup();
+    let tmp = test_support_git::empty_git_repo();
+    assert_ok(&gat(tmp.path(), &["init"]), "gat init");
     let hook = tmp.path().join(".git/hooks/post-checkout");
     assert!(hook.exists());
     let contents = std::fs::read_to_string(&hook).unwrap();
@@ -33,10 +33,9 @@ fn init_installs_hooks_that_are_executable() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&hook).unwrap().permissions().mode() & 0o111,
-            0o111
-        );
+        let mode = std::fs::metadata(&hook).unwrap().permissions().mode();
+        assert_ne!(mode & 0o100, 0, "the owner can execute the hook");
+        assert_eq!(mode & 0o111, (mode & 0o444) >> 2);
     }
 }
 
@@ -206,6 +205,27 @@ fn commit_amend_triggers_post_rewrite() {
         "amend",
     );
     assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"main content");
+}
+
+/// Git pipes the rewritten commits to `post-rewrite`, where the user's own
+/// code below Gat's block may need them.
+#[test]
+fn gat_leaves_the_rewritten_commits_to_the_users_hook() {
+    let tmp = test_support_git::empty_git_repo();
+    let dir = tmp.path();
+    let hook = dir.join(".git/hooks/post-rewrite");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\ncat > rewritten\n").unwrap();
+    assert_ok(&gat(dir, &["init"]), "gat init");
+    commit_all(dir, "initial");
+
+    assert_ok(
+        &git(dir, &["commit", "-q", "--amend", "-m", "amended"]),
+        "amend",
+    );
+
+    let rewritten = std::fs::read_to_string(dir.join("rewritten")).unwrap();
+    assert_eq!(rewritten.split_whitespace().count(), 2, "{rewritten:?}");
 }
 
 #[test]
@@ -413,6 +433,50 @@ fn init_cooperates_with_a_pre_existing_hook() {
     assert_eq!(log.matches("pre-existing-hook-ran").count(), 2);
     // ...and gat's own reconciliation still ran alongside it.
     assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"content");
+}
+
+/// Gat's block runs ahead of a user hook that exits early, and its failure
+/// reaches Git without keeping the user's code from running.
+#[test]
+fn gat_runs_before_an_exiting_user_hook_and_never_skips_it() {
+    let legacy = "# >>> gat >>>\ngat hook post-checkout \"$@\" || exit $?\n# <<< gat <<<\n";
+    for (shebang, previous) in [
+        ("#!/bin/sh", ""),
+        ("#!/bin/sh -e", ""),
+        ("#!/bin/sh", legacy),
+    ] {
+        let tmp = setup();
+        let dir = tmp.path();
+        assert_ok(&git(dir, &["checkout", "-q", "-b", "other"]), "branch");
+        std::fs::write(dir.join("big.bin"), b"other content").unwrap();
+        assert_ok(&gat(dir, &["add", "big.bin"]), "gat add");
+        commit_all(dir, "other");
+        let hook = dir.join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook,
+            format!("{shebang}\necho ran >> .git/hook.log\nexit 0\n{previous}"),
+        )
+        .unwrap();
+        assert_ok(&gat(dir, &["init"]), "gat init");
+
+        assert_ok(&git(dir, &["checkout", "-q", "main"]), "checkout main");
+        assert_eq!(std::fs::read(dir.join("big.bin")).unwrap(), b"main content");
+
+        assert_ok(&git(dir, &["checkout", "-q", "-b", "broken"]), "branch");
+        std::fs::write(dir.join("gat.lock"), "not a lock\n").unwrap();
+        commit_all(dir, "broken");
+        assert_ok(&git(dir, &["checkout", "-q", "other"]), "checkout other");
+        let failed = git(dir, &["checkout", "-q", "broken"]);
+        assert!(
+            !failed.status.success(),
+            "{shebang}: Git learns of the failure"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".git/hook.log")).unwrap(),
+            "ran\n".repeat(4),
+            "{shebang}"
+        );
+    }
 }
 
 /// `gat init --no-hooks` removes Gat's dispatcher from a hook it shares
