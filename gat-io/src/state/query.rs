@@ -1077,20 +1077,19 @@ impl StateStore {
         self.with_desired_rows(query, |mut rows| Ok(rows.map_next(|_| ())?.is_some()))
     }
 
-    /// A complete subtree can be read directly. Above two pages of matches,
-    /// allow up to one page of extra OIDs' worth of unselected data. Charge
-    /// for the path bytes too, so a few very long names can keep the query
-    /// on the index. Both probes are bounded regardless of repository size.
+    /// A complete subtree can be read directly. For a large range, allow up
+    /// to one page of extra OIDs' worth of data, including the path bytes.
+    /// With the active path index both probes are bounded.
     pub(super) fn prefers_lock_for_subtree(&self, scope: &GatPath) -> Result<bool> {
         const PAGE: i64 = PAGE_ROWS as i64;
         const HEX_BYTES: i64 = 64;
         let (lower, upper) = descendant_range(scope.as_str());
+        // Estimate the range from the primary key. Probing the partial
+        // index can add one table lookup per key. Retired paths can
+        // inflate this estimate, but never the byte budget below.
         let large = self
             .conn
-            .prepare_cached(
-                "SELECT 1 FROM state WHERE desired_oid IS NOT NULL AND path >= ?1 AND path < ?2
-                 LIMIT 1 OFFSET ?3",
-            )?
+            .prepare_cached("SELECT 1 FROM state WHERE path >= ?1 AND path < ?2 LIMIT 1 OFFSET ?3")?
             .exists((&lower, &upper, 2 * PAGE))?;
         let allowance = if large { PAGE } else { 0 };
         let outside: i64 = self
@@ -1579,6 +1578,9 @@ mod tests {
             assert!(store.desired_rows(query).unwrap().is_empty());
         }
         assert_eq!(store.desired_count(&scope).unwrap(), 0);
+        // Even a large range of retirements cannot make a full read
+        // attractive when there are many unrelated active rows.
+        assert!(!store.prefers_lock_for_subtree(&scope).unwrap());
         for sql in [DESIRED_SCOPE_SQL, DESIRED_SCOPE_COUNT] {
             let steps = scoped_query_steps(&store, sql);
             assert!(steps < 1000, "{steps} steps for {sql}");
