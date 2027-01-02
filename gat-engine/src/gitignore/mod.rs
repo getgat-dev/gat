@@ -95,6 +95,35 @@ enum Tracked<'a> {
     },
 }
 
+impl Tracked<'_> {
+    /// Visit paths in lexical order until one needs full reconciliation.
+    /// A failed store read must still abort the operation.
+    fn all_paths_in_order(self, mut accept: impl FnMut(GatPathRef<'_>) -> bool) -> Result<bool> {
+        let state = match self {
+            Self::Lock(lock) => return Ok(lock.ordered_paths().all(accept)),
+            Self::Store { state, .. } => state,
+        };
+        enum Stop {
+            Mismatch,
+            Failed(GitIgnoreError),
+        }
+        impl From<gat_io::StateStoreError> for Stop {
+            fn from(error: gat_io::StateStoreError) -> Self {
+                Self::Failed(error.into())
+            }
+        }
+        match state.walk_desired_paths(|path| {
+            accept(path)
+                .then_some(DesiredWalk::Next)
+                .ok_or(Stop::Mismatch)
+        }) {
+            Ok(()) => Ok(true),
+            Err(Stop::Mismatch) => Ok(false),
+            Err(Stop::Failed(error)) => Err(error),
+        }
+    }
+}
+
 /// What configuration contributes to the block: the pinned patterns and
 /// one rule per mount.
 struct BlockConfig<'cfg> {
@@ -281,81 +310,72 @@ impl<'cfg> BlockConfig<'cfg> {
     /// path, found without building any rule. Tracked paths never lie below
     /// one another, so none of those rules can make another redundant. A
     /// checkout that updates `gat.lock` and `.gitignore` together leaves one.
-    fn exact_rules(body: &str, state: &gat_io::GitIgnoreState<'_>) -> Result<Option<usize>> {
-        enum Stop {
-            Mismatch,
-            Failed(GitIgnoreError),
-        }
-        impl From<gat_io::StateStoreError> for Stop {
-            fn from(error: gat_io::StateStoreError) -> Self {
-                Self::Failed(error.into())
-            }
-        }
-
+    fn exact_rules(body: &str, tracked: Tracked<'_>) -> Result<Option<usize>> {
         let Some(mut lines) = Self::derived_lines(body, HEADER, &Self::closing()) else {
             return Ok(None);
         };
-        let count = lines.clone().count();
-        // A path added or dropped alone shows here, before any walk.
-        if count == 0 || state.desired_count()? != count as u64 {
-            return Ok(None);
-        }
         let mut scratch = String::new();
-        let walked = state.walk_desired_paths(|path| {
-            if lines
-                .next()
-                .is_some_and(|line| is_exact_rule(&mut scratch, path, line))
-            {
-                Ok(DesiredWalk::Next)
-            } else {
-                Err(Stop::Mismatch)
+        let mut matches = |path: GatPathRef<'_>, line: Option<&str>| {
+            scratch.clear();
+            line.is_some_and(|line| {
+                GitIgnoreRule::append_exact_path(&mut scratch, path) == Some(line)
+            })
+        };
+        match tracked {
+            Tracked::Lock(lock) => {
+                // Check the tail before merging a long common prefix.
+                let Some(last) = lock.last_path() else {
+                    return Ok(None);
+                };
+                let count = lock.len();
+                let exact = matches(last, lines.next_back())
+                    && lock
+                        .ordered_paths()
+                        .take(count - 1)
+                        .all(|path| matches(path, lines.next()))
+                    && lines.next().is_none();
+                Ok(exact.then_some(count))
             }
-        });
-        match walked {
-            Ok(()) => Ok(Some(count)),
-            Err(Stop::Mismatch) => Ok(None),
-            Err(Stop::Failed(error)) => Err(error),
+            Tracked::Store { state, .. } => {
+                let count = lines.clone().count();
+                // A path added or dropped alone shows here, before any walk.
+                if count == 0 || state.desired_count()? != count as u64 {
+                    return Ok(None);
+                }
+                let exact = tracked.all_paths_in_order(|path| matches(path, lines.next()))?;
+                Ok(exact.then_some(count))
+            }
         }
     }
 
-    /// As [`Self::exact_rules`], also writing a missing block directly.
-    /// Any mismatch leaves the existing rules to full reconciliation.
-    fn exact_block(existing: &[u8], body: Option<&str>, lock: &ValidatedLock) -> Option<Edit> {
-        if lock.is_empty() {
-            return None;
-        }
-        let closing = Self::closing();
-        if let Some(body) = body {
-            let mut lines = Self::derived_lines(body, HEADER, &closing)?;
-            let mut scratch = String::new();
-            let mut matches = |path: GatPathRef<'_>, line: &str| {
-                is_exact_rule(&mut scratch, path, line).then_some(())
-            };
-            // Check the tail before merging a long common prefix. Both ends
-            // must use the same path order as generation, even across shards.
-            matches(lock.last_path()?, lines.next_back()?)?;
-            for path in lock.ordered_paths().take(lock.len() - 1) {
-                matches(path, lines.next()?)?;
-            }
-            return lines.next().is_none().then_some(Edit::Unchanged);
-        }
-
+    /// Render a missing block directly unless an approximation or reordered
+    /// escape requires the full coverage and sorting pass.
+    fn missing_block(existing: &[u8], tracked: Tracked<'_>) -> Result<Option<(Edit, usize)>> {
         let mut out = String::from(HEADER);
         let mut previous = None;
-        for path in lock.ordered_paths() {
+        let mut count = 0;
+        let exact = tracked.all_paths_in_order(|path| {
             let start = out.len();
-            GitIgnoreRule::append_exact_path(&mut out, path)?;
-            // Git escaping can disturb path order.
-            if let Some(range) = previous
+            if GitIgnoreRule::append_exact_path(&mut out, path).is_none() {
+                return false;
+            }
+            if let Some(range) = previous.replace(start..out.len())
                 && out[range] >= out[start..]
             {
-                return None;
+                return false;
             }
-            previous = Some(start..out.len());
             out.push('\n');
+            count += 1;
+            true
+        })?;
+        if !exact {
+            return Ok(None);
         }
-        out.push_str(&closing);
-        Some(managed_block::converge(existing, &out))
+        if count == 0 {
+            return Ok(Some((Edit::Unchanged, 0)));
+        }
+        out.push_str(&Self::closing());
+        Ok(Some((managed_block::converge(existing, &out), count)))
     }
 
     /// The edit that reconciles the block `existing` holds with the tracked
@@ -365,25 +385,23 @@ impl<'cfg> BlockConfig<'cfg> {
         // A body that is not text is not Gat's work: rebuild it from nothing.
         let body = body.map(|body| str::from_utf8(body).unwrap_or_default());
         let fragments = Self::fragments(before);
-        let only_paths = self.pinned.is_empty() && self.mounts.is_empty() && fragments.is_empty();
         let proposed: &[GitIgnoreRule<'_>] = match tracked {
-            Tracked::Lock(lock) => {
-                if only_paths && let Some(edit) = Self::exact_block(existing, body, lock) {
-                    return Ok((edit, lock.len()));
-                }
-                &[]
-            }
-            Tracked::Store { state, proposed } => {
-                if only_paths
-                    && proposed.is_empty()
-                    && let Some(body) = body
-                    && let Some(count) = Self::exact_rules(body, state)?
-                {
+            Tracked::Lock(_) => &[],
+            Tracked::Store { proposed, .. } => proposed,
+        };
+        if self.pinned.is_empty()
+            && self.mounts.is_empty()
+            && fragments.is_empty()
+            && proposed.is_empty()
+        {
+            if let Some(body) = body {
+                if let Some(count) = Self::exact_rules(body, tracked)? {
                     return Ok((Edit::Unchanged, count));
                 }
-                proposed
+            } else if let Some(result) = Self::missing_block(existing, tracked)? {
+                return Ok(result);
             }
-        };
+        }
         let candidates: Vec<_> = block_lines(body.unwrap_or_default().as_bytes())
             .filter_map(|(_, text)| GitIgnoreRule::parse(text))
             .chain(
@@ -441,12 +459,6 @@ impl<'cfg> BlockConfig<'cfg> {
             count,
         })
     }
-}
-
-/// Whether `line` is the rule for just `path`. `scratch` is reused storage.
-fn is_exact_rule(scratch: &mut String, path: GatPathRef<'_>, line: &str) -> bool {
-    scratch.clear();
-    GitIgnoreRule::append_exact_path(scratch, path).is_some_and(|rule| rule == line)
 }
 
 /// Reconcile the managed block with the on-disk `gat.lock`, for
@@ -762,16 +774,24 @@ mod tests {
         .unwrap();
         let lock = LockStore::read_repository(repo.layout()).unwrap();
         assert_eq!(lock.entries().next().unwrap().path, "file-0000344.bin");
+        let mut store = StateStore::open(repo.layout()).unwrap();
+        refresh_desired_index(&repo, &mut store).unwrap();
+        let state = store.gitignore_state();
         let block = merged_block("/a\n/file-0000344.bin\n").into_bytes();
-        assert_eq!(
-            BlockConfig::exact_block(b"", None, &lock),
-            Some(Edit::Replace(block.clone()))
-        );
-        let body = managed_block::extract_body(&block).map(|body| str::from_utf8(body).unwrap());
-        assert_eq!(
-            BlockConfig::exact_block(&block, body, &lock),
-            Some(Edit::Unchanged)
-        );
+        let body = str::from_utf8(managed_block::extract_body(&block).unwrap()).unwrap();
+        for tracked in [
+            Tracked::Lock(&lock),
+            Tracked::Store {
+                state: &state,
+                proposed: &[],
+            },
+        ] {
+            assert_eq!(
+                BlockConfig::missing_block(b"", tracked).unwrap(),
+                Some((Edit::Replace(block.clone()), 2))
+            );
+            assert_eq!(BlockConfig::exact_rules(body, tracked).unwrap(), Some(2));
+        }
     }
 
     #[test]
@@ -791,7 +811,31 @@ mod tests {
             assert_eq!(status.count, expected.lines().count());
             assert_eq!(block(tmp.path()).unwrap(), expected);
             assert!(!preview_lock(&repo, &lock).changed);
+
+            let mut store = store_with_lock(&repo, &lock);
+            let user = b"caf\xe9/\r\n";
+            let file = gitignore(tmp.path());
+            std::fs::write(&file, user).unwrap();
+            assert_eq!(reconcile_store(&repo, &mut store, &[]), status);
+            let rendered = merged_block(expected).replace('\n', "\r\n");
+            assert_eq!(
+                std::fs::read(file).unwrap(),
+                [user.as_slice(), rendered.as_bytes()].concat()
+            );
         }
+    }
+
+    #[test]
+    fn a_fragment_can_supply_a_directory_rule_without_a_complete_block() {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        let mut store = store_with_lock(&repo, &lock_of(&["data/a", "data/b"]));
+        std::fs::write(gitignore(tmp.path()), format!("{BEGIN}\n{HEADER}/data\n")).unwrap();
+        assert_eq!(reconcile_store(&repo, &mut store, &[]).count, 1);
+        assert_eq!(
+            std::fs::read_to_string(gitignore(tmp.path())).unwrap(),
+            merged_block("/data\n")
+        );
     }
 
     #[test]
@@ -969,6 +1013,8 @@ mod tests {
         let repo = repository(tmp.path());
 
         assert!(!reconcile_lock(&repo, &Lock::default()).unwrap().changed);
+        let mut store = store_with_lock(&repo, &Lock::default());
+        assert!(!reconcile_store(&repo, &mut store, &[]).changed);
         assert!(!gitignore(tmp.path()).exists());
 
         reconcile_lock(&repo, &lock_of(&["a.bin"])).unwrap();
