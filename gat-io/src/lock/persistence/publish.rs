@@ -23,6 +23,7 @@ use crate::lock::{
     Entry, EntryRef, LockError, LockShardId, LockShardLevels, OnDiskKind, Result,
     ShardContentIdentity, VERSION, identity,
 };
+use gat_core::lock::EntryBuffer;
 use gat_core::lock::validated::OrderedEntries;
 use rayon::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -122,7 +123,7 @@ fn publish_fault(operation: &'static str, name: &str, path: &Path) -> Result<()>
 
 /// Render canonical digest-first rows. Reuse ordinary worker buffers, but
 /// release an oversized allocation before the next shard.
-pub(super) fn render_rows<'a>(entries: impl Iterator<Item = &'a Entry>, out: &mut String) {
+pub(super) fn render_rows<'a>(entries: impl Iterator<Item = EntryRef<'a>>, out: &mut String) {
     #[cfg(any(test, feature = "test-support"))]
     crate::lock::test_support::record_render_entries_call();
     if out.capacity() > 1024 * 1024 {
@@ -133,7 +134,7 @@ pub(super) fn render_rows<'a>(entries: impl Iterator<Item = &'a Entry>, out: &mu
     out.push_str(VERSION);
     out.push('\n');
     for entry in entries {
-        gat_core::lock::encoding::append_row(out, entry.as_borrowed());
+        gat_core::lock::encoding::append_row(out, entry);
     }
 }
 
@@ -142,7 +143,7 @@ fn stage_shard<'rows>(
     staging: &Path,
     path: &Path,
     shard_id: LockShardId,
-    entries: impl Iterator<Item = &'rows Entry> + Clone,
+    entries: impl Iterator<Item = EntryRef<'rows>> + Clone,
     rendered: &mut String,
     policy: ShardPublishPolicy,
 ) -> Result<StagedShard> {
@@ -150,7 +151,7 @@ fn stage_shard<'rows>(
     if matches!(policy, ShardPublishPolicy::Replace) && is_large(entries.clone()) {
         let mut stream = LockStream::new(staging, path)?;
         for entry in entries {
-            stream.write(entry.as_borrowed())?;
+            stream.write(entry)?;
         }
         return stream.finish(shard_id);
     }
@@ -158,7 +159,7 @@ fn stage_shard<'rows>(
     stage_rendered_shard(staging, path, shard_id, rendered, policy)
 }
 
-fn is_large<'rows>(entries: impl Iterator<Item = &'rows Entry>) -> bool {
+fn is_large<'rows>(entries: impl Iterator<Item = EntryRef<'rows>>) -> bool {
     let mut bytes = 0usize;
     for entry in entries {
         bytes = bytes
@@ -331,7 +332,7 @@ pub(super) fn save<'lock>(
             &staging.dir,
             &path,
             LockShardId::flat(),
-            lock.rows(),
+            lock.rows().map(Entry::as_borrowed),
             &mut String::new(),
             ShardPublishPolicy::Replace,
         )?;
@@ -394,7 +395,7 @@ fn publish_shard_tree<'lock>(
     let staged = buckets
         .into_par_iter()
         .map_init(String::new, |rendered, (shard_id, file, entries)| {
-            let rows = entries.iter().copied();
+            let rows = entries.iter().copied().map(Entry::as_borrowed);
             let staged = stage_shard(staging, &file, shard_id, rows, rendered, policy)?;
             Ok((file, staged, entries))
         })
@@ -456,7 +457,7 @@ pub(in crate::lock) fn save_file_atomic(ordered: &OrderedEntries<'_>, path: &Pat
         crate::atomic::staging_beside(path)?,
         path,
         LockShardId::flat(),
-        ordered.rows(),
+        ordered.rows().map(Entry::as_borrowed),
         &mut String::new(),
         ShardPublishPolicy::Replace,
     )?;
@@ -496,13 +497,13 @@ impl SparsePublication {
         })
     }
 
-    /// Stage the complete post-mutation rows of touched shards. A shard
-    /// without rows will be removed. One whose rendered bytes are unchanged
+    /// Stage the touched shards in the path order supplied by the ledger.
+    /// A shard without rows is removed. One whose rendered bytes are unchanged
     /// is not rewritten, and `priors` (the caller's recorded identity and
     /// proof per shard) lets that check succeed from one stat.
     pub(crate) fn stage(
         &mut self,
-        rows_by_shard: &BTreeMap<LockShardId, Vec<Entry>>,
+        rows_by_shard: &BTreeMap<LockShardId, EntryBuffer>,
         priors: &BTreeMap<LockShardId, (ShardContentIdentity, StatProof)>,
     ) -> Result<()> {
         let mut targets = Vec::new();
@@ -532,8 +533,15 @@ impl SparsePublication {
                 let policy = ShardPublishPolicy::SkipIfUnchanged {
                     prior: priors.get(&shard_id).copied(),
                 };
-                let rows = OrderedEntries::new(entries);
-                let staged = stage_shard(staging, &file, shard_id, rows.rows(), rendered, policy)?;
+                debug_assert!(entries.entries().is_sorted_by(|a, b| a.path < b.path));
+                let staged = stage_shard(
+                    staging,
+                    &file,
+                    shard_id,
+                    entries.entries(),
+                    rendered,
+                    policy,
+                )?;
                 Ok((file, staged))
             })
             .collect::<Result<Vec<_>>>()?;

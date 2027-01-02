@@ -2,6 +2,7 @@ use super::publish::{HashingWriter, ShardPublishPolicy, render_rows, stage_rende
 use super::*;
 use crate::file_state::read_test_hooks;
 use crate::lock::LockDomainError;
+use gat_core::lock::EntryBuffer;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,7 +29,10 @@ fn load_sorted(root: &Path) -> Lock {
 
 fn render_entries(entries: &[Entry]) -> String {
     let mut out = String::new();
-    render_rows(OrderedEntries::new(entries).rows(), &mut out);
+    render_rows(
+        OrderedEntries::new(entries).rows().map(Entry::as_borrowed),
+        &mut out,
+    );
     out
 }
 
@@ -102,7 +106,11 @@ fn save_sparse_shards(
 ) -> Result<SparseShardPublish> {
     let rows = touched
         .iter()
-        .map(|id| (*id, rows_by_shard.get(id).cloned().unwrap_or_default()))
+        .map(|id| {
+            let rows = rows_by_shard.get(id).map_or(&[][..], Vec::as_slice);
+            let ordered = OrderedEntries::new(rows);
+            (*id, ordered.rows().map(Entry::as_borrowed).collect())
+        })
         .collect();
     let mut publication = SparsePublication::begin(layout)?;
     publication.stage(&rows, priors)?;
@@ -123,15 +131,16 @@ fn a_failed_group_leaves_the_whole_lock_unchanged() {
     let moved = entry("moved.bin", &"a".repeat(64));
     let destination = LockShardId::for_path(&moved.path, levels);
 
+    let rows = || std::iter::once(moved.as_borrowed()).collect();
     let mut publication = SparsePublication::begin(&repo).unwrap();
     publication
         .stage(
-            &BTreeMap::from([(source, Vec::new()), (destination, vec![moved.clone()])]),
+            &BTreeMap::from([(source, EntryBuffer::new()), (destination, rows())]),
             &BTreeMap::new(),
         )
         .unwrap();
     // No sharded publication accepts the flat shard.
-    let rejected = BTreeMap::from([(LockShardId::flat(), vec![moved])]);
+    let rejected = BTreeMap::from([(LockShardId::flat(), rows())]);
     assert!(publication.stage(&rejected, &BTreeMap::new()).is_err());
     drop(publication);
 

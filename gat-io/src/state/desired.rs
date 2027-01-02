@@ -12,6 +12,7 @@ use super::{
 use crate::lock::{
     LockError, LockShardId, LockShardLevels, LockStore, LockWriteGuard, SparseShardPublish,
 };
+use gat_core::lock::EntryBuffer;
 use rusqlite::types::ValueRef;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -86,8 +87,8 @@ impl DesiredStateWrite<'_> {
             while retained < row_budget
                 && let Some(id) = pending.next()
             {
-                let mut rows = Vec::new();
-                super::query::visit_shard_rows(&self.tx, id, |row| rows.push(row.into_owned()))?;
+                let mut rows = EntryBuffer::new();
+                super::query::visit_shard_rows(&self.tx, id, |row| rows.push(row.as_borrowed()))?;
                 retained += rows.len();
                 group.insert(id, rows);
             }
@@ -977,6 +978,7 @@ mod tests {
         let budget = 16;
         let probe = super::super::test_support::take_max_retained_publish_rows;
         probe();
+        let owned = gat_core::lock::test_probes::owned_entries();
         store
             .desired_write(|write| {
                 let mut touched = BTreeSet::new();
@@ -985,6 +987,7 @@ mod tests {
             })
             .unwrap();
         assert!((budget..budget + largest).contains(&probe()));
+        assert_eq!(gat_core::lock::test_probes::owned_entries(), owned);
         let mut published = LockStore::load_repository(&layout).unwrap().entries;
         published.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(published, entries);

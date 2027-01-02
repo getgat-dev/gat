@@ -72,7 +72,7 @@ impl EntryBuffer {
         self.rows.push((self.paths.len(), entry.oid));
     }
 
-    pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> {
+    pub fn entries(&self) -> impl ExactSizeIterator<Item = EntryRef<'_>> + Clone {
         self.rows
             .iter()
             .enumerate()
