@@ -37,6 +37,10 @@ you reviewed. Move any blocking directory or file aside yourself.
 See [how sync plans changes](/concepts/how-gat-works#how-sync-decides-what-to-change)
 and [resolving conflicts](/concepts/automatic-sync#local-changes-and-conflicts).
 
+On a case-insensitive Linux volume, an interrupted rename can leave a
+temporary entry beside its destination. See [recovering a move](/commands/mv)
+before removing any `.gat-materialize-*.rename` entry.
+
 | Option | Effect |
 | --- | --- |
 | `--fetch` | Fetch missing objects needed during reconciliation. Also enabled by `sync.auto_fetch`. |

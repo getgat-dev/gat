@@ -42,6 +42,8 @@ pub enum WorktreePathFailureKind {
     NestedRepository,
     InfrastructurePath,
     UnsupportedFileType,
+    /// The path names the recovery copy of a working file or directory.
+    RenameRecovery,
     Filesystem(FilesystemFailureKind),
 }
 
@@ -129,11 +131,12 @@ impl SyncError {
         &self.kind
     }
 
+    /// A second failure while committing work completed before the primary error.
     #[must_use]
-    pub fn flush_failed(&self) -> bool {
+    pub fn flush_error_kind(&self) -> Option<&SyncErrorKind> {
         self.source
             .downcast_ref::<FlushFailureComposite>()
-            .is_some()
+            .map(|pair| pair.flush_error.kind())
     }
 
     pub(crate) fn flush_after_failure(primary: Self, flush_error: Self) -> Self {
@@ -242,6 +245,9 @@ fn classify_worktree_path(source: &WorktreePathError) -> (WorktreePathFailureKin
         }
         WorktreePathError::UnsupportedLeafSymlink { path } => {
             (WorktreePathFailureKind::UnsupportedFileType, path.clone())
+        }
+        WorktreePathError::RenameRecovery { path, .. } => {
+            (WorktreePathFailureKind::RenameRecovery, path.clone())
         }
         WorktreePathError::Io { path, source, .. } => (
             WorktreePathFailureKind::Filesystem(classify_io(source)),
@@ -525,7 +531,7 @@ mod tests {
             composite.flush_error.kind(),
             &SyncErrorKind::Lock(LockFailureKind::RepositoryLocked)
         );
-        assert!(error.flush_failed());
+        assert_eq!(error.flush_error_kind(), Some(composite.flush_error.kind()));
     }
 
     #[test]

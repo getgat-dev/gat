@@ -123,11 +123,7 @@ impl<'root> WorktreeCheckout<'root> {
             {
                 continue;
             }
-            fs::rename(&from, &to).map_err(|error| super::WorktreeMutationError::Io {
-                operation: "renaming",
-                path: source,
-                source: error,
-            })?;
+            super::moves::rename_spelling(&from, &to, &source)?;
         }
         Ok(())
     }
@@ -181,6 +177,37 @@ impl<'root> WorktreeCheckout<'root> {
             same_directory(&selected, &candidate).map_err(comparison_failed(path))?
                 || self.alias(path, other)?.is_some(),
         )
+    }
+
+    /// A child move cannot rename a shared ancestor. Only inspect the
+    /// physical spelling when both names actually reach the same directory.
+    pub(super) fn changes_parent_spelling(
+        &self,
+        src: &super::GatPath,
+        dst: &super::GatPath,
+    ) -> super::PathResult<bool> {
+        fn parents(path: &super::GatPath) -> impl Iterator<Item = &str> {
+            let mut parts = path.as_str().split('/');
+            parts.next_back();
+            parts
+        }
+
+        let mut parent = self.root.to_owned();
+        for (old, new) in parents(src).zip(parents(dst)) {
+            if old != new {
+                if spelling_key(old) != spelling_key(new)
+                    || !same_directory_entry(&parent.join(old), &parent.join(new))
+                        .map_err(comparison_failed(dst))?
+                {
+                    break;
+                }
+                if !lists_name(&parent, new).map_err(comparison_failed(dst))? {
+                    return Ok(true);
+                }
+            }
+            parent.push(new);
+        }
+        Ok(false)
     }
 }
 
@@ -252,16 +279,27 @@ fn same_directory(left: &Path, right: &Path) -> io::Result<bool> {
     for (a, b) in left.iter().zip(right.iter()) {
         parent.push(a);
         other.push(b);
-        if a != b {
-            let (Some(one), Some(two)) = (entry(&parent)?, entry(&other)?) else {
-                return Ok(false);
-            };
-            if !one.kind.is_dir() || !two.kind.is_dir() || one.id != two.id {
-                return Ok(false);
-            }
+        if a != b && !same_directory_entry(&parent, &other)? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+fn same_directory_entry(left: &Path, right: &Path) -> io::Result<bool> {
+    let (Some(one), Some(two)) = (entry(left)?, entry(right)?) else {
+        return Ok(false);
+    };
+    Ok(one.kind.is_dir() && two.kind.is_dir() && one.id == two.id)
+}
+
+fn lists_name(parent: &Path, name: &str) -> io::Result<bool> {
+    for item in fs::read_dir(parent)? {
+        if item?.file_name() == name {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 struct Identity {

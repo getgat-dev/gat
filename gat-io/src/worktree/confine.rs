@@ -22,6 +22,14 @@ pub enum WorktreePathError {
     ForbiddenInfrastructurePath { path: String },
     #[error("`{path}` is a symlink; gat does not track symlinks")]
     UnsupportedLeafSymlink { path: String },
+    /// Publication and rollback both failed. The staged entry is the
+    /// original file or directory, named relative to the repository.
+    #[error("could not restore the entry saved at `{path}` after a failed rename")]
+    RenameRecovery {
+        path: String,
+        #[source]
+        source: std::io::Error,
+    },
     /// Names the path inside the repository, never its place on this host.
     #[error("{operation} `{path}` failed")]
     Io {

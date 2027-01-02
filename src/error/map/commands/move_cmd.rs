@@ -57,6 +57,9 @@ impl From<MoveError> for Failure {
                     WorktreeRollbackError::Rename { source, .. } => {
                         super::super::io_diagnostic(source, SUMMARY)
                     }
+                    WorktreeRollbackError::Path(source @ gat_engine::WorktreePathError::RenameRecovery { .. }) => {
+                        return Self::new(super::super::worktree_path::worktree_path_diagnostic(source).with_detail(SUMMARY));
+                    }
                     WorktreeRollbackError::Path(source) => {
                         super::super::worktree_path::worktree_path_diagnostic(source).reframe(SUMMARY)
                     }
@@ -142,6 +145,13 @@ fn reconcile_tracking_hint() -> UserLine {
 
 fn worktree_move_failure(error: WorktreeMoveError) -> Failure {
     let (path, source, summary) = match error {
+        WorktreeMoveError::ParentSpelling { ref dst, .. } => {
+            return Failure::new(
+                Diagnostic::new("Moving one entry cannot rename its parent directory")
+                    .with_subject(UserLine::gat_path(dst))
+                    .with_hint("Use the existing spelling of the parent or rename the directory separately."),
+            );
+        }
         WorktreeMoveError::DestinationIsDirectory { ref dst } => {
             return Failure::new(
                 Diagnostic::new(
@@ -231,6 +241,13 @@ mod tests {
     #[test]
     fn a_refused_destination_is_an_expected_conflict_that_says_what_to_do() {
         for (error, hint) in [
+            (
+                WorktreeMoveError::ParentSpelling {
+                    src: path("Data/file"),
+                    dst: path("data/unsafe\n\u{1b}[31m"),
+                },
+                "rename the directory separately",
+            ),
             (
                 WorktreeMoveError::DestinationExists {
                     dst: path("unsafe\n\u{1b}[31m"),

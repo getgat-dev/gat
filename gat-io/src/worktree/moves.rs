@@ -7,8 +7,61 @@ use super::{
 use gat_core::lexical_path::GatPath;
 use std::path::{Path, PathBuf};
 
+/// Rename two confirmed spellings of a single directory entry.
+pub(super) fn rename_spelling(from: &Path, to: &Path, original: &GatPath) -> super::PathResult<()> {
+    let failed = |source| WorktreePathError::Io {
+        operation: "renaming",
+        path: original.clone(),
+        source,
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    return crate::atomic::rename(from, to).map_err(failed);
+
+    // Linux treats a rename to the same inode as a successful no-op, even
+    // when a case-folded directory still lists the old name. Stage a sibling
+    // so even a read-only directory can be renamed within its parent.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let parent = from.parent().expect("worktree entries have parents");
+        // The staged name may hold the only copy. Never unlink it on drop.
+        let staged = tempfile::Builder::new()
+            .prefix(super::STAGED_PREFIX)
+            .suffix(".rename")
+            .disable_cleanup(true)
+            .make_in(parent, |path| move_new(from, path))
+            .map_err(failed)?;
+        if let Err(error) = move_new(staged.path(), to) {
+            restore_spelling(staged.path(), from, original)?;
+            return Err(failed(error));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(Into::into)
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn restore_spelling(staged: &Path, from: &Path, original: &GatPath) -> super::PathResult<()> {
+    move_new(staged, from).map_err(|source| WorktreePathError::RenameRecovery {
+        path: Path::new(original.as_str())
+            .with_file_name(staged.file_name().expect("staged name"))
+            .to_string_lossy()
+            .into_owned(),
+        source,
+    })
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MovePathError {
+    #[error(
+        "moving `{src}` to `{dst}` would change the spelling of a parent directory. Rename the directory separately"
+    )]
+    ParentSpelling { src: GatPath, dst: GatPath },
     #[error("`{dst}` is an existing directory")]
     DestinationIsDirectory { dst: GatPath },
     #[error("`{dst}` already exists")]
@@ -76,13 +129,14 @@ impl PendingMove {
             dst: self.dst.to_string(),
             source,
         };
-        if entry_kind(&full_src, &self.src)? != EntryKind::Missing
-            && self.src != self.dst
-            && !WorktreeCheckout::new(&self.root).respells(&self.src, &self.dst)?
-        {
-            return Err(failed(std::io::ErrorKind::AlreadyExists.into()));
+        if self.src != self.dst && entry_kind(&full_src, &self.src)? != EntryKind::Missing {
+            if !WorktreeCheckout::new(&self.root).respells(&self.src, &self.dst)? {
+                return Err(failed(std::io::ErrorKind::AlreadyExists.into()));
+            }
+            rename_spelling(&full_dst, &full_src, &self.dst)?;
+        } else {
+            crate::atomic::rename(&full_dst, &full_src).map_err(failed)?;
         }
-        crate::atomic::rename(&full_dst, &full_src).map_err(failed)?;
         if let Some(backup) = self.backup {
             restore_move_destination(backup, &full_dst)?;
         }
@@ -118,24 +172,36 @@ pub(super) fn move_path(
 ) -> Result<PendingMove, MovePathError> {
     let full_src = confine_mutation(root, src)?;
     let full_dst = confine_mutation(root, dst)?;
-    let occupied = if WorktreeCheckout::new(root).respells(src, dst)? {
-        // Moving the shared entry aside would also remove the source.
-        false
-    } else {
-        match entry_kind(&full_dst, dst)? {
-            EntryKind::Missing => false,
-            EntryKind::Directory => {
-                return Err(MovePathError::DestinationIsDirectory { dst: dst.clone() });
-            }
-            _ if !replace => return Err(MovePathError::DestinationExists { dst: dst.clone() }),
-            // Replacing a file with itself needs no backup.
-            _ => src != dst,
-        }
-    };
     let failed = |source| MovePathError::Rename {
         src: src.to_string(),
         dst: dst.to_string(),
         source,
+    };
+    let mut pending = PendingMove {
+        root: root.to_path_buf(),
+        src: src.clone(),
+        dst: dst.clone(),
+        backup: None,
+    };
+    let checkout = WorktreeCheckout::new(root);
+    if checkout.changes_parent_spelling(src, dst)? {
+        return Err(MovePathError::ParentSpelling {
+            src: src.clone(),
+            dst: dst.clone(),
+        });
+    }
+    if checkout.respells(src, dst)? {
+        rename_spelling(&full_src, &full_dst, src)?;
+        return Ok(pending);
+    }
+    let occupied = match entry_kind(&full_dst, dst)? {
+        EntryKind::Missing => false,
+        EntryKind::Directory => {
+            return Err(MovePathError::DestinationIsDirectory { dst: dst.clone() });
+        }
+        _ if !replace => return Err(MovePathError::DestinationExists { dst: dst.clone() }),
+        // Replacing a file with itself needs no backup.
+        _ => src != dst,
     };
     // Without a source, neither create directories nor disturb the destination.
     if entry_kind(&full_src, src)? == EntryKind::Missing {
@@ -146,27 +212,15 @@ pub(super) fn move_path(
         path: dst.to_string(),
         source,
     })?;
-    let mut pending = PendingMove {
-        root: root.to_path_buf(),
-        src: src.clone(),
-        dst: dst.clone(),
-        backup: None,
-    };
-    let backup = if occupied {
-        Some(
-            tempfile::Builder::new()
-                .prefix(MOVE_BACKUP_PREFIX)
-                .tempdir_in(parent)
-                .map_err(|source| WorktreePathError::Io {
-                    operation: "preparing move backup",
-                    path: dst.clone(),
-                    source,
-                })?,
-        )
-    } else {
-        None
-    };
-    if let Some(directory) = backup {
+    if occupied {
+        let directory = tempfile::Builder::new()
+            .prefix(MOVE_BACKUP_PREFIX)
+            .tempdir_in(parent)
+            .map_err(|source| WorktreePathError::Io {
+                operation: "preparing move backup",
+                path: dst.clone(),
+                source,
+            })?;
         let backup = directory.path().join("destination");
         crate::atomic::rename(&full_dst, &backup).map_err(|source| WorktreePathError::Io {
             operation: "backing up move destination",
@@ -286,6 +340,124 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn respelling_never_replaces_a_competing_entry() {
+        let (temp, src, dst) = move_fixture();
+        let from = temp.path().join(src.as_str());
+        let to = temp.path().join(dst.as_str());
+        // Simulate a distinct destination appearing after alias detection.
+        assert!(matches!(
+            rename_spelling(&from, &to, &src),
+            Err(WorktreePathError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::AlreadyExists
+        ));
+        assert_eq!(std::fs::read(from).unwrap(), b"source bytes");
+        assert_eq!(std::fs::read(to).unwrap(), b"destination bytes");
+        assert_eq!(names(temp.path()), ["destination", "source"]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn respelling_a_directory_does_not_require_write_access_inside_it() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let from = temp.path().join("Data");
+        let to = temp.path().join("data");
+        std::fs::create_dir(&from).unwrap();
+        std::fs::write(from.join("child"), b"content").unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o555)).unwrap();
+        rename_spelling(&from, &to, &path("Data")).unwrap();
+        std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(names(temp.path()), ["data"]);
+        assert_eq!(std::fs::read(to.join("child")).unwrap(), b"content");
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn a_blocked_restore_reports_the_staged_name_and_keeps_both_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("data");
+        std::fs::create_dir(&parent).unwrap();
+        let from = parent.join("file");
+        let staged = parent.join(".gat-materialize-xyz.rename");
+        std::fs::write(&from, b"competing writer").unwrap();
+        std::fs::write(&staged, b"original").unwrap();
+        assert!(matches!(
+            restore_spelling(&staged, &from, &path("data/file")),
+            Err(WorktreePathError::RenameRecovery { path, .. })
+                if path == "data/.gat-materialize-xyz.rename"
+        ));
+        assert_eq!(std::fs::read(from).unwrap(), b"competing writer");
+        assert_eq!(std::fs::read(staged).unwrap(), b"original");
+    }
+
+    #[test]
+    fn moving_one_child_cannot_respell_its_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("Data");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::write(parent.join("file"), b"content").unwrap();
+        std::fs::write(parent.join("other"), b"unrelated").unwrap();
+        if !temp.path().join("data").exists() {
+            return; // A different directory on this volume.
+        }
+        for dst in [
+            "data/file",
+            "data/FILE",
+            "data/renamed",
+            "data/new/deep/file",
+        ] {
+            assert!(matches!(
+                move_path(temp.path(), &path("Data/file"), &path(dst), true),
+                Err(MovePathError::ParentSpelling { .. })
+            ));
+        }
+        assert_eq!(names(temp.path()), ["Data"]);
+        assert_eq!(names(&parent), ["file", "other"]);
+    }
+
+    #[test]
+    fn a_move_accepts_the_existing_physical_parent_spelling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir(root.join("data")).unwrap();
+        // On a case-folding volume the parent has already been renamed
+        // outside Gat. On a case-sensitive one these are separate parents.
+        std::fs::create_dir_all(root.join("Data")).unwrap();
+        std::fs::write(root.join("Data/file"), b"content").unwrap();
+        let pending = move_path(root, &path("Data/file"), &path("data/renamed"), false).unwrap();
+        pending.commit();
+        assert_eq!(names(&root.join("data")), ["renamed"]);
+        assert_eq!(
+            std::fs::read(root.join("data/renamed")).unwrap(),
+            b"content"
+        );
+    }
+
+    #[test]
+    fn a_move_checks_shared_ancestors_before_the_parent_paths_diverge() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join("data/Models/a")).unwrap();
+        if !root.join("Data/models").exists() {
+            return; // Cannot alias both ancestors on this volume.
+        }
+        std::fs::write(root.join("data/Models/a/file"), b"content").unwrap();
+        assert!(matches!(
+            move_path(
+                root,
+                &path("Data/Models/a/file"),
+                &path("data/models/b/renamed"),
+                false
+            ),
+            Err(MovePathError::ParentSpelling { .. })
+        ));
+        assert_eq!(names(&root.join("data/Models")), ["a"]);
+        assert_eq!(names(&root.join("data/Models/a")), ["file"]);
     }
 
     #[test]

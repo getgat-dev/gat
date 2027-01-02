@@ -292,11 +292,7 @@ impl WorktreeCheckout<'_> {
         if old.file_name() != new.file_name() {
             #[cfg(unix)]
             self.before_mutation(old);
-            crate::atomic::rename(old, new).map_err(|source| WorktreeMutationError::Io {
-                operation: "renaming",
-                path: prior.clone(),
-                source,
-            })?;
+            moves::rename_spelling(old, new, prior)?;
             #[cfg(unix)]
             self.update_link(old, identity::LinkChange::Renamed(new));
         }
@@ -443,11 +439,11 @@ pub enum Obstruction {
     Ancestor,
 }
 
-/// Name prefix of staged files and directories that an interrupted
-/// publication can leave beside its destination.
+/// Name prefix of staged entries beside their destination. An interrupted
+/// spelling change can leave the only copy here with a `.rename` suffix.
 pub(crate) const STAGED_PREFIX: &str = ".gat-materialize-";
-/// Name prefix of the directory in which a move backs up the file it
-/// replaces. After an interruption it may hold the only copy.
+/// A move backs up the entry it replaces here. After an interruption
+/// this directory may hold the only copy.
 const MOVE_BACKUP_PREFIX: &str = ".gat-move-";
 
 /// Whether `name` is staged for publication.

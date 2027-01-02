@@ -109,6 +109,13 @@ fn case_only_renames_preserve_the_desired_file_in_either_merge_order() {
             assert!(result.is_clean(), "{result:?}");
             assert_eq!(result.removed, 1);
             assert_eq!(std::fs::read(tmp.path().join(new)).unwrap(), b"model");
+            if new.is_ascii() {
+                assert!(
+                    std::fs::read_dir(tmp.path())
+                        .unwrap()
+                        .any(|entry| entry.unwrap().file_name() == new)
+                );
+            }
             assert_eq!(materialized_paths(&repo), [new]);
             assert!(sync(&repo, &SyncOptions::default()).unwrap().did_nothing());
         }

@@ -32,6 +32,11 @@ pub(super) fn symlink_diagnostic() -> Diagnostic {
         .with_hint("Pass the symlink's real target to track it.")
 }
 
+pub(super) fn rename_recovery_diagnostic() -> Diagnostic {
+    Diagnostic::new("Could not restore a temporarily renamed entry")
+        .with_hint("Preserve this file or directory and inspect gat.lock before moving it back.")
+}
+
 pub(super) fn worktree_path_diagnostic(err: &WorktreePathError) -> Diagnostic {
     match err {
         WorktreePathError::NotMaterializable { path } => {
@@ -48,6 +53,9 @@ pub(super) fn worktree_path_diagnostic(err: &WorktreePathError) -> Diagnostic {
         }
         WorktreePathError::UnsupportedLeafSymlink { path } => {
             symlink_diagnostic().with_subject(UserLine::path_text(path))
+        }
+        WorktreePathError::RenameRecovery { path, .. } => {
+            rename_recovery_diagnostic().with_subject(UserLine::path_text(path))
         }
         WorktreePathError::Io { path, source, .. } => {
             super::io_diagnostic(source, "Could not access this path")

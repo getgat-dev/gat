@@ -20,22 +20,28 @@ const CONCURRENT_WRITER_HINT: &str = "Wait for other writers to finish, then ret
 
 impl From<SyncError> for Failure {
     fn from(err: SyncError) -> Self {
-        let mut diagnostic = classify(&err);
-        if err.flush_failed() {
-            diagnostic = diagnostic.with_hint(UserLine::compose([
-                UserLine::authored(
-                    "Additionally, Gat could not persist some already-applied state changes; run ",
-                ),
-                UserLine::command("gat sync"),
-                UserLine::authored(" again to retry."),
-            ]));
-        }
-        Self::new(diagnostic)
+        Self::new(classify(&err))
     }
 }
 
 pub(super) fn classify(err: &SyncError) -> Diagnostic {
-    classify_kind(err.kind())
+    let diagnostic = classify_kind(err.kind());
+    match err.flush_error_kind() {
+        None => diagnostic,
+        Some(SyncErrorKind::WorktreePath {
+            kind: WorktreePathFailureKind::RenameRecovery,
+            path,
+        }) => diagnostic.with_hint(UserLine::compose([
+            UserLine::authored("Gat also failed to restore "),
+            UserLine::path_text(path),
+            UserLine::authored(". Preserve this entry and inspect gat.lock before moving it back."),
+        ])),
+        Some(_) => diagnostic.with_hint(UserLine::compose([
+            UserLine::authored("Gat could not persist some already-applied state changes. Run "),
+            UserLine::command("gat sync"),
+            UserLine::authored(" after resolving the error."),
+        ])),
+    }
 }
 
 pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
@@ -62,6 +68,9 @@ pub(super) fn classify_kind(kind: &SyncErrorKind) -> Diagnostic {
                 }
                 WorktreePathFailureKind::UnsupportedFileType => {
                     super::worktree_path::symlink_diagnostic()
+                }
+                WorktreePathFailureKind::RenameRecovery => {
+                    super::worktree_path::rename_recovery_diagnostic()
                 }
                 WorktreePathFailureKind::Filesystem(kind) => {
                     filesystem_diagnostic(*kind, "Could not access this path")
@@ -191,12 +200,17 @@ mod tests {
                     verb: "mutate",
                 },
                 WorktreePathError::NestedRepository { path: path() },
+                WorktreePathError::RenameRecovery {
+                    path: path(),
+                    source: std::io::Error::other("private-marker"),
+                },
             ]
         };
         let summaries = [
             "Path cannot be represented on this host",
             "Path traverses a symlinked ancestor directory",
             "This path is inside a nested Git repository",
+            "Could not restore a temporarily renamed entry",
         ];
         for ((refusal, same), summary) in refusals().into_iter().zip(refusals()).zip(summaries) {
             let reconciled: Failure = SyncError::from(refusal).into();
@@ -300,6 +314,28 @@ mod tests {
                 .contains("already-applied")
         );
         assert!(!format!("{:?}", failure.diagnostic()).contains("SENTINEL"));
+    }
+
+    #[test]
+    fn a_secondary_rename_failure_identifies_the_recovery_copy() {
+        let primary = gat_io::WorktreePathError::NotMaterializable {
+            path: "data/a.bin".into(),
+        };
+        let saved = "data/.gat-materialize-xyz.rename";
+        let flush = gat_io::WorktreePathError::RenameRecovery {
+            path: saved.into(),
+            source: std::io::Error::other("private-marker"),
+        };
+        let failure = Failure::from(gat_engine::test_support::sync_flush_failure(
+            primary.into(),
+            flush.into(),
+        ));
+        let diagnostic = failure.diagnostic();
+        assert_eq!(diagnostic.subject(), Some("data/a.bin"));
+        let hints = diagnostic.hints().join(" ");
+        assert!(hints.contains(saved));
+        assert!(!hints.contains("gat sync"));
+        assert!(!format!("{diagnostic:?}").contains("private-marker"));
     }
 
     #[test]
