@@ -27,6 +27,27 @@ impl From<ValidatedLockFile<'static>> for ValidatedLock {
     }
 }
 
+/// Check every row before checkout, including those outside the selection.
+/// An inspection of Git history or a listing need not materialize any path.
+pub(super) fn check_worktree_paths(file: &ValidatedLockFile<'_>) -> super::Result<()> {
+    // Adjacent paths often share a whole parent. Only the name check is
+    // reusable, and only for exactly the same decoded directory text.
+    let mut checked_parent = "";
+    for (path, _) in file.rows() {
+        let path = path.as_str();
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if (parent != checked_parent && crate::worktree::enters_git_directory(parent))
+            || crate::worktree::is_git_directory_name(name)
+        {
+            return Err(super::LockError::GitDirectoryPath {
+                path: path.to_owned(),
+            });
+        }
+        checked_parent = parent;
+    }
+    Ok(())
+}
+
 /// Merge independently sorted streams with one pending entry per file.
 pub(crate) fn merged_entries<'a>(
     files: impl ExactSizeIterator<Item = impl Iterator<Item = EntryRef<'a>>>,

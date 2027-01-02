@@ -95,6 +95,16 @@ impl LockStore {
         persistence::read(layout.root_path())
     }
 
+    /// Read a lock for a checkout plan without building the mirror. Apply
+    /// the same worktree restrictions as a refresh, without hashing the files.
+    pub fn read_for_checkout(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
+        let lock = Self::read_repository(layout)?;
+        for (_, file) in &lock.files {
+            validated::check_worktree_paths(file)?;
+        }
+        Ok(lock)
+    }
+
     pub(crate) fn read_listing(
         layout: &crate::RepositoryLayout,
         selection: &gat_core::selection::Selection,

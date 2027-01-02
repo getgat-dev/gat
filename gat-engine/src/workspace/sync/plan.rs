@@ -617,7 +617,7 @@ pub(super) fn plan_with_force(
     let merge_window = crate::limits::ExecutionLimits::default().sync.merge_window;
     let store = StateStore::open_if_exists(repo.layout())?;
     let policy = policy.for_ledger(store.as_ref().is_some_and(StateStore::validation_required));
-    let desired_lock = gat_io::LockStore::read_repository(repo.layout())?;
+    let desired_lock = gat_io::LockStore::read_for_checkout(repo.layout())?;
     let checkout = store
         .as_ref()
         .map(|store| Checkout::new(store, selection, Some(&desired_lock)));

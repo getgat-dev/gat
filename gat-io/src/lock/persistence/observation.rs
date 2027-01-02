@@ -6,9 +6,8 @@ use super::{
     certify_shards, decode_file, list_shard_files, read_flat, retain_shard,
 };
 use crate::file_state::StatProof;
-use crate::lock::{
-    LockError, ShardContentIdentity, ShardIdentityResolution, ValidatedLock, identity,
-};
+use crate::lock::validated::check_worktree_paths;
+use crate::lock::{ShardContentIdentity, ShardIdentityResolution, ValidatedLock, identity};
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::path::Path;
@@ -112,21 +111,6 @@ fn observe(
         proof,
     };
     let shard = ResidentShard::from_decoded(retain_shard(file.shard_id, view), evidence)?;
-    // Refuse the whole refresh, before an operation can act on the other rows.
-    // Adjacent paths often share a whole parent. Only the name check is
-    // reusable, and only for exactly the same decoded directory text.
-    let mut checked_parent = "";
-    for (path, _) in shard.view.rows() {
-        let path = path.as_str();
-        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-        if (parent != checked_parent && crate::worktree::enters_git_directory(parent))
-            || crate::worktree::is_git_directory_name(name)
-        {
-            return Err(LockError::GitDirectoryPath {
-                path: path.to_owned(),
-            });
-        }
-        checked_parent = parent;
-    }
+    check_worktree_paths(&shard.view)?;
     Ok(Some(Change::Content(shard)))
 }

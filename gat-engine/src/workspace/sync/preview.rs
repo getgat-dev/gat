@@ -54,7 +54,7 @@ impl<'repo> PreviewState<'repo> {
                 PreviewRows::Mirror { store, levels }
             }
             store => PreviewRows::Lock {
-                lock: LockStore::read_repository(repo.layout())?,
+                lock: LockStore::read_for_checkout(repo.layout())?,
                 store,
             },
         };

@@ -26,6 +26,56 @@ fn trust_state_opts() -> SyncOptions {
 }
 
 #[test]
+fn preview_rejects_git_directory_rows_outside_the_selection() {
+    use gat_core::globs::GatGlobPattern;
+    use gat_core::lexical_path::GatSubpath;
+    use gat_core::lock::{LockShardId, LockShardLevels};
+    use gat_core::selection::Selection;
+
+    let forbidden = "vendor/.GiT/config";
+    for levels in [LockShardLevels::FLAT, LockShardLevels::new(2).unwrap()] {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        // The flat lock has no mirror. In the sharded case the mirror
+        // still describes the selected shard after a checkout adds another.
+        if !levels.is_flat() {
+            let mut cfg = repo.load_config().unwrap();
+            cfg.lock.shard_levels = Some(levels);
+            repo.write_config_fixture(&cfg).unwrap();
+            let selected = track(&repo, "other/file", b"first");
+            sync(&repo, &SyncOptions::default()).unwrap();
+            assert_ne!(
+                LockShardId::for_path(&selected.path, levels),
+                LockShardId::for_path(&GatPath::parse_canonical(forbidden).unwrap(), levels)
+            );
+        }
+        track(&repo, forbidden, b"forbidden");
+
+        for selection in [
+            Selection::from_scope_patterns(GatSubpath::normalize("other").unwrap(), vec![], vec![]),
+            Selection::from_scope_patterns(
+                GatSubpath::Root,
+                vec![],
+                vec![GatGlobPattern::parse("vendor/**").unwrap()],
+            ),
+        ] {
+            let opts = SyncOptions {
+                selection,
+                ..Default::default()
+            };
+            let error = preview(&repo, &opts).unwrap_err();
+            assert!(matches!(
+                error.kind(),
+                SyncErrorKind::WorktreePath {
+                    kind: WorktreePathFailureKind::InfrastructurePath,
+                    path,
+                } if path == forbidden
+            ));
+        }
+    }
+}
+
+#[test]
 fn preview_owns_only_selected_entries_while_gitignore_sees_every_path() {
     use gat_core::lexical_path::GatSubpath;
     use gat_core::lock::{Entry, Lock, LockShardLevels, test_probes};
