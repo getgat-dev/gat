@@ -226,10 +226,7 @@ mod tests {
                             .entries()
                             .eq(lock.entries.iter().map(Entry::as_borrowed))
                     );
-                    assert_eq!(
-                        reads() - before,
-                        if threads == 1 { found.total() } else { 0 }
-                    );
+                    assert_eq!(reads(), before);
                     assert_eq!(scans() - prior_scans, passes);
                 });
         };
@@ -249,6 +246,7 @@ mod tests {
         );
         assert!(ObservedDesired::from_mirror(repo.layout()).is_some());
         // A catalog probe, followed by the before and after generation checks.
+        check(&lock, 1, 3);
         check(&lock, 2, 3);
     }
 

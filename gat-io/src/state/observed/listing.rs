@@ -252,16 +252,19 @@ impl DesiredRefresh {
     /// A complete scan can borrow the decoded paths instead of copying each
     /// one out of SQLite. Reading shards also costs file opens and a merge.
     /// Do that only for a single level (at most 256 files) with enough data
-    /// per file to benefit from parallel decoding.
+    /// to amortize each open.
     fn prefers_full_read(&self) -> bool {
         const MIN_SHARD_BYTES: u64 = 16 * 1024;
-        self.shard_levels().is_flat()
-            || (self.shard_levels().get() == 1
-                && self
-                    .catalog
-                    .values()
-                    .all(|shard| shard.proof.is_some_and(|stat| stat.size >= MIN_SHARD_BYTES))
-                && rayon::current_num_threads() > 1)
+        if self.shard_levels().get() != 1 {
+            return self.shard_levels().is_flat();
+        }
+        // With only one worker, stay on the index unless every shard
+        // fits the window for reusing the catalog's validation.
+        let parallel = rayon::current_num_threads() > 1;
+        self.catalog.iter().all(|(&id, shard)| {
+            shard.proof.is_some_and(|stat| stat.size >= MIN_SHARD_BYTES)
+                && (parallel || self.checkout_candidate(id).is_some())
+        })
     }
 }
 
@@ -297,7 +300,7 @@ impl Prefix {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::StateStore;
+    use crate::{StateStore, file_state::StatProof};
     use gat_core::lexical_path::{GatPath, GatSubpath};
     use gat_core::lock::{Entry, Lock, LockShardLevels};
     use gat_core::oid::Oid;
@@ -336,5 +339,29 @@ mod tests {
         .unwrap();
         assert!(result.is_none());
         assert_eq!(scans(), before + 1);
+    }
+
+    #[test]
+    fn a_single_worker_uses_the_index_for_shards_outside_the_verification_window() {
+        let (_tmp, layout) = indexed_shard();
+        let (_, mut catalog) = ObservedDesired::open_mirror(&layout).unwrap();
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .unwrap();
+        for (size, direct) in [
+            (16 * 1024 - 1, false),
+            (16 * 1024, true),
+            (4 * 1024 * 1024, true),
+            (4 * 1024 * 1024 + 1, false),
+        ] {
+            catalog.catalog.values_mut().next().unwrap().proof =
+                Some(StatProof::for_test(size, 0, 0));
+            assert_eq!(
+                pool.install(|| catalog.prefers_full_read()),
+                direct,
+                "{size}"
+            );
+        }
     }
 }
