@@ -10,13 +10,14 @@ use crate::workspace::sync::WorktreePathFailureKind;
 use crate::workspace::sync::test_fixtures::evict;
 use crate::workspace::sync::test_fixtures::{
     both_policies, ingest, materialized_has_proof, materialized_paths, one_row_windows, preview,
-    previewed_sync, set_strategy, sync, sync_or_preview, sync_or_preview_with_limits,
+    previewed_sync, scoped_to, set_strategy, sync, sync_or_preview, sync_or_preview_with_limits,
     test_operation, track, untrack,
 };
 use crate::workspace::sync::{SyncErrorKind, SyncOptions};
 use gat_core::lexical_path::GatPath;
 use gat_core::lock::Entry;
 use gat_core::lock::Lock;
+use gat_core::progress::{ActivityBackend, ProgressActivity, ProgressTask};
 use gat_io::{hash_file_call_count, with_exclusive_hash_file_call_count};
 
 fn clear_materialized_stat(root: &std::path::Path, path: &str) {
@@ -809,40 +810,106 @@ fn materialize_rejects_symlinked_parent_path() {
     );
 }
 
-#[test]
-fn cancelling_within_a_window_stops_before_the_next_file() {
-    struct CancelOnFirst(crate::TransferCancellation);
-    impl gat_core::progress::ActivityBackend for CancelOnFirst {
-        fn inc(&self, _: u64) {
-            self.0.cancel();
+/// Cancel at the named phase, or on the first completed path.
+fn cancel_sync_at(
+    repo: &crate::Repository,
+    opts: &SyncOptions,
+    phase: Option<ProgressActivity>,
+) -> crate::SyncError {
+    struct CancelAt {
+        cancellation: crate::TransferCancellation,
+        phase: Option<ProgressActivity>,
+    }
+    impl ActivityBackend for CancelAt {
+        fn set_activity(&self, activity: &ProgressActivity) {
+            if self.phase.as_ref() == Some(activity) {
+                self.cancellation.cancel();
+            }
         }
-        fn set_activity(&self, _: &gat_core::progress::ProgressActivity) {}
+        fn inc(&self, _: u64) {
+            if self.phase.is_none() {
+                self.cancellation.cancel();
+            }
+        }
         fn finish(&self) {}
     }
+    let task = ProgressTask::from_backend(std::sync::Arc::new(CancelAt {
+        cancellation: repo.cancellation.clone(),
+        phase,
+    }));
+    let error = crate::workspace::sync::sync_from_snapshot(
+        &mut test_operation(repo, crate::session::Session::for_test()),
+        opts,
+        Some(&task.handle()),
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.kind(),
+        &SyncErrorKind::MutationAuthority(crate::SyncMutationAuthorityFailureKind::Cancelled)
+    );
+    error
+}
+
+#[test]
+fn cancelling_while_loading_state_stops_before_the_update() {
+    for phase in [
+        ProgressActivity::LoadingMaterializedState,
+        ProgressActivity::LoadingTrackedState,
+    ] {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        track(&repo, "a", b"content");
+        let error = cancel_sync_at(&repo, &scoped_to("absent"), Some(phase.clone()));
+        assert!(error.completed().is_none());
+        let state = gat_io::StateStore::open_if_exists(repo.layout()).unwrap();
+        if phase == ProgressActivity::LoadingMaterializedState {
+            assert!(state.is_none());
+        } else {
+            assert!(!state.unwrap().has_dirty().unwrap());
+        }
+    }
+}
+
+#[test]
+fn cancelling_at_checkout_or_after_its_last_file_leaves_gitignore_untouched() {
+    for (scope, phase) in [
+        ("absent", Some(ProgressActivity::ReconcilingWorkingTree)),
+        ("a", None),
+    ] {
+        let tmp = git_repo();
+        let repo = repository(tmp.path());
+        track(&repo, "a", b"content");
+        let ignore = tmp.path().join(".gitignore");
+        std::fs::write(&ignore, b"# local rules\n").unwrap();
+        let before_files = phase.is_some();
+        let error = cancel_sync_at(&repo, &scoped_to(scope), phase);
+        let completed = error.completed().unwrap();
+        assert_eq!(completed.materialized, usize::from(!before_files));
+        assert!(completed.gitignore.is_none());
+        assert_eq!(std::fs::read(ignore).unwrap(), b"# local rules\n");
+        if before_files {
+            assert!(!tmp.path().join("a").exists());
+        } else {
+            assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"content");
+            assert_eq!(materialized_paths(&repo), ["a"]);
+        }
+    }
+}
+
+#[test]
+fn cancelling_within_a_window_stops_before_the_next_file() {
     for policy in both_policies() {
         let tmp = git_repo();
         let repo = repository(tmp.path());
         for name in ["a", "b", "c"] {
             track(&repo, name, name.as_bytes());
         }
-        let task = gat_core::progress::ProgressTask::from_backend(std::sync::Arc::new(
-            CancelOnFirst(repo.cancellation.clone()),
-        ));
-        let error = crate::workspace::sync::sync_from_snapshot(
-            &mut test_operation(&repo, crate::session::Session::for_test()),
-            &SyncOptions {
-                policy,
-                ..Default::default()
-            },
-            Some(&task.handle()),
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.kind(),
-            &SyncErrorKind::MutationAuthority(
-                super::super::MutationAuthorityFailureKind::Cancelled
-            )
-        );
+        let opts = SyncOptions {
+            policy,
+            ..Default::default()
+        };
+        let error = cancel_sync_at(&repo, &opts, None);
+        assert_eq!(error.completed().unwrap().materialized, 1);
         assert_eq!(std::fs::read(tmp.path().join("a")).unwrap(), b"a");
         assert!(!tmp.path().join("b").exists());
         assert!(!tmp.path().join("c").exists());

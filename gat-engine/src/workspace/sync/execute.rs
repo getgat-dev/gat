@@ -391,8 +391,9 @@ pub(super) fn execute_plan<T>(
     produce: impl FnOnce(&gat_io::CacheClient, &mut super::PlanTarget<'_>) -> Result<T>,
 ) -> Result<T> {
     let (repo, config, session) = operation.split_for_sync();
+    repo.check_cancelled()?;
     let mode = config.config().cache.materialization_strategy();
-    session
+    let completed = session
         .cache
         .sync_scoped_cache(config.cache_root(), |cache| {
             ExecutePlanSink::new(repo, cache, &mode, &checkout.spellings, outcome).run(|sink| {
@@ -405,7 +406,11 @@ pub(super) fn execute_plan<T>(
                     },
                 )
             })
-        })
+        })?;
+    // The last file can trigger cancellation. Finish its receipts before
+    // deciding whether to start a retry or reconcile the managed rules.
+    repo.check_cancelled()?;
+    Ok(completed)
 }
 
 /// Feed collected actions through the same execution boundary as streaming

@@ -229,7 +229,8 @@ impl<'repo> Operation<'repo> {
     ///
     /// # Errors
     /// Returns [`DesiredRevisionError`] when the captured generation or
-    /// configuration is stale or the lock cannot be reshaped or observed.
+    /// configuration is stale, the operation was cancelled before publication,
+    /// or the lock cannot be reshaped or observed.
     pub fn reshape_lock_if_needed(
         &mut self,
         on_reshape: impl FnOnce(),
@@ -243,6 +244,7 @@ impl<'repo> Operation<'repo> {
             self.repo.require_desired_identity(captured)?;
         }
         on_reshape();
+        self.check_cancelled()?;
         let completed = reshape.apply()?;
         self.generation = Generation::Captured(self.repo.current_desired_identity()?);
         drop(completed);
@@ -279,20 +281,22 @@ impl<'repo> Operation<'repo> {
         &mut self,
         progress: Option<&ProgressHandle>,
     ) -> Result<MutationGuard<'_, 'repo>, crate::SyncError> {
+        self.check_cancelled()?;
         self.hold_cache()?;
         let phase = |activity| {
             if let Some(progress) = progress {
                 progress.set_activity(activity);
             }
+            self.check_cancelled()
         };
         let lock = self
             .repo
             .acquire_repository_lock()
             .map_err(DesiredRevisionError::from)?;
         self.confirm_configuration()?;
-        phase(ProgressActivity::LoadingMaterializedState);
+        phase(ProgressActivity::LoadingMaterializedState)?;
         let mut store = StateStore::open(self.repo.layout())?;
-        phase(ProgressActivity::LoadingTrackedState);
+        phase(ProgressActivity::LoadingTrackedState)?;
         let live = store.refresh_desired_state(self.repo.layout())?.identity();
         if self
             .desired_identity()
@@ -391,6 +395,28 @@ mod contract_tests {
             gat_io::lock_test_support::reshape_full_loads(),
             loads_before
         );
+    }
+
+    #[test]
+    fn cancellation_at_reshape_leaves_the_original_lock_in_place() {
+        let (tmp, repo) = tracked_repo();
+        let lock = tmp.path().join("gat.lock");
+        let before = std::fs::read(&lock).unwrap();
+        let mut config = gat_core::config::Config::default();
+        config.lock.shard_levels = Some(LockShardLevels::new(1).unwrap());
+        repo.write_config_fixture(&config).unwrap();
+        let mut operation = unobserved(&repo);
+
+        let error = operation
+            .reshape_lock_if_needed(|| repo.cancellation.cancel())
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            crate::DesiredRevisionError::Configuration(source)
+                if matches!(*source, crate::RepositoryError::Cancelled)
+        ));
+        assert_eq!(operation.desired_identity(), None);
+        assert_eq!(std::fs::read(lock).unwrap(), before);
     }
 
     #[test]
