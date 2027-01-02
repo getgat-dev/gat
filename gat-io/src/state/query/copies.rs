@@ -194,12 +194,16 @@ impl<'a> CopyQuery<'a> {
         after: Option<&GatPath>,
         mut visit: impl FnMut(&str, &rusqlite::Row<'_>) -> Result<bool>,
     ) -> Result<()> {
+        let resume = after.map_or_else(String::new, |path| format!("{path}\0"));
+        let Some(mut range) = self.range_from(&resume) else {
+            return Ok(());
+        };
+        let mut lower = resume.as_str().max(&range.lower);
         let mut stmt = self.store.conn.prepare_cached(CANDIDATES)?;
-        let mut lower = after.map_or_else(String::new, |path| format!("{path}\0"));
-        while let Some(range) = self.range_from(&lower) {
+        loop {
             let mut rows = stmt.query((
                 oid.as_bytes(),
-                lower.as_str().max(&range.lower),
+                lower,
                 preferred.map_or("", GatPath::as_str),
                 self.dirty_only,
             ))?;
@@ -211,10 +215,17 @@ impl<'a> CopyQuery<'a> {
                 if let Some(end) = &range.upper
                     && name >= end.as_str()
                 {
-                    // This is the next copy of this OID. Intervening
-                    // include ranges cannot contain any other candidates.
-                    name.clone_into(&mut lower);
-                    break;
+                    // This is the next copy of this OID. Keep the current
+                    // row if it belongs to a later range. Only a gap needs
+                    // another seek.
+                    let Some(next) = self.range_from(name) else {
+                        return Ok(());
+                    };
+                    range = next;
+                    if name < range.lower.as_str() {
+                        lower = &range.lower;
+                        break;
+                    }
                 }
                 #[cfg(any(test, feature = "test-support"))]
                 crate::state::test_support::record_candidate_row_visited();
@@ -223,7 +234,6 @@ impl<'a> CopyQuery<'a> {
                 }
             }
         }
-        Ok(())
     }
 }
 
@@ -568,22 +578,20 @@ mod tests {
     }
 
     #[test]
-    fn a_distant_copy_skips_empty_include_ranges_in_one_seek() {
+    fn distant_copies_skip_empty_include_ranges_in_one_seek() {
         use gat_core::globs::GatGlobPattern;
         use gat_core::lexical_path::GatSubpath;
 
         let tmp = tempfile::tempdir().unwrap();
         let repo = crate::RepositoryLayout::at(tmp.path().to_owned());
         let mut store = StateStore::open(&repo).unwrap();
-        let entry = Entry {
-            path: GatPath::parse_canonical("dir/255").unwrap(),
-            oid: Oid::from_bytes([7; 32]),
-        };
+        let oid = Oid::from_bytes([7; 32]);
+        let copies = ["dir/002", "dir/128", "dir/255"].map(|name| Entry {
+            path: GatPath::parse_canonical(name).unwrap(),
+            oid,
+        });
         store
-            .upsert_desired_for_test(
-                std::slice::from_ref(&entry),
-                crate::lock::LockShardLevels::FLAT,
-            )
+            .upsert_desired_for_test(&copies, crate::lock::LockShardLevels::FLAT)
             .unwrap();
         let selection = Selection::from_scope_patterns(
             GatSubpath::Root,
@@ -594,14 +602,14 @@ mod tests {
         );
         let mut found = Vec::new();
         CopyQuery::new(&store, &selection)
-            .visit(entry.oid, None, None, |path, _| {
+            .visit(oid, None, None, |path, _| {
                 found.push(path);
                 true
             })
             .unwrap();
-        assert_eq!(found, [entry.path]);
+        assert_eq!(found, copies.map(|entry| entry.path));
         let stmt = store.conn.prepare_cached(CANDIDATES).unwrap();
-        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 2);
+        assert_eq!(stmt.get_status(rusqlite::StatementStatus::Run), 1);
     }
 
     #[test]
