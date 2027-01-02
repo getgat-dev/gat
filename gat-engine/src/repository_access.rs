@@ -33,7 +33,10 @@ pub enum LockFailureKind {
         reason: Box<LockDomainError>,
     },
     Corrupt,
-    InvalidPath,
+    /// A repository-relative path from the lock that enters a Git directory.
+    GitDirectoryPath {
+        path: String,
+    },
     UnsupportedFileType,
     PermissionDenied,
     StorageExhausted,
@@ -205,7 +208,9 @@ pub(crate) fn classify_lock_kind(source: &LockError) -> LockFailureKind {
             shard: (!shard.is_flat()).then_some(*shard),
             reason: Box::new(source.clone()),
         },
-        LockError::GitDirectoryPath { .. } => LockFailureKind::InvalidPath,
+        LockError::GitDirectoryPath { path } => {
+            LockFailureKind::GitDirectoryPath { path: path.clone() }
+        }
         LockError::Persistence(gat_io::PersistenceError::ReshapeAcrossMounts) => {
             LockFailureKind::ReshapeAcrossMounts
         }

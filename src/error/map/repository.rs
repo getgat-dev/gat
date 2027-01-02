@@ -167,8 +167,10 @@ pub(super) fn lock_diagnostic(kind: &LockFailureKind) -> Diagnostic {
         }
         LockFailureKind::Corrupt => Diagnostic::new("gat.lock is corrupted")
             .with_hint(crate::presentation::RESTORE_LOCK_HINT),
-        LockFailureKind::InvalidPath => Diagnostic::new("gat.lock contains an invalid path")
-            .with_hint(super::lock::RESTORE_LOCK_ROW_HINT),
+        LockFailureKind::GitDirectoryPath { path } => {
+            super::worktree_path::infrastructure_path_diagnostic()
+                .with_subject(UserLine::path_text(path))
+        }
         LockFailureKind::UnsupportedFileType => {
             Diagnostic::new("gat.lock is not a regular file or directory").with_hint(
                 "gat.lock must be a regular file or directory, not a symlink, FIFO, socket, \

@@ -184,7 +184,9 @@ mod tests {
                 reason: Box::new(gat_core::lock::LockDomainError::Empty),
             },
             LockFailureKind::Corrupt,
-            LockFailureKind::InvalidPath,
+            LockFailureKind::GitDirectoryPath {
+                path: "vendor/.git/config".into(),
+            },
             LockFailureKind::UnsupportedFileType,
             LockFailureKind::PermissionDenied,
             LockFailureKind::StorageExhausted,

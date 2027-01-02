@@ -181,7 +181,8 @@ impl PendingLockReshape {
         #[cfg(any(test, feature = "test-support"))]
         super::test_support::record_reshape_full_load();
 
-        let lock = load(&self.root)?;
+        // A checkout must reject an unusable row before it changes the layout.
+        let lock = read_for_checkout(&self.root)?.into_lock();
         reshape_transactional(
             &self.root,
             &lock.ordered_entries(),
@@ -1061,6 +1062,15 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
 /// Validate one generation of the complete live lock.
 pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
     settled(root, || read_live_files(root))
+}
+
+/// A preview or a reshape can run before the first mirror refresh.
+pub(super) fn read_for_checkout(root: &Path) -> Result<ValidatedLock> {
+    let lock = read(root)?;
+    for (_, file) in &lock.files {
+        super::validated::check_worktree_paths(file)?;
+    }
+    Ok(lock)
 }
 
 /// Release unselected rows after each block of a flat file. Retry from

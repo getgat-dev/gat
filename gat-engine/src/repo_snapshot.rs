@@ -622,7 +622,9 @@ mod tests {
                 DesiredRefreshError::Lock(gat_io::LockError::GitDirectoryPath {
                     path: ".git/config".into(),
                 }),
-                RepoSnapshotErrorKind::Lock(LockFailureKind::InvalidPath),
+                RepoSnapshotErrorKind::Lock(LockFailureKind::GitDirectoryPath {
+                    path: ".git/config".into(),
+                }),
             ),
             (
                 DesiredRefreshError::State(StateStoreError::DirectoryUnavailable {
