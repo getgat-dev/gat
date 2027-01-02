@@ -88,7 +88,7 @@ pub(crate) fn visit_tracked_oids(
     mut visit: impl FnMut(Oid),
 ) -> Result<()> {
     until_settled(repo, || {
-        read_between_mounts(repo, || lock.visit(&mut visit).map_err(lock_error))
+        read_between_mounts(repo, || lock.visit(&mut visit).map_err(Into::into))
     })
     .map(drop)
 }
@@ -113,10 +113,6 @@ fn is_current(repo: &Repository, config: &PinnedConfig) -> Result<bool> {
 
 fn changed() -> RepoSnapshotError {
     crate::DesiredRevisionError::from(crate::StaleDesiredRevisionError).into()
-}
-
-fn lock_error(error: gat_io::LockError) -> RepoSnapshotError {
-    crate::DesiredRevisionError::from(error).into()
 }
 
 /// An [`Operation`] over the live lock for a command that changes nothing,
@@ -164,7 +160,7 @@ impl ObservedRows {
             return Ok((identity, Self::Selected(entries)));
         }
         repo.check_cancelled()?;
-        let (identity, lock) = ObservedDesired::read_lock(repo.layout()).map_err(lock_error)?;
+        let (identity, lock) = ObservedDesired::read_lock(repo.layout())?;
         Ok((identity, Self::Lock(lock)))
     }
 
@@ -502,7 +498,7 @@ mod tests {
         let reads = Cell::new(0);
         let (_, seen) = observe(&repo, |_| {
             reads.set(reads.get() + 1);
-            let seen = LockStore::read_repository(repo.layout()).map_err(lock_error)?;
+            let seen = LockStore::read_repository(repo.layout())?;
             if reads.get() == 1 {
                 finish_update(&['a', 'b']);
             }

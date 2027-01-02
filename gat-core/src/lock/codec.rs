@@ -40,11 +40,13 @@ pub struct EntryBuffer {
 
 impl<'a> FromIterator<EntryRef<'a>> for EntryBuffer {
     fn from_iter<I: IntoIterator<Item = EntryRef<'a>>>(entries: I) -> Self {
-        let mut rows = Self::new();
+        let entries = entries.into_iter();
+        let mut buffer = Self::new();
+        buffer.rows.reserve(entries.size_hint().0);
         for entry in entries {
-            rows.push(entry);
+            buffer.push(entry);
         }
-        rows
+        buffer
     }
 }
 

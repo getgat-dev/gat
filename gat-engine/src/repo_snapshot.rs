@@ -240,11 +240,15 @@ impl From<DesiredRefreshError> for RepoSnapshotError {
     fn from(source: DesiredRefreshError) -> Self {
         match source {
             DesiredRefreshError::Atomic(source) => source.into(),
-            DesiredRefreshError::Lock(source) => {
-                crate::desired_revision::DesiredRevisionError::from(source).into()
-            }
+            DesiredRefreshError::Lock(source) => source.into(),
             DesiredRefreshError::State(source) => source.into(),
         }
+    }
+}
+
+impl From<gat_io::LockError> for RepoSnapshotError {
+    fn from(source: gat_io::LockError) -> Self {
+        crate::desired_revision::DesiredRevisionError::from(source).into()
     }
 }
 

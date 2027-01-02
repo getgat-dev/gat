@@ -44,7 +44,7 @@ pub mod validated {
         validate_sorted_paths,
     };
     pub use super::merge::merge_validated_files;
-    pub use super::reader::{LockFileDecoder, ValidatedLockFile};
+    pub use super::reader::{LockFileDecoder, SelectedLockDecoder, ValidatedLockFile};
 }
 
 #[cfg(any(test, feature = "test-support"))]

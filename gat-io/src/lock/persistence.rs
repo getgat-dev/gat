@@ -6,17 +6,20 @@
 //! read from and written to disk.
 
 use super::{
-    DecodedShard, Entry, EntryRef, Lock, LockError, LockShardId, LockShardLevels, OnDiskKind,
-    PersistenceError, ValidatedLock,
+    DecodedShard, Entry, EntryRef, Lock, LockError, LockListing, LockShardId, LockShardLevels,
+    OnDiskKind, PersistenceError, ValidatedLock,
 };
 use gat_core::lexical_path::GatPathRef;
-use gat_core::lock::validated::{OrderedEntries, ValidatedLockFile};
+use gat_core::lock::validated::{
+    LockFileDecoder, OrderedEntries, SelectedLockDecoder, ValidatedLockFile,
+};
 use gat_core::oid::Oid;
 use rayon::iter::Either;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 pub use super::Result;
@@ -596,7 +599,17 @@ fn read_flat(
     // Check the final stat even when decoding failed partway through.
     let observation = crate::file_state::coherent_observation(path, |stat| {
         if stat.size > FLAT_BLOCK_BYTES as u64 {
-            return Ok::<_, LockError>(read_large_flat(path, observe));
+            return Ok::<_, LockError>(decode_flat_blocks(
+                path,
+                stat.size,
+                |bytes| {
+                    observe(bytes);
+                    ControlFlow::Continue(())
+                },
+                LockFileDecoder::default(),
+                LockFileDecoder::push,
+                LockFileDecoder::finish,
+            ));
         }
         let bytes = read_shard_bytes(path)?;
         observe(&bytes);
@@ -615,14 +628,17 @@ struct InvalidLockEncoding {
     source: std::str::Utf8Error,
 }
 
-/// Keep only the decoded paths and IDs of a large flat lock. Extend each
-/// block through the next LF so even a split UTF-8 character, CRLF or
-/// escape sequence reaches the decoder as part of a complete line.
-fn read_large_flat(
+/// Extend each block through the next LF so even a split UTF-8 character,
+/// CRLF or escape sequence reaches the decoder as part of a complete line.
+/// The caller can hash each block or cancel before processing it.
+fn decode_flat_blocks<D, T>(
     path: &Path,
-    mut observe: impl FnMut(&[u8]),
-) -> Result<ValidatedLockFile<'static>> {
-    use gat_core::lock::validated::LockFileDecoder;
+    size: u64,
+    mut observe: impl FnMut(&[u8]) -> ControlFlow<T>,
+    decoder: D,
+    push: impl Fn(D, &str) -> gat_core::lock::Result<D>,
+    finish: impl FnOnce(D) -> gat_core::lock::Result<T>,
+) -> Result<T> {
     use std::io::{BufRead, BufReader, Read};
 
     #[cfg(any(test, feature = "test-support"))]
@@ -633,8 +649,11 @@ fn read_large_flat(
         source,
     };
     let mut input = BufReader::new(std::fs::File::open(path).map_err(failed)?);
-    let mut block = Vec::with_capacity(FLAT_BLOCK_BYTES + input.capacity());
-    let mut decoder = Ok(LockFileDecoder::default());
+    let capacity = usize::try_from(size)
+        .unwrap_or(usize::MAX)
+        .saturating_add(1);
+    let mut block = Vec::with_capacity(capacity.min(FLAT_BLOCK_BYTES + input.capacity()));
+    let mut decoder = Ok(decoder);
     let mut offset = 0;
     loop {
         block.clear();
@@ -649,7 +668,9 @@ fn read_large_flat(
         if !block.ends_with(b"\n") {
             input.read_until(b'\n', &mut block).map_err(failed)?;
         }
-        observe(&block);
+        if let ControlFlow::Break(value) = observe(&block) {
+            return Ok(value);
+        }
         let text = std::str::from_utf8(&block).map_err(|source| {
             corrupt_shard(
                 path,
@@ -662,9 +683,9 @@ fn read_large_flat(
         offset += block.len() as u64;
         // As with a resident file, a read or UTF-8 error anywhere takes
         // precedence over the first lock syntax error.
-        decoder = decoder.and_then(|rows| rows.push(text));
+        decoder = decoder.and_then(|rows| push(rows, text));
     }
-    decoder.and_then(LockFileDecoder::finish).map_err(invalid)
+    decoder.and_then(finish).map_err(invalid)
 }
 
 /// Sharded inputs share a scratch buffer across each batch.
@@ -1040,6 +1061,47 @@ pub(super) fn load(root: &Path) -> Result<Lock> {
 /// Validate one generation of the complete live lock.
 pub(super) fn read(root: &Path) -> Result<ValidatedLock> {
     settled(root, || read_live_files(root))
+}
+
+/// Release unselected rows after each block of a flat file. Retry from
+/// scratch if the file or layout changed before the read settled.
+pub(super) fn read_listing(
+    root: &Path,
+    selection: &gat_core::selection::Selection,
+    limit: Option<usize>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Option<LockListing>> {
+    settled(root, || {
+        let files = list_shard_files(root)?;
+        if let [file] = files.as_slice()
+            && file.shard_id.is_flat()
+        {
+            let path = &file.full_path;
+            let read = crate::file_state::coherent_observation(path, |stat| {
+                Ok::<_, LockError>(decode_flat_blocks(
+                    path,
+                    stat.size,
+                    |_| {
+                        if is_cancelled() {
+                            ControlFlow::Break(None)
+                        } else {
+                            ControlFlow::Continue(())
+                        }
+                    },
+                    SelectedLockDecoder::new(selection, limit),
+                    SelectedLockDecoder::push,
+                    |decoder| decoder.finish().map(Some),
+                ))
+            })?;
+            let Some((total, batches)) = read.value? else {
+                return Ok(None);
+            };
+            #[cfg(any(test, feature = "test-support"))]
+            super::test_support::record_full_shard_text_read();
+            return Ok(Some(LockListing::Selected { total, batches }));
+        }
+        read_files(&files).map(|lock| Some(LockListing::Complete(lock)))
+    })
 }
 
 /// The files can belong to different generations. Only call this through

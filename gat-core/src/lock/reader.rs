@@ -2,7 +2,7 @@
 mod kernels;
 
 use super::codec::PathOrder;
-use super::{EntryRef, LockDomainError, MalformedRowReason, Result, VERSION};
+use super::{EntryBuffer, EntryRef, LockDomainError, MalformedRowReason, Result, VERSION};
 use crate::lexical_path::{GatPath, GatPathRef};
 use crate::oid::Oid;
 use crate::selection::Selection;
@@ -42,6 +42,10 @@ pub struct LockFileDecoder {
     arena: String,
     order: PathOrder,
     header_seen: bool,
+    // A selected read releases whole blocks. Keep their row count and
+    // final decoded name for diagnostics and ordering across the boundary.
+    released: usize,
+    previous: String,
 }
 
 /// A retained document lends its ordinary paths directly. A transient
@@ -69,12 +73,17 @@ impl LockFileDecoder {
         self.into_file(Cow::Owned(paths))
     }
 
-    fn into_file(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+    fn check_complete(&self) -> Result<()> {
         if !self.header_seen {
             return Err(LockDomainError::Empty);
         }
         #[cfg(any(test, feature = "test-support"))]
         test_probes::record_file_validation_parse();
+        Ok(())
+    }
+
+    fn into_file(self, source: Cow<'_, str>) -> Result<ValidatedLockFile<'_>> {
+        self.check_complete()?;
         Ok(ValidatedLockFile {
             source,
             arena: self.arena,
@@ -103,7 +112,7 @@ impl LockFileDecoder {
         };
         let mut bytes = body.as_bytes();
         while !bytes.is_empty() {
-            let line = self.rows.len() + 2;
+            let line = self.released + self.rows.len() + 2;
             let malformed = |reason| LockDomainError::MalformedRow { line, reason };
             let Some((hash, [b'\t', rest @ ..])) = bytes.split_first_chunk::<64>() else {
                 return Err(malformed(MalformedRowReason::InvalidSeparator));
@@ -148,9 +157,13 @@ impl LockFileDecoder {
             } else {
                 super::codec::validate_path(path, line)?;
             }
-            if let Some(previous) = self.rows.last() {
-                self.order
-                    .check_next(previous.path(retained, &self.arena), path, Some(line))?;
+            let previous = match self.rows.last() {
+                Some(row) => Some(row.path(retained, &self.arena)),
+                None if self.released > 0 => Some(self.previous.as_str()),
+                None => None,
+            };
+            if let Some(previous) = previous {
+                self.order.check_next(previous, path, Some(line))?;
             }
             self.rows.push(Row {
                 start: offset,
@@ -160,6 +173,77 @@ impl LockFileDecoder {
             bytes = &rest[scan.terminator.end..];
         }
         Ok(())
+    }
+}
+
+/// Validate a whole file while retaining only a prefix of its selected rows.
+/// The working set beyond that prefix is bounded by the largest input block.
+pub struct SelectedLockDecoder<'s> {
+    decoder: LockFileDecoder,
+    selection: &'s Selection,
+    limit: usize,
+    total: usize,
+    batches: Vec<EntryBuffer>,
+}
+
+impl<'s> SelectedLockDecoder<'s> {
+    /// With no limit, retain every matching row.
+    #[must_use]
+    pub fn new(selection: &'s Selection, limit: Option<usize>) -> Self {
+        Self {
+            decoder: LockFileDecoder::default(),
+            selection,
+            limit: limit.unwrap_or(usize::MAX),
+            total: 0,
+            batches: Vec::new(),
+        }
+    }
+
+    /// Append complete lines, starting with the version in the first block.
+    /// Any error discards the entire prefix, even after reaching the limit.
+    pub fn push(mut self, lines: &str) -> Result<Self> {
+        if lines.is_empty() {
+            return Ok(self);
+        }
+        let decoder = &mut self.decoder;
+        kernels::Kernel::selected().append(decoder, Input::Retained(lines))?;
+        // Keep this view private. Borrow ordinary names just for selection,
+        // then recycle both buffers for the next block.
+        let mut block = ValidatedLockFile {
+            source: Cow::Borrowed(lines),
+            arena: std::mem::take(&mut decoder.arena),
+            rows: std::mem::take(&mut decoder.rows),
+        };
+        if let Some(row) = block.rows.last() {
+            block.path(row).clone_into(&mut decoder.previous);
+        }
+        decoder.released += block.len();
+
+        let remaining = self.limit.saturating_sub(self.total);
+        let batch = if self.selection.has_globs() {
+            let mut selected = block.selected_entries(Some(self.selection));
+            let batch: EntryBuffer = selected.by_ref().take(remaining).collect();
+            self.total += batch.len() + selected.count();
+            batch
+        } else {
+            let selected = block.scoped_entries(self.selection.scope_path());
+            self.total += selected.len();
+            selected.take(remaining).collect()
+        };
+        if !batch.is_empty() {
+            self.batches.push(batch);
+        }
+        block.rows.clear();
+        block.arena.clear();
+        decoder.rows = block.rows;
+        decoder.arena = block.arena;
+        Ok(self)
+    }
+
+    /// Return the exact match count and the retained prefix in path order.
+    pub fn finish(self) -> Result<(usize, Vec<EntryBuffer>)> {
+        self.decoder.check_complete()?;
+        Ok((self.total, self.batches))
     }
 }
 
@@ -465,21 +549,87 @@ mod tests {
 
     #[test]
     fn block_errors_match_a_single_read_including_nonadjacent_conflicts() {
+        let selection = Selection::from_scope_patterns(
+            crate::lexical_path::GatSubpath::parse_canonical("outside").unwrap(),
+            Vec::new(),
+            Vec::new(),
+        );
         for text in [
             String::new(),
-            document(&["a", "a.txt", "a/child"]),
+            document(&["a", "a-", "a.txt", "a/child"]),
+            document(&[r"a\x09", r"a\x09"]),
             document(&["z", "z"]),
             document(&["z", "a"]),
             document(&["a", r"b\x00"]),
             document(&["a", "b"]).trim_end().to_owned(),
+            format!("{}{}\tc\n", document(&["a", "b"]), "x".repeat(64)),
             format!("{}invalid\n", document(&["a", "b"])),
         ] {
+            let expected = ValidatedLockFile::parse(&text).unwrap_err();
             let error = text
                 .split_inclusive('\n')
                 .try_fold(LockFileDecoder::default(), LockFileDecoder::push)
                 .and_then(LockFileDecoder::finish)
                 .unwrap_err();
-            assert_eq!(error, ValidatedLockFile::parse(&text).unwrap_err());
+            assert_eq!(error, expected);
+            for (scope, limit) in [(&selection, Some(0)), (&Selection::root(), Some(1))] {
+                let decoder = SelectedLockDecoder::new(scope, limit);
+                let error = text
+                    .split_inclusive('\n')
+                    .try_fold(decoder, SelectedLockDecoder::push)
+                    .and_then(SelectedLockDecoder::finish)
+                    .unwrap_err();
+                assert_eq!(error, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn selected_blocks_count_every_match_and_retain_only_the_prefix() {
+        use crate::globs::GatGlobPattern;
+        use crate::lexical_path::GatSubpath;
+
+        let text = document(&[
+            "d.old",
+            r"d/\x09.log",
+            "d/a.bin",
+            "d/b.log",
+            "d/é.log",
+            "d0",
+        ]);
+        let full = ValidatedLockFile::parse(&text).unwrap();
+        let scoped = |include| {
+            Selection::from_scope_patterns(
+                GatSubpath::parse_canonical("d").unwrap(),
+                include,
+                vec![],
+            )
+        };
+        for selection in [
+            Selection::root(),
+            scoped(vec![]),
+            scoped(vec![GatGlobPattern::parse("*.log").unwrap()]),
+        ] {
+            let expected: Vec<_> = full
+                .entries()
+                .filter(|entry| selection.matches_str(entry.path.as_str()))
+                .collect();
+            for limit in [None, Some(0), Some(1), Some(2)] {
+                let keep = limit.unwrap_or(expected.len()).min(expected.len());
+                for split in text.match_indices('\n').map(|(i, _)| i + 1) {
+                    let (left, right) = text.split_at(split);
+                    let (total, batches) = SelectedLockDecoder::new(&selection, limit)
+                        .push(left)
+                        .unwrap()
+                        .push(right)
+                        .unwrap()
+                        .finish()
+                        .unwrap();
+                    assert_eq!(total, expected.len());
+                    let prefix: Vec<_> = batches.iter().flat_map(EntryBuffer::entries).collect();
+                    assert_eq!(prefix, expected[..keep]);
+                }
+            }
         }
     }
 

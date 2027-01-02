@@ -712,9 +712,48 @@ fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
     assert_eq!(refreshed.stat_only.len(), 1);
     assert_eq!(crate::lock::test_support::file_validation_parses(), before);
 
+    let tail = gat_core::selection::Selection::from_scope_patterns(
+        gat_core::lexical_path::GatSubpath::parse_canonical("z\tlast").unwrap(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let selected = || read_listing(tmp.path(), &tail, Some(1), || false);
+    let Some(LockListing::Selected { total, batches }) = selected().unwrap() else {
+        panic!("a flat selection should release the unselected blocks");
+    };
+    assert_eq!(total, 1);
+    assert!(
+        batches
+            .iter()
+            .flat_map(gat_core::lock::EntryBuffer::entries)
+            .eq(view.entries().skip(1))
+    );
+
     std::fs::write(&path, text.trim_end()).unwrap();
+    // Interrupt before decoding the malformed second block, even when
+    // enough matches for the preview were already available.
+    let checks = std::cell::Cell::new(0);
+    let interrupted = read_listing(
+        tmp.path(),
+        &gat_core::selection::Selection::root(),
+        Some(1),
+        || {
+            checks.set(checks.get() + 1);
+            checks.get() == 2
+        },
+    )
+    .unwrap();
+    assert!(interrupted.is_none());
+    assert_eq!(checks.get(), 2);
     let observed = || observe_shards(tmp.path(), |_| None).map(|shards| shards.into_lock().1);
-    for result in [read(tmp.path()), observed()] {
+    let all_reads = || {
+        [
+            read(tmp.path()).map(drop),
+            observed().map(drop),
+            selected().map(drop),
+        ]
+    };
+    for result in all_reads() {
         assert!(matches!(
             result,
             Err(LockError::InvalidShard {
@@ -729,7 +768,7 @@ fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
     let offset = invalid.len();
     invalid.push(0xff);
     std::fs::write(&path, invalid).unwrap();
-    for result in [read(tmp.path()), observed()] {
+    for result in all_reads() {
         let Err(LockError::CorruptShard { source, .. }) = result else {
             panic!("expected invalid UTF-8 to take precedence");
         };
@@ -748,6 +787,37 @@ fn flat_reads_extend_a_block_through_a_split_character_and_validate_the_tail() {
             crate::file_state::FileStateError::Observed { .. }
         ))
     ));
+}
+
+#[test]
+fn retrying_a_flat_listing_discards_the_complete_failed_attempt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("gat.lock");
+    std::fs::write(&path, render_entries(&[entry("initial", &"ab".repeat(32))])).unwrap();
+    let mut changes = ["transient", "final"].into_iter();
+    let _guard = read_test_hooks::install(path, move |path| {
+        if let Some(name) = changes.next() {
+            std::fs::write(path, render_entries(&[entry(name, &"cd".repeat(32))])).unwrap();
+        }
+    });
+    let result = read_listing(
+        tmp.path(),
+        &gat_core::selection::Selection::root(),
+        Some(1),
+        || false,
+    )
+    .unwrap();
+    let Some(LockListing::Selected { total, batches }) = result else {
+        panic!("expected a bounded flat listing");
+    };
+    assert_eq!(total, 1);
+    assert!(
+        batches
+            .iter()
+            .flat_map(gat_core::lock::EntryBuffer::entries)
+            .map(|r| r.path.as_str())
+            .eq(["final"])
+    );
 }
 
 #[test]

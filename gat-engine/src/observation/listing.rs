@@ -1,11 +1,10 @@
 //! A listing belongs to one successful observation. No row escapes while a
 //! concurrent change could still invalidate it.
 
-use super::{Result, changed, is_current, lock_error, read_between_mounts, until_settled};
-use crate::{PinnedConfig, RepoSnapshotErrorKind, Repository, TrackedEntries};
+use super::{Result, changed, is_current, read_between_mounts, until_settled};
+use crate::{PinnedConfig, Repository, TrackedEntries};
 use gat_core::progress::ProgressHandle;
 use gat_core::selection::Selection;
-use gat_io::LockStore;
 
 impl Repository {
     /// Count all matches and retain up to `limit` rows. `config` is the
@@ -22,13 +21,11 @@ impl Repository {
     ) -> Result<TrackedEntries> {
         // A retry can revisit the same prefix. Only advance progress once.
         let mut reported = 0;
-        let mut advance = |position: usize| -> Result<()> {
+        let mut advance = |position: usize| {
             if position > reported {
                 progress.inc((position - reported) as u64);
                 reported = position;
             }
-            self.check_cancelled()?;
-            Ok(())
         };
         let entries = until_settled(self, || {
             read_between_mounts(self, || self.read_entries(selection, limit, &mut advance))
@@ -46,24 +43,23 @@ impl Repository {
         &self,
         selection: &Selection,
         limit: Option<usize>,
-        advance: &mut impl FnMut(usize) -> Result<()>,
+        advance: &mut impl FnMut(usize),
     ) -> Result<TrackedEntries> {
-        match TrackedEntries::from_mirror(self.layout(), selection, limit, &mut *advance) {
-            Ok(Some(list)) => return Ok(list),
-            Err(error) if !matches!(error.kind(), RepoSnapshotErrorKind::State(_)) => {
-                return Err(error);
-            }
-            Ok(None) | Err(_) => {}
-        }
-        self.check_cancelled()?;
-        let lock = LockStore::read_repository(self.layout()).map_err(lock_error)?;
-        TrackedEntries::from_lock(lock, selection, limit, advance)
+        TrackedEntries::read(
+            self.layout(),
+            selection,
+            limit,
+            || self.cancellation.is_cancelled(),
+            advance,
+        )?
+        .ok_or_else(|| crate::RepositoryError::Cancelled.into())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::RepoSnapshotErrorKind;
     use gat_core::lexical_path::{GatPath, GatSubpath};
     use gat_core::lock::{Entry, Lock, LockShardId, LockShardLevels, test_probes};
     use gat_core::oid::Oid;
@@ -132,7 +128,7 @@ mod tests {
     }
 
     #[test]
-    fn a_complete_flat_subtree_borrows_the_lock_and_a_glob_still_filters_it() {
+    fn a_complete_flat_subtree_skips_the_index_and_a_glob_still_filters_it() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
         let lock = listing(100);
@@ -318,6 +314,22 @@ mod tests {
     }
 
     #[test]
+    fn cancellation_discards_the_mirror_prefix_without_reading_the_lock() {
+        let tmp = crate::test_harness::test_repo();
+        let repo = crate::test_harness::repository(tmp.path());
+        repo.publish_lock_fixture(&listing(10)).unwrap();
+        let parses = gat_io::lock_test_support::file_validation_parses();
+        let error = repo
+            .read_entries(&directory(), Some(2), &mut |position| {
+                assert_eq!(position, 1);
+                repo.cancellation.cancel();
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), &RepoSnapshotErrorKind::Cancelled);
+        assert_eq!(gat_io::lock_test_support::file_validation_parses(), parses);
+    }
+
+    #[test]
     fn a_rewritten_mirror_discards_even_the_first_buffered_row() {
         let tmp = crate::test_harness::test_repo();
         let repo = crate::test_harness::repository(tmp.path());
@@ -332,7 +344,6 @@ mod tests {
                     repo.publish_lock_fixture(&after).unwrap();
                     replaced = true;
                 }
-                Ok(())
             })
             .unwrap();
         assert!(replaced);

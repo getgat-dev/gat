@@ -61,6 +61,16 @@ pub(crate) use persistence::{ShardEvidence, SparsePublication, SparseShardPublis
 pub use validated::ValidatedLock;
 pub(crate) use validated::{DecodedShard, merged_entries};
 
+/// A selection from a single ordered file needs no global merge. Other
+/// layouts keep their complete lock until after cross-file validation.
+pub(crate) enum LockListing {
+    Complete(ValidatedLock),
+    Selected {
+        total: usize,
+        batches: Vec<gat_core::lock::EntryBuffer>,
+    },
+}
+
 /// The lock-persistence façade: a stateless, zero-sized type whose
 /// associated functions are the only entry points callers outside this
 /// module use, mirroring [`crate::config::ConfigStore`]. Physical shape,
@@ -83,6 +93,18 @@ impl LockStore {
     /// hold the repository lock.
     pub fn read_repository(layout: &crate::RepositoryLayout) -> Result<ValidatedLock> {
         persistence::read(layout.root_path())
+    }
+
+    pub(crate) fn read_listing(
+        layout: &crate::RepositoryLayout,
+        selection: &gat_core::selection::Selection,
+        limit: Option<usize>,
+        is_cancelled: impl Fn() -> bool,
+    ) -> Result<Option<LockListing>> {
+        if limit.is_none() && selection.is_unrestricted() {
+            return Self::read_repository(layout).map(|lock| Some(LockListing::Complete(lock)));
+        }
+        persistence::read_listing(layout.root_path(), selection, limit, is_cancelled)
     }
 
     /// As [`Self::read_repository`], with the evidence of every file.
@@ -128,6 +150,7 @@ impl LockStore {
         root: &Path,
         mut shards: Vec<(LockShardId, StatProof, ShardContentIdentity)>,
         expected: CanonicalDesiredIdentity,
+        is_cancelled: impl Fn() -> bool + Sync,
     ) -> Option<ValidatedLock> {
         use rayon::prelude::*;
 
@@ -143,6 +166,9 @@ impl LockStore {
         let files = shards
             .into_par_iter()
             .map_init(Vec::new, |bytes, (id, proof, hash)| {
+                if is_cancelled() {
+                    return None;
+                }
                 Self::read_verified(root, id, proof, hash, bytes)?;
                 let view =
                     ValidatedLockFile::parse_compact(std::str::from_utf8(bytes).ok()?).ok()?;

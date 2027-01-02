@@ -3,7 +3,8 @@
 //! when it is already in memory.
 
 use super::{DesiredQuery, DesiredRefresh, ObservedDesired, StateStoreError, ValidatedLock};
-use crate::{LockStore, RepositoryLayout};
+use crate::lock::LockListing;
+use crate::{LockError, LockStore, RepositoryLayout};
 use gat_core::lock::{CanonicalDesiredIdentity, EntryBuffer, EntryRef};
 use gat_core::selection::Selection;
 use rayon::iter::Either;
@@ -50,19 +51,55 @@ impl TrackedEntries {
         }
     }
 
-    /// Read a listing from the live lock's mirror. `None` asks the caller to
-    /// read the lock itself, either because the mirror cannot vouch for the
-    /// rows or because reading the complete lock is cheaper than scanning
-    /// it through SQLite.
+    /// Count all matches in one observation, keeping at most `limit` rows.
+    /// A mirror read can be discarded. Progress positions can therefore
+    /// repeat, but only a successful read returns entries. Cancellation
+    /// returns `None`.
     ///
     /// # Errors
-    /// Propagates mirror read errors and interruptions from `advance`.
-    pub fn from_mirror<E: From<StateStoreError>>(
+    /// Returns an error if the live lock is invalid or keeps changing.
+    pub fn read(
         layout: &RepositoryLayout,
         selection: &Selection,
         limit: Option<usize>,
-        mut advance: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<Option<Self>, E> {
+        is_cancelled: impl Fn() -> bool + Sync,
+        mut advance: impl FnMut(usize),
+    ) -> Result<Option<Self>, LockError> {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let mut report = |position| {
+            advance(position);
+            (!is_cancelled()).then_some(())
+        };
+        // Read the live lock if it is cheaper or the mirror is unreadable,
+        // stale or changed while we scanned it.
+        let entries = match Self::from_mirror(layout, selection, limit, &is_cancelled, &mut report)
+        {
+            Ok(Some(entries)) => Some(entries),
+            _ if is_cancelled() => None,
+            _ => match LockStore::read_listing(layout, selection, limit, &is_cancelled)? {
+                Some(LockListing::Complete(lock)) => {
+                    Self::from_lock(lock, selection, limit, report)
+                }
+                Some(LockListing::Selected { total, batches }) => report(total).map(|()| Self {
+                    total,
+                    rows: Rows::Buffered(batches),
+                }),
+                None => None,
+            },
+        };
+        // An empty selection never reports a row.
+        Ok(entries.filter(|_| !is_cancelled()))
+    }
+
+    fn from_mirror(
+        layout: &RepositoryLayout,
+        selection: &Selection,
+        limit: Option<usize>,
+        is_cancelled: impl Fn() -> bool + Sync,
+        mut report: impl FnMut(usize) -> Option<()>,
+    ) -> Result<Option<Self>, StateStoreError> {
         if limit.is_none() && selection.is_unrestricted() && !LockStore::is_directory(layout) {
             return Ok(None);
         }
@@ -81,64 +118,61 @@ impl TrackedEntries {
             // A complete match can skip a second round of cross-file
             // validation. Fall back to an independent read on any miss.
             if !catalog.shard_levels().is_flat()
-                && let Some(lock) = catalog.verified_lock(layout)
+                && let Some(lock) = catalog.verified_lock(layout, is_cancelled)
                 && store.is_unchanged()
             {
-                return Self::from_lock(lock, selection, limit, advance).map(Some);
+                return Ok(Self::from_lock(lock, selection, limit, report));
             }
             return Ok(None);
         }
 
         let mut prefix = Prefix::default();
-        store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
-            while selection.has_globs() || limit != Some(prefix.total) {
-                if rows
-                    .map_next(|row| prefix.push(row.as_borrowed(), limit))?
-                    .is_none()
-                {
-                    return Ok::<_, E>(());
+        let complete =
+            store.with_desired_rows(DesiredQuery::for_selection(selection), |mut rows| {
+                while selection.has_globs() || limit != Some(prefix.total) {
+                    if rows
+                        .map_next(|row| prefix.push(row.as_borrowed(), limit))?
+                        .is_none()
+                    {
+                        return Ok(true);
+                    }
+                    if report(prefix.total).is_none() {
+                        return Ok(false);
+                    }
                 }
-                advance(prefix.total)?;
-            }
-            // A plain scope has an exact indexed count. No need to decode
-            // all remaining paths and OIDs just to report their number.
-            let count = match scope {
-                Some(path) => store.desired_count(path)?,
-                None => store.desired_total()?,
-            };
-            let total = usize::try_from(count).map_err(|_| StateStoreError::InvalidRow {
-                detail: "desired row count exceeds address space".into(),
+                // A plain scope has an exact indexed count. No need to decode
+                // all remaining paths and OIDs just to report their number.
+                let count = match scope {
+                    Some(path) => store.desired_count(path)?,
+                    None => store.desired_total()?,
+                };
+                let total = usize::try_from(count).map_err(|_| StateStoreError::InvalidRow {
+                    detail: "desired row count exceeds address space".into(),
+                })?;
+                if total < prefix.total {
+                    return Err(StateStoreError::InvalidRow {
+                        detail: "desired row count is smaller than the listing prefix".into(),
+                    });
+                }
+                prefix.total = total;
+                Ok(report(prefix.total).is_some())
             })?;
-            if total < prefix.total {
-                return Err(StateStoreError::InvalidRow {
-                    detail: "desired row count is smaller than the listing prefix".into(),
-                }
-                .into());
-            }
-            prefix.total = total;
-            advance(prefix.total)
-        })?;
-        Ok(store.is_unchanged().then(|| prefix.finish()))
+        Ok((complete && store.is_unchanged()).then(|| prefix.finish()))
     }
 
-    /// Select from a fully validated lock. The exact lexical range is known
-    /// before iteration for every selection without globs.
-    ///
-    /// # Errors
-    /// Propagates an interruption from `advance`.
-    pub fn from_lock<E>(
+    fn from_lock(
         lock: ValidatedLock,
         selection: &Selection,
         limit: Option<usize>,
-        mut advance: impl FnMut(usize) -> Result<(), E>,
-    ) -> Result<Self, E> {
+        mut report: impl FnMut(usize) -> Option<()>,
+    ) -> Option<Self> {
         let count = lock.selected_len(selection);
         if limit.is_none()
             && let Some(total) = count
         {
-            advance(total)?;
+            report(total)?;
             let selection = (total != lock.len()).then(|| selection.clone());
-            return Ok(Self {
+            return Some(Self {
                 total,
                 rows: Rows::Lock { lock, selection },
             });
@@ -149,15 +183,15 @@ impl TrackedEntries {
         let scan = count.and(limit).unwrap_or(usize::MAX);
         for entry in lock.ordered_entries(selected).take(scan) {
             prefix.push(entry, limit);
-            advance(prefix.total)?;
+            report(prefix.total)?;
         }
         if let Some(total) = count
             && total > prefix.total
         {
             prefix.total = total;
-            advance(total)?;
+            report(total)?;
         }
-        Ok(prefix.finish())
+        Some(prefix.finish())
     }
 }
 
@@ -199,7 +233,11 @@ impl ObservedDesired {
 }
 
 impl DesiredRefresh {
-    fn verified_lock(&self, layout: &RepositoryLayout) -> Option<ValidatedLock> {
+    fn verified_lock(
+        &self,
+        layout: &RepositoryLayout,
+        is_cancelled: impl Fn() -> bool + Sync,
+    ) -> Option<ValidatedLock> {
         let shards = self
             .catalog
             .keys()
@@ -208,7 +246,7 @@ impl DesiredRefresh {
                 Some((id, proof, hash))
             })
             .collect::<Option<_>>()?;
-        LockStore::verified_lock(layout.root_path(), shards, self.identity())
+        LockStore::verified_lock(layout.root_path(), shards, self.identity(), is_cancelled)
     }
 
     /// A complete scan can borrow the decoded paths instead of copying each
@@ -253,5 +291,50 @@ impl Prefix {
             total: self.total,
             rows: Rows::Buffered(self.batches),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::StateStore;
+    use gat_core::lexical_path::{GatPath, GatSubpath};
+    use gat_core::lock::{Entry, Lock, LockShardLevels};
+    use gat_core::oid::Oid;
+
+    fn indexed_shard() -> (tempfile::TempDir, RepositoryLayout) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = RepositoryLayout::at(tmp.path().to_owned());
+        let lock = Lock {
+            entries: vec![Entry {
+                path: GatPath::parse_canonical("present").unwrap(),
+                oid: Oid::from_bytes([1; 32]),
+            }],
+        };
+        StateStore::publish_repository_for_test(&layout, &lock, LockShardLevels::new(1).unwrap())
+            .unwrap();
+        (tmp, layout)
+    }
+
+    #[test]
+    fn a_mirror_read_can_be_cancelled_even_without_any_matching_row() {
+        let (_tmp, layout) = indexed_shard();
+        let scope = Selection::from_scope_patterns(
+            GatSubpath::parse_canonical("absent").unwrap(),
+            vec![],
+            vec![],
+        );
+        let scans = crate::lock::test_support::shard_stat_passes;
+        let before = scans();
+        let result = TrackedEntries::read(
+            &layout,
+            &scope,
+            None,
+            || scans() > before,
+            |_| panic!("empty lookup advanced"),
+        )
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(scans(), before + 1);
     }
 }
