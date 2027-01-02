@@ -203,7 +203,10 @@ pub fn visit_transfer_entries<E>(
     mut visit: impl FnMut(LockEntry<'_>) -> Result<(), E>,
 ) -> Result<bool, E>
 where
-    E: From<HistoryError> + From<LockDomainError> + From<crate::RepositoryStateError>,
+    E: From<HistoryError>
+        + From<LockDomainError>
+        + From<crate::RepositoryStateError>
+        + From<crate::RepositoryError>,
 {
     if let Some(history) = history {
         visit_history_entries(repo, history, selection, |entry| visit(entry.into()))
@@ -222,7 +225,7 @@ pub fn visit_history_entries<E>(
     mut sink: impl FnMut(EntryRef<'_>) -> Result<(), E>,
 ) -> Result<bool, E>
 where
-    E: From<HistoryError> + From<LockDomainError>,
+    E: From<HistoryError> + From<LockDomainError> + From<crate::RepositoryError>,
 {
     let coverage = repo.visit_history_lock_files::<E>(history, |file| {
         for entry in file.selected_entries(Some(selection)) {

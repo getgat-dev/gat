@@ -80,16 +80,25 @@ impl Repository {
 
     /// Lend each distinct lock file or shard once, after complete validation.
     /// Callers can read paths or only object IDs while the blob is resident.
+    /// Cancellation also stops a walk with no matching files.
     pub fn visit_history_lock_files<E>(
         &self,
         selection: &HistorySelection,
         visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
     ) -> Result<HistoryCoverage, E>
     where
-        E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
+        E: From<HistoryError>
+            + From<gat_core::lock::LockDomainError>
+            + From<crate::RepositoryError>,
     {
+        self.check_cancelled()?;
         let reader = self.git_reader().map_err(E::from)?;
-        visit_recorded_history(&mut reader.recorded_lock_files(), selection, visit)
+        visit_recorded_history(
+            &mut reader.recorded_lock_files(),
+            selection,
+            || self.check_cancelled().map_err(E::from),
+            visit,
+        )
     }
 }
 
@@ -97,14 +106,17 @@ impl Repository {
 pub(crate) fn visit_recorded_history<E>(
     files: &mut gat_io::RecordedLockFiles<'_>,
     selection: &HistorySelection,
+    check: impl Fn() -> Result<(), E>,
     mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
 ) -> Result<HistoryCoverage, E>
 where
     E: From<HistoryError> + From<gat_core::lock::LockDomainError>,
 {
     files
-        .visit_history::<HistoryCallbackError<E>>(selection, |file| {
-            visit(file).map_err(HistoryCallbackError)
-        })
+        .visit_history_while(
+            selection,
+            || check().map_err(HistoryCallbackError),
+            |file| visit(file).map_err(HistoryCallbackError),
+        )
         .map_err(|HistoryCallbackError(error)| error)
 }

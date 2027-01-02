@@ -219,23 +219,32 @@ struct ResolvedHistory<'repo> {
 }
 
 impl ResolvedHistory<'_> {
+    #[cfg(test)]
+    fn commits(&self) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        self.select_commits(&|| Ok(()))
+    }
+
     /// Select each commit once, in ID order. Reading locks newest first took
     /// up to three times as long on packed histories.
-    fn commits(&self) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+    fn select_commits<E: From<GitHistoryError>>(
+        &self,
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<gix::ObjectId>, E> {
         let mut selected = BTreeSet::new();
         match self.traversal {
             HistoryTraversal::Ancestors { per_root: None } => {
-                self.walk_ancestors(self.roots.iter().copied(), None, &mut selected)?;
+                self.walk_ancestors(self.roots.iter().copied(), None, &mut selected, check)?;
             }
             HistoryTraversal::Ancestors {
                 per_root: Some(limit),
             } => {
                 for &root in &self.roots {
-                    self.walk_ancestors([root], Some(limit), &mut selected)?;
+                    self.walk_ancestors([root], Some(limit), &mut selected, check)?;
                 }
             }
             HistoryTraversal::Tips => {
                 for &root in &self.roots {
+                    check()?;
                     if self.time.is_unbounded() || self.commit_time_in_window(root)? {
                         selected.insert(root);
                     }
@@ -256,12 +265,13 @@ impl ResolvedHistory<'_> {
         Ok(self.time.contains(GitTimestamp::from(time.seconds)))
     }
 
-    fn walk_ancestors(
+    fn walk_ancestors<E: From<GitHistoryError>>(
         &self,
         tips: impl IntoIterator<Item = gix::ObjectId>,
         per_root: Option<NonZeroUsize>,
         selected: &mut impl Extend<gix::ObjectId>,
-    ) -> Result<(), GitHistoryError> {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<(), E> {
         let mut platform = self.repo.rev_walk(tips);
         if !self.hidden.is_empty() {
             platform = platform.with_hidden(self.hidden.iter().copied());
@@ -275,6 +285,7 @@ impl ResolvedHistory<'_> {
 
         let mut traversed = 0usize;
         for info in walk {
+            check()?;
             let info =
                 info.map_err(|source| traversal("reading commit during history walk", source))?;
             traversed += 1;
@@ -527,13 +538,17 @@ pub(super) fn visit_lock_files<E>(
     repo: &gix::Repository,
     selection: &HistorySelection,
     seen: &mut SeenLockContent,
+    check: impl Fn() -> Result<(), E>,
     mut visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
 ) -> Result<HistoryCoverage, E>
 where
     E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
 {
+    check()?;
     let resolved = resolve_selection(repo, selection)?;
-    for commit_id in resolved.commits()? {
+    // Both passes can visit an entire history without a single matching row.
+    for commit_id in resolved.select_commits(&check)? {
+        check()?;
         let commit = repo
             .find_commit(commit_id)
             .map_err(|source| traversal("reading commit during history walk", source))?;
@@ -550,13 +565,16 @@ where
         };
         let entry_oid = entry.object_id();
         if entry.mode().is_tree() {
-            for oid in seen.unseen_shard_blobs(repo, entry_oid)? {
+            for oid in seen.unseen_shard_blobs(repo, entry_oid, &check)? {
+                check()?;
                 visit_lock_blob(repo, oid, &mut visit)?;
             }
         } else if seen.record_entry(&entry)? {
             visit_lock_blob(repo, entry_oid, &mut visit)?;
         }
     }
+    // The final visitor can cancel even when it consumed the whole file.
+    check()?;
     Ok(resolved.coverage)
 }
 
@@ -596,11 +614,12 @@ impl SeenLockContent {
     /// Return the unseen lock blobs below a sharded `gat.lock` tree in
     /// breadth-first order. The whole tree is read before any blob, so a
     /// malformed tree fails before its rows are visited.
-    fn unseen_shard_blobs(
+    fn unseen_shard_blobs<E: From<GitHistoryError>>(
         &mut self,
         repo: &gix::Repository,
         root: gix::ObjectId,
-    ) -> Result<Vec<gix::ObjectId>, GitHistoryError> {
+        check: &impl Fn() -> Result<(), E>,
+    ) -> Result<Vec<gix::ObjectId>, E> {
         let mut blobs = Vec::new();
         if !self.trees.insert(root) {
             return Ok(blobs);
@@ -608,6 +627,7 @@ impl SeenLockContent {
         let mut pending = VecDeque::from([root]);
         let mut operation = "reading sharded gat.lock tree";
         while let Some(oid) = pending.pop_front() {
+            check()?;
             #[cfg(test)]
             test_support::record_lock_tree_read();
             let tree = history_object(repo, oid, operation)?
@@ -896,6 +916,32 @@ mod ownership_tests {
     }
 
     #[test]
+    fn cancellation_stops_the_ancestor_walk_even_without_a_time_match() {
+        let tmp = test_repo();
+        write_commit_at(tmp.path(), "a", "a", "first", 100);
+        write_commit_at(tmp.path(), "b", "b", "second", 200);
+        let repo = open_repo(tmp.path());
+        let selection = HistorySelection {
+            time: TimeWindow::new(None, Some(GitTimestamp::from(50))).unwrap(),
+            ..HistorySelection::new(
+                vec![HistoryRoot::Head],
+                HistoryTraversal::Ancestors { per_root: None },
+            )
+        };
+        let resolved = resolve_selection(&repo, &selection).unwrap();
+        let visited = std::cell::Cell::new(0);
+        let stopped = resolved.select_commits::<Box<dyn std::error::Error>>(&|| {
+            visited.set(visited.get() + 1);
+            if visited.get() == 2 {
+                return Err("interrupted".into());
+            }
+            Ok(())
+        });
+        assert_eq!(stopped.unwrap_err().to_string(), "interrupted");
+        assert_eq!(visited.get(), 2);
+    }
+
+    #[test]
     fn linear_history_depth_selects_closest_ancestors_first() {
         let tmp = test_repo();
         let dir = tmp.path();
@@ -1012,7 +1058,9 @@ mod ownership_tests {
         let resolved = resolve_selection(&repo, &selection).unwrap();
         let mut walked = Vec::new();
         resolved
-            .walk_ancestors(resolved.roots.iter().copied(), None, &mut walked)
+            .walk_ancestors(resolved.roots.iter().copied(), None, &mut walked, &|| {
+                Ok::<_, GitHistoryError>(())
+            })
             .unwrap();
         assert_eq!(walked.len(), 3, "shared ancestors must be enumerated once");
         let ids = resolved.commits().unwrap();

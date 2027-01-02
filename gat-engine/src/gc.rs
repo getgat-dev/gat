@@ -249,6 +249,8 @@ impl GcReport {
 
 #[derive(Debug, thiserror::Error)]
 enum PeerMarkError {
+    #[error("repository inspection cancelled")]
+    Cancelled,
     #[error(transparent)]
     IoHistory(#[from] gat_io::GitHistoryError),
     #[error(transparent)]
@@ -406,10 +408,15 @@ fn mark_repository(
         return Ok((keep, false));
     };
     let coverage = mark_around_history(&mut keep, &mut files, mark_locks, |keep, files| {
-        visit_recorded_history::<GcError>(files, selection, |file| {
-            mark_file(keep, file);
-            Ok(())
-        })
+        visit_recorded_history::<GcError>(
+            files,
+            selection,
+            || repo.check_cancelled().map_err(|_| GcError::Cancelled),
+            |file| {
+                mark_file(keep, file);
+                Ok(())
+            },
+        )
     })?;
     Ok((keep, coverage.is_shallow()))
 }
@@ -515,10 +522,14 @@ fn mark_prepared_repository(
             Ok(())
         },
         |keep, files| {
-            files.visit_history::<PeerMarkError>(selection, |file| {
-                mark_file(keep, file);
-                Ok(())
-            })
+            files.visit_history_while::<PeerMarkError>(
+                selection,
+                || repo.check_cancelled().map_err(|_| PeerMarkError::Cancelled),
+                |file| {
+                    mark_file(keep, file);
+                    Ok(())
+                },
+            )
         },
     )?;
     Ok((keep, coverage.is_shallow()))
@@ -1077,10 +1088,15 @@ mod tests {
                         git(&["stash", "pop", "-q"]);
                     }
                     let selection = HistorySelection::conservative_default();
-                    let coverage = visit_recorded_history::<GcError>(files, &selection, |file| {
-                        mark_file(keep, file);
-                        Ok(())
-                    })?;
+                    let coverage = visit_recorded_history::<GcError>(
+                        files,
+                        &selection,
+                        || Ok(()),
+                        |file| {
+                            mark_file(keep, file);
+                            Ok(())
+                        },
+                    )?;
                     if !popped {
                         git(&stash);
                     }

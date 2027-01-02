@@ -79,7 +79,24 @@ impl<'a> RecordedLockFiles<'a> {
     where
         E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
     {
-        history::visit_lock_files(&self.reader.repo, selection, &mut self.seen, visit)
+        self.visit_history_while(selection, || Ok(()), visit)
+    }
+
+    /// Like [`Self::visit_history`], with a fallible checkpoint before
+    /// resolution and during both the ancestor and lock walks.
+    ///
+    /// # Errors
+    /// Propagates checkpoint errors even if no selected commit has a lock.
+    pub fn visit_history_while<E>(
+        &mut self,
+        selection: &HistorySelection,
+        check: impl Fn() -> Result<(), E>,
+        visit: impl FnMut(&ValidatedLockFile<'_>) -> Result<(), E>,
+    ) -> Result<HistoryCoverage, E>
+    where
+        E: From<GitHistoryError> + From<gat_core::lock::LockDomainError>,
+    {
+        history::visit_lock_files(&self.reader.repo, selection, &mut self.seen, check, visit)
     }
 
     /// Lend each unseen lock file in the index of every worktree, main and
